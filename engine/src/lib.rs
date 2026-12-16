@@ -168,6 +168,13 @@ pub unsafe extern "C" fn rt_engine_device_uuids(
     })
 }
 
+/// 1 once any Luna GPU device of this process stopped answering (`vk_ctx::any_device_lost`: a GPU wait passed
+/// `GPU_WAIT_TIMEOUT_SECS`, or the driver said VK_ERROR_DEVICE_LOST). Every later call on that device fails at once.
+#[no_mangle]
+pub extern "C" fn rt_device_lost() -> i32 {
+    ffi_guard("rt_device_lost", 0, || if crate::vk_ctx::any_device_lost() { 1 } else { 0 })
+}
+
 /// M5-A XPU: runs `f` on every peer device, then on the primary, and returns the primary's result. Every call that
 /// changes what the path tracer renders goes through here so all devices hold the same scene (texture / light
 /// texture indices stay equal: every device receives the same calls in the same order).
@@ -1399,13 +1406,31 @@ pub unsafe extern "C" fn rt_notify_gl_done(ptr: *mut RtRenderer) {
     })
 }
 
+/// The shared picture last given out was never taken by a view (its ready signal is still pending): Luna consumes
+/// that signal itself, so the next shared picture may signal it again (RtRenderer::drop_shared_picture). 1 = done.
+#[no_mangle]
+pub unsafe extern "C" fn rt_drop_shared_picture(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_drop_shared_picture", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        match (*ptr).drop_shared_picture() {
+            Ok(()) => 1,
+            Err(e) => {
+                eprintln!("[rostrum-rt] drop shared picture: {e}");
+                0
+            }
+        }
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rt_wait_idle(ptr: *mut RtRenderer) {
     ffi_guard("rt_wait_idle", (), || {
         if !ptr.is_null() {
             let r = &mut *ptr;
             let _ = r.consume_gl_sem_if_pending();
-            let _ = r.ctx.device.device_wait_idle();
+            let _ = r.ctx.wait_idle();
         }
     })
 }

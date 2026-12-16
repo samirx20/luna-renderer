@@ -21,6 +21,48 @@ pub fn rt_forced_off() -> bool {
     std::env::var("ROSTRUM_RT_FORCE_NO_RT").map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+/// The longest Luna waits for the GPU at any one point (a fence, the queue going idle). Windows' own GPU timeout
+/// (TDR) resets a GPU that runs one piece of work for 2 s, but a queue that waits on something that never comes is
+/// never reset: without a limit the caller (the live view's drawing thread) would wait for ever. 10 s leaves room
+/// for slow but working submissions (a 200k-vertex sculpt step, a first BLAS build on a 4 GB card).
+pub const GPU_WAIT_TIMEOUT_SECS: u64 = 10;
+
+/// The error every call returns once a context is lost (a wait timed out, or the driver said VK_ERROR_DEVICE_LOST).
+pub const GPU_LOST_ERROR: &str = "the graphics card stopped answering (Luna's GPU device is lost)";
+
+/// Set once any context of this process is lost (`any_device_lost`): the host shows the view as stopped.
+static ANY_DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether any Luna context in this process has been lost (a GPU wait timed out or the device was lost).
+pub fn any_device_lost() -> bool {
+    ANY_DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `file:line` of a call site, the file without its folders (no machine paths in the log).
+pub fn site_of(loc: &std::panic::Location<'_>) -> String {
+    let file = loc.file().rsplit(&['/', '\\'][..]).next().unwrap_or("?");
+    format!("{file}:{}", loc.line())
+}
+
+/// What a bounded wait's result means: Ok, lost (timed out or device lost: the context is done for), or another
+/// error (out of memory) that leaves the context usable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitOutcome {
+    Done,
+    TimedOut,
+    DeviceLost,
+    Other(vk::Result),
+}
+
+pub fn wait_outcome(r: Result<(), vk::Result>) -> WaitOutcome {
+    match r {
+        Ok(()) => WaitOutcome::Done,
+        Err(vk::Result::TIMEOUT) => WaitOutcome::TimedOut,
+        Err(vk::Result::ERROR_DEVICE_LOST) => WaitOutcome::DeviceLost,
+        Err(e) => WaitOutcome::Other(e),
+    }
+}
+
 /// Ranking of a candidate GPU: discrete first, then hardware RT, a graphics queue (the raster viewport), NVIDIA,
 /// Win32 interop (zero-copy GL presentation). A GPU with RT beats one without at the same class.
 pub fn device_score(discrete: bool, rt: bool, graphics: bool, nvidia: bool, win32_interop: bool) -> i32 {
@@ -178,6 +220,11 @@ pub struct VkContext {
     /// memory, freed once the fence signals (`reclaim_uploads`). Same queue as every later submit, so the copies are
     /// ordered before any frame that samples them (the uploads end in ALL_COMMANDS barriers).
     pub pending_uploads: std::sync::Mutex<Vec<PendingUpload>>,
+    /// The GPU stopped answering here: a wait passed `GPU_WAIT_TIMEOUT_SECS`, or the driver said device lost. Every
+    /// later submit or wait returns `GPU_LOST_ERROR` at once (`check_alive`); nothing is waited for again.
+    pub lost: std::sync::atomic::AtomicBool,
+    /// `async_fence` belongs to a submission that was queued and not yet waited for (`wait_async`).
+    pub async_pending: std::sync::atomic::AtomicBool,
 }
 
 /// A deferred upload in flight: freed when `fence` signals.
@@ -693,6 +740,8 @@ impl VkContext {
             gipa,
             gdpa,
             pending_uploads: std::sync::Mutex::new(Vec::new()),
+            lost: std::sync::atomic::AtomicBool::new(false),
+            async_pending: std::sync::atomic::AtomicBool::new(false),
         };
         let (tot_b, usage_b, budget_b) = ctx.query_vram_budget();
         eprintln!(
@@ -858,24 +907,136 @@ impl VkContext {
         Err(format!("No suitable Vulkan memory type (bits={type_bits:#x}, flags={flags:?})"))
     }
 
-    pub fn wait_async(&self) -> Result<(), String> {
-        unsafe {
-            self.device
-                .wait_for_fences(&[self.async_fence], true, u64::MAX)
-                .map_err(|e| format!("wait_async: {e}"))
+    /// The GPU stopped answering here (`lost`): every submit and wait returns `GPU_LOST_ERROR` from then on.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Err(`GPU_LOST_ERROR`) once the context is lost: the first thing every submit and wait does.
+    pub fn check_alive(&self) -> Result<(), String> {
+        if self.is_lost() {
+            Err(GPU_LOST_ERROR.to_string())
+        } else {
+            Ok(())
         }
     }
 
+    /// Marks the context lost (and the process: `any_device_lost`); `why` is printed the first time only.
+    pub fn mark_lost(&self, why: &str) {
+        if !self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            eprintln!("[rostrum-rt] {why}; Luna's GPU work stops here (every later call fails at once)");
+        }
+        ANY_DEVICE_LOST.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The bounded form of `vkWaitForFences(all)`: at most `GPU_WAIT_TIMEOUT_SECS`. A timeout or a lost device marks
+    /// the context lost (printed once: "GPU wait timed out after N s at <site>") and returns Err; a lost context
+    /// returns Err at once without waiting.
+    pub fn wait_fences_at(&self, fences: &[vk::Fence], site: &str) -> Result<(), String> {
+        self.check_alive()?;
+        if fences.is_empty() {
+            return Ok(());
+        }
+        let r = unsafe { self.device.wait_for_fences(fences, true, GPU_WAIT_TIMEOUT_SECS * 1_000_000_000) };
+        match wait_outcome(r) {
+            WaitOutcome::Done => Ok(()),
+            WaitOutcome::TimedOut => {
+                self.mark_lost(&format!("GPU wait timed out after {GPU_WAIT_TIMEOUT_SECS} s at {site}"));
+                Err(GPU_LOST_ERROR.to_string())
+            }
+            WaitOutcome::DeviceLost => {
+                self.mark_lost(&format!("GPU device lost (VK_ERROR_DEVICE_LOST) at {site}"));
+                Err(GPU_LOST_ERROR.to_string())
+            }
+            WaitOutcome::Other(e) => Err(format!("wait for the GPU at {site}: {e}")),
+        }
+    }
+
+    /// `wait_fences_at` with the caller's `file:line` as the site.
+    #[track_caller]
+    pub fn wait_fences(&self, fences: &[vk::Fence]) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.wait_fences_at(fences, &site)
+    }
+
+    /// The bounded form of `vkDeviceWaitIdle`: everything submitted to this context's queue (its only queue: every
+    /// submit and sparse bind of the context goes to `queue`) has finished. An empty submission with a fence on the
+    /// queue signals once all work submitted before it has completed; that fence is waited for with the limit.
+    #[track_caller]
+    pub fn wait_idle(&self) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.wait_idle_at(&site)
+    }
+
+    pub fn wait_idle_at(&self, site: &str) -> Result<(), String> {
+        self.check_alive()?;
+        unsafe {
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| format!("wait idle at {site}: create_fence: {e}"))?;
+            if let Err(e) = self.device.queue_submit(self.queue, &[], fence) {
+                self.device.destroy_fence(fence, None);
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    self.mark_lost(&format!("GPU device lost (VK_ERROR_DEVICE_LOST) at {site}"));
+                    return Err(GPU_LOST_ERROR.to_string());
+                }
+                return Err(format!("wait idle at {site}: queue_submit: {e}"));
+            }
+            let r = self.wait_fences_at(&[fence], site);
+            // a fence still pending on a queue that stopped answering is never destroyed (it may still be signalled)
+            if r.is_ok() || !self.is_lost() {
+                self.device.destroy_fence(fence, None);
+            }
+            r
+        }
+    }
+
+    /// A queue submit; VK_ERROR_DEVICE_LOST marks the context lost.
+    unsafe fn queue_submit_checked(
+        &self,
+        submits: &[vk::SubmitInfo],
+        fence: vk::Fence,
+        what: &str,
+    ) -> Result<(), String> {
+        match self.device.queue_submit(self.queue, submits, fence) {
+            Ok(()) => Ok(()),
+            Err(vk::Result::ERROR_DEVICE_LOST) => {
+                self.mark_lost(&format!("GPU device lost (VK_ERROR_DEVICE_LOST) at {what}"));
+                Err(GPU_LOST_ERROR.to_string())
+            }
+            Err(e) => Err(format!("queue_submit({what}): {e}")),
+        }
+    }
+
+    /// The last `submit_async` done. Only a submission that was queued is waited for (`async_pending`): a fence reset
+    /// whose submit then failed never signals, and waiting on it would only run into the time limit.
+    #[track_caller]
+    pub fn wait_async(&self) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.wait_async_at(&site)
+    }
+
+    fn wait_async_at(&self, site: &str) -> Result<(), String> {
+        self.check_alive()?;
+        if !self.async_pending.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.wait_fences_at(&[self.async_fence], &format!("{site} (the last async frame)"))?;
+        self.async_pending.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    #[track_caller]
     pub fn submit_async<F: FnOnce(vk::CommandBuffer)>(
         &self,
         wait_sem: Option<vk::Semaphore>,
         signal_sem: Option<vk::Semaphore>,
         f: F,
     ) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.wait_async_at(&site)?;
         unsafe {
-            self.device
-                .wait_for_fences(&[self.async_fence], true, u64::MAX)
-                .map_err(|e| format!("wait async_fence: {e}"))?;
             self.device
                 .reset_fences(&[self.async_fence])
                 .map_err(|e| format!("reset async_fence: {e}"))?;
@@ -908,9 +1069,8 @@ impl VkContext {
             if !sig_sems.is_empty() {
                 submit = submit.signal_semaphores(&sig_sems);
             }
-            self.device
-                .queue_submit(self.queue, &[submit], self.async_fence)
-                .map_err(|e| format!("queue_submit(async): {e}"))?;
+            self.queue_submit_checked(&[submit], self.async_fence, &format!("{site} (async)"))?;
+            self.async_pending.store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -924,14 +1084,22 @@ impl VkContext {
         if pending.is_empty() {
             return;
         }
-        unsafe {
-            if wait_all {
-                let fences: Vec<vk::Fence> = pending.iter().map(|p| p.fence).collect();
-                let _ = self.device.wait_for_fences(&fences, true, u64::MAX);
+        // a wait that fails (time limit, device lost) frees only what has signalled: an upload still on a queue that
+        // stopped answering keeps its staging memory (freed under a running copy, it would fault the GPU)
+        let waited = wait_all && {
+            let fences: Vec<vk::Fence> = pending.iter().map(|p| p.fence).collect();
+            match self.wait_fences(&fences) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("[rostrum-rt] reclaim uploads: {e}");
+                    false
+                }
             }
+        };
+        unsafe {
             let mut keep = Vec::with_capacity(pending.len());
             for p in pending.drain(..) {
-                if wait_all || self.device.get_fence_status(p.fence).unwrap_or(true) {
+                if waited || self.device.get_fence_status(p.fence).unwrap_or(false) {
                     self.free_pending_upload(&p);
                 } else {
                     keep.push(p);
@@ -964,6 +1132,7 @@ impl VkContext {
         bytes: u64,
         f: F,
     ) -> Result<(), String> {
+        self.check_alive()?;
         // keep the in-flight set bounded: wait for the oldest uploads past the limits
         {
             let mut pending = match self.pending_uploads.lock() {
@@ -977,21 +1146,27 @@ impl VkContext {
             let drain = uploads_to_drain(&state, bytes);
             let mut keep = Vec::with_capacity(pending.len());
             let mut waited = 0usize;
+            let mut failed: Option<String> = None;
             for (p, (done, _)) in pending.drain(..).zip(state) {
-                let must_wait = !done && waited < drain;
+                let must_wait = !done && waited < drain && failed.is_none();
+                let mut freed_ok = done;
                 if must_wait {
                     waited += 1;
-                    unsafe {
-                        let _ = self.device.wait_for_fences(&[p.fence], true, u64::MAX);
+                    match self.wait_fences(&[p.fence]) {
+                        Ok(()) => freed_ok = true,
+                        Err(e) => failed = Some(e),
                     }
                 }
-                if done || must_wait {
+                if freed_ok {
                     unsafe { self.free_pending_upload(&p) };
                 } else {
                     keep.push(p);
                 }
             }
             *pending = keep;
+            if let Some(e) = failed {
+                return Err(e);
+            }
         }
         unsafe {
             let alloc_ci = vk::CommandBufferAllocateInfo::default()
@@ -1021,10 +1196,10 @@ impl VkContext {
             };
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            if let Err(e) = self.device.queue_submit(self.queue, &submit, fence) {
+            if let Err(e) = self.queue_submit_checked(&submit, fence, "deferred upload") {
                 self.device.destroy_fence(fence, None);
                 self.device.free_command_buffers(self.cmd_pool, &[cmd]);
-                return Err(format!("queue_submit: {e}"));
+                return Err(e);
             }
             let mut pending = match self.pending_uploads.lock() {
                 Ok(g) => g,
@@ -1035,8 +1210,12 @@ impl VkContext {
         Ok(())
     }
 
+    /// Records `f`, submits it and waits for it (at most `GPU_WAIT_TIMEOUT_SECS`; the caller's `file:line` names
+    /// the site when it times out).
+    #[track_caller]
     pub fn submit_one_shot<F: FnOnce(vk::CommandBuffer)>(&self, f: F) -> Result<(), String> {
-        self.wait_async()?;
+        let site = site_of(std::panic::Location::caller());
+        self.wait_async_at(&site)?;
         self.reclaim_uploads(false);
         unsafe {
             let alloc_ci = vk::CommandBufferAllocateInfo::default()
@@ -1060,18 +1239,22 @@ impl VkContext {
                 .end_command_buffer(cmd)
                 .map_err(|e| format!("end_command_buffer: {e}"))?;
 
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| format!("create_fence: {e}"))?;
+            let fence = match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+                Ok(f) => f,
+                Err(e) => {
+                    self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                    return Err(format!("create_fence: {e}"));
+                }
+            };
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            self.device
-                .queue_submit(self.queue, &submit, fence)
-                .map_err(|e| format!("queue_submit: {e}"))?;
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| format!("wait_for_fences: {e}"))?;
+            if let Err(e) = self.queue_submit_checked(&submit, fence, &format!("{site} (one-shot)")) {
+                self.device.destroy_fence(fence, None);
+                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                return Err(e);
+            }
+            // a command buffer still on a queue that stopped answering is never freed (nor its fence destroyed)
+            self.wait_fences_at(&[fence], &format!("{site} (one-shot)"))?;
 
             self.device.destroy_fence(fence, None);
             self.device.free_command_buffers(self.cmd_pool, &[cmd]);
@@ -1368,8 +1551,7 @@ impl CmdRing {
     /// Waits until `slot`'s last submission completed.
     pub fn wait_slot(&mut self, ctx: &VkContext, slot: usize) -> Result<(), String> {
         if self.in_flight[slot] {
-            unsafe { ctx.device.wait_for_fences(&[self.fences[slot]], true, u64::MAX) }
-                .map_err(|e| format!("CmdRing wait: {e}"))?;
+            ctx.wait_fences(&[self.fences[slot]]).map_err(|e| format!("CmdRing wait: {e}"))?;
             self.in_flight[slot] = false;
         }
         Ok(())
@@ -1378,6 +1560,7 @@ impl CmdRing {
     /// Records `f` into the next slot (after that slot's previous batch finished) and submits it without waiting.
     /// Returns the slot used.
     pub fn submit<F: FnOnce(vk::CommandBuffer)>(&mut self, ctx: &VkContext, f: F) -> Result<usize, String> {
+        ctx.check_alive()?;
         let slot = self.next;
         self.wait_slot(ctx, slot)?;
         let cmd = self.cmds[slot];
@@ -1400,9 +1583,7 @@ impl CmdRing {
                 .map_err(|e| format!("CmdRing end: {e}"))?;
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            ctx.device
-                .queue_submit(ctx.queue, &submit, self.fences[slot])
-                .map_err(|e| format!("CmdRing queue_submit: {e}"))?;
+            ctx.queue_submit_checked(&submit, self.fences[slot], "CmdRing")?;
         }
         self.in_flight[slot] = true;
         self.next = (slot + 1) % CMD_RING_SLOTS;
@@ -1418,8 +1599,14 @@ impl CmdRing {
     }
 
     pub fn destroy(self, ctx: &VkContext) {
+        // only the slots submitted and not yet waited for (a fence reset for a submit that failed never signals); a
+        // context that stopped answering keeps them (freed under running work, they would fault the GPU)
+        let pending: Vec<vk::Fence> =
+            (0..CMD_RING_SLOTS).filter(|&s| self.in_flight[s]).map(|s| self.fences[s]).collect();
+        if ctx.is_lost() || ctx.wait_fences(&pending).is_err() {
+            return;
+        }
         unsafe {
-            let _ = ctx.device.wait_for_fences(&self.fences, true, u64::MAX);
             for f in self.fences {
                 ctx.device.destroy_fence(f, None);
             }
@@ -1435,8 +1622,11 @@ impl Drop for VkContext {
         if self.supports_motion_blur {
             crate::accel::set_motion_blur_device_enabled(false);
         }
-        unsafe {
-            let _ = self.device.device_wait_idle();
+        // a context that stopped answering is left as it is: destroying a device with work still on its queue may
+        // block in the driver for ever (the window closing would hang); the process ends soon anyway
+        if self.is_lost() || self.wait_idle().is_err() {
+            eprintln!("[rostrum-rt] the GPU device was lost: its Vulkan objects are left to the driver");
+            return;
         }
         self.reclaim_uploads(true);
         unsafe {
@@ -1665,5 +1855,21 @@ mod tests {
         assert!(s.contains("isect_b0") && s.contains("75.0%"));
         assert!(s.contains("oidn_run") && s.contains("25.0%"));
         assert!(!s.contains("shade_svm"));
+    }
+
+    #[test]
+    fn gpu_waits_are_bounded_and_say_where() {
+        assert_eq!(wait_outcome(Ok(())), WaitOutcome::Done);
+        assert_eq!(wait_outcome(Err(vk::Result::TIMEOUT)), WaitOutcome::TimedOut);
+        assert_eq!(wait_outcome(Err(vk::Result::ERROR_DEVICE_LOST)), WaitOutcome::DeviceLost);
+        assert_eq!(
+            wait_outcome(Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
+            WaitOutcome::Other(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+        );
+        // above Windows' own GPU timeout (2 s), well under "the window is frozen"
+        assert!(GPU_WAIT_TIMEOUT_SECS > 2 && GPU_WAIT_TIMEOUT_SECS <= 30);
+        let here = site_of(std::panic::Location::caller());
+        assert!(here.starts_with("vk_ctx.rs:"), "{here}");
+        assert!(GPU_LOST_ERROR.contains("lost")); // renderer.rs refine keeps a lost device's error as it is
     }
 }

@@ -1016,7 +1016,7 @@ impl SparseTexturePool {
         self.manager.unregister(id).map_err(|e| e.to_string())?;
         if let Some(img) = self.images.remove(&id.slot) {
             unsafe {
-                let _ = ctx.device.queue_wait_idle(ctx.queue);
+                let _ = ctx.wait_idle();
                 ctx.device.destroy_image_view(img.view, None);
                 ctx.device.destroy_image(img.image, None);
             }
@@ -1211,14 +1211,23 @@ impl SparseTexturePool {
                 .device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|e| format!("create bind-sparse fence: {e}"))?;
-            let res = ctx
-                .device
-                .queue_bind_sparse(ctx.queue, batches, fence)
-                .map_err(|e| format!("vkQueueBindSparse: {e}"))
-                .and_then(|_| {
-                    ctx.device.wait_for_fences(&[fence], true, u64::MAX).map_err(|e| format!("bind-sparse fence: {e}"))
-                });
-            ctx.device.destroy_fence(fence, None);
+            if let Err(e) = ctx.check_alive() {
+                ctx.device.destroy_fence(fence, None);
+                return Err(e);
+            }
+            if let Err(e) = ctx.device.queue_bind_sparse(ctx.queue, batches, fence) {
+                ctx.device.destroy_fence(fence, None);
+                if e == vk::Result::ERROR_DEVICE_LOST {
+                    ctx.mark_lost("GPU device lost (VK_ERROR_DEVICE_LOST) at vkQueueBindSparse");
+                    return Err(crate::vk_ctx::GPU_LOST_ERROR.to_string());
+                }
+                return Err(format!("vkQueueBindSparse: {e}"));
+            }
+            let res = ctx.wait_fences(&[fence]).map_err(|e| format!("bind-sparse fence: {e}"));
+            // a fence still pending on a queue that stopped answering is never destroyed
+            if res.is_ok() || !ctx.is_lost() {
+                ctx.device.destroy_fence(fence, None);
+            }
             res
         }
     }
@@ -1253,7 +1262,7 @@ impl SparseTexturePool {
     /// Frees every image and the pool memory (waits for the queue first).
     pub fn destroy(mut self, ctx: &VkContext) {
         unsafe {
-            let _ = ctx.device.queue_wait_idle(ctx.queue);
+            let _ = ctx.wait_idle();
             for (_, img) in self.images.drain() {
                 ctx.device.destroy_image_view(img.view, None);
                 ctx.device.destroy_image(img.image, None);

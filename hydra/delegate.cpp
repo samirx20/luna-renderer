@@ -165,6 +165,9 @@ VtDictionary HdRostrumRTDelegate::GetRenderStats() const
     d[TfToken("rostrum:rt:pick")] = VtValue(_pickResult);
     // the native view's picture (renderPass.cpp _ExecuteRhi), empty when the live pass drew none
     d[TfToken("rostrum:rt:rhi")] = VtValue(_rhiFrame);
+    // Luna's graphics card stopped answering (a GPU wait passed its time limit, or the device was lost): every Luna
+    // call fails at once from then on; the host shows the view as stopped (core hydra.cpp Hydra::luna_lost)
+    d[TfToken("rostrum:rt:lost")] = VtValue(rt_device_lost() != 0);
     return d;
 }
 

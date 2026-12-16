@@ -1174,7 +1174,7 @@ impl TemporalDenoiser {
         if self.width == w && self.height == h && self.staging.is_some() {
             return Ok(());
         }
-        unsafe { let _ = ctx.device.device_wait_idle(); }
+        unsafe { let _ = ctx.wait_idle(); }
         self.free_images(ctx);
         let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let rgba = vk::Format::R32G32B32A32_SFLOAT;
@@ -1358,7 +1358,7 @@ impl TemporalDenoiser {
     }
 
     fn destroy(mut self, ctx: &VkContext) {
-        unsafe { let _ = ctx.device.device_wait_idle(); }
+        unsafe { let _ = ctx.wait_idle(); }
         self.free_images(ctx);
         let TemporalDenoiser { dsl, pool, layout, p_denoise, p_store, params, .. } = self;
         p_denoise.destroy(ctx);
@@ -2482,7 +2482,7 @@ impl RtRenderer {
         // the GL side (and every in-flight frame) must be done reading vertex_buf before it is written
         self.consume_gl_sem_if_pending()?;
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         let staging = GpuBuffer::new(
             &self.ctx,
@@ -2543,7 +2543,7 @@ impl RtRenderer {
             _ => return Ok(()),
         };
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         let mut refit: Vec<usize> = Vec::new();
         let mut rebuilt = false;
@@ -2792,7 +2792,7 @@ impl RtRenderer {
             }
         }
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         self.tlas.as_ref().ok_or("No TLAS")?.refit(&self.ctx, &inst)?;
         if let Some(old) = self.instance_buf.take() {
@@ -3095,7 +3095,7 @@ impl RtRenderer {
         if let Some(idx) = self.tex_slots.take() {
             // the stand-in may still be bound in a frame in flight
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             let old = std::mem::replace(&mut self.textures[idx as usize], tex);
             old.destroy(&self.ctx);
@@ -3127,7 +3127,7 @@ impl RtRenderer {
         }
         // nothing in flight may still sample what goes
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         let mut freed = 0u32;
         for idx in todo {
@@ -3198,7 +3198,7 @@ impl RtRenderer {
         };
         // registering may evict other textures' streamed levels: nothing in flight may still sample them
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         let pool = self.sparse_pool.as_mut()?;
         let reg = match pool.register(&self.ctx, TextureDesc { width: w, height: h, format: st.format }, st.srgb) {
@@ -3249,7 +3249,7 @@ impl RtRenderer {
         if n == 0 {
             if self.tex_feedback_buf.is_some() || self.tex_residency_buf.is_some() {
                 unsafe {
-                    let _ = self.ctx.device.device_wait_idle();
+                    let _ = self.ctx.wait_idle();
                 }
                 if let Some(b) = self.tex_feedback_buf.take() {
                     b.destroy(&self.ctx);
@@ -3264,7 +3264,7 @@ impl RtRenderer {
         }
         if n != self.sparse_tex_slots || self.tex_feedback_buf.is_none() || self.tex_residency_buf.is_none() {
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             if let Some(b) = self.tex_feedback_buf.take() {
                 b.destroy(&self.ctx);
@@ -3305,7 +3305,7 @@ impl RtRenderer {
             if wants_finer {
                 // evictions unbind pages an in-flight frame may still sample
                 unsafe {
-                    let _ = self.ctx.device.device_wait_idle();
+                    let _ = self.ctx.wait_idle();
                 }
                 let upd = pool.update(&self.ctx, &per_slot)?;
                 for b in &upd.binds {
@@ -3350,7 +3350,7 @@ impl RtRenderer {
     }
 
     pub fn clear_textures(&mut self) {
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         for t in self.textures.drain(..) {
             t.destroy(&self.ctx);
         }
@@ -3425,7 +3425,7 @@ impl RtRenderer {
                     table.len()
                 ));
             }
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(old) = self.dome_tex.take() {
                 old.destroy(&self.ctx);
             }
@@ -3444,7 +3444,7 @@ impl RtRenderer {
             self.dome_serial += 1;
             self.descriptors_dirty = true;
         } else if w != u32::MAX && self.dome_tex.is_some() {
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(old) = self.dome_tex.take() {
                 old.destroy(&self.ctx);
             }
@@ -3455,6 +3455,17 @@ impl RtRenderer {
         }
         if !self.lock_accum {
             self.accum_index = 0;
+        }
+        Ok(())
+    }
+
+    /// The host gave out a shared picture (its `sem_ready` signalled) that no view took: nobody will wait on that
+    /// signal, and signalling a binary semaphore that is still signalled is invalid. Luna's own queue waits on it
+    /// here, so the next picture's signal is valid again. No-op without interop semaphores.
+    pub fn drop_shared_picture(&mut self) -> Result<(), String> {
+        if let Some((sem_ready, _)) = self.sem_ready {
+            self.ctx.submit_async(Some(sem_ready), None, |_| {})?;
+            self.ctx.wait_async()?;
         }
         Ok(())
     }
@@ -3524,7 +3535,7 @@ impl RtRenderer {
 
     fn free_deep_buf(&mut self) {
         if let Some(b) = self.deep_buf.take() {
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             b.destroy(&self.ctx);
             self.deep_w = 0;
             self.deep_h = 0;
@@ -3538,7 +3549,7 @@ impl RtRenderer {
         }
         self.free_deep_buf();
         // the descriptor set is rewritten below: nothing may still be using it
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         let bytes = (w as u64) * (h as u64) * DEEP_RECORD_BYTES;
         self.deep_buf = Some(GpuBuffer::new(
             &self.ctx,
@@ -3621,7 +3632,7 @@ impl RtRenderer {
         if slots == 0 {
             if self.aov_buf.is_some() || self.aov_readback_buf.is_some() {
                 self.consume_gl_sem_if_pending()?;
-                unsafe { let _ = self.ctx.device.device_wait_idle(); }
+                unsafe { let _ = self.ctx.wait_idle(); }
                 if let Some(b) = self.aov_buf.take() { b.destroy(&self.ctx); }
                 if let Some(b) = self.aov_readback_buf.take() { b.destroy(&self.ctx); }
                 self.aov_w = 0;
@@ -3634,7 +3645,7 @@ impl RtRenderer {
         let need = self.aov_buf.as_ref().map_or(true, |b| b.size < need_bytes || self.aov_w != width || self.aov_h != height);
         if need {
             self.consume_gl_sem_if_pending()?;
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(b) = self.aov_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.aov_readback_buf.take() { b.destroy(&self.ctx); }
             let dev_b = GpuBuffer::new(
@@ -3708,7 +3719,7 @@ impl RtRenderer {
         let need = self.targets.as_ref().map_or(true, |t| t.width != width || t.height != height);
         if need {
             self.consume_gl_sem_if_pending()?;
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(old) = self.targets.take() {
                 old.destroy(&self.ctx);
             }
@@ -3753,7 +3764,7 @@ impl RtRenderer {
     /// `accel_pending` set (on an RT GPU) so the path tracer builds them before it next traces (`build_accel`).
     fn upload_scene_geometry(&mut self) -> Result<(), String> {
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         self.destroy_accel();
         // the whole arena is written from the meshes' CPU copies, queued vertex runs included
@@ -3988,7 +3999,7 @@ impl RtRenderer {
             _ => return Err("build_accel: no scene geometry uploaded".into()),
         };
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         self.destroy_accel();
         // Meshes that took sculpt / deform vertex updates (dynamic_meshes) get an updatable BLAS of their own (no
@@ -4055,7 +4066,7 @@ impl RtRenderer {
 
     fn upload_materials(&mut self) -> Result<(), String> {
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         if let Some(old) = self.material_buf.take() {
             old.destroy(&self.ctx);
@@ -4079,7 +4090,7 @@ impl RtRenderer {
     /// The SVM bytecode + data buffers (shared by the path tracer and raster's material mode).
     fn upload_svm(&mut self) -> Result<(), String> {
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         if let Some(old) = self.svm_nodes_buf.take() {
             old.destroy(&self.ctx);
@@ -4117,7 +4128,7 @@ impl RtRenderer {
     /// The VDB volume grids (shared by the path tracer and raster's volume proxies).
     fn upload_volumes(&mut self) -> Result<(), String> {
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         if let Some(old) = self.volume_buf.take() {
             old.destroy(&self.ctx);
@@ -4167,7 +4178,7 @@ impl RtRenderer {
     /// Raster material mode's lights: the analytic lights alone (no emissive-mesh entries, no light tree).
     fn upload_raster_lights(&mut self) -> Result<(), String> {
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         if let Some(old) = self.raster_light_buf.take() {
             old.destroy(&self.ctx);
@@ -4206,7 +4217,7 @@ impl RtRenderer {
     /// The path tracer's decal buffer (PT_DECALS_BIND) from the decals rt_set_raster_decals sent.
     fn upload_pt_decals(&mut self) -> Result<(), String> {
         unsafe {
-            let _ = self.ctx.device.device_wait_idle();
+            let _ = self.ctx.wait_idle();
         }
         if let Some(old) = self.pt_decal_buf.take() {
             old.destroy(&self.ctx);
@@ -4242,7 +4253,7 @@ impl RtRenderer {
         } else if self.instances_dirty {
             // Transform-only edit (gizmo drag): rewrite gInstances; a TLAS refit waits (tlas_dirty stays set).
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
             if let Some(old) = self.instance_buf.take() {
@@ -4297,7 +4308,7 @@ impl RtRenderer {
                 None
             };
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             if let Some(raster) = self.raster.as_mut() {
                 raster.set_mask(&self.ctx, mask.as_deref())?;
@@ -4428,7 +4439,7 @@ impl RtRenderer {
             // Motion settle (end_frame_motion): an object stopped, so gInstances gets prev = current. The TLAS,
             // BLASes and hash cache stay as they are: nothing moved, only the motion vectors go back to zero.
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
             if let Some(old) = self.instance_buf.take() {
@@ -4450,7 +4461,7 @@ impl RtRenderer {
         }
 
         if self.lights_dirty || emissive_dirty {
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(old) = self.light_buf.take() { old.destroy(&self.ctx); }
             if let Some(old) = self.light_grid_buf.take() { old.destroy(&self.ctx); }
 
@@ -5518,7 +5529,7 @@ impl RtRenderer {
         let Some(cdf) = cdf else {
             if self.caustic_photons_buf.is_some() {
                 unsafe {
-                    let _ = self.ctx.device.device_wait_idle();
+                    let _ = self.ctx.wait_idle();
                 }
                 self.free_caustic_photon_buffers();
                 self.descriptors_dirty = true;
@@ -5545,7 +5556,7 @@ impl RtRenderer {
         let cdf_bytes = (cdf.len() * 4) as u64;
         if self.caustic_light_cdf_buf.as_ref().map_or(true, |b| b.size < cdf_bytes) {
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             if let Some(b) = self.caustic_light_cdf_buf.take() {
                 b.destroy(&self.ctx);
@@ -5621,7 +5632,7 @@ impl RtRenderer {
         {
             return;
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(b) = self.wf_state_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_hits_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_shadows_buf.take() { b.destroy(&self.ctx); }
@@ -5637,7 +5648,7 @@ impl RtRenderer {
         if self.di_res_a.is_none() && self.di_res_b.is_none() {
             return;
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(b) = self.di_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.di_res_b.take() { b.destroy(&self.ctx); }
         self.di_px_capacity = 0;
@@ -5648,7 +5659,7 @@ impl RtRenderer {
         if self.gi_res_a.is_none() && self.gi_res_b.is_none() {
             return;
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(b) = self.gi_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.gi_res_b.take() { b.destroy(&self.ctx); }
         self.gi_px_capacity = 0;
@@ -5665,7 +5676,7 @@ impl RtRenderer {
         if !has_any {
             return;
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(t) = self.targets.as_mut() {
             if t.free_interactive_images(&self.ctx) {
                 self.maybe_refresh_descriptors();
@@ -5678,7 +5689,7 @@ impl RtRenderer {
             oidn.release_shared_buf();
         }
         if let Some(b) = self.oidn_shared_buf.take() {
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             b.destroy(&self.ctx);
             self.oidn_shared_w = 0;
             self.oidn_shared_h = 0;
@@ -5693,7 +5704,7 @@ impl RtRenderer {
         if self.di_px_capacity >= px && !too_big && self.di_res_a.is_some() && self.di_res_b.is_some() {
             return Ok(false);
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(b) = self.di_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.di_res_b.take() { b.destroy(&self.ctx); }
         let bytes = (px as u64) * (std::mem::size_of::<DiReservoir>() as u64);
@@ -5708,7 +5719,7 @@ impl RtRenderer {
         if self.gi_px_capacity >= px && self.gi_res_a.is_some() && self.gi_res_b.is_some() {
             return Ok(false);
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(b) = self.gi_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.gi_res_b.take() { b.destroy(&self.ctx); }
         let bytes = (px as u64) * (std::mem::size_of::<GiReservoir>() as u64);
@@ -5763,7 +5774,7 @@ impl RtRenderer {
             || self.wf_state_buf.is_none()
             || self.wf_accum_buf.is_none()
         {
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(b) = self.wf_state_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.wf_hits_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.wf_shadows_buf.take() { b.destroy(&self.ctx); }
@@ -5834,7 +5845,7 @@ impl RtRenderer {
         }
         self.free_guide_buffers();
         // the descriptor set is rewritten below: nothing may still be using it
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         let n = slots as u64;
         let flags = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
@@ -5857,7 +5868,7 @@ impl RtRenderer {
         {
             return;
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(b) = self.guide_cells_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_stats_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_accum_buf.take() { b.destroy(&self.ctx); }
@@ -7269,7 +7280,7 @@ impl RtRenderer {
         }
         if self.idle_dn_buf.as_ref().map_or(true, |b| b.size < bytes) {
             if let Some(b) = self.idle_dn_buf.take() {
-                unsafe { let _ = self.ctx.device.device_wait_idle(); }
+                unsafe { let _ = self.ctx.wait_idle(); }
                 b.destroy(&self.ctx);
             }
             self.idle_dn_buf = Some(GpuBuffer::new(
@@ -7795,7 +7806,7 @@ impl RtRenderer {
             t.svgf_scratch_b.is_some() || t.gbuf_prev_norm_depth.is_some()
         });
         if has_svgf_only {
-            unsafe { let _ = self.ctx.device.device_wait_idle(); }
+            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(t) = self.targets.as_mut() {
                 if t.free_svgf_only_images(&self.ctx) {
                     self.maybe_refresh_descriptors();
@@ -7828,7 +7839,7 @@ impl RtRenderer {
         let fits = self.idle_dn_buf.as_ref().map_or(false, |b| b.size >= bytes);
         if !fits {
             if let Some(b) = self.idle_dn_buf.take() {
-                unsafe { let _ = self.ctx.device.device_wait_idle(); }
+                unsafe { let _ = self.ctx.wait_idle(); }
                 b.destroy(&self.ctx);
             }
             self.idle_dn_buf = Some(GpuBuffer::new(
@@ -8094,7 +8105,7 @@ impl RtRenderer {
         self.ctx.wait_async()?;
         if self.raster_decals_dirty {
             unsafe {
-                let _ = self.ctx.device.device_wait_idle();
+                let _ = self.ctx.wait_idle();
             }
             if let Some(raster) = self.raster.as_mut() {
                 raster.set_decals(&self.ctx, &self.raster_decals)?;
@@ -8228,6 +8239,16 @@ impl RtRenderer {
             env: if plan.needs_env { Some(key) } else { None },
             present: Some((dst_color, dst_depth)),
         };
+        // A processor-copy frame (the eyedropper's) right after a shared one: the view may still be copying out_color /
+        // out_depth on its own queue. Its semDone signal is waited for before this frame writes them (the async path
+        // waits for it on the GPU in its submit below).
+        if !use_async && self.gl_sem_pending {
+            self.gl_sem_pending = false;
+            if let Some((sem_done, _)) = self.sem_done {
+                ctx.submit_async(Some(sem_done), None, |_| {})?;
+                ctx.wait_async()?;
+            }
+        }
         let mut rec_err: Option<String> = None;
         let record = |cmd: vk::CommandBuffer| {
             if let Err(e) = raster.record(ctx, cmd, &frame) {
@@ -9207,7 +9228,7 @@ impl Drop for RtRenderer {
         if let Some(h) = self.oidn_prewarm.take() {
             let _ = h.join();
         }
-        unsafe { let _ = self.ctx.device.device_wait_idle(); }
+        unsafe { let _ = self.ctx.wait_idle(); }
         if let Some(r) = self.wf_ring.take() { r.destroy(&self.ctx); }
         if let Some(t) = self.gpu_ts.take() { t.destroy(&self.ctx); }
         // Lazily made pipelines (AOV / full path tracer) join the on-disk cache too.

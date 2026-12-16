@@ -2038,6 +2038,13 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     f["width"] = VtValue(int(w));
     f["height"] = VtValue(int(h));
     bool shared = false;
+    // the last shared picture was never handed back (RhiDone): no view took it (one that can't share turned to the
+    // processor copy, or the host dropped the picture), so its semReady stays signalled and nobody will wait on it.
+    // Luna consumes that signal itself before signalling it again (a binary semaphore signalled twice is invalid).
+    if (_rhiSharedPending) {
+        rt_drop_shared_picture(_rt);
+        _rhiSharedPending = false;
+    }
     // rostrum:rt:rhi_cpu: a request that reads the pixels itself (the eyedropper) takes the processor copy
     if (!_rhiShareFailed && !_delegate->SettingBool("rostrum:rt:rhi_cpu", false)) {
         // (a picture still out, its semReady never waited on, is not handed back here: semDone was never signalled,

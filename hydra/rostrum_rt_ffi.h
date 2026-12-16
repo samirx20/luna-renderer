@@ -120,6 +120,9 @@ void rt_engine_destroy(RtRenderer* ptr);
 void rt_engine_park(RtRenderer* ptr);
 RtRenderer* rt_engine_take();
 int32_t rt_engine_device_uuids(const RtRenderer* ptr, uint8_t* out_dev_uuid, uint8_t* out_drv_uuid);
+// 1 once any Luna GPU device of this process stopped answering (a GPU wait passed its 10 s limit, or the driver said
+// device lost): every later Luna call fails at once, and the live view shows itself as stopped. 0 otherwise.
+int32_t rt_device_lost();
 
 void rt_set_mesh(
     RtRenderer* ptr,
@@ -351,6 +354,9 @@ int32_t rt_get_interop_handles(
 );
 
 void rt_notify_gl_done(RtRenderer* ptr);
+// The shared picture last given out was never taken by a view (its semReady signal still pending): Luna waits on it
+// itself, so the next shared picture may signal it again (a binary semaphore signalled twice is invalid). 1 = done.
+int32_t rt_drop_shared_picture(RtRenderer* ptr);
 void rt_wait_idle(RtRenderer* ptr);
 void rt_set_idle_refine(RtRenderer* ptr, int32_t enable);
 void rt_set_render_flags(RtRenderer* ptr, int32_t cast_shadows, int32_t transparent_bg);
