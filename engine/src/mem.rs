@@ -1,5 +1,4 @@
 use ash::vk;
-use ash::vk::Handle;
 use crate::vk_ctx::VkContext;
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -55,29 +54,6 @@ fn retire_win32_handle(handle: &mut isize) {
     }
     for mut old in closing {
         close_win32_handle(&mut old);
-    }
-}
-
-/// The images whose memory is exported to another Vulkan device (`GpuImage::win32_handle != 0`), by raw handle:
-/// the passes that write them hand them over with queue-family ownership transfers (`GpuImage::external_acquire` /
-/// `external_release`), as the importing side (the 3D view's VkBridge) does on its own queue.
-static EXPORTED_IMAGES: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-
-/// True when `image` is a live exported image (shared with another Vulkan device through its Win32 handle).
-pub fn is_exported_image(image: vk::Image) -> bool {
-    if image == vk::Image::null() {
-        return false;
-    }
-    let raw = image.as_raw();
-    EXPORTED_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).contains(&raw)
-}
-
-fn note_exported_image(image: vk::Image, exported: bool) {
-    let raw = image.as_raw();
-    let mut v = EXPORTED_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
-    v.retain(|&r| r != raw);
-    if exported {
-        v.push(raw);
     }
 }
 
@@ -491,7 +467,9 @@ impl GpuImage {
                 }
             };
             if win32_handle != 0 {
-                note_exported_image(image, true);
+                // handed to VK_QUEUE_FAMILY_EXTERNAL at the end of every command buffer of this context, taken back
+                // at the start of the next (VkContext::note_exported_image)
+                ctx.note_exported_image(image, true);
             }
 
             Ok(Self {
@@ -566,56 +544,6 @@ impl GpuImage {
         unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &dep) };
     }
 
-    /// Queue-family release of an exported image (`is_exported_image`) to `VK_QUEUE_FAMILY_EXTERNAL`, recorded after
-    /// the last write of a frame and before the submission that signals the importer: makes the writes `src_stage` /
-    /// `src_access` available and hands the image over in `layout` (kept). The importer acquires it from EXTERNAL on
-    /// its own queue (the 3D view's VkBridge::copy) and releases it back after its copy.
-    pub fn external_release(
-        ctx: &VkContext,
-        image: vk::Image,
-        layout: vk::ImageLayout,
-        src_stage: vk::PipelineStageFlags2,
-        src_access: vk::AccessFlags2,
-    ) -> vk::ImageMemoryBarrier2<'static> {
-        vk::ImageMemoryBarrier2::default()
-            .src_stage_mask(src_stage)
-            .src_access_mask(src_access)
-            // a release's destination scope is ignored (the acquire on the other queue carries it)
-            .dst_stage_mask(vk::PipelineStageFlags2::NONE)
-            .dst_access_mask(vk::AccessFlags2::NONE)
-            .old_layout(layout)
-            .new_layout(layout)
-            .src_queue_family_index(ctx.queue_family)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-            .image(image)
-            .subresource_range(color_level0())
-    }
-
-    /// The matching acquire from `VK_QUEUE_FAMILY_EXTERNAL`, recorded before the first write of a frame (after the
-    /// submission waited on the importer's done semaphore): the image back on this queue family in `layout`, made
-    /// visible to `dst_stage` / `dst_access`.
-    pub fn external_acquire(
-        ctx: &VkContext,
-        image: vk::Image,
-        layout: vk::ImageLayout,
-        dst_stage: vk::PipelineStageFlags2,
-        dst_access: vk::AccessFlags2,
-    ) -> vk::ImageMemoryBarrier2<'static> {
-        vk::ImageMemoryBarrier2::default()
-            // an acquire's source access is ignored (the release on the other queue made it available); the stage
-            // still orders it after anything earlier on this queue
-            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            .src_access_mask(vk::AccessFlags2::NONE)
-            .dst_stage_mask(dst_stage)
-            .dst_access_mask(dst_access)
-            .old_layout(layout)
-            .new_layout(layout)
-            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-            .dst_queue_family_index(ctx.queue_family)
-            .image(image)
-            .subresource_range(color_level0())
-    }
-
     pub fn destroy(mut self, ctx: &VkContext) {
         unsafe {
             ctx.device.destroy_image_view(self.view, None);
@@ -623,22 +551,11 @@ impl GpuImage {
             ctx.device.free_memory(self.memory, None);
         }
         if self.win32_handle != 0 {
-            note_exported_image(self.image, false);
+            ctx.note_exported_image(self.image, false);
             // the exported handle pins the allocation (~40 MB of colour + depth at 1080p) until it is closed: kept
             // open only while the view may still import the frame that named it (bounded, see RETIRED_KEEP)
             retire_win32_handle(&mut self.win32_handle);
         }
-    }
-}
-
-/// Colour aspect, mip 0, layer 0: the presentation images' only subresource.
-fn color_level0() -> vk::ImageSubresourceRange {
-    vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        base_mip_level: 0,
-        level_count: 1,
-        base_array_layer: 0,
-        layer_count: 1,
     }
 }
 
@@ -654,16 +571,5 @@ mod handle_tests {
         let mut invalid = -1isize;
         close_win32_handle(&mut invalid);
         assert_eq!(invalid, 0);
-    }
-
-    #[test]
-    fn exported_registry_tracks_images() {
-        let img = vk::Image::from_raw(0xDEAD_BEEF_0001);
-        assert!(!is_exported_image(img));
-        note_exported_image(img, true);
-        assert!(is_exported_image(img));
-        note_exported_image(img, false);
-        assert!(!is_exported_image(img));
-        assert!(!is_exported_image(vk::Image::null()));
     }
 }

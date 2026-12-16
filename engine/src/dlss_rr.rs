@@ -502,7 +502,6 @@ pub struct DlssRrState {
     pack_ds: vk::DescriptorSet,
     pack_layout: vk::PipelineLayout,
     pack_pipe: vk::Pipeline,
-    pack_bound_views: [u64; 4],
     /// the live viewport's present pass (made on its first viewport frame)
     present: Option<PresentPass>,
 }
@@ -549,7 +548,6 @@ struct PresentPass {
     ds: vk::DescriptorSet,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
-    bound_views: [u64; 4],
     /// the traced depth copied out (render < out), read nearest into the presentation depth
     depth_tmp: Option<GpuImage>,
 }
@@ -618,7 +616,7 @@ impl PresentPass {
         }
         .map_err(|(_, e)| format!("dlss present pipe: {e}"))?[0];
         unsafe { ctx.device.destroy_shader_module(sm, None) };
-        Ok(Self { dsl, pool, ds, layout, pipe, bound_views: [0; 4], depth_tmp: None })
+        Ok(Self { dsl, pool, ds, layout, pipe, depth_tmp: None })
     }
 
     #[allow(dead_code)]
@@ -636,7 +634,6 @@ impl PresentPass {
             GpuImage::transition(ctx, cmd, im.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         })?;
         self.depth_tmp = Some(im);
-        self.bound_views = [0; 4];
         Ok(())
     }
 
@@ -645,7 +642,6 @@ impl PresentPass {
         if let Some(old) = self.depth_tmp.take() {
             unsafe { let _ = ctx.wait_idle(); }
             old.destroy(ctx);
-            self.bound_views = [0; 4];
         }
     }
 
@@ -778,7 +774,6 @@ impl DlssRrState {
                 pack_ds: ds,
                 pack_layout: layout,
                 pack_pipe: pipe,
-                pack_bound_views: [0; 4],
                 present: None,
             })
         }
@@ -844,17 +839,13 @@ impl DlssRrState {
                     old.destroy(ctx);
                 }
                 self.targets = Some(DlssTargets::new(ctx, in_w, in_h, out_w, out_h)?);
-                self.pack_bound_views = [0; 4];
             }
 
             let t = self.targets.as_ref().unwrap();
-            let cur_views = [
-                ash::vk::Handle::as_raw(src_color.view),
-                ash::vk::Handle::as_raw(src_diff_alb.view),
-                ash::vk::Handle::as_raw(src_gbuf_motion.view),
-                ash::vk::Handle::as_raw(src_norm_rough.view),
-            ];
-            if self.pack_bound_views != cur_views {
+            // written every frame, never skipped on equal handle values (a view made again can reuse a freed one's
+            // value); the last async frame, which may still use the sets, is waited first (its own fence)
+            ctx.wait_async()?;
+            {
                 let infos = [
                     vk::DescriptorImageInfo::default().image_view(src_color.view).image_layout(vk::ImageLayout::GENERAL),
                     vk::DescriptorImageInfo::default().image_view(src_diff_alb.view).image_layout(vk::ImageLayout::GENERAL),
@@ -876,7 +867,6 @@ impl DlssRrState {
                     })
                     .collect();
                 unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
-                self.pack_bound_views = cur_views;
             }
 
             let mv_sign = mv_sign_from_env();
@@ -1025,11 +1015,9 @@ impl DlssRrState {
         if let Some(t) = self.targets.take() {
             unsafe { let _ = ctx.wait_idle(); }
             t.destroy(ctx);
-            self.pack_bound_views = [0; 4];
         }
         if let Some(p) = self.present.as_mut() {
             p.free_depth_tmp(ctx);
-            p.bound_views = [0; 4];
         }
     }
 
@@ -1060,7 +1048,6 @@ impl DlssRrState {
                     old.destroy(ctx);
                 }
                 self.targets = Some(DlssTargets::new(ctx, cfg_w, cfg_h, out_w, out_h)?);
-                self.pack_bound_views = [0; 4];
             }
             if self.present.is_none() {
                 self.present = Some(PresentPass::new(ctx)?);
@@ -1077,13 +1064,10 @@ impl DlssRrState {
 
             let t = self.targets.as_ref().unwrap();
             // pack bindings (as evaluate_and_readback's)
-            let cur_views = [
-                ash::vk::Handle::as_raw(f.src_color.view),
-                ash::vk::Handle::as_raw(f.src_diff_alb.view),
-                ash::vk::Handle::as_raw(f.src_gbuf_motion.view),
-                ash::vk::Handle::as_raw(f.src_norm_rough.view),
-            ];
-            if self.pack_bound_views != cur_views {
+            // written every frame, never skipped on equal handle values (a view made again can reuse a freed one's
+            // value); the last async frame, which may still use the sets, is waited first (its own fence)
+            ctx.wait_async()?;
+            {
                 let infos = [
                     vk::DescriptorImageInfo::default().image_view(f.src_color.view).image_layout(vk::ImageLayout::GENERAL),
                     vk::DescriptorImageInfo::default().image_view(f.src_diff_alb.view).image_layout(vk::ImageLayout::GENERAL),
@@ -1105,18 +1089,11 @@ impl DlssRrState {
                     })
                     .collect();
                 unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
-                self.pack_bound_views = cur_views;
             }
             // present bindings: DLSS output, presentation colour, depth source, presentation depth
             let pp = self.present.as_mut().unwrap();
             let depth_src = pp.depth_tmp.as_ref().unwrap_or(f.dst_depth);
-            let present_views = [
-                ash::vk::Handle::as_raw(t.output.view),
-                ash::vk::Handle::as_raw(f.dst_color.view),
-                ash::vk::Handle::as_raw(depth_src.view),
-                ash::vk::Handle::as_raw(f.dst_depth.view),
-            ];
-            if pp.bound_views != present_views {
+            {
                 let infos = [
                     vk::DescriptorImageInfo::default().image_view(t.output.view).image_layout(vk::ImageLayout::GENERAL),
                     vk::DescriptorImageInfo::default().image_view(f.dst_color.view).image_layout(vk::ImageLayout::GENERAL),
@@ -1133,7 +1110,15 @@ impl DlssRrState {
                     })
                     .collect();
                 unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
-                pp.bound_views = present_views;
+            }
+            if crate::vk_ctx::share_trace() {
+                eprintln!(
+                    "[rostrum-rt-share] DLSS pack + present descriptors rewritten for this frame: colour {:#x}, \
+                     output {:#x}, depth {:#x}",
+                    ash::vk::Handle::as_raw(f.src_color.view),
+                    ash::vk::Handle::as_raw(t.output.view),
+                    ash::vk::Handle::as_raw(depth_src.view)
+                );
             }
 
             let mv_sign = mv_sign_from_env();

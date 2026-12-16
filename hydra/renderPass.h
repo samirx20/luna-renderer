@@ -44,10 +44,15 @@ public:
     // InvokeCommand). Argument and answer keys in renderPass.cpp. False: no engine, bad arguments, or Luna refused
     // (the live picture is another size) -- the host picks another way.
     bool Pick(VtDictionary const &args, VtDictionary *out);
-    // core's rostrum:rt:rhi_done (delegate.cpp InvokeCommand): the window's Qt RHI view took the last shared live
-    // picture and has submitted its semDone signal, so Luna's next frame waits on it (rt_notify_gl_done). Nothing when
-    // the last picture was not shared (the processor copy) or was already taken.
-    void RhiDone();
+    // core's rostrum:rt:rhi_take (delegate.cpp InvokeCommand), asked by the window's Qt RHI view just before it submits
+    // its copy of shared picture `serial` (wait semReady, copy, its fence waited on the processor). True only for the
+    // shared picture that is out now (_rhiOut), once Luna's frame for it is done (rt_notify_gl_done); the view must then
+    // submit. False for any other (an older picture, one already taken or dropped, none out): the view doesn't copy it,
+    // so nothing waits on a semReady that was already waited on. (Luna never waits on the view.)
+    bool RhiTake(int64_t serial);
+    // core's rostrum:rt:rhi_copied, sent by the view once the copy of the picture it took (`serial`) has run (its fence
+    // waited): that picture's semReady signal is consumed, and Luna may signal it again. False for any other serial.
+    bool RhiCopied(int64_t serial);
 
 protected:
     void _Execute(HdRenderPassStateSharedPtr const &state, TfTokenVector const &tags) override;
@@ -81,7 +86,15 @@ private:
     std::vector<uint32_t> _rhiIds;
     int64_t _rhiSerial = 0;
     bool _rhiShareFailed = false;  // Luna's images can't be shared here: every picture is the processor copy
-    bool _rhiSharedPending = false;  // a shared picture is out: RhiDone hands it back
+    // The shared picture out (its serial; 0 none): Luna signalled its semReady once, and exactly one wait follows --
+    // the view's copy (RhiTake) or, when no view takes it before the next picture, Luna's own (rt_drop_shared_picture)
+    int64_t _rhiOut = 0;
+    // The picture taken (RhiTake) whose copy the view hasn't confirmed yet (RhiCopied; 0 none): while set, no picture is
+    // shared (Luna would signal a semaphore whose last signal may still be pending)
+    int64_t _rhiTaken = 0;
+    // The last picture whose semReady signal is known consumed (0 none yet), and by what ("copy" or "Luna's drop")
+    int64_t _rhiConsumed = 0;
+    char const *_rhiConsumedBy = "";
 
     // T-21: whether this Execute's render tags list `guide` (HdRenderTagTokens->guide); guide meshes (RtMeshData::
     // isGuide) are drawn only then. _guidesSynced: the value the meshes were last uploaded with (a change re-syncs them).

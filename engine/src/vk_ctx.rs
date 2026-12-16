@@ -33,6 +33,27 @@ pub const GPU_LOST_ERROR: &str = "the graphics card stopped answering (Luna's GP
 /// Set once any context of this process is lost (`any_device_lost`): the host shows the view as stopped.
 static ANY_DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// `ROSTRUM_RT_SHARE_TRACE=1`: one stderr line per step of the shared picture's handover, here each async submit with
+/// its semaphore operations (the host prints the picture's serial right after the frame that signals).
+pub fn share_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ROSTRUM_RT_SHARE_TRACE").map_or(false, |v| v.trim() == "1"))
+}
+
+/// The exported images' only subresource: colour, mip 0, layer 0 (the presentation images).
+fn exported_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+}
+
+/// Async submits so far (every context), numbered in the share trace.
+static ASYNC_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether any Luna context in this process has been lost (a GPU wait timed out or the device was lost).
 pub fn any_device_lost() -> bool {
     ANY_DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire)
@@ -225,6 +246,12 @@ pub struct VkContext {
     pub lost: std::sync::atomic::AtomicBool,
     /// `async_fence` belongs to a submission that was queued and not yet waited for (`wait_async`).
     pub async_pending: std::sync::atomic::AtomicBool,
+    /// The images whose memory another Vulkan device imports (GpuImage with a Win32 handle: the shared presentation
+    /// images), each with whether it is handed out to `VK_QUEUE_FAMILY_EXTERNAL` now. The rule for memory two devices
+    /// share: between this context's submissions they are always handed out (GENERAL layout), so the importer may
+    /// acquire them at any time; every command buffer recorded here takes them back first and hands them out again
+    /// last (`take_back_exported` / `hand_out_exported`), whatever pass it records.
+    exported_images: std::sync::Mutex<Vec<(vk::Image, bool)>>,
 }
 
 /// A deferred upload in flight: freed when `fence` signals.
@@ -742,6 +769,7 @@ impl VkContext {
             pending_uploads: std::sync::Mutex::new(Vec::new()),
             lost: std::sync::atomic::AtomicBool::new(false),
             async_pending: std::sync::atomic::AtomicBool::new(false),
+            exported_images: std::sync::Mutex::new(Vec::new()),
         };
         let (tot_b, usage_b, budget_b) = ctx.query_vram_budget();
         eprintln!(
@@ -1009,6 +1037,103 @@ impl VkContext {
         }
     }
 
+    /// Registers (`exported` true, at creation) or forgets (false, at destruction) an image another device imports. A
+    /// new one is owned by this queue family, in UNDEFINED layout, until the next command buffer recorded here (the
+    /// targets' first transition to GENERAL) hands it out at its end; from then on it is handed out between
+    /// submissions.
+    pub fn note_exported_image(&self, image: vk::Image, exported: bool) {
+        let mut v = self.exported_images.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain(|(i, _)| *i != image);
+        if exported {
+            v.push((image, false));
+        }
+    }
+
+    /// Recorded first in every command buffer of this context: the exported images taken back from
+    /// `VK_QUEUE_FAMILY_EXTERNAL` in GENERAL (the layout they were handed out in, and the one the importer hands them
+    /// back in). The count of images taken back.
+    unsafe fn take_back_exported(&self, cmd: vk::CommandBuffer) -> usize {
+        let v = self.exported_images.lock().unwrap_or_else(|e| e.into_inner());
+        let barriers: Vec<vk::ImageMemoryBarrier2> = v
+            .iter()
+            .filter(|(_, out)| *out)
+            .map(|&(image, _)| {
+                vk::ImageMemoryBarrier2::default()
+                    // an acquire's source access is ignored (the release on the other side made the writes available)
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::NONE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .dst_queue_family_index(self.queue_family)
+                    .image(image)
+                    .subresource_range(exported_range())
+            })
+            .collect();
+        if !barriers.is_empty() {
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+            self.device.cmd_pipeline_barrier2(cmd, &dep);
+        }
+        barriers.len()
+    }
+
+    /// Recorded last in every command buffer of this context: every exported image handed out to
+    /// `VK_QUEUE_FAMILY_EXTERNAL` in GENERAL, its writes made available. The count of images handed out.
+    unsafe fn hand_out_exported(&self, cmd: vk::CommandBuffer) -> usize {
+        let mut v = self.exported_images.lock().unwrap_or_else(|e| e.into_inner());
+        let barriers: Vec<vk::ImageMemoryBarrier2> = v
+            .iter()
+            .map(|&(image, _)| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    // a release's destination scope is ignored (the acquire on the other side carries it)
+                    .dst_stage_mask(vk::PipelineStageFlags2::NONE)
+                    .dst_access_mask(vk::AccessFlags2::NONE)
+                    .old_layout(vk::ImageLayout::GENERAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(self.queue_family)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                    .image(image)
+                    .subresource_range(exported_range())
+            })
+            .collect();
+        if !barriers.is_empty() {
+            let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+            self.device.cmd_pipeline_barrier2(cmd, &dep);
+        }
+        for e in v.iter_mut() {
+            e.1 = true;
+        }
+        barriers.len()
+    }
+
+    /// The share trace's line for a buffer a frame binds, destroyed and made again: whether the new one got the old
+    /// one's handle value (a descriptor compared by handle would then have pointed at freed memory).
+    pub fn trace_replaced_buffer(&self, what: &str, old: vk::Buffer, new: vk::Buffer) {
+        if share_trace() {
+            use ash::vk::Handle;
+            eprintln!(
+                "[rostrum-rt-share] replaced {what} buffer: old {:#x}, new {:#x} (same handle value: {})",
+                old.as_raw(),
+                new.as_raw(),
+                if old == new && old != vk::Buffer::null() { "YES" } else { "no" }
+            );
+        }
+    }
+
+    /// The share trace's line for a command buffer that took back / handed out exported images.
+    fn trace_ownership(&self, what: &str, back: usize, out: usize) {
+        if share_trace() && (back > 0 || out > 0) {
+            eprintln!(
+                "[rostrum-rt-share] luna {what}: {back} shared image(s) taken back from EXTERNAL (GENERAL) first, \
+                 {out} handed out to EXTERNAL (GENERAL) last"
+            );
+        }
+    }
+
     /// The last `submit_async` done. Only a submission that was queued is waited for (`async_pending`): a fence reset
     /// whose submit then failed never signals, and waiting on it would only run into the time limit.
     #[track_caller]
@@ -1050,7 +1175,9 @@ impl VkContext {
                 .begin_command_buffer(self.async_cmd, &begin_ci)
                 .map_err(|e| format!("begin async_cmd: {e}"))?;
 
+            let back = self.take_back_exported(self.async_cmd);
             f(self.async_cmd);
+            let out = self.hand_out_exported(self.async_cmd);
 
             self.device
                 .end_command_buffer(self.async_cmd)
@@ -1071,6 +1198,16 @@ impl VkContext {
             }
             self.queue_submit_checked(&[submit], self.async_fence, &format!("{site} (async)"))?;
             self.async_pending.store(true, std::sync::atomic::Ordering::Release);
+            if share_trace() {
+                let n = ASYNC_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                eprintln!(
+                    "[rostrum-rt-share] luna submit {n} at {site}: waits a semaphore {}, signals a semaphore {}; \
+                     ownership: {back} shared image(s) taken back from EXTERNAL first, {out} handed out last \
+                     (GENERAL)",
+                    if wait_sem.is_some() { "yes" } else { "no" },
+                    if signal_sem.is_some() { "yes" } else { "no" }
+                );
+            }
         }
         Ok(())
     }
@@ -1182,7 +1319,10 @@ impl VkContext {
                 self.device.free_command_buffers(self.cmd_pool, &[cmd]);
                 return Err(format!("begin_command_buffer: {e}"));
             }
+            let back = self.take_back_exported(cmd);
             f(cmd);
+            let out = self.hand_out_exported(cmd);
+            self.trace_ownership("deferred upload", back, out);
             if let Err(e) = self.device.end_command_buffer(cmd) {
                 self.device.free_command_buffers(self.cmd_pool, &[cmd]);
                 return Err(format!("end_command_buffer: {e}"));
@@ -1233,7 +1373,10 @@ impl VkContext {
                 .begin_command_buffer(cmd, &begin_ci)
                 .map_err(|e| format!("begin_command_buffer: {e}"))?;
 
+            let back = self.take_back_exported(cmd);
             f(cmd);
+            let out = self.hand_out_exported(cmd);
+            self.trace_ownership(&format!("one-shot at {site}"), back, out);
 
             self.device
                 .end_command_buffer(cmd)
@@ -1577,7 +1720,10 @@ impl CmdRing {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| format!("CmdRing begin: {e}"))?;
+            let back = ctx.take_back_exported(cmd);
             f(cmd);
+            let out = ctx.hand_out_exported(cmd);
+            ctx.trace_ownership("CmdRing submit", back, out);
             ctx.device
                 .end_command_buffer(cmd)
                 .map_err(|e| format!("CmdRing end: {e}"))?;

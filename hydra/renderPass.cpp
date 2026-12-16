@@ -43,6 +43,17 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 
+// ROSTRUM_RT_SHARE_TRACE=1: one stderr line per step of the shared picture's handover (signal, take, drop, refuse,
+// a pick while a picture is out), so a run shows every semReady signal matched by exactly one wait
+bool ShareTrace()
+{
+    static bool const on = [] {
+        char const *e = std::getenv("ROSTRUM_RT_SHARE_TRACE");
+        return e && e[0] == '1';
+    }();
+    return on;
+}
+
 // Luna M5 Slice E: hands the engine a mesh's shutter-open / -close instance matrices (column-major, as
 // rt_set_mesh_transforms) when the prim moves over the shutter; clears them when it does not.
 void SyncMeshMotion(RtRenderer *rt, uint64_t meshId, RtMeshData const &m)
@@ -1960,6 +1971,9 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
         }
     }
     GfMatrix4f const viewF(view), projF(proj);
+    if (_rhiOut && ShareTrace())
+        std::fprintf(stderr, "[rostrum-rt-share] pick while #%lld out: a click or marquee (waits on Luna's frame only)\n",
+                     (long long)_rhiOut);
     if (!rt_pick_prepare_hiding(_rt, uint32_t(W), uint32_t(H), viewF.GetArray(), projF.GetArray(),
                                 hidden.empty() ? nullptr : hidden.data(), uint32_t(hidden.size())))
         return false;
@@ -2000,10 +2014,44 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
     return true;
 }
 
-void HdRostrumRTRenderPass::RhiDone()
+bool HdRostrumRTRenderPass::RhiTake(int64_t serial)
 {
-    if (_rt && _rhiSharedPending) rt_notify_gl_done(_rt);  // Luna's next frame waits on the view's semDone signal
-    _rhiSharedPending = false;
+    if (!_rt || serial <= 0 || serial != _rhiOut) {
+        if (ShareTrace())
+            std::fprintf(stderr, "[rostrum-rt-share] take #%lld refused (out: #%lld)\n", (long long)serial,
+                         (long long)_rhiOut);
+        return false;
+    }
+    // The view submits its copy right after this answer and waits for its fence (on the same thread, before Luna is
+    // asked for another picture). Luna has the last word: no signal out, no take; a take waits for the picture's frame
+    // on the GPU first, so the view's copy never waits on a signal that hasn't run (rt_notify_gl_done)
+    if (!rt_notify_gl_done(_rt)) {
+        if (ShareTrace())
+            std::fprintf(stderr, "[rostrum-rt-share] take #%lld refused by Luna (no semReady out)\n", (long long)serial);
+        _rhiOut = 0;
+        return false;
+    }
+    _rhiOut = 0;
+    _rhiTaken = serial;
+    if (ShareTrace()) std::fprintf(stderr, "[rostrum-rt-share] take #%lld: the view copies it\n", (long long)serial);
+    return true;
+}
+
+bool HdRostrumRTRenderPass::RhiCopied(int64_t serial)
+{
+    if (serial <= 0 || serial != _rhiTaken) {
+        if (ShareTrace())
+            std::fprintf(stderr, "[rostrum-rt-share] copied #%lld: not the picture taken (#%lld)\n", (long long)serial,
+                         (long long)_rhiTaken);
+        return false;
+    }
+    _rhiTaken = 0;
+    _rhiConsumed = serial;
+    _rhiConsumedBy = "copy";
+    if (ShareTrace())
+        std::fprintf(stderr, "[rostrum-rt-share] copied #%lld: its fence done, its semReady wait run\n",
+                     (long long)serial);
+    return true;
 }
 
 namespace {
@@ -2024,9 +2072,10 @@ int64_t AsInt64(void const *p) { return int64_t(reinterpret_cast<intptr_t>(p)); 
 //   shared            int 1: Luna's own images, through GPU memory both devices share (Win32 handles, as
 //                     rt_get_interop_handles gives them): colorHandle / colorSize (RGBA32F), depthHandle / depthSize
 //                     (R32F GL window depth, 1 = nothing), semReady (Luna signals it when the picture is done: wait on
-//                     it once per picture) and semDone (signal it once the picture has been copied, then send
-//                     rostrum:rt:rhi_done), deviceUuid / driverUuid (16 bytes each: the view shares only with the same GPU
-//                     and driver), all int64 / string
+//                     it once per picture: send rostrum:rt:rhi_take with the serial first; only when it answers true
+//                     wait on semReady, copy, wait for the copy's fence, then send rostrum:rt:rhi_copied with the
+//                     serial before Luna is asked for anything again), deviceUuid / driverUuid (16 bytes each: the
+//                     view shares only with the same GPU and driver), all int64 / string
 //   shared            int 0: the processor copy, colorPtr (width x height x 4 float) and depthPtr (width x height float),
 //                     int64 addresses in this process, valid until the next picture
 //   maskPtr           int64 address of the selection / hover mask (rhi_mask.h, width x height x 2 bytes), 0 = none
@@ -2038,27 +2087,45 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     f["width"] = VtValue(int(w));
     f["height"] = VtValue(int(h));
     bool shared = false;
-    // the last shared picture was never handed back (RhiDone): no view took it (one that can't share turned to the
-    // processor copy, or the host dropped the picture), so its semReady stays signalled and nobody will wait on it.
-    // Luna consumes that signal itself before signalling it again (a binary semaphore signalled twice is invalid).
-    if (_rhiSharedPending) {
+    // the shared picture out was never taken (RhiTake): no view will wait on its semReady (the view takes a picture
+    // only while it is the one out). Luna waits on it itself before signalling it again (a binary semaphore signalled
+    // twice is invalid).
+    if (_rhiOut) {
+        if (ShareTrace()) std::fprintf(stderr, "[rostrum-rt-share] drop #%lld: not taken\n", (long long)_rhiOut);
         rt_drop_shared_picture(_rt);
-        _rhiSharedPending = false;
+        _rhiConsumed = _rhiOut;
+        _rhiConsumedBy = "Luna's drop";
+        _rhiOut = 0;
     }
+    // Luna signals semReady only when its last signal is known consumed: by Luna's own drop, or by a view copy whose
+    // fence the view saw done (RhiCopied). A picture taken whose copy was never confirmed (the view failed after the
+    // take) leaves every later picture to the processor copy, which signals nothing.
+    bool const unconfirmed = _rhiTaken != 0;
+    if (unconfirmed && ShareTrace())
+        std::fprintf(stderr,
+                     "[rostrum-rt-share] semReady slot 0: last signal consumed by copy #%lld: no (its fence not "
+                     "confirmed): this picture by the processor copy\n",
+                     (long long)_rhiTaken);
     // rostrum:rt:rhi_cpu: a request that reads the pixels itself (the eyedropper) takes the processor copy
-    if (!_rhiShareFailed && !_delegate->SettingBool("rostrum:rt:rhi_cpu", false)) {
-        // (a picture still out, its semReady never waited on, is not handed back here: semDone was never signalled,
-        // and Luna would wait on it for ever. The view takes every picture it is given: viewport_item.cpp)
+    if (!_rhiShareFailed && !unconfirmed && !_delegate->SettingBool("rostrum:rt:rhi_cpu", false)) {
+        if (ShareTrace()) {
+            if (_rhiConsumed)
+                std::fprintf(stderr, "[rostrum-rt-share] semReady slot 0: last signal consumed by %s #%lld: yes\n",
+                             _rhiConsumedBy, (long long)_rhiConsumed);
+            else
+                std::fprintf(stderr, "[rostrum-rt-share] semReady slot 0: no signal before: yes\n");
+        }
+        // (a picture still out, its semReady never waited on, is dropped at the top: Luna waits on it itself)
         if (!rt_render_interactive(_rt, w, h, viewF.GetArray(), projF.GetArray(), gi ? 1 : 0, svgf ? 1 : 0,
                                    reset ? 1 : 0, nullptr, nullptr)) {
             TF_RUNTIME_ERROR("Rostrum Fast RT: the native view's picture failed");
             _delegate->SetRhiFrame(VtDictionary());
             return;
         }
-        intptr_t ch = 0, dh = 0, sr = 0, sd = 0;
+        intptr_t ch = 0, dh = 0, sr = 0;
         uint64_t cs = 0, ds = 0;
         uint8_t dev[16] = {}, drv[16] = {};
-        shared = rt_get_interop_handles(_rt, &ch, &cs, &dh, &ds, &sr, &sd) && ch && dh && sr && sd &&
+        shared = rt_get_interop_handles(_rt, &ch, &cs, &dh, &ds, &sr) && ch && dh && sr &&
                  rt_engine_device_uuids(_rt, dev, drv);
         if (shared) {
             f["shared"] = VtValue(1);
@@ -2067,12 +2134,15 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             f["depthHandle"] = VtValue(int64_t(dh));
             f["depthSize"] = VtValue(int64_t(ds));
             f["semReady"] = VtValue(int64_t(sr));
-            f["semDone"] = VtValue(int64_t(sd));
             f["deviceUuid"] = VtValue(std::string(reinterpret_cast<char const *>(dev), 16));
             f["driverUuid"] = VtValue(std::string(reinterpret_cast<char const *>(drv), 16));
-            _rhiSharedPending = true;
+            _rhiOut = _rhiSerial + 1;  // this picture's serial (f["serial"] below)
+            if (ShareTrace()) std::fprintf(stderr, "[rostrum-rt-share] signal #%lld\n", (long long)_rhiOut);
         } else {
-            _rhiShareFailed = true;  // no export here: the processor copy from now on (this picture too, below)
+            // no export here: the processor copy from now on (this picture too, below). Luna signalled semReady for
+            // the picture just drawn (it has the semaphores, only the handles failed): waited on here, once
+            rt_drop_shared_picture(_rt);
+            _rhiShareFailed = true;
         }
     }
     if (!shared) {
@@ -2093,6 +2163,9 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     SdfPathVector const sel = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_selected"));
     SdfPathVector const hov = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_hovered"));
     int64_t maskPtr = 0;
+    if ((!sel.empty() || !hov.empty()) && _rhiOut && ShareTrace())
+        std::fprintf(stderr, "[rostrum-rt-share] pick while #%lld out: the selection and hover outline (waits on Luna's "
+                     "frame only)\n", (long long)_rhiOut);
     if ((!sel.empty() || !hov.empty()) && rt_pick_prepare(_rt, w, h, viewF.GetArray(), projF.GetArray())) {
         r3d_rt::MaskFlags flags;
         for (auto const &[oid, meta] : _objMeta) {

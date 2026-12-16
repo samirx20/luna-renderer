@@ -21,7 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use std::ffi::CString;
 
-use crate::mem::{is_exported_image, GpuBuffer, GpuImage};
+use crate::mem::{GpuBuffer, GpuImage};
 use crate::vk_ctx::VkContext;
 
 const SPV_RASTER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_vs.spv"));
@@ -605,7 +605,7 @@ pub struct RasterDraw {
     pub kind: DrawKind,
 }
 
-/// The renderer's buffers / textures the raster pass reads (bound only when they change).
+/// The renderer's buffers / textures the raster pass reads (bound every frame: `RasterState::bind`).
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct RasterBindings {
     pub instances: vk::Buffer,
@@ -713,9 +713,6 @@ pub struct RasterState {
     /// A frame has been drawn into the current targets (pick reads need one).
     frame_valid: bool,
     pick_rb: Option<GpuBuffer>,
-    bound: Option<RasterBindings>,
-    bound_mask: vk::Buffer,
-    bound_decals: vk::Buffer,
 }
 
 fn shader_module(ctx: &VkContext, spv: &[u8], what: &str) -> Result<vk::ShaderModule, String> {
@@ -1212,9 +1209,6 @@ impl RasterState {
             targets: None,
             frame_valid: false,
             pick_rb: None,
-            bound: None,
-            bound_mask: vk::Buffer::null(),
-            bound_decals: vk::Buffer::null(),
         })
     }
 
@@ -1325,6 +1319,7 @@ impl RasterState {
             false,
         )?;
         let old = std::mem::replace(&mut self.mask_buf, buf);
+        ctx.trace_replaced_buffer("raster mask", old.buffer, self.mask_buf.buffer);
         old.destroy(ctx);
         self.has_mask = shade.map_or(false, |s| !s.is_empty());
         Ok(())
@@ -1341,19 +1336,17 @@ impl RasterState {
             false,
         )?;
         let old = std::mem::replace(&mut self.decal_buf, buf);
+        ctx.trace_replaced_buffer("raster decals", old.buffer, self.decal_buf.buffer);
         old.destroy(ctx);
         self.decal_count = decals.len() as u32;
         Ok(())
     }
 
-    /// The next `bind` rewrites the descriptor set even when the bindings compare equal: a released texture's slot
-    /// got a new image whose view handle may repeat the destroyed one's (renderer.rs release_textures).
-    pub fn invalidate_bindings(&mut self) {
-        self.bound = None;
-    }
-
-    /// Points the descriptor set at the renderer's current buffers / textures when any changed. The caller has
-    /// waited for the previous frame (the set is not in use).
+    /// Points the descriptor set at the renderer's current buffers / textures, every frame. The caller has waited for
+    /// the previous frame (the set is not in use). Never skipped when the handles equal the last frame's: a buffer or
+    /// image destroyed and made again (a sculpt step's mask, gInstances, the lights, a texture slot) can be given the
+    /// very handle value it had, and a set left as it was would point at the freed memory -- the GPU then reads
+    /// memory that is gone, and the frame never ends (the shared view's sculpt hang). ~20 descriptor writes a frame.
     pub fn bind(
         &mut self,
         ctx: &VkContext,
@@ -1361,12 +1354,6 @@ impl RasterState {
         fallback_view: vk::ImageView,
         sampler: vk::Sampler,
     ) {
-        if self.bound.as_ref() == Some(b)
-            && self.bound_mask == self.mask_buf.buffer
-            && self.bound_decals == self.decal_buf.buffer
-        {
-            return;
-        }
         let sb = |buf: vk::Buffer| {
             [vk::DescriptorBufferInfo {
                 buffer: buf,
@@ -1466,9 +1453,18 @@ impl RasterState {
                 .image_info(&tex_infos),
         );
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
-        self.bound = Some(b.clone());
-        self.bound_mask = self.mask_buf.buffer;
-        self.bound_decals = self.decal_buf.buffer;
+        if crate::vk_ctx::share_trace() {
+            eprintln!(
+                "[rostrum-rt-share] raster descriptors rewritten for this frame ({} writes): instances {:#x}, vertices \
+                 {:#x}, indices {:#x}, lights {:#x}, mask {:#x}",
+                writes.len(),
+                vk::Handle::as_raw(b.instances),
+                vk::Handle::as_raw(b.vertices),
+                vk::Handle::as_raw(b.indices),
+                vk::Handle::as_raw(b.lights),
+                vk::Handle::as_raw(self.mask_buf.buffer)
+            );
+        }
     }
 
     pub fn write_uniforms(&self, u: &RasterUniforms) {
@@ -1687,12 +1683,10 @@ impl RasterState {
             dev.cmd_end_render_pass(cmd);
 
             if let Some((dst_color, dst_depth)) = frame.present {
-                // exported presentation images (the 3D view imports them on its own Vulkan device) are taken back
-                // from VK_QUEUE_FAMILY_EXTERNAL before the copy and handed to it again after: the same ownership
-                // transfers the view's VkBridge::copy records on its side
+                // (exported presentation images: their ownership transfers wrap the whole command buffer, vk_ctx.rs)
                 let to_xfer = [
-                    present_barrier(ctx, dst_color, true),
-                    present_barrier(ctx, dst_depth, true),
+                    general_barrier(dst_color, true),
+                    general_barrier(dst_depth, true),
                 ];
                 dev.cmd_pipeline_barrier2(
                     cmd,
@@ -1732,8 +1726,8 @@ impl RasterState {
                     &region,
                 );
                 let from_xfer = [
-                    present_barrier(ctx, dst_color, false),
-                    present_barrier(ctx, dst_depth, false),
+                    general_barrier(dst_color, false),
+                    general_barrier(dst_depth, false),
                 ];
                 dev.cmd_pipeline_barrier2(
                     cmd,
@@ -2074,33 +2068,10 @@ pub fn raster_mode_for(mode: ViewMode) -> ViewMode {
     }
 }
 
-/// A GENERAL -> GENERAL barrier around the copies into the presentation images (other passes and GL use them in
-/// GENERAL): before = everything earlier, then transfer writes; after = transfer writes, then everything later.
-/// The presentation copy's barrier for `image` (GENERAL layout kept): for an exported image (`is_exported_image`)
-/// the acquire from VK_QUEUE_FAMILY_EXTERNAL before the copy, the release back to it after; else `general_barrier`.
-fn present_barrier(ctx: &VkContext, image: vk::Image, before_copy: bool) -> vk::ImageMemoryBarrier2<'static> {
-    if !is_exported_image(image) {
-        return general_barrier(image, before_copy);
-    }
-    if before_copy {
-        GpuImage::external_acquire(
-            ctx,
-            image,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        )
-    } else {
-        GpuImage::external_release(
-            ctx,
-            image,
-            vk::ImageLayout::GENERAL,
-            vk::PipelineStageFlags2::TRANSFER,
-            vk::AccessFlags2::TRANSFER_WRITE,
-        )
-    }
-}
-
+/// A GENERAL -> GENERAL barrier around the copies into the presentation images (other passes and the 3D view use
+/// them in GENERAL): before = everything earlier, then transfer writes; after = transfer writes, then everything later.
+/// Exported presentation images need nothing more here: every command buffer of the context takes them back from
+/// VK_QUEUE_FAMILY_EXTERNAL first and hands them out again last (VkContext::note_exported_image).
 fn general_barrier(image: vk::Image, before_copy: bool) -> vk::ImageMemoryBarrier2<'static> {
     let (src_stage, src_access, dst_stage, dst_access) = if before_copy {
         (

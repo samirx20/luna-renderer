@@ -349,11 +349,13 @@ int32_t rt_get_interop_handles(
     uint64_t* out_color_size,
     intptr_t* out_depth_handle,
     uint64_t* out_depth_size,
-    intptr_t* out_sem_ready,
-    intptr_t* out_sem_done
+    intptr_t* out_sem_ready
 );
 
-void rt_notify_gl_done(RtRenderer* ptr);
+// The view takes the shared picture out (its copy waits on semReady; the view waits for the copy's fence before Luna
+// is asked for anything again). 1 = taken, the picture's frame done on the GPU; 0 = no semReady signal is out: the
+// view must not copy.
+int32_t rt_notify_gl_done(RtRenderer* ptr);
 // The shared picture last given out was never taken by a view (its semReady signal still pending): Luna waits on it
 // itself, so the next shared picture may signal it again (a binary semaphore signalled twice is invalid). 1 = done.
 int32_t rt_drop_shared_picture(RtRenderer* ptr);

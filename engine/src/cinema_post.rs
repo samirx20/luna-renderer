@@ -146,7 +146,6 @@ pub struct CinemaPostState {
     p_up: vk::Pipeline,
     p_composite: vk::Pipeline,
     pyramid: Option<PostPyramid>,
-    bound_full_view: u64,
     // the camera's exposure gain (core: 1.2 x 2^EV, 1.0 with physical exposure off): raw scene-linear = exposed
     // linear x gain, so the bloom's HDR levels are set in exposed units and multiplied by it (as core's clamps are)
     exposure_gain: f32,
@@ -251,7 +250,6 @@ impl CinemaPostState {
             p_up,
             p_composite,
             pyramid: None,
-            bound_full_view: 0,
             exposure_gain: 1.0,
         })
     }
@@ -327,11 +325,13 @@ impl CinemaPostState {
                 old.destroy(ctx);
             }
             self.pyramid = Some(PostPyramid::new(ctx, width, height)?);
-            self.bound_full_view = 0;
         }
 
-        let full_raw = ash::vk::Handle::as_raw(full_img.view);
-        if self.bound_full_view != full_raw {
+        // The sets are written for every pass, never skipped on equal handle values: a view destroyed and made again
+        // can come back with the same value, and a set skipped then points at the freed one. A set may not be written
+        // while a submitted command buffer still uses it, so the last async frame is waited first (its own fence).
+        ctx.wait_async()?;
+        {
             let pyr = self.pyramid.as_ref().unwrap();
             // [0]: prefilter full -> down[0]
             self.update_set(ctx, self.sets[0], full_img.view, full_img.view, pyr.down[0].view);
@@ -349,7 +349,12 @@ impl CinemaPostState {
             self.update_set(ctx, self.sets[8], pyr.up[1].view, pyr.down[0].view, pyr.up[0].view);
             // [9]: composite (wide=up[0], tight_halation=down[1], dst=full_img)
             self.update_set(ctx, self.sets[9], pyr.up[0].view, pyr.down[1].view, full_img.view);
-            self.bound_full_view = full_raw;
+        }
+        if crate::vk_ctx::share_trace() {
+            eprintln!(
+                "[rostrum-rt-share] cinema post descriptors rewritten for this pass: full view {:#x}",
+                ash::vk::Handle::as_raw(full_img.view)
+            );
         }
 
         let pyr = self.pyramid.as_ref().unwrap();
@@ -449,7 +454,6 @@ impl CinemaPostState {
             }
             p.destroy(ctx);
         }
-        self.bound_full_view = 0;
     }
 
     pub fn destroy(&mut self, ctx: &VkContext) {

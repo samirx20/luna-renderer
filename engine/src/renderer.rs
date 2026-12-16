@@ -1525,9 +1525,14 @@ pub struct RtRenderer {
     // Frame targets & interop
     targets: Option<FrameTargets>,
     pub export_win32: bool,
+    /// Signalled once by each shared frame; the host's view waits on it once (its copy), or Luna does
+    /// (`drop_shared_picture`). The only semaphore shared with the host: nothing of Luna's waits on the host's GPU
+    /// work (the host waits for its copy's fence on the processor before it asks Luna for anything again).
     pub sem_ready: Option<(vk::Semaphore, isize)>,
-    pub sem_done: Option<(vk::Semaphore, isize)>,
-    pub gl_sem_pending: bool,
+    /// A `sem_ready` signal was submitted and nobody has waited on it yet: no view took that picture
+    /// (rt_notify_gl_done clears it: the view's copy waits on it). Before the next signal it is waited on here
+    /// (`drop_shared_picture`), so the binary semaphore is never signalled twice, whatever the host does.
+    pub sem_ready_out: bool,
 
     // Camera / accumulation tracking
     pub frame_index: u32,
@@ -1726,6 +1731,9 @@ pub struct RtRenderer {
     /// Object ids (`& PICK_ID_MASK`, sorted, deduplicated) render_raster leaves out: set only while
     /// pick_prepare_hiding draws its pick frame.
     pick_hidden: Vec<u32>,
+    /// A pick-only raster frame is being drawn (pick_prepare_hiding): it fills the pick target and depth only, never
+    /// the presentation images (they may hold a shared picture the view hasn't taken yet, or the path tracer's).
+    pick_frame: bool,
     /// Hydra's face for each triangle, per mesh id (rt_set_mesh_face_map): pick texels' elements become Hydra
     /// faces (elementId), as Storm reports them. A mesh without one keeps its triangle index.
     face_maps: HashMap<u64, Vec<u32>>,
@@ -1960,13 +1968,10 @@ impl RtRenderer {
             false,
         )?;
 
-        let (sem_ready, sem_done) = if export_win32 && ctx.supports_win32_interop {
-            (
-                Some(ctx.create_exportable_semaphore()?),
-                Some(ctx.create_exportable_semaphore()?),
-            )
+        let sem_ready = if export_win32 && ctx.supports_win32_interop {
+            Some(ctx.create_exportable_semaphore()?)
         } else {
-            (None, None)
+            None
         };
 
         // Wave 24: made on the first frame that applies it (ensure_cinema_post), not at startup: 4 pipelines
@@ -2089,8 +2094,7 @@ impl RtRenderer {
             targets: None,
             export_win32,
             sem_ready,
-            sem_done,
-            gl_sem_pending: false,
+            sem_ready_out: false,
             frame_index: 0,
             accum_index: 0,
             prev_view_proj: Mat4::IDENTITY,
@@ -2205,6 +2209,7 @@ impl RtRenderer {
             raster_draws: Vec::new(),
             last_raster: None,
             pick_hidden: Vec::new(),
+            pick_frame: false,
             face_maps: HashMap::new(),
             raster_mask_dirty: true,
             raster_light_buf: None,
@@ -2480,7 +2485,15 @@ impl RtRenderer {
             return Ok(());
         }
         // the GL side (and every in-flight frame) must be done reading vertex_buf before it is written
-        self.consume_gl_sem_if_pending()?;
+        self.ctx.wait_async()?;
+        if crate::vk_ctx::share_trace() {
+            eprintln!(
+                "[rostrum-rt-share] sculpt vertex patch: {} run(s), {} bytes into vertex_buf in place (no buffer \
+                 replaced); the next raster frame records a new command buffer and rewrites its descriptors",
+                regions.len(),
+                bytes.len()
+            );
+        }
         unsafe {
             let _ = self.ctx.wait_idle();
         }
@@ -3099,9 +3112,6 @@ impl RtRenderer {
             }
             let old = std::mem::replace(&mut self.textures[idx as usize], tex);
             old.destroy(&self.ctx);
-            if let Some(r) = self.raster.as_mut() {
-                r.invalidate_bindings();
-            }
             return idx;
         }
         let idx = self.textures.len() as u32;
@@ -3154,9 +3164,6 @@ impl RtRenderer {
         }
         if freed > 0 {
             self.descriptors_dirty = true;
-            if let Some(r) = self.raster.as_mut() {
-                r.invalidate_bindings();
-            }
             if !self.vp_quiet {
                 eprintln!(
                     "[rostrum-rt] textures: {freed} released, {} live of {} slots",
@@ -3363,9 +3370,6 @@ impl RtRenderer {
         self.light_tex_lum.clear();
         self.tex_slots.clear();
         self.descriptors_dirty = true;
-        if let Some(r) = self.raster.as_mut() {
-            r.invalidate_bindings();
-        }
     }
 
     /// The dome: `rgba32f` = a new W x H equirect image (its importance table is built here), None with `w` ==
@@ -3463,22 +3467,46 @@ impl RtRenderer {
     /// signal, and signalling a binary semaphore that is still signalled is invalid. Luna's own queue waits on it
     /// here, so the next picture's signal is valid again. No-op without interop semaphores.
     pub fn drop_shared_picture(&mut self) -> Result<(), String> {
+        if !self.sem_ready_out {
+            return Ok(());
+        }
         if let Some((sem_ready, _)) = self.sem_ready {
             self.ctx.submit_async(Some(sem_ready), None, |_| {})?;
+            self.sem_ready_out = false;
             self.ctx.wait_async()?;
         }
         Ok(())
     }
 
-    pub fn consume_gl_sem_if_pending(&mut self) -> Result<(), String> {
-        if self.gl_sem_pending {
-            self.gl_sem_pending = false;
-            if let Some((sem_done, _)) = self.sem_done {
-                self.ctx.submit_async(Some(sem_done), None, |_| {})?;
-            }
+    /// The semaphore a shared frame signals (None without interop), after a signal still out was waited on
+    /// (`drop_shared_picture`): at most one `sem_ready` signal is ever pending. The caller sets `sem_ready_out`
+    /// once its signalling submit went through.
+    fn ready_sem_for_signal(&mut self) -> Result<Option<vk::Semaphore>, String> {
+        self.drop_shared_picture()?;
+        Ok(self.sem_ready.map(|(s, _)| s))
+    }
+
+    /// The view takes the shared picture out (rt_notify_gl_done): Ok(true) when a `sem_ready` signal is out; the view
+    /// then copies it (its copy waits on `sem_ready`). Ok(false): nothing out, the view must not copy.
+    ///
+    /// The picture's frame is done on the GPU first, so the view's wait on `sem_ready` is never submitted ahead of a
+    /// signal that hasn't run. Nothing of Luna's ever waits on the view on the GPU: the view waits for its copy's
+    /// fence on the processor before the host asks Luna for anything again (the same thread), so Luna's next write to
+    /// the shared images, and its next `sem_ready` signal, come after the copy (and its wait) has run.
+    pub fn take_shared_picture(&mut self) -> Result<bool, String> {
+        if !self.sem_ready_out {
+            return Ok(false);
         }
+        let t0 = std::time::Instant::now();
         self.ctx.wait_async()?;
-        Ok(())
+        self.sem_ready_out = false;
+        if crate::vk_ctx::share_trace() {
+            eprintln!(
+                "[rostrum-rt-share] luna take: the picture's frame done on the GPU ({:.1} ms waited)",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        Ok(true)
     }
 
     pub fn set_aov_mask(&mut self, mask: u32) {
@@ -3631,7 +3659,7 @@ impl RtRenderer {
         let slots = self.aov_slot_count;
         if slots == 0 {
             if self.aov_buf.is_some() || self.aov_readback_buf.is_some() {
-                self.consume_gl_sem_if_pending()?;
+                self.ctx.wait_async()?;
                 unsafe { let _ = self.ctx.wait_idle(); }
                 if let Some(b) = self.aov_buf.take() { b.destroy(&self.ctx); }
                 if let Some(b) = self.aov_readback_buf.take() { b.destroy(&self.ctx); }
@@ -3644,7 +3672,7 @@ impl RtRenderer {
         let need_bytes = (slots as u64) * (width as u64) * (height as u64) * 16;
         let need = self.aov_buf.as_ref().map_or(true, |b| b.size < need_bytes || self.aov_w != width || self.aov_h != height);
         if need {
-            self.consume_gl_sem_if_pending()?;
+            self.ctx.wait_async()?;
             unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(b) = self.aov_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.aov_readback_buf.take() { b.destroy(&self.ctx); }
@@ -3718,7 +3746,7 @@ impl RtRenderer {
     pub fn ensure_targets(&mut self, width: u32, height: u32) -> Result<(), String> {
         let need = self.targets.as_ref().map_or(true, |t| t.width != width || t.height != height);
         if need {
-            self.consume_gl_sem_if_pending()?;
+            self.ctx.wait_async()?;
             unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(old) = self.targets.take() {
                 old.destroy(&self.ctx);
@@ -4245,7 +4273,7 @@ impl RtRenderer {
             self.instances_dirty = true;
         }
         if self.scene_dirty || self.materials_dirty || self.instances_dirty || self.raster_mask_dirty {
-            self.consume_gl_sem_if_pending()?;
+            self.ctx.wait_async()?;
         }
         if self.scene_dirty {
             self.upload_scene_geometry()?;
@@ -4256,7 +4284,9 @@ impl RtRenderer {
                 let _ = self.ctx.wait_idle();
             }
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
-            if let Some(old) = self.instance_buf.take() {
+            let old = self.instance_buf.take();
+            let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
+            if let Some(old) = old {
                 old.destroy(&self.ctx);
             }
             self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
@@ -4265,6 +4295,11 @@ impl RtRenderer {
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 false,
             )?);
+            self.ctx.trace_replaced_buffer(
+                "gInstances",
+                old_raw,
+                self.instance_buf.as_ref().map_or(vk::Buffer::null(), |b| b.buffer),
+            );
             self.raster_draws = draws;
             self.instances_dirty = false;
             self.descriptors_dirty = true;
@@ -4330,11 +4365,11 @@ impl RtRenderer {
         }
         if self.scene_dirty || self.tlas_dirty || self.materials_dirty || self.lights_dirty || self.svm_dirty || raster_changed {
             self.still_frames = 0;
-            self.consume_gl_sem_if_pending()?;
+            self.ctx.wait_async()?;
         }
         if self.instances_dirty {
             // motion settle rewrites gInstances (below): the GL side must be done with the last frame first
-            self.consume_gl_sem_if_pending()?;
+            self.ctx.wait_async()?;
         }
         if hash_cache_stale(
             self.scene_dirty,
@@ -4442,7 +4477,9 @@ impl RtRenderer {
                 let _ = self.ctx.wait_idle();
             }
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
-            if let Some(old) = self.instance_buf.take() {
+            let old = self.instance_buf.take();
+            let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
+            if let Some(old) = old {
                 old.destroy(&self.ctx);
             }
             self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
@@ -4451,6 +4488,11 @@ impl RtRenderer {
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 false,
             )?);
+            self.ctx.trace_replaced_buffer(
+                "gInstances",
+                old_raw,
+                self.instance_buf.as_ref().map_or(vk::Buffer::null(), |b| b.buffer),
+            );
             self.raster_draws = draws;
             self.instances_dirty = false;
             self.descriptors_dirty = true;
@@ -5452,7 +5494,7 @@ impl RtRenderer {
         let need_aovs = self.aov_slot_count > 0 && !white_furnace;
         let has_volumes = !white_furnace && !self.volumes.is_empty();
         let async_ok = async_gl && self.sem_ready.is_some();
-        self.consume_gl_sem_if_pending()?;
+        self.ctx.wait_async()?;
 
         let total_spp = spp.max(1);
         let full_px_u64 = (width as u64) * (height as u64);
@@ -5474,8 +5516,9 @@ impl RtRenderer {
         res?;
         if async_ok {
             // exactly one ready-signal per frame for the GL compositor (this frame ran synchronously)
-            let sig_sem = self.sem_ready.map(|(s, _)| s);
+            let sig_sem = self.ready_sem_for_signal()?;
             self.ctx.submit_async(None, sig_sem, |_| {})?;
+            self.sem_ready_out = sig_sem.is_some();
         }
         Ok(())
     }
@@ -7486,8 +7529,9 @@ impl RtRenderer {
                 }
                 if use_async {
                     // Exactly one ready-signal per frame for the GL compositor (the PT above ran sync).
-                    let sig_sem = self.sem_ready.map(|(s, _)| s);
+                    let sig_sem = self.ready_sem_for_signal()?;
                     self.ctx.submit_async(None, sig_sem, |_| {})?;
+                    self.sem_ready_out = sig_sem.is_some();
                 }
             }
             if !use_async {
@@ -7544,7 +7588,7 @@ impl RtRenderer {
 
         let use_async = direct_gl && self.sem_ready.is_some();
         if !use_async {
-            self.consume_gl_sem_if_pending()?;
+            self.ctx.wait_async()?;
         } else {
             self.ctx.wait_async()?;
         }
@@ -7584,6 +7628,8 @@ impl RtRenderer {
         let hash_buf = self.hash_cache_buf.buffer;
         let hash_bytes = (HASH_TABLE_SIZE * std::mem::size_of::<HashCacheCell>()) as u64;
 
+        // before the closures below borrow self (ready_sem_for_signal takes it mutably)
+        let ready_sig = if use_async { self.ready_sem_for_signal()? } else { None };
         let barrier = |cmd: vk::CommandBuffer| unsafe {
             let mb = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -7719,14 +7765,8 @@ impl RtRenderer {
         };
 
         if use_async {
-            let wait_sem = if self.gl_sem_pending {
-                self.gl_sem_pending = false;
-                self.sem_done.map(|(s, _)| s)
-            } else {
-                None
-            };
-            let sig_sem = self.sem_ready.map(|(s, _)| s);
-            self.ctx.submit_async(wait_sem, sig_sem, record_interactive)?;
+            self.ctx.submit_async(None, ready_sig, record_interactive)?;
+            self.sem_ready_out = ready_sig.is_some();
         } else {
             self.ctx.submit_one_shot(record_interactive)?;
         }
@@ -7801,7 +7841,7 @@ impl RtRenderer {
         self.vp_dlss_active = true;
         self.vp_dlss_frames = 0;
         // the last SVGF frame (async) may still read these and the descriptor set
-        let _ = self.consume_gl_sem_if_pending();
+        let _ = self.ctx.wait_async();
         let has_svgf_only = self.targets.as_ref().map_or(false, |t| {
             t.svgf_scratch_b.is_some() || t.gbuf_prev_norm_depth.is_some()
         });
@@ -7826,7 +7866,7 @@ impl RtRenderer {
         self.vp_dlss_active = false;
         self.vp_dlss_frames = 0;
         self.viewport_trace_targets = None;
-        let _ = self.consume_gl_sem_if_pending();
+        let _ = self.ctx.wait_async();
         if let Some(d) = self.dlss_rr.as_mut() {
             d.release_targets(&self.ctx);
         }
@@ -7850,7 +7890,7 @@ impl RtRenderer {
                 false,
             )?);
         }
-        self.consume_gl_sem_if_pending()?;
+        self.ctx.wait_async()?;
         let t = self.targets.as_ref().ok_or("No frame targets")?;
         if t.width != width || t.height != height {
             return Err("the presented picture is another size".into());
@@ -7989,7 +8029,7 @@ impl RtRenderer {
             .map_or(16.667, |t| (now - t).as_secs_f32() * 1000.0);
         self.vp_last_time = Some(now);
         let use_async = direct_gl && self.sem_ready.is_some();
-        let signal = if use_async { self.sem_ready.map(|(s, _)| s) } else { None };
+        let signal = if use_async { self.ready_sem_for_signal()? } else { None };
         let preset = crate::dlss_rr::preset_from_env();
 
         let mut dlss = self.dlss_rr.take().ok_or("DLSS-RR missing")?;
@@ -8024,7 +8064,9 @@ impl RtRenderer {
         })();
         self.dlss_rr = Some(dlss);
         // Err: nothing submitted, the caller draws this frame with SVGF
-        if !eval? {
+        let eval = eval?;
+        self.sem_ready_out = signal.is_some(); // submitted (accepted or refused), its ready-signal with it
+        if !eval {
             // submitted (GL's ready-signal went with it), NGX refused: the raw trace shows this once
             if self.vp_dlss_dynamic_res && mode != ViewportDlssMode::Dlaa {
                 // NGX wouldn't take the full-size feature with a moving subrect: a feature per size from the next frame
@@ -8161,6 +8203,7 @@ impl RtRenderer {
         // materials, lights and dome); the host routes final renders to Cycles (Phase 3).
         let mode = raster_mode_for(self.view_mode);
         let use_async = direct_gl && self.sem_ready.is_some();
+        let ready_sig = if use_async { self.ready_sem_for_signal()? } else { None };
         // A hiding pick frame (pick_prepare_hiding) draws every mesh but the hidden objects.
         let kept_draws: Option<Vec<RasterDraw>> = if self.pick_hidden.is_empty() {
             None
@@ -8237,18 +8280,10 @@ impl RtRenderer {
             plan,
             volume_count,
             env: if plan.needs_env { Some(key) } else { None },
-            present: Some((dst_color, dst_depth)),
+            // a pick-only frame leaves the presentation images as they are: the picture out to the view stays the one
+            // it was given
+            present: if self.pick_frame { None } else { Some((dst_color, dst_depth)) },
         };
-        // A processor-copy frame (the eyedropper's) right after a shared one: the view may still be copying out_color /
-        // out_depth on its own queue. Its semDone signal is waited for before this frame writes them (the async path
-        // waits for it on the GPU in its submit below).
-        if !use_async && self.gl_sem_pending {
-            self.gl_sem_pending = false;
-            if let Some((sem_done, _)) = self.sem_done {
-                ctx.submit_async(Some(sem_done), None, |_| {})?;
-                ctx.wait_async()?;
-            }
-        }
         let mut rec_err: Option<String> = None;
         let record = |cmd: vk::CommandBuffer| {
             if let Err(e) = raster.record(ctx, cmd, &frame) {
@@ -8260,14 +8295,8 @@ impl RtRenderer {
             }
         };
         if use_async {
-            let wait_sem = if self.gl_sem_pending {
-                self.gl_sem_pending = false;
-                self.sem_done.map(|(s, _)| s)
-            } else {
-                None
-            };
-            let sig_sem = self.sem_ready.map(|(s, _)| s);
-            ctx.submit_async(wait_sem, sig_sem, record)?;
+            ctx.submit_async(None, ready_sig, record)?;
+            self.sem_ready_out = ready_sig.is_some();
         } else {
             ctx.submit_one_shot(record)?;
         }
@@ -8355,13 +8384,15 @@ impl RtRenderer {
             PickFrame::Reuse => Ok(true),
             PickFrame::Refuse => Ok(false),
             PickFrame::Render => {
-                self.consume_gl_sem_if_pending()?;
+                self.ctx.wait_async()?;
                 let (was_pt, was_frame) = (self.last_mode_pathtrace, self.frame_index);
                 let mut ids: Vec<u32> = hidden.iter().map(|&id| id & PICK_ID_MASK).collect();
                 ids.sort_unstable();
                 ids.dedup();
                 self.pick_hidden = ids;
+                self.pick_frame = true;
                 let r = self.render_raster(width, height, view_mat, proj_mat, false);
+                self.pick_frame = false;
                 self.pick_hidden.clear();
                 self.last_mode_pathtrace = was_pt;
                 self.frame_index = was_frame;
@@ -8478,7 +8509,7 @@ impl RtRenderer {
         &mut self,
         denoise: bool,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
-        self.consume_gl_sem_if_pending()?;
+        self.ctx.wait_async()?;
         self.ensure_cinema_post();
         let (w, h) = {
             let t = self.targets.as_ref().ok_or("No frame targets")?;
@@ -9070,9 +9101,9 @@ impl RtRenderer {
         Ok((albedo, normal))
     }
 
-    pub fn interop_handles(&self) -> Option<(isize, u64, isize, u64, isize, isize)> {
+    pub fn interop_handles(&self) -> Option<(isize, u64, isize, u64, isize)> {
         let t = self.targets.as_ref()?;
-        let (sr, sd) = (self.sem_ready?.1, self.sem_done?.1);
+        let sr = self.sem_ready?.1;
         if t.out_color.win32_handle == 0 || t.out_depth.win32_handle == 0 {
             return None;
         }
@@ -9082,7 +9113,6 @@ impl RtRenderer {
             t.out_depth.win32_handle,
             t.out_depth.alloc_size,
             sr,
-            sd,
         ))
     }
 }
@@ -9285,7 +9315,6 @@ impl Drop for RtRenderer {
         unsafe {
             self.ctx.device.destroy_sampler(self.sampler, None);
             if let Some((s, _)) = self.sem_ready.take() { self.ctx.device.destroy_semaphore(s, None); }
-            if let Some((s, _)) = self.sem_done.take() { self.ctx.device.destroy_semaphore(s, None); }
             for (_, p) in self.extra_pipes.drain() { p.destroy(&self.ctx); }
             self.ctx.device.destroy_descriptor_pool(self.desc_pool, None);
             self.ctx.device.destroy_pipeline_layout(self.pipe_layout, None);

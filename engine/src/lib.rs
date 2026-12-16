@@ -1397,11 +1397,23 @@ pub unsafe extern "C" fn rt_render_interactive(
     })
 }
 
+/// The view takes the shared picture out: its copy waits on sem_ready (so Luna doesn't), and the view waits for that
+/// copy's fence before it asks Luna for anything again. 1 = taken (the picture's frame is done on the GPU:
+/// RtRenderer::take_shared_picture); 0 = no sem_ready signal is out (none drawn since, or already waited on), or its
+/// frame failed: the view must not copy (its wait would never end).
 #[no_mangle]
-pub unsafe extern "C" fn rt_notify_gl_done(ptr: *mut RtRenderer) {
-    ffi_guard("rt_notify_gl_done", (), || {
-        if !ptr.is_null() {
-            (*ptr).gl_sem_pending = true;
+pub unsafe extern "C" fn rt_notify_gl_done(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_notify_gl_done", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        match (*ptr).take_shared_picture() {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(e) => {
+                eprintln!("[rostrum-rt] shared picture not given to the view: {e}");
+                0
+            }
         }
     })
 }
@@ -1429,7 +1441,7 @@ pub unsafe extern "C" fn rt_wait_idle(ptr: *mut RtRenderer) {
     ffi_guard("rt_wait_idle", (), || {
         if !ptr.is_null() {
             let r = &mut *ptr;
-            let _ = r.consume_gl_sem_if_pending();
+            let _ = r.ctx.wait_async();
             let _ = r.ctx.wait_idle();
         }
     })
@@ -1452,13 +1464,12 @@ pub unsafe extern "C" fn rt_get_interop_handles(
     out_depth_handle: *mut isize,
     out_depth_size: *mut u64,
     out_sem_ready: *mut isize,
-    out_sem_done: *mut isize,
 ) -> i32 {
     ffi_guard("rt_get_interop_handles", 0, || {
         if ptr.is_null() {
             return 0;
         }
-        let Some((ch, cs, dh, ds, sr, sd)) = (*ptr).interop_handles() else {
+        let Some((ch, cs, dh, ds, sr)) = (*ptr).interop_handles() else {
             return 0;
         };
         if !out_color_handle.is_null() {
@@ -1475,9 +1486,6 @@ pub unsafe extern "C" fn rt_get_interop_handles(
         }
         if !out_sem_ready.is_null() {
             *out_sem_ready = sr;
-        }
-        if !out_sem_done.is_null() {
-            *out_sem_done = sd;
         }
         1
     })

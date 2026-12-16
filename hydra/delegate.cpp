@@ -174,7 +174,8 @@ VtDictionary HdRostrumRTDelegate::GetRenderStats() const
 HdCommandDescriptors HdRostrumRTDelegate::GetCommandDescriptors() const
 {
     return {HdCommandDescriptor(TfToken("rostrum:rt:pick"), "Luna pick: ids and depth of a region of the live view"),
-            HdCommandDescriptor(TfToken("rostrum:rt:rhi_done"), "the native view took the last shared live picture"),
+            HdCommandDescriptor(TfToken("rostrum:rt:rhi_take"), "the native view takes the shared live picture #serial"),
+            HdCommandDescriptor(TfToken("rostrum:rt:rhi_copied"), "the native view's copy of picture #serial has run"),
             HdCommandDescriptor(TfToken("rostrum:rt:write_rows"), "a live sculpt step's rows into a mesh in place")};
 }
 
@@ -224,10 +225,15 @@ bool HdRostrumRTDelegate::_WriteRows(HdCommandArgs const &args)
 
 bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs const &args)
 {
-    if (command == TfToken("rostrum:rt:rhi_done")) {
-        if (!_livePass) return false;
-        _livePass->RhiDone();
-        return true;
+    if (command == TfToken("rostrum:rt:rhi_take")) {
+        auto const it = args.find("serial");
+        if (!_livePass || it == args.end() || !it->second.IsHolding<int64_t>()) return false;
+        return _livePass->RhiTake(it->second.UncheckedGet<int64_t>());
+    }
+    if (command == TfToken("rostrum:rt:rhi_copied")) {
+        auto const it = args.find("serial");
+        if (!_livePass || it == args.end() || !it->second.IsHolding<int64_t>()) return false;
+        return _livePass->RhiCopied(it->second.UncheckedGet<int64_t>());
     }
     if (command == TfToken("rostrum:rt:write_rows")) return _WriteRows(args);
     if (command != TfToken("rostrum:rt:pick")) return false;

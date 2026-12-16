@@ -41,8 +41,10 @@ public:
     // rostrum:rt:pick (core hydra.cpp Hydra::pick / Hydra::ids): a pick through the live viewport pass's engine,
     // answered in GetRenderStats' "rostrum:rt:pick" (renderPass.cpp Pick for the keys); false = no live pass or
     // Luna refused, and the answer is empty.
-    // rostrum:rt:rhi_done (core hydra.cpp Hydra::rhi_done): the window's native view took the last shared picture
-    // (renderPass.cpp RhiDone); false = no live pass.
+    // rostrum:rt:rhi_take (core hydra.cpp Hydra::rhi_take): args "serial" (int64); the window's native view takes that
+    // shared picture (renderPass.cpp RhiTake); false = not the picture out, or no live pass: the view mustn't copy it.
+    // rostrum:rt:rhi_copied (core hydra.cpp Hydra::rhi_copied): args "serial" (int64); the view's copy of the picture it
+    // took has run (its fence waited): Luna may signal semReady again (renderPass.cpp RhiCopied).
     // rostrum:rt:write_rows (core hydra.cpp Hydra::write_rows): a live sculpt step's rows into the mesh `path` in
     // place (mesh.cpp RtWriteMeshRows); args "path" (SdfPath), "rows" (uint64: the prim's point count), "runs"
     // (VtUIntArray [first, count, ...]), "points" / "normals" (VtVec3fArray, the runs' rows back to back). False =
