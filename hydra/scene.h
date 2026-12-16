@@ -1,0 +1,491 @@
+#pragma once
+
+#include <pxr/pxr.h>
+#include <pxr/base/gf/matrix4d.h>
+#include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec3d.h>
+#include <pxr/base/gf/vec3f.h>
+#include <pxr/base/tf/token.h>
+#include <pxr/usd/sdf/path.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "rostrum_rt_ffi.h"
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+// One mesh vertex on the host, full precision: mesh.cpp welds these (indexed meshes), renderPass.cpp displaces and
+// subdivides them, then packs each into the engine's 32-byte RtGpuVertex (RtPackGpuVertex) at upload.
+struct RtHostVertex {
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    float normal[3] = {0.0f, 1.0f, 0.0f};
+    float tangent[4] = {1.0f, 0.0f, 0.0f, 1.0f};  // xyz unit tangent (MikkTSpace), w = bitangent sign +1 / -1
+    float uv[2] = {0.0f, 0.0f};                   // primary UV (`st`)
+    float uv1[2] = {0.0f, 0.0f};                  // secondary UV (`st1`), meaningful when RtMeshData::hasUv1
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};    // linear displayColor + displayOpacity (white when unauthored)
+};
+
+// --- packing, bit-exact twins of engine/src/types.rs (oct_encode_snorm16, tangent_encode, pack_vertex_color) ---
+
+inline uint32_t RtSnorm16(float x)
+{
+    float c = std::min(1.0f, std::max(-1.0f, x));
+    return uint32_t(uint16_t(int16_t(int32_t(std::lround(c * 32767.0f)))));
+}
+
+// Unit vector -> octahedral snorm16 x2 (x low 16 bits, y high 16 bits); zero / non-finite encodes +Z.
+inline uint32_t RtOctEncodeSnorm16(float x, float y, float z)
+{
+    float l1 = std::fabs(x) + std::fabs(y) + std::fabs(z);
+    if (!(l1 > 1e-20f) || !std::isfinite(l1)) return RtSnorm16(0.0f) | (RtSnorm16(0.0f) << 16);
+    x /= l1;
+    y /= l1;
+    z /= l1;
+    if (z < 0.0f) {
+        float ox = x, oy = y;
+        x = (1.0f - std::fabs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+        y = (1.0f - std::fabs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+    }
+    return RtSnorm16(x) | (RtSnorm16(y) << 16);
+}
+
+inline void RtOctDecodeSnorm16(uint32_t bits, float out[3])
+{
+    float x = std::max(-1.0f, float(int16_t(uint16_t(bits & 0xFFFFu))) / 32767.0f);
+    float y = std::max(-1.0f, float(int16_t(uint16_t(bits >> 16))) / 32767.0f);
+    float z = 1.0f - std::fabs(x) - std::fabs(y);
+    float t = std::max(-z, 0.0f);
+    x += x >= 0.0f ? -t : t;
+    y += y >= 0.0f ? -t : t;
+    float l = std::max(std::sqrt(x * x + y * y + z * z), 1e-20f);
+    out[0] = x / l;
+    out[1] = y / l;
+    out[2] = z / l;
+}
+
+// Tangent xyz (octahedral) with the handedness in bit 0 (set = bitangent sign -1).
+inline uint32_t RtTangentEncode(float const t[4])
+{
+    return (RtOctEncodeSnorm16(t[0], t[1], t[2]) & ~1u) | (t[3] < 0.0f ? 1u : 0u);
+}
+
+// Linear RGBA (clamped 0..1) -> RGB sRGB-encoded bytes + linear alpha byte, R in the low byte.
+inline uint32_t RtPackVertexColor(float const c[4])
+{
+    auto enc = [](float v) -> uint32_t {
+        v = std::min(1.0f, std::max(0.0f, v));
+        float s = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        return uint32_t(s * 255.0f + 0.5f) & 0xFFu;
+    };
+    uint32_t a = uint32_t(std::min(1.0f, std::max(0.0f, c[3])) * 255.0f + 0.5f) & 0xFFu;
+    return enc(c[0]) | (enc(c[1]) << 8) | (enc(c[2]) << 16) | (a << 24);
+}
+
+inline RtGpuVertex RtPackGpuVertex(RtHostVertex const &h)
+{
+    RtGpuVertex g{};
+    g.pos[0] = h.pos[0];
+    g.pos[1] = h.pos[1];
+    g.pos[2] = h.pos[2];
+    g.normalOct = RtOctEncodeSnorm16(h.normal[0], h.normal[1], h.normal[2]);
+    g.uv0[0] = h.uv[0];
+    g.uv0[1] = h.uv[1];
+    g.tangentOctSign = RtTangentEncode(h.tangent);
+    bool white = h.color[0] >= 1.0f && h.color[1] >= 1.0f && h.color[2] >= 1.0f && h.color[3] >= 1.0f;
+    g.colorRgba8 = white ? RT_VERTEX_COLOR_NONE : RtPackVertexColor(h.color);
+    return g;
+}
+
+// Authored rostrumRayVisibility (Blender's ray visibility, core/src/cycles_lights.cpp: 1 camera, 2 diffuse, 4 glossy,
+// 8 transmission, 16 shadow, 32 volume) -> the 8-bit TLAS instance mask (RT_RAY_*). A holdout keeps camera rays.
+inline uint8_t RtRayMaskFromAuthored(int rays, bool holdout)
+{
+    uint32_t m = 0;
+    if (rays & 1) m |= RT_RAY_CAMERA;
+    if (rays & 2) m |= RT_RAY_DIFFUSE;
+    if (rays & 4) m |= RT_RAY_GLOSSY;
+    if (rays & 8) m |= RT_RAY_TRANSMISSION;
+    if (rays & 16) m |= RT_RAY_SHADOW;
+    if (rays & 32) m |= RT_RAY_VOLUME;
+    if (holdout) m |= RT_RAY_HOLDOUT | RT_RAY_CAMERA;
+    return uint8_t(m);
+}
+
+// --- Luna v3 M5-B §3: camera-adaptive Catmull-Clark subdivision (subdiv_adaptive.h, wired in mesh.cpp) ---
+
+// The control cage of a subdivision-surface mesh (subdivisionScheme = catmullClark), object space, as authored except
+// for winding: a leftHanded mesh's faces are stored reversed, so every face here is counter-clockwise seen from
+// outside (right-handed) and the diced triangles need no flip. Empty for scheme "none" / "bilinear" / "loop" meshes:
+// those keep the plain triangulation in RtMeshData::vertices.
+struct RtSubdivCage {
+    std::vector<GfVec3f> points;
+    std::vector<int> faceVertexCounts;       // authored face order: a diced triangle's face = this index (Hydra's)
+    std::vector<int> faceVertexIndices;
+    std::vector<GfVec2f> faceVaryingUv;      // `st`, one per face-vertex (any authored interpolation expanded), or empty
+    std::vector<int> creaseIndices;          // PxOsdSubdivTags, as authored
+    std::vector<int> creaseLengths;
+    std::vector<float> creaseSharpnesses;    // one per crease or one per crease edge; >= 10 = infinitely sharp
+    std::vector<int> cornerIndices;
+    std::vector<float> cornerSharpnesses;
+    int refineLevel = 0;                     // HdDisplayStyle::refineLevel (Storm's uniform level; informative here)
+
+    bool Empty() const { return faceVertexCounts.empty() || points.empty(); }
+};
+
+// The camera the dicing metric measures against. Units are the space the cage is given in (TessellateAdaptiveSubdiv:
+// the cage's object space; RtDiceMeshForCamera: world space, metres).
+struct RtSubdivCamera {
+    GfVec3d eyePos{0.0, 0.0, 0.0};
+    // space -> clip, USD row-vector convention (clip = (x, y, z, 1) * viewProj, i.e. GfFrustum view * projection).
+    // Only the x / y side planes and w > 0 are read, so either depth convention works.
+    GfMatrix4d viewProj{1.0};
+    bool hasFrustum = true;         // false: every edge counts as on screen (no coarse off-frustum dicing)
+    bool orthographic = false;
+    // perspective: render height (px) / vertical field of view (radians). <= 0 = no camera: the caller keeps the
+    // plain triangulation (the fallback path).
+    float pixelsPerRadian = 0.0f;
+    float pixelsPerUnit = 0.0f;     // orthographic: render height (px) / ortho view height (units); <= 0 = no camera
+    float nearClip = 0.01f;         // distances below this count as this (units)
+    float targetEdgePx = 1.0f;      // on-screen edge length target (px); 1 = pixel-sized triangles near the camera
+    float offscreenEdgePx = 24.0f;  // target for edges wholly outside the frustum (they still shade reflections)
+    // per-mesh triangle cap: RtDiceTriangleBudget of the free VRAM (renderPass.cpp), 2 M when it is unknown
+    size_t maxTriangles = 2000000;
+    int maxBaseLevels = 7;          // global Catmull-Clark levels a semi-sharp crease may ask for (the triangle cap
+                                    // lowers them when the refined cage alone would break it)
+
+    // Triangle cap for one diced mesh when `freeVramBytes` of VRAM are free (0 = unknown -> 2 M, the 4 GB size): a
+    // sixteenth of it at kDicedTriBytes a triangle (vertices, index, BLAS share, face map), never under 2 M, at most
+    // 2^29 (VkPhysicalDeviceAccelerationStructurePropertiesKHR::maxPrimitiveCount on current drivers). 4 GB card
+    // (~2.5 GB free): 2 M; 24 GB: ~13 M; 80 GB: ~45 M.
+    static constexpr size_t kDicedTriBytes = 96;
+    static size_t TriangleBudget(uint64_t freeVramBytes)
+    {
+        size_t const kFloor = 2000000, kCeil = size_t(1) << 29;
+        if (freeVramBytes == 0) return kFloor;
+        uint64_t const t = freeVramBytes / 16 / kDicedTriBytes;
+        return size_t(t < kFloor ? kFloor : (t > kCeil ? kCeil : t));
+    }
+
+    bool Valid() const { return orthographic ? pixelsPerUnit > 0.0f : pixelsPerRadian > 0.0f; }
+};
+
+struct RtSubdivStats {
+    int baseLevels = 0;          // global Catmull-Clark levels before the patch stage
+    size_t baseQuads = 0;
+    size_t triangles = 0;
+    size_t vertices = 0;
+    float scale = 1.0f;          // the global target multiplier the triangle cap applied (1 = none)
+    bool capped = false;         // the camera metric asked for more than maxTriangles
+    bool overBudget = false;     // even 1 segment per edge exceeded maxTriangles (base quads emitted anyway)
+};
+
+// The last camera dicing of a mesh (RtDiceMeshForCamera), indexed and welded, ready for the 32-byte GpuVertex upload.
+// `key` hashes everything the result depends on (geomVersion, object-space eye, pixelsPerRadian / pixelsPerUnit,
+// viewProj, targets, cap): a static camera hits it and never re-dices. `version` changes each time the result does
+// (from the same counter as geomVersion), so an uploader re-sends the mesh only then.
+struct RtSubdivDiced {
+    std::vector<RtHostVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> faceOfTri;   // authored (Hydra) face of each triangle
+    RtSubdivStats stats;
+    uint64_t key = 0;                  // 0 = nothing diced yet
+    uint32_t version = 0;
+
+    bool Valid() const { return key != 0 && !indices.empty(); }
+};
+
+// --- Luna v3 M5-B §4: analytic curve segments (mesh.cpp HdRostrumRTCurves::Sync -> engine curves.slang) ---
+
+// curves.slang CV_BASIS_* / CV_SHAPE_* (GpuCurveSegment.basis, .flags bit 0).
+static constexpr uint32_t RT_CURVE_BASIS_BEZIER = 0u;
+static constexpr uint32_t RT_CURVE_BASIS_BSPLINE = 1u;
+static constexpr uint32_t RT_CURVE_BASIS_CATMULL_ROM = 2u;
+static constexpr uint32_t RT_CURVE_BASIS_LINEAR = 3u;  // p[0], p[1] only; p[2] = p[3] = p[1]
+static constexpr uint32_t RT_CURVE_SHAPE_ROUND = 0u;   // a tube (no authored `normals`)
+static constexpr uint32_t RT_CURVE_SHAPE_RIBBON = 1u;  // a flat ribbon (`normals` authored, USD's rule)
+
+// One curve segment, byte-for-byte the engine's GpuCurveSegment (curves.slang, std430 / scalar, 80 bytes):
+//   float4 p[4]; uint basis; uint flags; uint materialId; uint strandId;
+// p[k] = control point k in the curve prim's OBJECT space (metres; RtMeshData::xform / instances place it), with
+// p[k][3] = the radius there (half the authored `widths`, >= 1e-4 m). The control points are in the segment's own
+// basis (`basisType`): Bezier = the 4 Bezier points of one span; B-spline / Catmull-Rom = the 4-point window whose
+// middle span is the segment (pinned curves' phantom end points 2*P0 - P1 already added); linear = p[0] -> p[1].
+struct RtCurveSegment {
+    float p[4][4] = {};                         // xyz = control point (object space, m), w = radius (m)
+    uint32_t basisType = RT_CURVE_BASIS_LINEAR;  // RT_CURVE_BASIS_* (GpuCurveSegment.basis)
+    uint32_t flags = RT_CURVE_SHAPE_ROUND;       // RT_CURVE_SHAPE_* in bit 0 (GpuCurveSegment.flags)
+    // Engine material index (GpuCurveSegment.materialId). mesh.cpp does not know the engine's material table, so it
+    // writes 0; the uploader (renderPass) overwrites it with the index of RtMeshData::material before upload.
+    uint32_t materialId = 0;
+    uint32_t strandId = 0;                       // the authored curve index inside its prim (0-based)
+};
+static_assert(sizeof(RtCurveSegment) == 80, "RtCurveSegment must match curves.slang GpuCurveSegment (80 bytes)");
+static_assert(offsetof(RtCurveSegment, basisType) == 64 && offsetof(RtCurveSegment, flags) == 68 &&
+                  offsetof(RtCurveSegment, materialId) == 72 && offsetof(RtCurveSegment, strandId) == 76,
+              "RtCurveSegment field offsets must match curves.slang GpuCurveSegment");
+
+struct RtMeshData;
+
+// Dices `cage` (object space) for `cam` (the same object space) with rostrum_subdiv::DiceAdaptive: semi-sharp creases
+// and corners, watertight, T-junction free, UV seams split, smooth UVs inside each chart. Fills welded vertices
+// (position, limit normal, `st`, tangent from the UVs: xyz in the normal's plane, w = bitangent sign; white colour)
+// + triangle indices (counter-clockwise) + each triangle's authored face. Returns false, leaving the outputs empty,
+// when the cage is empty, the camera is not Valid() or DiceAdaptive rejects the input: the caller keeps the plain
+// triangulation.
+bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtHostVertex> &outVerts,
+                              std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri,
+                              RtSubdivStats *stats = nullptr);
+
+// Dices mesh `m` for a WORLD-space camera, through the cache in m.subdivDiced (re-dices only when its key changes).
+// The camera is taken into the mesh's object space through the instance nearest the eye (all instances share one
+// BLAS, so the nearest one sets the density; with several instances the frustum test is off). Returns true when
+// m.subdivDiced holds a valid result for this camera; false = use m.vertices / m.indices (no cage, no camera, or a
+// mesh whose uv1 / vertex colour / clay mask the dicing does not carry). Call under RtScene::lock.
+bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam);
+
+// A live sculpt step's rows into a mesh's host vertices in place (core hydra.cpp Hydra::write_rows -> delegate.cpp
+// `rostrum:rt:write_rows`; Blender's partial GPU update of the sculpted rows, standing in for a full re-sync).
+// `spans` = runs × [first point, count]; `points` / `normals` hold the runs' rows back to back (object space; normals
+// normalised here). Every welded vertex of a row takes the row's position and normal (its UVs, colour, mask stay;
+// its tangent stays until the next full Sync), a Catmull-Clark cage's point too; then a new geomVersion, so
+// renderPass uploads the mesh on its next picture without Hydra syncing the prim; the welded vertices written are
+// listed in m.rowsDirty, so renderPass patches only them (rt_update_mesh_verts: partial GPU vertex upload + BLAS
+// refit) rather than re-packing the mesh and rebuilding the scene. Caller holds RtScene::lock.
+// False, nothing written: the mesh has no row table (curves), its point count is not `rows`, its normals weren't
+// authored, or a span or the arrays don't fit.
+bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t spanCount, GfVec3f const *points,
+                     GfVec3f const *normals, size_t rowCount);
+
+struct RtMeshData {
+    // Welded, indexed vertices (mesh.cpp): one per distinct (position, normal, uv, uv1, tangent sign, colour).
+    std::vector<RtHostVertex> vertices;
+    std::vector<uint32_t> indices;
+    // Live sculpt rows (RtWriteMeshRows): each welded vertex's Hydra point (parallel to `vertices`; empty for curves),
+    // the prim's point count, whether its authored normals are one per point (per vertex, or per corner where each
+    // corner is its own point; else, or computed by Sync, rows can't be taken), and
+    // whether AutoOrientClosed turned the whole mesh (a row's normal is then negated). `rowStart` / `rowVerts`: the
+    // welded vertices of each point (CSR, rowStart has pointCount + 1 entries), built by the first RtWriteMeshRows
+    // after a Sync and dropped with the mesh's data on the next full one.
+    std::vector<uint32_t> vertexPoint;
+    size_t pointCount = 0;
+    bool normalsAuthored = false;
+    bool normalsFlipped = false;
+    std::vector<uint32_t> rowStart, rowVerts;
+    // The welded vertices RtWriteMeshRows changed since geomVersion `rowsBase` (0 = no list: none written since the
+    // last full Sync), in write order with repeats; `rowsAll` = more than `vertices.size()` entries, so every vertex
+    // counts as changed. renderPass patches the entries past what it uploaded (rt_update_mesh_verts) instead of
+    // sending the mesh whole. Kept across a DirtyExtent-only Sync (reuseGeom), dropped by a full one.
+    std::vector<uint32_t> rowsDirty;
+    uint32_t rowsBase = 0;
+    bool rowsAll = false;
+    // Any vertex's uv1 is authored (`st1` / `uv1` / `UVMap.001`): renderPass sends them (rt_set_mesh_uv1).
+    bool hasUv1 = false;
+    // displayColor / displayOpacity vary over the mesh (Uniform / Vertex / Varying / FaceVarying): the colours live
+    // in each vertex's `color` and the mesh's constant `displayColor` is white (the two multiply in the shaders).
+    bool hasVertexColor = false;
+    // Per-vertex clay mask shade (primvars:rostrumMaskShade, 1 = unmasked), parallel to `vertices`, or empty.
+    std::vector<float> maskShade;
+    // Hydra's face (the authored face index, Storm's elementId) of each triangle, parallel to indices / 3, or empty
+    // (curves: no faces). Sent with rt_set_mesh_face_map so a Luna pick reports faces, not triangles.
+    std::vector<uint32_t> faceOfTri;
+    GfMatrix4d xform{1.0};
+    std::vector<GfMatrix4d> instances;
+    // Luna M5 Slice E: the prim's transform at shutter open / close (the delegate's first / last transform sample)
+    // when they differ; in-engine motion blur (rt_set_mesh_motion_transforms) slices between them.
+    bool hasMotion = false;
+    GfMatrix4d xformT0{1.0};
+    GfMatrix4d xformT1{1.0};
+    SdfPath material;
+    GfVec3f displayColor{0.6f, 0.6f, 0.6f};
+    bool visible = true;
+    // T-21: Hydra's render tag is `guide` (USD purpose guide: a decal's projection cage, a sim's bounds, a handle).
+    // Drawn only by a pass whose render tags list guide (the live view and pick: UsdImagingGLRenderParams::showGuides),
+    // never by a render (core hydra.cpp's final draw leaves showGuides off), as Storm, Cycles and HdPrman do.
+    bool isGuide = false;
+    bool isHair = false;
+    bool isShadowCatcher = false;
+    // rostrumMatte = 1: a holdout (primary rays hit it and end transparent; it still shadows and bounces light).
+    bool isHoldout = false;
+    // A Grease Pencil stroke / fill mesh (its `pencilColor` primvar): Luna Raster's solid view draws it flat in
+    // that colour (rt_set_mesh flag 0x800), as Storm's flat pencils did (pencil:luna replaces pencil:storm).
+    bool isPencil = false;
+    int32_t hydraPrimId = -1;
+    uint8_t rayMask = RT_RAY_ALL;  // 8-bit TLAS instance mask (RT_RAY_* in rostrum_rt_ffi.h)
+    // M3 §4 light & shadow linking (Cycles' model; core/src/cycles_lights.cpp publishes the sets on the prim):
+    // lightMask = the lights that may light it: rostrumLightSet = receiver set 1..63 -> 1 << set; absent / 0 /
+    // out of range = ~0 (unlinked: every light). A light lights it when (light's rostrumLightSets & lightMask) != 0;
+    // an unlinked light carries every bit.
+    uint64_t lightMask = ~0ULL;
+    // shadowLightMask = the shadow-linked lights it blocks: rostrumShadowBlocker = blocker set 1..63 -> 1 << set;
+    // absent / 0 / out of range = ~0 (blocks every light's shadow rays). A light's shadow ray is blocked by it when
+    // (light's rostrumShadowMembership & shadowLightMask) != 0.
+    uint64_t shadowLightMask = ~0ULL;
+    uint32_t geomVersion = 0;
+    uint32_t xformVersion = 0;
+    // Catmull-Clark meshes only (M5-B §3): the control cage, and the last camera dicing of it (a cache, filled by
+    // RtDiceMeshForCamera under RtScene::lock, hence mutable). `vertices` / `indices` above stay the plain
+    // triangulation: the fallback when no camera is given.
+    RtSubdivCage subdivCage;
+    mutable RtSubdivDiced subdivDiced;
+    // Curves only (M5-B §4): the analytic segments of every strand, for the procedural curve BLAS (curves.slang).
+    // `vertices` / `indices` above keep the 3-sided prism strands (Luna Raster's vsRibbon and the legacy triangle
+    // path); empty for meshes.
+    std::vector<RtCurveSegment> curveSegments;
+
+    std::vector<GfMatrix4d> Matrices() const {
+        return instances.empty() ? std::vector<GfMatrix4d>{xform} : instances;
+    }
+    // Slice E: every instance's matrix with the prim transform `xf` in place of `xform`. mesh.cpp stores instance
+    // i = xform * M_i (that GfMatrix4d product), so with xf it is xf * M_i = (xf * xform^-1) * instance i.
+    std::vector<GfMatrix4d> MatricesWith(GfMatrix4d const &xf) const {
+        if (instances.empty()) return {xf};
+        GfMatrix4d const rel = xf * xform.GetInverse();
+        std::vector<GfMatrix4d> out;
+        out.reserve(instances.size());
+        for (GfMatrix4d const &m : instances) out.push_back(rel * m);
+        return out;
+    }
+};
+
+// A UDIM image node's tile table in the material's SVM data (svm.slang svmSampleImage): one header float4
+// (tileCount, fallbackTexId, 0, 0) then kUdimTileRows float4s holding the texture id of every tile 1001..1100 in order
+// (4 per row, bit-cast; RT_TEX_NONE = no file for that tile), so every tile of the standard 10 x 10 grid loads and
+// the shader finds its tile in one read.
+constexpr uint32_t kUdimTiles = 100;
+constexpr uint32_t kUdimTileRows = kUdimTiles / 4;
+
+struct SvmTexRef {
+    std::string path;
+    bool srgb = true;
+    uint32_t nodeIdx = 0;   // index inside this material's svmNodes (or bumpSvmNodes if isBump)
+    bool isBump = false;
+    bool isUdim = false;
+};
+
+struct RtMaterialData {
+    GfVec3f baseColor{0.6f, 0.6f, 0.6f};
+    float opacity = 1.0f;
+    float roughness = 0.5f;
+    float metallic = 0.0f;
+    float ior = 1.5f;
+    float specularLevel = 0.5f;
+    GfVec3f emission{0.0f, 0.0f, 0.0f};
+    float emissionStrength = 0.0f;
+    float coatWeight = 0.0f;
+    float coatRoughness = 0.03f;
+    float coatIor = 1.5f;
+    GfVec3f coatTint{1.0f, 1.0f, 1.0f};
+    float transmission = 0.0f;
+    float subsurfaceWeight = 0.0f;
+    GfVec3f subsurfaceColor{1.0f, 0.2f, 0.1f};
+    float sheenWeight = 0.0f;
+    float sheenRoughness = 0.5f;
+    GfVec3f sheenTint{1.0f, 1.0f, 1.0f};
+    float alphaThreshold = 0.0f;
+    float bumpStrength = 1.0f;
+    float bumpDistance = 0.1f;  // Cycles Bump node `distance` (scene units) of the height texture (bumpTex)
+    float anisotropy = 0.0f;
+    float subsurfaceScale = 0.05f;
+    float anisotropyRotation = 0.0f;
+    uint32_t anisoRadialAxis = 0; // 0=uv/geom tangent, 1=around X, 2=around Y, 3=around Z
+    float hairRadialRoughness = 0.3f;
+    float hairCuticleShiftRad = 0.034906585f;
+    bool opacityFromGrey = false;
+    bool normalMapIsTangent = false;
+    bool isHair = false;
+    bool thinWalled = false;
+    float thinFilmThickness = 0.0f;  // nm (0 = disabled)
+    float thinFilmIor = 1.33f;
+    float dispersionScale = 0.0f;    // [0, 1] Cycles Principled v2 transmission_dispersion_scale
+    float dispersionAbbe = 20.0f;    // Abbe number Vd (1..200)
+
+    std::string baseColorTex;
+    std::string roughnessTex;
+    std::string metallicTex;
+    std::string normalTex;
+    std::string bumpTex;
+    std::string emissionTex;
+    std::string opacityTex;
+
+    // 3D procedural pattern / bump parameters (Cycles MaterialX blocks: brick, wave+ramp, noise+mix, water ripples)
+    uint32_t procMode = 0;         // 0=none, 1=brick, 2=wave_ramp, 3=noise_mix
+    GfVec3f procColorB{0.0f, 0.0f, 0.0f};
+    GfVec3f procColorC{0.0f, 0.0f, 0.0f};
+    float procScale = 1.0f;
+    float procParam2 = 0.0f;       // mortarSize (brick), distortion (wave), mixAmt (noise)
+    float procDir = 0.0f;          // 0=x, 1=y, 2=z, 3=diag
+    float procFlags = 0.0f;        // bit 0 = constant ramp
+    float bumpProcKind = 0.0f;     // 0=none, 1=water_wave, 2=noise_fbm
+    float bumpProcScale = 1.0f;
+    float bumpProcStrength = 0.0f;
+    float bumpProcDistortion = 0.0f;
+    float bumpProcPhase = 0.0f;
+
+    // Compiled GPU Shader VM (SVM) program + UDIM/texture patches
+    std::vector<RtSvmNode> svmNodes;
+    std::vector<RtSvmNode> bumpSvmNodes;
+    std::vector<float> svmData;       // packed vec4 floats (stride 4 floats)
+    std::vector<SvmTexRef> svmTexRefs;
+
+    // Render-time displacement (cycles_displacement terminal)
+    uint8_t displacementMethod = 0;   // 0=none, 1=bump, 2=true, 3=both
+    float displacementScale = 0.0f;
+    float displacementMid = 0.5f;
+    std::string displacementTex;
+    uint8_t displacementProcKind = 0; // 0=none, 1=noise, 2=voronoi, 3=wave, 4=checker
+    float displacementProcScale = 4.0f;
+    float displacementProcDetail = 4.0f;
+    float displacementProcRoughness = 0.5f;
+
+    // Wave 8 (ATELIER #7): the material's volume terminal (cycles_principled_volume / cycles_volume_scatter /
+    // cycles_volume_absorption, Cycles' defaults). renderPass turns the world bounds of every visible mesh using it
+    // into a homogeneous Luna volume (rt_set_volumes, after Core's grids). A volume-only material (no surface, or a
+    // cycles_transparent_bsdf surface) gets opacity 0: its mesh is an invisible shell around the medium.
+    bool hasVolume = false;
+    float volDensity = 1.0f;                       // extinction per metre (Cycles density)
+    GfVec3f volColor{0.5f, 0.5f, 0.5f};            // scattering albedo (Cycles color; absorption-only = 0)
+    float volAnisotropy = 0.0f;                    // Henyey-Greenstein g [-0.9, 0.9]
+    GfVec3f volEmissionColor{1.0f, 1.0f, 1.0f};
+    float volEmissionStrength = 0.0f;
+};
+
+struct RtLightData {
+    TfToken type;
+    GfMatrix4d xform{1.0};
+    GfVec3f color{1.0f, 1.0f, 1.0f};
+    float intensity = 1.0f;
+    bool normalize = false;
+    float width = 1.0f;
+    float height = 1.0f;
+    float radius = 0.5f;
+    float angleDeg = 0.53f;
+    float coneAngleDeg = 180.0f;
+    float coneSoftness = 0.0f;
+    float spreadDeg = 90.0f;
+    bool enabled = true;
+    bool shadow = true;
+    bool seenByCamera = true;
+    // its shape seen in glossy / mirror reflections (rect, disk, sphere, spot): follows seenByCamera unless the light
+    // says otherwise (visibleGlossy / rostrum:visibleGlossy), so a panel hidden from the camera is no card in a puddle
+    bool seenInGlossy = true;
+    std::string domeFile;
+    std::string lightGroup;
+};
+
+struct RtScene {
+    std::mutex lock;
+    std::map<SdfPath, RtMeshData> meshes;
+    std::map<SdfPath, RtMaterialData> materials;
+    std::map<SdfPath, RtLightData> lights;
+    uint32_t materialsVersion = 1;
+    uint32_t lightsVersion = 1;
+};
+
+PXR_NAMESPACE_CLOSE_SCOPE

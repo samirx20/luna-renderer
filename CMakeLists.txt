@@ -1,0 +1,62 @@
+# The Rostrum Fast RT Hydra render delegate (hdRostrumRT): thin C++ Hydra shim over Rust/Vulkan/Slang rostrum_rt.dll
+cmake_minimum_required(VERSION 3.20)
+project(hdRostrumRT CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(SDK "" CACHE PATH "the library folder's sdk (usd, tbb, python/313)")
+set(RT_LIB_DIR "" CACHE PATH "directory holding rostrum_rt.dll.lib and rostrum_rt.dll")
+# The 3D window presents Luna through Qt RHI (Vulkan / Metal, renderPass.cpp _ExecuteRhi) and the engine program
+# reads its pictures back: the delegate has no OpenGL header or library at all.
+set(_hdrt_need usd/include/pxr/pxr.h usd/lib/usd_ms.lib tbb/lib/tbb.lib python/313/include/Python.h)
+foreach(need ${_hdrt_need})
+  if(NOT EXISTS "${SDK}/${need}")
+    message(FATAL_ERROR "SDK must point at the library folder's sdk: no ${need} in '${SDK}'")
+  endif()
+endforeach()
+
+if(NOT EXISTS "${RT_LIB_DIR}/rostrum_rt.dll.lib")
+  message(FATAL_ERROR "RT_LIB_DIR must contain rostrum_rt.dll.lib (build apps/3d/rt/engine with cargo build --release first)")
+endif()
+
+function(hdrt_trim_file_prefix dir)
+  if(MSVC AND dir)
+    file(TO_NATIVE_PATH "${dir}" _native)
+    string(REGEX REPLACE "[\\\\/]+$" "" _native "${_native}")
+    add_compile_options("/d1trimfile:${_native}")
+  endif()
+endfunction()
+hdrt_trim_file_prefix("${SDK}")
+hdrt_trim_file_prefix("${CMAKE_CURRENT_SOURCE_DIR}")
+
+file(GLOB SRC hydra/*.cpp hydra/*.h)
+add_library(hdRostrumRT SHARED ${SRC})
+target_include_directories(hdRostrumRT PRIVATE hydra)
+target_include_directories(hdRostrumRT SYSTEM PRIVATE ${SDK}/usd/include ${SDK}/tbb/include ${SDK}/python/313/include)
+target_compile_definitions(hdRostrumRT PRIVATE NOMINMAX _USE_MATH_DEFINES WIN32_LEAN_AND_MEAN
+  __TBB_show_deprecation_message_atomic_H __TBB_show_deprecation_message_task_H)
+target_compile_options(hdRostrumRT PRIVATE /EHsc /bigobj /Zc:inline- /utf-8 /W3 /wd4244 /wd4267 /wd4305)
+target_link_directories(hdRostrumRT PRIVATE ${SDK}/python/313/libs ${SDK}/tbb/lib ${RT_LIB_DIR})
+target_link_libraries(hdRostrumRT PRIVATE
+  ${SDK}/usd/lib/usd_ms.lib ${SDK}/tbb/lib/tbb.lib ${RT_LIB_DIR}/rostrum_rt.dll.lib)
+
+install(TARGETS hdRostrumRT RUNTIME DESTINATION .)
+install(FILES ${RT_LIB_DIR}/rostrum_rt.dll DESTINATION .)
+install(FILES resources/plugInfo.json DESTINATION hdRostrumRT/resources)
+install(FILES plugInfo.root.json DESTINATION . RENAME plugInfo.json)
+
+# Standalone unit tests (no USD / Vulkan): cmake -DHDRT_BUILD_TESTS=ON ... && ctest
+option(HDRT_BUILD_TESTS "build hdRostrumRT's standalone unit tests" OFF)
+if(HDRT_BUILD_TESTS)
+  enable_testing()
+  add_executable(svm_regalloc_test hydra/tests/svm_regalloc_test.cpp)
+  target_include_directories(svm_regalloc_test PRIVATE hydra)
+  add_test(NAME svm_regalloc_test COMMAND svm_regalloc_test)
+  add_executable(subdiv_adaptive_test hydra/tests/subdiv_adaptive_test.cpp)
+  target_include_directories(subdiv_adaptive_test PRIVATE hydra)
+  add_test(NAME subdiv_adaptive_test COMMAND subdiv_adaptive_test)
+  add_executable(rhi_mask_test hydra/tests/rhi_mask_test.cpp)
+  target_include_directories(rhi_mask_test PRIVATE hydra)
+  add_test(NAME rhi_mask_test COMMAND rhi_mask_test)
+  add_executable(render_tags_test hydra/tests/render_tags_test.cpp)
+  target_include_directories(render_tags_test PRIVATE hydra)
+  add_test(NAME render_tags_test COMMAND render_tags_test)
+endif()

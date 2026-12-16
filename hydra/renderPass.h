@@ -1,0 +1,160 @@
+#pragma once
+
+#include <pxr/base/gf/matrix4f.h>
+#include <pxr/base/vt/dictionary.h>
+#include <pxr/imaging/hd/renderPass.h>
+#include <pxr/usd/sdf/path.h>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+
+#include <vector>
+
+#include "rostrum_rt_ffi.h"
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+class HdRostrumRTDelegate;
+struct RtIesProfile;
+struct RtTexPrefetch;
+struct RtSubdivCamera;
+struct RtMeshData;
+
+// A picture file as the texture caches know it: last write time and size (-1 / 0 when it can't be read, e.g. a path
+// inside a package), so a picture overwritten at the same path loads again instead of the stale copy.
+struct RtFileStamp {
+    int64_t mtime = -1;
+    uint64_t size = 0;
+    bool operator==(RtFileStamp const &o) const { return mtime == o.mtime && size == o.size; }
+    bool operator!=(RtFileStamp const &o) const { return !(*this == o); }
+};
+RtFileStamp RtStampOf(std::string const &path);
+
+class HdRostrumRTRenderPass final : public HdRenderPass {
+public:
+    HdRostrumRTRenderPass(HdRenderIndex *index, HdRprimCollection const &collection,
+                          HdRostrumRTDelegate *delegate);
+    ~HdRostrumRTRenderPass() override;
+    // A pick through this pass's engine (the live viewport's): core's rostrum:rt:pick command (delegate.cpp
+    // InvokeCommand). Argument and answer keys in renderPass.cpp. False: no engine, bad arguments, or Luna refused
+    // (the live picture is another size) -- the host picks another way.
+    bool Pick(VtDictionary const &args, VtDictionary *out);
+    // core's rostrum:rt:rhi_done (delegate.cpp InvokeCommand): the window's Qt RHI view took the last shared live
+    // picture and has submitted its semDone signal, so Luna's next frame waits on it (rt_notify_gl_done). Nothing when
+    // the last picture was not shared (the processor copy) or was already taken.
+    void RhiDone();
+
+protected:
+    void _Execute(HdRenderPassStateSharedPtr const &state, TfTokenVector const &tags) override;
+
+private:
+    void _EnsureEngine();
+    // rostrum:rt:direct_rhi (core hydra.cpp, the window's native Vulkan / Metal view): the live picture rendered into
+    // Luna's exported images, no OpenGL, no read back, and published for the window (delegate SetRhiFrame); a copy
+    // through the processor where the images can't be shared. With the selection / hover mask (rhi_mask.h).
+    void _ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const &viewF, GfMatrix4f const &projF, bool gi, bool svgf,
+                     bool reset);
+    // subCam: the render camera Catmull-Clark meshes are diced for (RtDiceMeshForCamera), or null (live viewport /
+    // no adaptive subdivision: the plain triangulation is uploaded).
+    void _SyncScene(RtSubdivCamera const *subCam);
+    void _SyncRasterDecals();
+    uint32_t _LoadTexture2D(std::string const &path, bool srgb);
+    uint32_t _LoadLightTexture(std::string const &path);
+    uint32_t _LoadIesTexture(std::string const &path, RtIesProfile const &ies);
+    std::vector<std::pair<uint32_t, uint32_t>> _LoadUdimTextures(std::string const &patternPath, bool srgb);
+    // Releases (rt_release_textures) every owned texture no user references and forgets its cache entries.
+    void _ReleaseUnusedTextures();
+    // A cached picture (texture, light texture, dome HDRI) changed on disk: marks its users for a re-sync.
+    void _CheckTextureFiles();
+
+    HdRostrumRTDelegate *_delegate = nullptr;
+    RtRenderer *_rt = nullptr;
+    // _ExecuteRhi: the processor copy (when Luna's images can't be shared: no export, another GPU), the mask and the
+    // pick ids it is made from, and the published pictures' count
+    std::vector<float> _rhiColor, _rhiDepth;
+    std::vector<uint8_t> _rhiMask;
+    std::vector<uint32_t> _rhiIds;
+    int64_t _rhiSerial = 0;
+    bool _rhiShareFailed = false;  // Luna's images can't be shared here: every picture is the processor copy
+    bool _rhiSharedPending = false;  // a shared picture is out: RhiDone hands it back
+
+    // T-21: whether this Execute's render tags list `guide` (HdRenderTagTokens->guide); guide meshes (RtMeshData::
+    // isGuide) are drawn only then. _guidesSynced: the value the meshes were last uploaded with (a change re-syncs them).
+    bool _showGuides = false;
+    bool _guidesSynced = false;
+    // Whether a mesh is drawn by this pass: visible, and not a guide unless the pass's render tags ask for guides.
+    bool _Drawn(RtMeshData const &m) const;
+
+    std::map<SdfPath, uint64_t> _meshIds;
+    std::map<SdfPath, uint32_t> _meshGeomVersions;
+    std::map<SdfPath, uint32_t> _meshXformVersions;
+    // M5-B §3: RtSubdivDiced::version each mesh was last uploaded with (0 = its plain triangulation)
+    std::map<SdfPath, uint32_t> _meshDicedVersions;
+    // Sculpt fast path (RtWriteMeshRows -> rt_update_mesh_verts): what each mesh's engine copy holds. `version` =
+    // the geomVersion uploaded; `base` / `cursor` = the mesh's rowsBase then and how many of its rowsDirty entries
+    // were already in that upload; `vertexCount` / `plain` = the upload was m.vertices one-to-one (no camera dicing,
+    // no displacement), so a welded vertex index is the engine's vertex index. Set by every upload, erased with
+    // the mesh.
+    struct MeshRowsSync {
+        uint32_t version = 0;
+        uint32_t base = 0;
+        size_t cursor = 0;
+        size_t vertexCount = 0;
+        bool plain = false;
+    };
+    std::map<SdfPath, MeshRowsSync> _meshRowsSync;
+    std::map<SdfPath, uint32_t> _matIndices;
+    std::map<SdfPath, uint64_t> _matDispHashes;
+    /// Per material: true = meshes bound to it upload as an opaque BLAS (alpha / opacity / transmission off)
+    std::map<SdfPath, bool> _matOpaque;
+    struct FloatHeightImage {
+        int width = 0;
+        int height = 0;
+        std::vector<float> pixels;
+    };
+    std::map<std::string, FloatHeightImage> _heightCache;
+    // Texture caches: (path, sRGB) / path -> the bindless id and the file stamp it was loaded from (RtFileStamp; a
+    // changed stamp loads the picture again). Ids nothing references any more are released (_ReleaseUnusedTextures).
+    struct TexEntry {
+        uint32_t id = RT_TEX_NONE;
+        RtFileStamp stamp;
+    };
+    std::map<std::pair<std::string, bool>, TexEntry> _texCache;
+    std::map<std::string, TexEntry> _lightTexCache;  // M3 light emission / gobo images
+    std::map<std::string, uint32_t> _iesTexCache;     // M3 IES profile grids
+    // Every texture id the caches made and the engine still holds; what each user references now (materials incl.
+    // SVM images / UDIM tiles, Luna Raster decals, lights' emission / gobo / IES). An owned id in none is released.
+    std::set<uint32_t> _texOwned;
+    std::set<uint32_t> _matTexIds, _decalTexIds, _lightTexIds;
+    std::set<uint32_t> *_texCollect = nullptr;  // where _LoadTexture2D records the ids it hands out (a user's set)
+    RtTexPrefetch *_texPrefetch = nullptr;      // pictures being decoded ahead during a material sync (renderPass.cpp)
+    std::chrono::steady_clock::time_point _texStampCheck{};
+    RtFileStamp _syncedDomeStamp;
+    struct ObjMeta {
+        SdfPath meshPath;
+        SdfPath materialPath;
+        int32_t hydraPrimId = -1;
+    };
+    std::map<uint32_t, ObjMeta> _objMeta;
+    std::map<std::string, uint32_t> _lightGroupSlots;
+    uint64_t _nextMeshId = 1;
+    uint32_t _syncedMatVer = 0;
+    uint32_t _syncedLightVer = 0;
+    std::string _syncedDomeFile;
+    uint64_t _syncedVolHash = 0;
+    // adaptive dicing's per-mesh triangle cap (RtSubdivCamera::TriangleBudget of the free VRAM at the first final
+    // render), held so the diced-mesh cache keys stay put while the free memory moves; 0 = not measured yet
+    size_t _diceTriBudget = 0;
+    uint64_t _syncedNvdbHash = 0;  // the NanoVDB volumes last sent (rostrum:rt:nanovdb_meta / _bytes), 0 = none
+    // rostrum:decals:* as last sent to Luna (rt_set_raster_decals: Raster and the path tracer), and the mesh count
+    // their targets saw
+    std::array<VtValue, 6> _decalSettings;
+    size_t _decalMeshCount = size_t(-1);
+};
+
+PXR_NAMESPACE_CLOSE_SCOPE

@@ -1,0 +1,2125 @@
+pub mod accel;
+pub mod cinema_post;
+pub mod dlss_rr;
+pub mod mem;
+pub mod oidn;
+pub mod pipeline_cache;
+pub mod raster;
+pub mod renderer;
+pub mod sparse_tex;
+pub mod tex_cache;
+pub mod textures;
+pub mod types;
+pub mod vk_ctx;
+pub mod vram_budget;
+pub mod xpu;
+pub mod xpu_render;
+
+use glam::Mat4;
+use std::ffi::CStr;
+use std::os::raw::c_char;
+
+use crate::raster::ViewMode;
+use crate::renderer::{dome_alias, MeshCpu, RtRenderer};
+use crate::types::{GpuLight, GpuMaterial, GpuPortal, GpuVertex, GpuVolume, SvmNode};
+use crate::vk_ctx::VkContext;
+
+// --- C FFI for thin C++ Hydra Delegate (`hdRostrumRT.dll`) ---
+//
+// Every `extern "C"` entry point runs its body through `ffi_guard`: a Rust panic must never unwind into the C++
+// host (undefined behaviour; in practice the whole 3D app aborts). A caught panic is logged to stderr with the entry
+// point's name and the call returns that entry point's own "failed / nothing" value (0, TEX_NONE, -1 for the
+// *_from_str parsers, null for a pointer), the same value its callers already handle for an ordinary failure.
+// Null pointers are still checked first in each body; the guard is the net for everything else (an out-of-range
+// slice index, an `unwrap` / `expect` deep in the renderer, an arithmetic overflow in a debug build).
+
+/// The text of a caught panic's payload (`panic!("...")` gives `&str` or `String`).
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "(non-text panic payload)"
+    }
+}
+
+/// Runs `f`, catching any panic: logs `[rostrum-rt] PANIC in <name>: <message>` to stderr and returns `fallback`.
+fn ffi_guard<T>(name: &str, fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            eprintln!(
+                "[rostrum-rt] PANIC in {name}: {} (caught at the FFI boundary; the call returns its failure value)",
+                panic_message(payload.as_ref())
+            );
+            fallback
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rt_is_supported() -> i32 {
+    ffi_guard("rt_is_supported", 0, || {
+        if VkContext::is_hardware_rt_available() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rt_engine_create(export_win32: i32) -> *mut RtRenderer {
+    ffi_guard("rt_engine_create", std::ptr::null_mut(), || {
+        match RtRenderer::new(export_win32 != 0) {
+            Ok(mut r) => {
+                eprintln!("[rostrum-rt] Vulkan RT device: {}", r.ctx.device_name);
+                // M5-A: ROSTRUM_RT_DEVICES = all | 0,1 | 0,cpu | primary (default) -> XPU peers / CPU fallback
+                xpu_render::attach_devices(&mut r);
+                Box::into_raw(Box::new(r))
+            }
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_engine_create failed: {e}");
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_engine_destroy(ptr: *mut RtRenderer) {
+    ffi_guard("rt_engine_destroy", (), || {
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr));
+        }
+    })
+}
+
+// One engine made ahead of time and kept for the first render pass (core luna_warm.cpp makes it on a worker so the
+// window's drawing thread never waits for the Vulkan device and pipelines; renderPass.cpp _EnsureEngine takes it).
+// Before, the worker made an engine, dropped it, and the view then made a second: two Vulkan RT devices started per
+// window (3d-20261206-185436.log), twice the start time and the VRAM churn on a 4 GB card. A pointer as usize: the
+// engine is only ever touched by its one owner at a time (the parker, then the taker).
+static PARKED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Keeps `ptr` (from rt_engine_create(1), never rendered) for the next rt_engine_take; with one already kept, `ptr`
+/// is destroyed instead. Null does nothing.
+#[no_mangle]
+pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
+    ffi_guard("rt_engine_park", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if *slot == 0 {
+            *slot = ptr as usize;
+        } else {
+            drop(slot);
+            drop(Box::from_raw(ptr));
+        }
+    })
+}
+
+/// The parked engine (now the caller's: rt_engine_destroy when done), or null when none is kept.
+#[no_mangle]
+pub extern "C" fn rt_engine_take() -> *mut RtRenderer {
+    ffi_guard("rt_engine_take", std::ptr::null_mut(), || {
+        let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *slot, 0) as *mut RtRenderer
+    })
+}
+
+/// Bytes of VRAM this renderer may still allocate now (`VK_EXT_memory_budget` budget - usage; with multi-GPU peers,
+/// the smallest of them; 0 = null / unknown). Per-mesh sizes that scale with the card (adaptive dicing's triangle
+/// budget) are taken from it.
+#[no_mangle]
+pub unsafe extern "C" fn rt_vram_free_headroom(ptr: *const RtRenderer) -> u64 {
+    ffi_guard("rt_vram_free_headroom", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let r = &*ptr;
+        r.xpu_peers
+            .iter()
+            .map(|p| p.ctx.vram_free_headroom())
+            .fold(r.ctx.vram_free_headroom(), u64::min)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_engine_device_uuids(
+    ptr: *const RtRenderer,
+    out_dev_uuid: *mut u8,
+    out_drv_uuid: *mut u8,
+) -> i32 {
+    ffi_guard("rt_engine_device_uuids", 0, || {
+        if ptr.is_null() || out_dev_uuid.is_null() || out_drv_uuid.is_null() {
+            return 0;
+        }
+        let r = &*ptr;
+        std::ptr::copy_nonoverlapping(r.ctx.device_uuid.as_ptr(), out_dev_uuid, 16);
+        std::ptr::copy_nonoverlapping(r.ctx.driver_uuid.as_ptr(), out_drv_uuid, 16);
+        if r.ctx.supports_win32_interop {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// M5-A XPU: runs `f` on every peer device, then on the primary, and returns the primary's result. Every call that
+/// changes what the path tracer renders goes through here so all devices hold the same scene (texture / light
+/// texture indices stay equal: every device receives the same calls in the same order).
+unsafe fn each_device<T>(ptr: *mut RtRenderer, mut f: impl FnMut(&mut RtRenderer) -> T) -> T {
+    let r = &mut *ptr;
+    for p in r.xpu_peers.iter_mut() {
+        f(p);
+    }
+    f(r)
+}
+
+/// rt_set_mesh `opaque` flag: bits 16..23 hold the 8-bit ray mask (`types::RAY_*`).
+pub const MESH_FLAG_RAYMASK8: i32 = 0x1000;
+/// rt_set_mesh `opaque` flag: the mesh is a holdout (`rostrumMatte = 1`); its object id gets `OBJECT_TAG_HOLDOUT`.
+pub const MESH_FLAG_HOLDOUT: i32 = 0x2000;
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    vertices: *const GpuVertex,
+    vertex_count: u32,
+    indices: *const u32,
+    index_count: u32,
+    material_id: u32,
+    object_id: u32,
+    display_r: f32,
+    display_g: f32,
+    display_b: f32,
+    opaque: i32,
+    transforms_col_major_f32: *const f32,
+    transform_count: u32,
+) {
+    ffi_guard("rt_set_mesh", (), || {
+        if ptr.is_null()
+            || vertices.is_null()
+            || indices.is_null()
+            || transforms_col_major_f32.is_null()
+        {
+            return;
+        }
+        let r = &mut *ptr;
+        let verts = std::slice::from_raw_parts(vertices, vertex_count as usize).to_vec();
+        let idxs = std::slice::from_raw_parts(indices, index_count as usize).to_vec();
+        let xf_raw =
+            std::slice::from_raw_parts(transforms_col_major_f32, (transform_count as usize) * 16);
+        let mut transforms = Vec::with_capacity(transform_count as usize);
+        for c in xf_raw.chunks_exact(16) {
+            transforms.push(Mat4::from_cols_slice(c));
+        }
+        // The transforms the last rendered frame drew (prev_transforms; commit_rendered_transforms), so motion
+        // vectors stay frame to frame even when the host updates a mesh more than once between two frames.
+        let prev_transforms = r
+            .meshes
+            .get(&mesh_id)
+            .filter(|old| old.prev_transforms.len() == transforms.len())
+            .map(|old| old.prev_transforms.clone())
+            .unwrap_or_else(|| transforms.clone());
+
+        let is_opaque = (opaque & 1) != 0;
+        // The TLAS instance mask, 8 bits (types::RAY_*): RT_MESH_RAYMASK8 (0x1000) carries it in bits 16..23; the old
+        // 7-bit form (0x100, bits 1..7) is still read; neither = every ray.
+        let ray_mask: u8 = if (opaque & MESH_FLAG_RAYMASK8) != 0 {
+            ((opaque >> 16) & 0xFF) as u8
+        } else if (opaque & 0x100) != 0 {
+            ((opaque >> 1) & 0x7F) as u8
+        } else {
+            types::RAY_ALL
+        };
+        let mut obj_id_tagged = object_id & types::OBJECT_ID_MASK;
+        if (opaque & 0x200) != 0 {
+            obj_id_tagged |= types::OBJECT_TAG_HAIR;
+        }
+        if (opaque & 0x400) != 0 {
+            obj_id_tagged |= types::OBJECT_TAG_SHADOW_CATCHER;
+        }
+        // A holdout: shaders end camera rays that hit it with colour 0, alpha 0 (the mask keeps RAY_CAMERA).
+        if (opaque & MESH_FLAG_HOLDOUT) != 0 {
+            obj_id_tagged |= types::OBJECT_TAG_HOLDOUT;
+        }
+        let mesh = MeshCpu {
+            vertices: verts,
+            indices: idxs,
+            material_id,
+            object_id: obj_id_tagged,
+            display_color: [display_r, display_g, display_b],
+            opaque: is_opaque,
+            ray_mask,
+            transforms,
+            prev_transforms,
+            // A new mesh starts unmasked; the host sends its mask after (rt_set_mesh_mask_shade).
+            mask_shade: Vec::new(),
+            // 0x800: a Grease Pencil stroke / fill mesh (hydra's `pencilColor` primvar), flat in raster solid.
+            pencil: (opaque & 0x800) != 0,
+        };
+        for p in r.xpu_peers.iter_mut() {
+            p.set_mesh(mesh_id, mesh.clone());
+        }
+        r.set_mesh(mesh_id, mesh);
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_transforms(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    transforms_col_major_f32: *const f32,
+    transform_count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_transforms", 0, || {
+        if ptr.is_null() || transforms_col_major_f32.is_null() || transform_count == 0 {
+            return 0;
+        }
+        let xf_raw =
+            std::slice::from_raw_parts(transforms_col_major_f32, (transform_count as usize) * 16);
+        let mut transforms = Vec::with_capacity(transform_count as usize);
+        for c in xf_raw.chunks_exact(16) {
+            transforms.push(Mat4::from_cols_slice(c));
+        }
+        if each_device(ptr, |x| x.set_mesh_transforms(mesh_id, transforms.clone())) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Sculpt / deform fast path: new vertices for runs of a mesh already set (rt_set_mesh), same vertex count and
+/// indices (only positions / normals moved; the host packs them as rt_set_mesh's 32-byte GpuVertex). `runs` =
+/// `run_count` pairs [first vertex, count] (mesh-local, rt_set_mesh order); `vertices` = the runs' vertices back to
+/// back (`vertex_count` = the sum of the counts). The engine patches only those vertices into its GPU vertex buffer
+/// and refits the mesh's BLAS in place (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR; the first refit after a
+/// full build rebuilds that one BLAS with ALLOW_UPDATE), never re-uploading the scene or rebuilding other BLASes.
+/// uv1, clay mask, face map, links and transforms stay. 1 = taken; 0 = nothing changed (no such mesh, null
+/// pointers, no runs, a zero-length run or one past the mesh's vertex count, or counts that don't add up): send
+/// the whole mesh with rt_set_mesh instead.
+#[no_mangle]
+pub unsafe extern "C" fn rt_update_mesh_verts(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    runs: *const u32,
+    run_count: u32,
+    vertices: *const GpuVertex,
+    vertex_count: u32,
+) -> i32 {
+    ffi_guard("rt_update_mesh_verts", 0, || {
+        if ptr.is_null() || runs.is_null() || vertices.is_null() || run_count == 0 || vertex_count == 0 {
+            return 0;
+        }
+        let raw = std::slice::from_raw_parts(runs, run_count as usize * 2);
+        let pairs: Vec<(u32, u32)> = raw.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+        let verts = std::slice::from_raw_parts(vertices, vertex_count as usize);
+        // every device or none: a peer that refused would hold a different scene than the primary
+        let r = &*ptr;
+        let known = |x: &RtRenderer| {
+            x.meshes.get(&mesh_id).map_or(false, |m| {
+                pairs.iter().all(|&(f, c)| c > 0 && f as u64 + c as u64 <= m.vertices.len() as u64)
+            })
+        };
+        if !known(r) || !r.xpu_peers.iter().all(|p| known(p)) {
+            return 0;
+        }
+        if each_device(ptr, |x| x.update_mesh_verts(mesh_id, &pairs, verts)) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Luna M5 Slice E: each instance's shutter-open (`t0`) and shutter-close (`t1`) transform of a mesh already set,
+/// 16 column-major floats per instance each, `count` = the mesh's instance count (0 / null clears). Used by
+/// in-engine motion blur (rt_set_motion_slices > 1). 1 = taken; 0 = no such mesh or a count that is not its
+/// instance count.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_motion_transforms(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    t0_col_major_f32: *const f32,
+    t1_col_major_f32: *const f32,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_motion_transforms", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let read = |p: *const f32| -> Vec<Mat4> {
+            if p.is_null() || count == 0 {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts(p, count as usize * 16)
+                .chunks_exact(16)
+                .map(Mat4::from_cols_slice)
+                .collect()
+        };
+        let (t0, t1) = (read(t0_col_major_f32), read(t1_col_major_f32));
+        if t0.len() != t1.len() {
+            return 0;
+        }
+        if each_device(ptr, |x| x.set_mesh_motion_transforms(mesh_id, &t0, &t1)) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Luna M5 Slice E: time slices per final (wavefront) render, 1..=64 (1 = off, the default). With > 1 and a mesh
+/// whose rt_set_mesh_motion_transforms pair moves, the render's samples are split over that many shutter times.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_motion_slices(ptr: *mut RtRenderer, slices: u32) {
+    ffi_guard("rt_set_motion_slices", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        each_device(ptr, |x| x.set_motion_slices(slices));
+    })
+}
+
+/// The secondary UV set of a mesh already set (`st1` / `uv1` / `UVMap.001`): 2 floats per vertex in rt_set_mesh
+/// order, `count` = its vertex count; null / 0 clears. Uploaded to the optional `gUv1` buffer (allocated only when
+/// some mesh has one). 1 = taken; 0 = no such mesh or a count that is not its vertex count.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_uv1(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    uv1: *const f32,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_uv1", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let uv: Vec<[f32; 2]> = if uv1.is_null() || count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(uv1 as *const [f32; 2], count as usize).to_vec()
+        };
+        if each_device(ptr, |x| x.set_mesh_uv1(mesh_id, uv.clone())) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_remove_mesh(ptr: *mut RtRenderer, mesh_id: u64) {
+    ffi_guard("rt_remove_mesh", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.remove_mesh(mesh_id));
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_materials(
+    ptr: *mut RtRenderer,
+    materials: *const GpuMaterial,
+    count: u32,
+) {
+    ffi_guard("rt_set_materials", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let slice = if materials.is_null() || count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(materials, count as usize)
+        };
+        each_device(ptr, |x| x.set_materials(slice.to_vec()));
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_svm_program(
+    ptr: *mut RtRenderer,
+    nodes: *const SvmNode,
+    num_nodes: u32,
+    data_f4: *const f32,
+    num_data_f4: u32,
+) {
+    ffi_guard("rt_set_svm_program", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let n_slice = if nodes.is_null() || num_nodes == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(nodes, num_nodes as usize)
+        };
+        let d_slice: &[[f32; 4]] = if data_f4.is_null() || num_data_f4 == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(data_f4 as *const [f32; 4], num_data_f4 as usize)
+        };
+        each_device(ptr, |x| x.set_svm_program(n_slice, d_slice));
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_world_fog(
+    ptr: *mut RtRenderer,
+    r: f32,
+    g: f32,
+    b: f32,
+    density: f32,
+    height: f32,
+    anisotropy: f32,
+) {
+    ffi_guard("rt_set_world_fog", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| {
+                x.set_world_fog([r, g, b], density, height, anisotropy)
+            });
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_volumes(
+    ptr: *mut RtRenderer,
+    volumes: *const GpuVolume,
+    num_volumes: u32,
+    voxels_f16x2: *const u32,
+    num_voxels: u32,
+) {
+    ffi_guard("rt_set_volumes", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let vols = if volumes.is_null() || num_volumes == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(volumes, num_volumes as usize)
+        };
+        let vox = if voxels_f16x2.is_null() || num_voxels == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(voxels_f16x2, num_voxels as usize)
+        };
+        each_device(ptr, |x| x.set_volumes(vols, vox));
+    })
+}
+
+/// Luna M5 Slice C: NanoVDB FloatGrid volumes. `nvdb_bytes` = the unmodified NanoVDB stream (grids concatenated,
+/// each 32-byte aligned); each volume's `dims_offset[3]` = its density grid's byte offset, and `dims_offset[2] == 1`
+/// names an optional second FloatGrid at byte `dims_offset[1]` (flame, or temperature in kK when the emission
+/// strength is negative = blackbody) that drives the volume's emission; without it the density grid does. The
+/// engine sets `dims_offset[0]` to 0 (the NanoVDB tag). Replaces the previous NanoVDB set; dense grids
+/// (rt_set_volumes) are kept, first; the shaders read every volume.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_nanovdb_volumes(
+    ptr: *mut RtRenderer,
+    volumes: *const GpuVolume,
+    num_volumes: u32,
+    nvdb_bytes: *const u8,
+    num_bytes: u64,
+) {
+    ffi_guard("rt_set_nanovdb_volumes", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let vols = if volumes.is_null() || num_volumes == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(volumes, num_volumes as usize)
+        };
+        let bytes = if nvdb_bytes.is_null() || num_bytes == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(nvdb_bytes, num_bytes as usize)
+        };
+        each_device(ptr, |x| x.set_nanovdb_volumes(vols, bytes));
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_camera_optics(
+    ptr: *mut RtRenderer,
+    aperture_radius: f32,
+    focus_distance: f32,
+    blades: i32,
+    rotation_rad: f32,
+    ratio: f32,
+    filter_width: f32,
+    pano_type: i32,
+    fisheye_fov_rad: f32,
+    fisheye_lens_mm: f32,
+    ev_gain: f32,
+    clamp_indirect: f32,
+    clamp_direct: f32,
+    lock_accum: i32,
+) {
+    ffi_guard("rt_set_camera_optics", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        each_device(ptr, |x| {
+            x.set_camera_optics(
+                aperture_radius,
+                focus_distance,
+                blades,
+                rotation_rad,
+                ratio,
+                filter_width,
+                pano_type,
+                fisheye_fov_rad,
+                fisheye_lens_mm,
+                ev_gain,
+                clamp_indirect,
+                clamp_direct,
+                lock_accum != 0,
+            )
+        });
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_bounce_limits(
+    ptr: *mut RtRenderer,
+    diffuse_bounces: u32,
+    glossy_bounces: u32,
+) {
+    ffi_guard("rt_set_bounce_limits", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| {
+                x.diffuse_bounces = diffuse_bounces;
+                x.glossy_bounces = glossy_bounces;
+            });
+        }
+    })
+}
+
+/// rostrum:rt:volume_bounces: volume scatter vertices a path may continue from (< 0 = the engine default, 4).
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_volume_bounces(ptr: *mut RtRenderer, volume_bounces: i32) {
+    ffi_guard("rt_set_volume_bounces", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| {
+                x.volume_bounces = volume_bounces;
+            });
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_cancel(ptr: *mut RtRenderer, cancel: i32) {
+    ffi_guard("rt_set_cancel", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| {
+                x.cancel_flag
+                    .store(cancel != 0, std::sync::atomic::Ordering::Relaxed)
+            });
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_get_progress(ptr: *const RtRenderer) -> f32 {
+    ffi_guard("rt_get_progress", 0.0, || {
+        if ptr.is_null() {
+            return 0.0;
+        }
+        f32::from_bits(
+            (*ptr)
+                .progress_done
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_lights(ptr: *mut RtRenderer, lights: *const GpuLight, count: u32) {
+    ffi_guard("rt_set_lights", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let slice = if lights.is_null() || count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(lights, count as usize)
+        };
+        each_device(ptr, |x| x.set_lights(slice.to_vec()));
+    })
+}
+
+/// Luna v3 M3 light / shadow linking of a mesh already set (`u64::MAX` = unlinked). 1 = taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_links(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    light_mask: u64,
+    shadow_mask: u64,
+) -> i32 {
+    ffi_guard("rt_set_mesh_links", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        each_device(ptr, |x| x.set_mesh_links(mesh_id, light_mask, shadow_mask)) as i32
+    })
+}
+
+/// A light's emission / gobo image (linear RGBA f32): bindless index or TEX_NONE (renderer.rs add_light_texture).
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_light_texture(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba32f: *const f32,
+) -> u32 {
+    ffi_guard("rt_add_light_texture", types::TEX_NONE, || {
+        if ptr.is_null() || rgba32f.is_null() || width == 0 || height == 0 {
+            return types::TEX_NONE;
+        }
+        let slice = std::slice::from_raw_parts(rgba32f, (width as usize) * (height as usize) * 4);
+        each_device(ptr, |x| x.add_light_texture(width, height, slice))
+    })
+}
+
+/// Every light portal of the scene (12 floats each, types.rs GpuPortal); count 0 / null clears.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_light_portals(
+    ptr: *mut RtRenderer,
+    portals: *const GpuPortal,
+    count: u32,
+) {
+    ffi_guard("rt_set_light_portals", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let v = if portals.is_null() || count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(portals, count as usize).to_vec()
+        };
+        each_device(ptr, |x| x.set_light_portals(v.clone()));
+    })
+}
+
+/// rostrum:rt:full_indirect_detail (render setting).
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_full_indirect_detail(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_full_indirect_detail", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.set_full_indirect_detail(enable != 0));
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_clear_textures(ptr: *mut RtRenderer) {
+    ffi_guard("rt_clear_textures", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.clear_textures());
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_texture_rgba8(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba: *const u8,
+    srgb: i32,
+) -> u32 {
+    ffi_guard("rt_add_texture_rgba8", types::TEX_NONE, || {
+        if ptr.is_null() || rgba.is_null() || width == 0 || height == 0 {
+            return types::TEX_NONE;
+        }
+        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        // srgb: bit 0 = colour data (sRGB), bit 1 = tangent-space normal map (linear, renormalised mips)
+        let kind = textures::TexKind::from_flags(srgb);
+        each_device(ptr, |r| {
+            match textures::GpuTexture::from_rgba8_kind(&r.ctx, width, height, slice, kind) {
+                Ok(tex) => push_texture(r, tex),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] rt_add_texture_rgba8 {width}x{height}: {e}");
+                    types::TEX_NONE
+                }
+            }
+        })
+    })
+}
+
+/// A high-dynamic-range texture (4 linear floats a pixel): RGBA16F with mips, or BC6H when compressed. `flags` bit 1
+/// = normal map (bit 0, sRGB, is ignored: float data is linear).
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_texture_rgbaf(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba: *const f32,
+    flags: i32,
+) -> u32 {
+    ffi_guard("rt_add_texture_rgbaf", types::TEX_NONE, || {
+        if ptr.is_null() || rgba.is_null() || width == 0 || height == 0 {
+            return types::TEX_NONE;
+        }
+        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        let kind = textures::TexKind::from_flags(flags & !1);
+        each_device(ptr, |r| {
+            match textures::GpuTexture::from_rgba32f_kind(&r.ctx, width, height, slice, kind) {
+                Ok(tex) => push_texture(r, tex),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] rt_add_texture_rgbaf {width}x{height}: {e}");
+                    types::TEX_NONE
+                }
+            }
+        })
+    })
+}
+
+/// The stamp of a picture file from the FFI (see rt_add_texture_cached): None for a null / non-UTF-8 / empty path.
+unsafe fn ffi_tex_stamp(
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+    flags: i32,
+) -> Option<tex_cache::TexStamp> {
+    if path_utf8.is_null() {
+        return None;
+    }
+    let path = CStr::from_ptr(path_utf8).to_str().ok()?;
+    if path.is_empty() {
+        return None;
+    }
+    Some(tex_cache::TexStamp {
+        path: path.to_owned(),
+        size: file_size,
+        mtime: mtime_ticks,
+        host_version,
+        flags: flags as u32,
+    })
+}
+
+/// Fast path of a picture file the disk texture cache saw before (tex_cache.rs stamp key): the cached chain for
+/// (canonical path, size, last write time, host decoder version, `flags`) becomes a texture with no pixels from the
+/// host, exactly as rt_add_texture_rgba8 / rt_add_texture_rgbaf would build it from the decoded file. Returns the
+/// bindless index, or TEX_NONE on a miss (cache off, no alias, a stale / corrupt entry, a device that would build the
+/// picture another way, the table full): the host then decodes and calls the *_stamped upload.
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_texture_cached(
+    ptr: *mut RtRenderer,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+    flags: i32,
+) -> u32 {
+    ffi_guard("rt_add_texture_cached", types::TEX_NONE, || {
+        if ptr.is_null() {
+            return types::TEX_NONE;
+        }
+        let cache = tex_cache::TexCache::global();
+        if !cache.enabled() {
+            return types::TEX_NONE;
+        }
+        let Some(stamp) = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, flags)
+        else {
+            return types::TEX_NONE;
+        };
+        let r = &*ptr;
+        if r.texture_table_full() {
+            return types::TEX_NONE;
+        }
+        let Some((key, chain)) = cache.load_by_stamp(stamp.key(textures::bc_allowed(&r.ctx)))
+        else {
+            return types::TEX_NONE;
+        };
+        // every device must take the very same chain, or none does (indices stay equal across XPU devices)
+        let fits = |x: &RtRenderer| textures::cached_chain_fits(&x.ctx, &key, flags, &chain.levels);
+        if !fits(r) || !r.xpu_peers.iter().all(|p| fits(p)) {
+            return types::TEX_NONE;
+        }
+        each_device(ptr, |r| {
+            match textures::GpuTexture::from_cached_chain(&r.ctx, &key, flags, &chain.levels) {
+                Ok(tex) => push_texture(r, tex),
+                Err(e) => {
+                    eprintln!(
+                        "[rostrum-rt] rt_add_texture_cached {}x{}: {e}",
+                        key.width, key.height
+                    );
+                    types::TEX_NONE
+                }
+            }
+        })
+    })
+}
+
+/// Whether rt_add_texture_cached would likely hit for this file (its alias and chain file are present and this
+/// device takes the chain's format), reading only the tiny alias: 1 = likely, 0 = no. For the host to skip
+/// decoding such pictures ahead. Same thread rules as every other call on `ptr`.
+#[no_mangle]
+pub unsafe extern "C" fn rt_tex_cache_probe(
+    ptr: *const RtRenderer,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+    flags: i32,
+) -> i32 {
+    ffi_guard("rt_tex_cache_probe", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let cache = tex_cache::TexCache::global();
+        if !cache.enabled() {
+            return 0;
+        }
+        let Some(stamp) = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, flags)
+        else {
+            return 0;
+        };
+        let r = &*ptr;
+        let Some(key) = cache.probe_stamp(stamp.key(textures::bc_allowed(&r.ctx))) else {
+            return 0;
+        };
+        // format / kind / route only: the chain's shape is checked when rt_add_texture_cached loads it
+        let fits = |x: &RtRenderer| textures::cached_key_fits(&x.ctx, &key, flags);
+        (fits(r) && r.xpu_peers.iter().all(|p| fits(p))) as i32
+    })
+}
+
+/// rt_add_texture_rgba8, plus the file stamp of the picture (as rt_add_texture_cached takes it; `flags` = `srgb`):
+/// when the chain goes through the disk cache, the stamp's alias is recorded so the next load of the unchanged file
+/// hits rt_add_texture_cached. A null `path_utf8` = plain rt_add_texture_rgba8.
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_texture_rgba8_stamped(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba: *const u8,
+    srgb: i32,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+) -> u32 {
+    ffi_guard("rt_add_texture_rgba8_stamped", types::TEX_NONE, || {
+        if ptr.is_null() || rgba.is_null() || width == 0 || height == 0 {
+            return types::TEX_NONE;
+        }
+        let stamp = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, srgb);
+        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        let kind = textures::TexKind::from_flags(srgb);
+        each_device(ptr, |r| {
+            let alias = stamp.as_ref().map(|s| s.key(textures::bc_allowed(&r.ctx)));
+            match textures::GpuTexture::from_rgba8_kind_stamped(
+                &r.ctx, width, height, slice, kind, alias,
+            ) {
+                Ok(tex) => push_texture(r, tex),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] rt_add_texture_rgba8_stamped {width}x{height}: {e}");
+                    types::TEX_NONE
+                }
+            }
+        })
+    })
+}
+
+/// rt_add_texture_rgbaf, plus the file stamp (as rt_add_texture_rgba8_stamped). `flags` is hashed into the stamp
+/// as given (pass the same flags to rt_add_texture_cached); the texture itself ignores bit 0 (sRGB) as
+/// rt_add_texture_rgbaf does.
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_texture_rgbaf_stamped(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba: *const f32,
+    flags: i32,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+) -> u32 {
+    ffi_guard("rt_add_texture_rgbaf_stamped", types::TEX_NONE, || {
+        if ptr.is_null() || rgba.is_null() || width == 0 || height == 0 {
+            return types::TEX_NONE;
+        }
+        let stamp = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, flags);
+        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        let kind = textures::TexKind::from_flags(flags & !1);
+        each_device(ptr, |r| {
+            let alias = stamp.as_ref().map(|s| s.key(textures::bc_allowed(&r.ctx)));
+            match textures::GpuTexture::from_rgba32f_kind_stamped(
+                &r.ctx, width, height, slice, kind, alias,
+            ) {
+                Ok(tex) => push_texture(r, tex),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] rt_add_texture_rgbaf_stamped {width}x{height}: {e}");
+                    types::TEX_NONE
+                }
+            }
+        })
+    })
+}
+
+/// Adds a texture to the bindless table (a released slot first, renderer.rs place_texture): its index, or TEX_NONE
+/// (destroying it) when the table is full.
+fn push_texture(r: &mut RtRenderer, tex: textures::GpuTexture) -> u32 {
+    if r.texture_table_full() {
+        tex.destroy(&r.ctx);
+        return types::TEX_NONE;
+    }
+    r.place_texture(tex)
+}
+
+/// Frees the textures at `ids` (bindless indices from rt_add_texture_* / rt_add_light_texture that nothing references
+/// any more): their GPU images and CPU copies go, each slot is reused by the next texture added, other indices never
+/// move. Unknown, already freed or TEX_NONE ids are skipped. Returns how many were freed (on the primary device).
+#[no_mangle]
+pub unsafe extern "C" fn rt_release_textures(
+    ptr: *mut RtRenderer,
+    ids: *const u32,
+    count: u32,
+) -> u32 {
+    ffi_guard("rt_release_textures", 0, || {
+        if ptr.is_null() || ids.is_null() || count == 0 {
+            return 0;
+        }
+        let v = std::slice::from_raw_parts(ids, count as usize).to_vec();
+        each_device(ptr, |x| x.release_textures(&v))
+    })
+}
+
+/// The dome on every device: `image` = (RGBA32F pixel bytes, their importance table bytes), built / read once for
+/// all of them. 1 = set, 0 = refused (logged).
+unsafe fn set_dome_all(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    image: Option<(&[u8], &[u8])>,
+    color: [f32; 3],
+    intensity: f32,
+    rot_rad: f32,
+    visible: i32,
+) -> i32 {
+    let mut result = Ok(());
+    each_device(ptr, |x| {
+        let r = x.set_dome_hdri_with_table(
+            width,
+            height,
+            image,
+            color,
+            intensity,
+            rot_rad,
+            visible != 0,
+        );
+        if r.is_err() && result.is_ok() {
+            result = r;
+        }
+    });
+    match result {
+        Ok(()) => 1,
+        Err(e) => {
+            eprintln!("[rostrum-rt] rt_set_dome_hdri failed: {e}");
+            0
+        }
+    }
+}
+
+/// The dome's pixels from the FFI as a slice (None for null / empty).
+unsafe fn dome_pixels<'a>(width: u32, height: u32, rgba32f: *const f32) -> Option<&'a [f32]> {
+    if !rgba32f.is_null() && width > 0 && height > 0 && width != u32::MAX {
+        Some(std::slice::from_raw_parts(
+            rgba32f,
+            (width as usize) * (height as usize) * 4,
+        ))
+    } else {
+        None
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_dome_hdri(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba32f: *const f32,
+    r_col: f32,
+    g_col: f32,
+    b_col: f32,
+    intensity: f32,
+    rot_rad: f32,
+    visible: i32,
+) -> i32 {
+    ffi_guard("rt_set_dome_hdri", 0, || {
+        rt_set_dome_hdri_stamped(
+            ptr,
+            width,
+            height,
+            rgba32f,
+            r_col,
+            g_col,
+            b_col,
+            intensity,
+            rot_rad,
+            visible,
+            std::ptr::null(),
+            0,
+            0,
+            0,
+        )
+    })
+}
+
+/// Whether rt_set_dome_hdri_cached would likely hit for this HDRI file (reads only a tiny alias file): 1 / 0.
+#[no_mangle]
+pub unsafe extern "C" fn rt_dome_cache_probe(
+    ptr: *const RtRenderer,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+) -> i32 {
+    ffi_guard("rt_dome_cache_probe", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let cache = tex_cache::TexCache::global();
+        if !cache.enabled() {
+            return 0;
+        }
+        let Some(st) = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, 0) else {
+            return 0;
+        };
+        let stamp = dome_alias::cache_stamp_key(&st.path, st.size, st.mtime, st.host_version);
+        dome_alias::cache_probe(cache, stamp) as i32
+    })
+}
+
+/// Fast path of an HDRI file the disk cache saw before (canonical path, size, last write time, host decoder
+/// version): its pixels and importance table become the dome with no decode and no table build. 1 = the dome was
+/// set (exactly as rt_set_dome_hdri with the decoded pixels would), 0 = a miss and nothing changed: decode and call
+/// rt_set_dome_hdri_stamped.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_dome_hdri_cached(
+    ptr: *mut RtRenderer,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+    r_col: f32,
+    g_col: f32,
+    b_col: f32,
+    intensity: f32,
+    rot_rad: f32,
+    visible: i32,
+) -> i32 {
+    ffi_guard("rt_set_dome_hdri_cached", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let cache = tex_cache::TexCache::global();
+        if !cache.enabled() {
+            return 0;
+        }
+        let Some(st) = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, 0) else {
+            return 0;
+        };
+        let stamp = dome_alias::cache_stamp_key(&st.path, st.size, st.mtime, st.host_version);
+        let Some(d) = dome_alias::cache_load(cache, stamp) else {
+            return 0;
+        };
+        let image = (d.pixels.as_slice(), d.table.as_slice());
+        set_dome_all(
+            ptr,
+            d.width,
+            d.height,
+            Some(image),
+            [r_col, g_col, b_col],
+            intensity,
+            rot_rad,
+            visible,
+        )
+    })
+}
+
+/// rt_set_dome_hdri, plus the file stamp of the HDRI (as rt_set_dome_hdri_cached takes it): the pixels and their
+/// importance table go to the disk cache on a background thread, so the next cold start of the unchanged file
+/// hits rt_set_dome_hdri_cached. A null `path_utf8` = plain rt_set_dome_hdri. The table is built once on up to 8
+/// CPU threads and shared by every device.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_dome_hdri_stamped(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    rgba32f: *const f32,
+    r_col: f32,
+    g_col: f32,
+    b_col: f32,
+    intensity: f32,
+    rot_rad: f32,
+    visible: i32,
+    path_utf8: *const c_char,
+    file_size: u64,
+    mtime_ticks: i64,
+    host_version: u32,
+) -> i32 {
+    ffi_guard("rt_set_dome_hdri_stamped", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let color = [r_col, g_col, b_col];
+        let Some(pixels) = dome_pixels(width, height, rgba32f) else {
+            // no image (width 0) or keep the image (width u32::MAX): colour / intensity / rotation / visibility only
+            return set_dome_all(ptr, width, height, None, color, intensity, rot_rad, visible);
+        };
+        // built before anything is freed, so a refused size leaves the old dome in place
+        let table = match dome_alias::build_dome_alias(width, height, pixels) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_set_dome_hdri failed: {e}");
+                return 0;
+            }
+        };
+        let px_bytes: &[u8] = bytemuck::cast_slice(pixels);
+        let tb_bytes: &[u8] = bytemuck::cast_slice(&table);
+        let ok = set_dome_all(
+            ptr,
+            width,
+            height,
+            Some((px_bytes, tb_bytes)),
+            color,
+            intensity,
+            rot_rad,
+            visible,
+        );
+        if ok != 0 {
+            if let Some(st) = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, 0) {
+                let cache = tex_cache::TexCache::global();
+                let stamp =
+                    dome_alias::cache_stamp_key(&st.path, st.size, st.mtime, st.host_version);
+                if cache.enabled() && !dome_alias::cache_probe(cache, stamp) {
+                    dome_alias::cache_store_in_background(
+                        cache,
+                        stamp,
+                        width,
+                        height,
+                        px_bytes.to_vec(),
+                        tb_bytes.to_vec(),
+                    );
+                }
+            }
+        }
+        ok
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_render_frame(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    view_col_major: *const f32,
+    proj_col_major: *const f32,
+    spp: u32,
+    max_bounces: u32,
+    denoise: i32,
+    reset_accum: i32,
+    out_color_rgba32f: *mut f32,
+    out_depth_f32: *mut f32,
+) -> i32 {
+    ffi_guard("rt_render_frame", 0, || {
+        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
+            return 0;
+        }
+        let r = &mut *ptr;
+        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
+        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
+        if denoise != 0 && dlss_rr::is_enabled() && r.aov_slot_count == 0 {
+            match r.render_pathtrace_dlss_rr(
+                width,
+                height,
+                view,
+                proj,
+                spp.max(1),
+                max_bounces.max(1),
+            ) {
+                Ok((col, dep)) => {
+                    if !out_color_rgba32f.is_null() {
+                        std::ptr::copy_nonoverlapping(col.as_ptr(), out_color_rgba32f, col.len());
+                    }
+                    if !out_depth_f32.is_null() {
+                        std::ptr::copy_nonoverlapping(dep.as_ptr(), out_depth_f32, dep.len());
+                    }
+                    return 1;
+                }
+                Err(e) => {
+                    eprintln!("[rostrum-rt] DLSS-RR path failed ({e}); falling back to OIDN 2");
+                }
+            }
+        }
+        // M5-A: a multi-GPU setup splits fresh final frames over every device and denoises the merged frame once
+        // (Luna has no CPU renderer: without peers the primary GPU renders alone).
+        let xpu_out = if !r.xpu_peers.is_empty() {
+            match xpu_render::xpu_frame_blocker(
+                r.aov_slot_count > 0,
+                r.deep_samples_on(),
+                false,
+                reset_accum != 0,
+            ) {
+                None => Some(xpu_render::render_frame_xpu(
+                    r,
+                    width,
+                    height,
+                    view,
+                    proj,
+                    spp.max(1),
+                    max_bounces.max(1),
+                    denoise != 0,
+                )),
+                Some(why) => {
+                    eprintln!(
+                        "[rostrum-rt] XPU: this frame renders on the primary GPU only ({why})"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match xpu_out {
+            Some(Ok((col, dep))) => {
+                if !out_color_rgba32f.is_null() {
+                    std::ptr::copy_nonoverlapping(col.as_ptr(), out_color_rgba32f, col.len());
+                }
+                if !out_depth_f32.is_null() {
+                    std::ptr::copy_nonoverlapping(dep.as_ptr(), out_depth_f32, dep.len());
+                }
+                return 1;
+            }
+            Some(Err(e)) => {
+                eprintln!("[rostrum-rt] XPU frame failed ({e}); rendering on the primary GPU")
+            }
+            None => {}
+        }
+        // Wave 24: a frame read back now without denoise needs no OIDN guides (renderer.rs wf_skip_guides); one that
+        // reads nothing back (a motion-blur slice) may be denoised by a later call, so it keeps them
+        r.wf_skip_guides = denoise == 0 && !out_color_rgba32f.is_null();
+        let rendered = r.render_pathtrace(
+            width,
+            height,
+            view,
+            proj,
+            spp.max(1),
+            max_bounces.max(1),
+            false,
+            reset_accum != 0,
+        );
+        r.wf_skip_guides = false;
+        if let Err(e) = rendered {
+            eprintln!("[rostrum-rt] render_pathtrace failed: {e}");
+            return 0;
+        }
+        if !out_color_rgba32f.is_null() || !out_depth_f32.is_null() {
+            match r.readback_color_and_depth(denoise != 0) {
+                Ok((col, dep)) => {
+                    if !out_color_rgba32f.is_null() {
+                        std::ptr::copy_nonoverlapping(col.as_ptr(), out_color_rgba32f, col.len());
+                    }
+                    if !out_depth_f32.is_null() {
+                        std::ptr::copy_nonoverlapping(dep.as_ptr(), out_depth_f32, dep.len());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[rostrum-rt] readback failed: {e}");
+                    return 0;
+                }
+            }
+        }
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_render_interactive(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    view_col_major: *const f32,
+    proj_col_major: *const f32,
+    enable_gi: i32,
+    enable_svgf: i32,
+    reset_history: i32,
+    out_color_rgba32f: *mut f32,
+    out_depth_f32: *mut f32,
+) -> i32 {
+    ffi_guard("rt_render_interactive", 0, || {
+        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
+            return 0;
+        }
+        let r = &mut *ptr;
+        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
+        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
+        let direct_gl = out_color_rgba32f.is_null() && out_depth_f32.is_null();
+        if let Err(e) = r.render_interactive_ex(
+            width,
+            height,
+            view,
+            proj,
+            enable_gi != 0,
+            enable_svgf != 0,
+            reset_history != 0,
+            direct_gl,
+        ) {
+            eprintln!("[rostrum-rt] render_interactive failed: {e}");
+            return 0;
+        }
+        if !direct_gl {
+            if let Err(e) = r.copy_mapped_readback(out_color_rgba32f, out_depth_f32) {
+                eprintln!("[rostrum-rt] interactive readback failed: {e}");
+                return 0;
+            }
+        }
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_notify_gl_done(ptr: *mut RtRenderer) {
+    ffi_guard("rt_notify_gl_done", (), || {
+        if !ptr.is_null() {
+            (*ptr).gl_sem_pending = true;
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_wait_idle(ptr: *mut RtRenderer) {
+    ffi_guard("rt_wait_idle", (), || {
+        if !ptr.is_null() {
+            let r = &mut *ptr;
+            let _ = r.consume_gl_sem_if_pending();
+            let _ = r.ctx.device.device_wait_idle();
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_idle_refine(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_idle_refine", (), || {
+        if !ptr.is_null() {
+            (*ptr).idle_refine_enabled = enable != 0;
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_get_interop_handles(
+    ptr: *const RtRenderer,
+    out_color_handle: *mut isize,
+    out_color_size: *mut u64,
+    out_depth_handle: *mut isize,
+    out_depth_size: *mut u64,
+    out_sem_ready: *mut isize,
+    out_sem_done: *mut isize,
+) -> i32 {
+    ffi_guard("rt_get_interop_handles", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some((ch, cs, dh, ds, sr, sd)) = (*ptr).interop_handles() else {
+            return 0;
+        };
+        if !out_color_handle.is_null() {
+            *out_color_handle = ch;
+        }
+        if !out_color_size.is_null() {
+            *out_color_size = cs;
+        }
+        if !out_depth_handle.is_null() {
+            *out_depth_handle = dh;
+        }
+        if !out_depth_size.is_null() {
+            *out_depth_size = ds;
+        }
+        if !out_sem_ready.is_null() {
+            *out_sem_ready = sr;
+        }
+        if !out_sem_done.is_null() {
+            *out_sem_done = sd;
+        }
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_render_flags(
+    ptr: *mut RtRenderer,
+    cast_shadows: i32,
+    transparent_bg: i32,
+) {
+    ffi_guard("rt_set_render_flags", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let cs = cast_shadows != 0;
+        let tb = transparent_bg != 0;
+        each_device(ptr, |r| {
+            if r.cast_shadows != cs || r.transparent_bg != tb {
+                r.cast_shadows = cs;
+                r.transparent_bg = tb;
+                r.accum_index = 0;
+            }
+        });
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_aov_mask(ptr: *mut RtRenderer, mask: u32) {
+    ffi_guard("rt_set_aov_mask", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_aov_mask(mask);
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_dome_light_group(ptr: *mut RtRenderer, lg_one_based: u32) {
+    ffi_guard("rt_set_dome_light_group", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_dome_light_group(lg_one_based);
+        }
+    })
+}
+
+/// `rostrum:rt:pixel_filter` by name (box | tent | gaussian | blackman_harris | mitchell, any case; null or unknown:
+/// blackman_harris). The width stays rt_set_camera_optics' filter_width.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_pixel_filter(ptr: *mut RtRenderer, name: *const c_char) {
+    ffi_guard("rt_set_pixel_filter", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let f = if name.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr(name)
+                .to_str()
+                .ok()
+                .and_then(crate::renderer::pixel_filter_from_str)
+        };
+        let f = f.unwrap_or(crate::renderer::PIXEL_FILTER_BLACKMAN_HARRIS);
+        each_device(ptr, |x| x.set_pixel_filter(f));
+    })
+}
+
+/// `rostrum:rt:deep_samples` (default 0): 1 keeps up to 8 deep samples per pixel for final renders.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_deep_samples(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_deep_samples", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_deep_samples(enable != 0);
+        }
+    })
+}
+
+/// Copies the last final render's deep samples (width x height records of 272 bytes, rostrum_rt_ffi.h
+/// RtDeepPixel) into `dst` (`dst_bytes` long) and writes the size to `out_w` / `out_h`. 1 = copied, 0 = off,
+/// nothing rendered, or `dst` too small.
+#[no_mangle]
+pub unsafe extern "C" fn rt_read_deep_samples(
+    ptr: *const RtRenderer,
+    dst: *mut u8,
+    dst_bytes: u64,
+    out_w: *mut u32,
+    out_h: *mut u32,
+) -> i32 {
+    ffi_guard("rt_read_deep_samples", 0, || {
+        if ptr.is_null() || dst.is_null() {
+            return 0;
+        }
+        let buf = std::slice::from_raw_parts_mut(dst, dst_bytes as usize);
+        match (*ptr).read_deep_samples(buf) {
+            Ok((w, h)) => {
+                if !out_w.is_null() {
+                    *out_w = w;
+                }
+                if !out_h.is_null() {
+                    *out_h = h;
+                }
+                1
+            }
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_read_deep_samples: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// Wave 24: a final render that will be denoised with OIDN is coming (call it before the scene sync): OIDN's DLL load
+/// and device init start on a worker thread, joined by the first denoise. No-op when DLSS-RR denoises the frame
+/// instead, when OIDN was already opened, or with ROSTRUM_RT_OIDN_PREWARM=0.
+#[no_mangle]
+pub unsafe extern "C" fn rt_oidn_prewarm(ptr: *mut RtRenderer) {
+    ffi_guard("rt_oidn_prewarm", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let r = &mut *ptr;
+        if dlss_rr::is_enabled() && r.aov_slot_count == 0 {
+            return;
+        }
+        r.prewarm_oidn();
+    })
+}
+
+/// `rostrum:rt:temporal_denoise` (default 0): 1 blends each denoised final frame of a sequence with the previous
+/// frames' result (motion-reprojected). The caller adds the motion and prim/material/depth AOVs to its AOV mask.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_temporal_denoise(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_temporal_denoise", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_temporal_denoise(enable != 0);
+        }
+    })
+}
+
+/// `rostrum:rt:path_guiding` (default 1): 0 keeps final renders unguided. Renders of < 32 spp never guide and
+/// ROSTRUM_RT_PATH_GUIDING=0 overrides 1.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_path_guiding(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_path_guiding", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.set_path_guiding(enable != 0));
+        }
+    })
+}
+
+/// Wave 8 `rostrum:rt:noise_threshold` / `rostrum:rt:min_samples` (Cycles' adaptive sampling): threshold <= 0 =
+/// every pixel takes every sample; min_samples 0 = automatic.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_adaptive_sampling(
+    ptr: *mut RtRenderer,
+    noise_threshold: f32,
+    min_samples: u32,
+) {
+    ffi_guard("rt_set_adaptive_sampling", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| {
+                x.set_adaptive_sampling(noise_threshold, min_samples)
+            });
+        }
+    })
+}
+
+/// Wave 8 `rostrum:rt:caustics` (default 1): 0 = no MNEE, no caustic photon map; smooth glass casts a transparent
+/// shadow instead.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_caustics(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_caustics", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.set_caustics(enable != 0));
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_read_aov(
+    ptr: *const RtRenderer,
+    aov_id: u32,
+    dst: *mut f32,
+    floats_per_pixel: u32,
+) -> i32 {
+    ffi_guard("rt_read_aov", 0, || {
+        if ptr.is_null() || dst.is_null() || floats_per_pixel == 0 || floats_per_pixel > 4 {
+            return 0;
+        }
+        let r = &*ptr;
+        let Some((w, h)) = r.target_dims() else {
+            return 0;
+        };
+        let px = (w as usize) * (h as usize);
+        let out = std::slice::from_raw_parts_mut(dst, px * (floats_per_pixel as usize));
+        if let Err(e) = r.read_aov(aov_id, out, floats_per_pixel as usize) {
+            eprintln!("[rostrum-rt] read_aov({aov_id}) failed: {e}");
+            return 0;
+        }
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_log_tag(msg: *const c_char) {
+    ffi_guard("rt_log_tag", (), || {
+        if !msg.is_null() {
+            if let Ok(s) = CStr::from_ptr(msg).to_str() {
+                eprintln!("[rostrum-rt] {s}");
+            }
+        }
+    })
+}
+
+// --- Luna Raster viewport (raster.rs): view modes, clay mask, pick ---
+
+/// 1 when a Vulkan 1.3 GPU with a compute queue exists (Luna's raster viewport), with or without hardware RT.
+/// `rt_is_supported` still answers "can Luna path-trace".
+#[no_mangle]
+pub extern "C" fn rt_is_vulkan_supported() -> i32 {
+    ffi_guard("rt_is_vulkan_supported", 0, || {
+        if VkContext::is_vulkan_available() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// 1 when this engine's GPU has hardware RT (the rendered view and final renders); 0 = raster viewport only.
+#[no_mangle]
+pub unsafe extern "C" fn rt_engine_supports_rt(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_engine_supports_rt", 0, || {
+        if !ptr.is_null() && (*ptr).ctx.supports_rt {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// 1 when the live viewport can use DLSS 4.5 Ray Reconstruction on this engine's GPU (hardware RT, NVIDIA NGX made
+/// here, not switched off by `ROSTRUM_RT_DLSS_RR=0`, not failed this session); 0 = SVGF + OIDN only, and the window
+/// shows no AI denoise control. The first call makes NGX's state (once); call it on the render thread.
+#[no_mangle]
+pub unsafe extern "C" fn rt_engine_supports_dlss_rr(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_engine_supports_dlss_rr", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        if (*ptr).supports_dlss_rr() {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// `rostrum:rt:viewport_dlss` text (`"auto" | "quality" | "dlaa" | "native" | "off"`) -> the integer
+/// rt_set_viewport_dlss takes (0 auto, 1 quality, 2 dlaa, 3 off); -1 when the text is none of them.
+#[no_mangle]
+pub unsafe extern "C" fn rt_viewport_dlss_from_str(text: *const c_char) -> i32 {
+    ffi_guard("rt_viewport_dlss_from_str", -1, || {
+        if text.is_null() {
+            return -1;
+        }
+        match CStr::from_ptr(text)
+            .to_str()
+            .ok()
+            .and_then(dlss_rr::ViewportDlssMode::parse)
+        {
+            Some(m) => m as i32,
+            None => -1,
+        }
+    })
+}
+
+/// The live viewport's AI denoise (rt_viewport_dlss_from_str's integers; anything else = auto). Off, or a GPU
+/// without DLSS-RR: SVGF + OIDN idle refine as before.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_viewport_dlss(ptr: *mut RtRenderer, mode: i32) {
+    ffi_guard("rt_set_viewport_dlss", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_viewport_dlss_mode(dlss_rr::ViewportDlssMode::from_i32(mode));
+        }
+    })
+}
+
+/// `rostrum:rt:view_mode` text -> the view-mode integer rt_set_view_mode takes (0 solid, 1 wireframe,
+/// 2 material, 3 rendered); -1 when the text is no view mode.
+#[no_mangle]
+pub unsafe extern "C" fn rt_view_mode_from_str(text: *const c_char) -> i32 {
+    ffi_guard("rt_view_mode_from_str", -1, || {
+        if text.is_null() {
+            return -1;
+        }
+        match CStr::from_ptr(text).to_str().ok().and_then(ViewMode::parse) {
+            Some(m) => m as i32,
+            None => -1,
+        }
+    })
+}
+
+/// Sets the viewport's view mode (rt_view_mode_from_str's integers; anything else = rendered). Outside
+/// `rendered`, rt_render_interactive draws Luna Raster and BLAS / TLAS builds wait.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_view_mode(ptr: *mut RtRenderer, mode: i32) {
+    ffi_guard("rt_set_view_mode", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_view_mode(ViewMode::from_i32(mode));
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_get_view_mode(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_get_view_mode", ViewMode::Rendered as i32, || {
+        if ptr.is_null() {
+            return ViewMode::Rendered as i32;
+        }
+        (*ptr).view_mode as i32
+    })
+}
+
+/// Raster look: `flags` = raster.rs FLAG_* (1 X-ray, 2 cavity, 4 wire overlay, 16 textured, 32 single clay
+/// colour); `wire_rgba` / `clay_rgb` may be null (kept).
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_options(
+    ptr: *mut RtRenderer,
+    flags: u32,
+    xray_alpha: f32,
+    wire_width_px: f32,
+    cavity_strength: f32,
+    rim_strength: f32,
+    wire_rgba: *const f32,
+    clay_rgb: *const f32,
+) {
+    ffi_guard("rt_set_raster_options", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let o = &mut (*ptr).raster_opts;
+        o.flags = flags & crate::raster::HOST_FLAGS;
+        o.xray_alpha = xray_alpha.clamp(0.0, 1.0);
+        o.wire_width_px = wire_width_px.max(0.25);
+        o.cavity_strength = cavity_strength.max(0.0);
+        o.rim_strength = rim_strength.max(0.0);
+        if !wire_rgba.is_null() {
+            o.wire_color
+                .copy_from_slice(std::slice::from_raw_parts(wire_rgba, 4));
+        }
+        if !clay_rgb.is_null() {
+            o.clay_color
+                .copy_from_slice(std::slice::from_raw_parts(clay_rgb, 3));
+        }
+    })
+}
+
+/// Raster look beyond rt_set_raster_options: material mode's dome IBL strength (1 = the path tracer's dome), hair
+/// ribbons' width against the curves' own `widths` (1 = as authored), VDB proxies' bounds-grid opacity (0 = none).
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_look(
+    ptr: *mut RtRenderer,
+    ibl_strength: f32,
+    hair_width_scale: f32,
+    volume_grid_alpha: f32,
+) {
+    ffi_guard("rt_set_raster_look", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let o = &mut (*ptr).raster_opts;
+        o.ibl_strength = ibl_strength.max(0.0);
+        o.hair_width_scale = hair_width_scale.max(0.0);
+        o.volume_grid_alpha = volume_grid_alpha.clamp(0.0, 1.0);
+    })
+}
+
+/// Projected decals: raster material mode's deferred depth decals (Storm's, against Luna's own depth) and the path
+/// tracer's (decal_pt.slang, over each surface hit's base colour before lighting). `count` decals; per decal:
+/// `world_to_box_col_major` 16 floats (world -> the unit box -0.5..0.5 projecting along its -Z, column-major for
+/// column vectors: a USD GfMatrix4f's own memory), `texture_ids` (rt_add_texture_*; RT_TEX_NONE skips it), `opacity`
+/// 0..1, `fade_deg` (the angle fade, 180 = none), `target_counts` (0 = every surface, at most 4), `targets` 4 object
+/// ids each (rt_set_mesh object ids) and `multiply` (1 = Multiply blend, 0 = Mix; null = every decal Mix). `count` 0
+/// clears; the same set again changes nothing. Returns 1 when applied.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_decals(
+    ptr: *mut RtRenderer,
+    count: u32,
+    world_to_box_col_major: *const f32,
+    texture_ids: *const u32,
+    opacity: *const f32,
+    fade_deg: *const f32,
+    target_counts: *const u32,
+    targets: *const u32,
+    multiply: *const u32,
+) -> i32 {
+    ffi_guard("rt_set_raster_decals", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let n = count as usize;
+        if n == 0 {
+            (*ptr).set_raster_decals(Vec::new());
+            return 1;
+        }
+        if world_to_box_col_major.is_null()
+            || texture_ids.is_null()
+            || opacity.is_null()
+            || fade_deg.is_null()
+        {
+            return 0;
+        }
+        let mats = std::slice::from_raw_parts(world_to_box_col_major, n * 16);
+        let tex = std::slice::from_raw_parts(texture_ids, n);
+        let op = std::slice::from_raw_parts(opacity, n);
+        let fade = std::slice::from_raw_parts(fade_deg, n);
+        let tcount = if target_counts.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(target_counts, n))
+        };
+        let tids = if targets.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(targets, n * 4))
+        };
+        let blend = if multiply.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts(multiply, n))
+        };
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let m = Mat4::from_cols_slice(&mats[i * 16..i * 16 + 16]);
+            let k = match (tcount, tids) {
+                (Some(c), Some(_)) => (c[i] as usize).min(crate::raster::MAX_DECAL_TARGETS).min(4),
+                _ => 0,
+            };
+            let t: &[u32] = match tids {
+                Some(t) => &t[i * 4..i * 4 + k],
+                None => &[],
+            };
+            let mul = blend.map_or(false, |b| b[i] != 0);
+            out.push(crate::raster::make_decal(
+                m, tex[i], op[i], fade[i], t, mul,
+            ));
+        }
+        (*ptr).set_raster_decals(out);
+        1
+    })
+}
+/// Per-vertex clay mask shade (`primvars:rostrumMaskShade`, 1 = unmasked) for a mesh already set, in the
+/// vertex order rt_set_mesh had; `count` must equal its vertex count, or 0 / null to clear. Raster-only:
+/// no BLAS / TLAS work. Returns 1 when applied.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_mask_shade(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    shade: *const f32,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_mask_shade", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let v = if shade.is_null() || count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(shade, count as usize).to_vec()
+        };
+        if (*ptr).set_mesh_mask_shade(mesh_id, v) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// One Luna Raster frame regardless of the view mode (solid unless the mode is wireframe). Null outputs =
+/// GL interop, as rt_render_interactive; otherwise colour RGBA32F (premultiplied) + depth are copied out.
+#[no_mangle]
+pub unsafe extern "C" fn rt_render_raster(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    view_col_major: *const f32,
+    proj_col_major: *const f32,
+    out_color_rgba32f: *mut f32,
+    out_depth_f32: *mut f32,
+) -> i32 {
+    ffi_guard("rt_render_raster", 0, || {
+        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
+            return 0;
+        }
+        let r = &mut *ptr;
+        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
+        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
+        let direct_gl = out_color_rgba32f.is_null() && out_depth_f32.is_null();
+        if let Err(e) = r.render_raster(width, height, view, proj, direct_gl) {
+            eprintln!("[rostrum-rt] render_raster failed: {e}");
+            return 0;
+        }
+        if !direct_gl {
+            if let Err(e) = r.copy_mapped_readback(out_color_rgba32f, out_depth_f32) {
+                eprintln!("[rostrum-rt] raster readback failed: {e}");
+                return 0;
+            }
+        }
+        1
+    })
+}
+
+/// Pick ids + depth of the `w` x `h` region at (`x`, `y`) of the last raster frame (rows bottom-up, row 0 =
+/// the image's bottom). `out_ids` gets 4 u32 per pixel: object id (rt_set_mesh `object_id` with its tag bits:
+/// 0x80000000 hair, 0x40000000 shadow catcher; 0xFFFFFFFF = nothing), instance in the mesh, Hydra's face
+/// (rt_set_mesh_face_map; the triangle when the mesh has no table, 0xFFFFFFFF past its end; hair: its segment's
+/// prism triangle), triangle in the mesh. `out_depth` (may be null) gets window depth [0, 1] (1 = background).
+/// Returns 1 on success.
+#[no_mangle]
+pub unsafe extern "C" fn rt_pick_region(
+    ptr: *mut RtRenderer,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    out_ids: *mut u32,
+    out_depth: *mut f32,
+) -> i32 {
+    ffi_guard("rt_pick_region", 0, || {
+        if ptr.is_null() || out_ids.is_null() || w == 0 || h == 0 {
+            return 0;
+        }
+        let px = (w as usize) * (h as usize);
+        let ids = std::slice::from_raw_parts_mut(out_ids, px * 4);
+        let mut depth_tmp: Vec<f32>;
+        let depth: &mut [f32] = if out_depth.is_null() {
+            depth_tmp = vec![0.0; px];
+            &mut depth_tmp
+        } else {
+            std::slice::from_raw_parts_mut(out_depth, px)
+        };
+        match (*ptr).pick_region(x, y, w, h, ids, depth) {
+            Ok(()) => 1,
+            Err(e) => {
+                eprintln!("[rostrum-rt] pick_region failed: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// Hydra's face for each triangle of mesh `mesh_id` (rt_set_mesh order; `count` = its index count / 3), so
+/// rt_pick_region reports Hydra faces (elementId) as Storm did. Null / 0 clears it. Call after each rt_set_mesh
+/// (a new rt_set_mesh drops the old table). Returns 1 when taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_face_map(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    faces: *const u32,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_face_map", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let v = if faces.is_null() || count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(faces, count as usize).to_vec()
+        };
+        if (*ptr).set_mesh_face_map(mesh_id, v) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Makes the pick target hold the `width` x `height` picture through `view` / `proj` (the host's GL matrices,
+/// column-major, as rt_render_raster): the last raster frame when it is that picture, else one pick-only raster
+/// frame (no presentation, the path tracer's refinement left running). 1 = ready for rt_pick_region; 0 = refused
+/// (the live targets are exported to the host's window and another size: a pick frame would resize the window's
+/// images; private targets of any size are resized) or failed.
+#[no_mangle]
+pub unsafe extern "C" fn rt_pick_prepare(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    view_col_major: *const f32,
+    proj_col_major: *const f32,
+) -> i32 {
+    ffi_guard("rt_pick_prepare", 0, || {
+        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
+            return 0;
+        }
+        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
+        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
+        match (*ptr).pick_prepare(width, height, view, proj) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(e) => {
+                eprintln!("[rostrum-rt] pick_prepare failed: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them, tag bits ignored: & PICK_ID_MASK)
+/// left out of the pick frame. hidden_count > 0 always draws a pick-only raster frame without them (never reuses
+/// the last frame) and that frame is not kept for a later reuse. hidden may be null when hidden_count is 0.
+#[no_mangle]
+pub unsafe extern "C" fn rt_pick_prepare_hiding(
+    ptr: *mut RtRenderer,
+    width: u32,
+    height: u32,
+    view_col_major: *const f32,
+    proj_col_major: *const f32,
+    hidden: *const u32,
+    hidden_count: u32,
+) -> i32 {
+    ffi_guard("rt_pick_prepare_hiding", 0, || {
+        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
+            return 0;
+        }
+        if hidden.is_null() && hidden_count > 0 {
+            return 0;
+        }
+        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
+        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
+        let ids: &[u32] = if hidden_count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(hidden, hidden_count as usize)
+        };
+        match (*ptr).pick_prepare_hiding(width, height, view, proj, ids) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(e) => {
+                eprintln!("[rostrum-rt] pick_prepare_hiding failed: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// World-space unit geometric normal of a picked triangle (rt_pick_region's object id, instance and triangle:
+/// slots 0, 1 and 3) into `out_xyz` (3 floats), wound as the mesh is. 1 = written, 0 = no such triangle.
+#[no_mangle]
+pub unsafe extern "C" fn rt_pick_normal(
+    ptr: *const RtRenderer,
+    object_id: u32,
+    instance: u32,
+    triangle: u32,
+    out_xyz: *mut f32,
+) -> i32 {
+    ffi_guard("rt_pick_normal", 0, || {
+        if ptr.is_null() || out_xyz.is_null() {
+            return 0;
+        }
+        match (*ptr).pick_normal(object_id, instance, triangle) {
+            Some(n) => {
+                let o = std::slice::from_raw_parts_mut(out_xyz, 3);
+                o.copy_from_slice(&[n.x, n.y, n.z]);
+                1
+            }
+            None => 0,
+        }
+    })
+}

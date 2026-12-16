@@ -1,0 +1,533 @@
+#pragma once
+#include <cstdint>
+
+extern "C" {
+
+static constexpr uint32_t RT_TEX_NONE = 0xFFFFFFFFu;
+static constexpr uint32_t RT_LIGHT_RECT = 0u;
+static constexpr uint32_t RT_LIGHT_DISK = 1u;
+static constexpr uint32_t RT_LIGHT_SPHERE = 2u;
+static constexpr uint32_t RT_LIGHT_SPOT = 3u;
+static constexpr uint32_t RT_LIGHT_DISTANT = 4u;
+
+// One mesh vertex as the engine stores it on the GPU (engine/src/types.rs GpuVertex): 32 bytes, shared by every
+// triangle that indexes it. Fill it with RtPackGpuVertex (scene.h) from an RtHostVertex.
+//   pos              object-space position
+//   normalOct        unit normal, octahedral snorm16 x2 (x low 16 bits, y high 16 bits)
+//   uv0              primary UV (`st`), full f32
+//   tangentOctSign   unit tangent, octahedral snorm16 x2; bit 0 set = bitangent sign -1 (mirrored UVs)
+//   colorRgba8       vertex displayColor, R low byte; RGB sRGB-encoded, A linear; 0xFFFFFFFF when unauthored
+struct RtGpuVertex {
+    float pos[3];
+    uint32_t normalOct;
+    float uv0[2];
+    uint32_t tangentOctSign;
+    uint32_t colorRgba8;
+};
+static_assert(sizeof(RtGpuVertex) == 32, "RtGpuVertex must match the engine's 32-byte GpuVertex");
+static constexpr uint32_t RT_VERTEX_COLOR_NONE = 0xFFFFFFFFu;
+
+// Ray visibility: the 8-bit TLAS instance mask (rt_set_mesh flag RT_MESH_RAYMASK8, mask in bits 16..23 of `opaque`).
+// Each ray traces with the bit of its kind; RT_RAY_HOLDOUT is a marker (a holdout keeps RT_RAY_CAMERA so primary
+// rays hit it and cut a transparent hole; flag RT_MESH_HOLDOUT tags its object id for the shaders).
+static constexpr uint32_t RT_RAY_CAMERA = 0x01u;
+static constexpr uint32_t RT_RAY_SHADOW = 0x02u;
+static constexpr uint32_t RT_RAY_DIFFUSE = 0x04u;
+static constexpr uint32_t RT_RAY_GLOSSY = 0x08u;
+static constexpr uint32_t RT_RAY_TRANSMISSION = 0x10u;
+static constexpr uint32_t RT_RAY_VOLUME = 0x20u;
+static constexpr uint32_t RT_RAY_HOLDOUT = 0x40u;
+static constexpr uint32_t RT_RAY_ALL = 0x3Fu;
+
+struct RtGpuMaterial {
+    float base_color_alpha[4];
+    float rough_metal_ior_spec[4];
+    float emission_strength[4];
+    float coat_params[4];
+    float coat_tint_subsurf[4];
+    float sheen_params[4];
+    float sheen_tint_aniso[4];
+    float subsurf_color_radius[4];
+    uint32_t tex_ids0[4];
+    uint32_t tex_ids1[4];
+    float proc_color_b[4];
+    float proc_color_c[4];
+    float proc_params[4];
+    float proc_bump2[4];
+    uint32_t svm_span[4];
+    float sss_aniso_hair[4];
+    // --- Luna v3 M3 look-dev (engine types.rs GpuMaterial; values from prims.h RtMaterialLookDev) ---
+    float spec_tint_sss_g[4];  // rgb = specular tint (1 = none), w = subsurface anisotropy g [-0.9, 0.9] (0 default)
+    float sigma_a[4];          // rgb = Beer-Lambert sigma_a per scene unit inside a solid dielectric (0 = off), w = 0
+    float coat_bump[4];        // x = coat normal strength, y = coat bump distance, z = 1 inverted, w = diffuse roughness [0, 1]
+    uint32_t tex_ids2[4];      // x = specular tint tex, y = coat normal tex, z = RT_MAT2_* flags, w = fused bump reg + 1
+};
+static_assert(sizeof(RtGpuMaterial) == 320, "RtGpuMaterial must match the engine's GpuMaterial");
+static constexpr uint32_t RT_MAT2_FULL_INDIRECT_DETAIL = 1u;
+static constexpr uint32_t RT_MAT2_COAT_NORMAL_MAP = 2u;   // coat normal kind (bits 1..2): tangent-space normal map
+static constexpr uint32_t RT_MAT2_COAT_BUMP_HEIGHT = 4u;  // coat normal kind: height bump
+
+struct RtGpuVolume {
+    float bbox_min_dens[4];
+    float bbox_max_maxext[4];
+    float color_aniso[4];
+    float emit_color_str[4];
+    uint32_t dims_offset[4];
+};
+
+struct RtSvmNode {
+    uint32_t op[4];
+    float p0[4];
+    float p1[4];
+};
+
+struct RtGpuLight {
+    float pos_type[4];
+    float dir_intensity[4];
+    float color_area[4];
+    float tangent_width[4];
+    float bitangent_height[4];
+    float extra[4];
+    // --- Luna v3 M3 (engine types.rs GpuLight) ---
+    uint32_t link[4];       // [0..1] light-link mask lo / hi (0 = lights every item), [2..3] shadow-link mask (0 = all block)
+    uint32_t tex_ies[4];    // [0] texture (RT_TEX_NONE), [1] engine-owned (0), [2] IES profile texture, [3] RT_LIGHTF_*
+    float ies_params[4];    // [0] IES multiplier (1 / mean when normalised, else 1), [1] IES angle scale, [2..3] 0
+};
+static_assert(sizeof(RtGpuLight) == 144, "RtGpuLight must match the engine's GpuLight");
+static constexpr uint32_t RT_LIGHTF_GOBO = 1u;  // tex_ies[0] is a gobo projected through a spot's cone
+static constexpr uint32_t RT_LIGHTF_HIDE_CAMERA = 2u;  // shape not seen by camera rays (visibleInPrimaryRay false)
+static constexpr uint32_t RT_LIGHTF_HIDE_GLOSSY = 4u;  // shape not seen in glossy / mirror reflections (no card)
+
+// One light portal (12 floats): centre, unit +X / +Y axes, width / height along them. The interior is the side the
+// portal's -Z faces (UsdLux rect convention). Portals guide dome sampling at bounces 0 and 1; they never emit.
+struct RtGpuPortal {
+    float center[3];
+    float ex[3];
+    float ey[3];
+    float width;
+    float height;
+    float pad;
+};
+static_assert(sizeof(RtGpuPortal) == 48, "RtGpuPortal must match the engine's GpuPortal");
+
+struct RtRenderer;
+
+int32_t rt_is_supported();
+RtRenderer* rt_engine_create(int32_t export_win32);
+void rt_engine_destroy(RtRenderer* ptr);
+// The engine core luna_warm.cpp made ahead of time on its worker (rt_engine_park), or null: the render pass takes it
+// instead of starting a second Vulkan device
+void rt_engine_park(RtRenderer* ptr);
+RtRenderer* rt_engine_take();
+int32_t rt_engine_device_uuids(const RtRenderer* ptr, uint8_t* out_dev_uuid, uint8_t* out_drv_uuid);
+
+void rt_set_mesh(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const RtGpuVertex* vertices,
+    uint32_t vertex_count,
+    const uint32_t* indices,
+    uint32_t index_count,
+    uint32_t material_id,
+    uint32_t object_id,
+    float display_r,
+    float display_g,
+    float display_b,
+    int32_t opaque,
+    const float* transforms_col_major_f32,
+    uint32_t transform_count
+);
+int32_t rt_set_mesh_transforms(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const float* transforms_col_major_f32,
+    uint32_t transform_count
+);
+// Sculpt / deform fast path: new vertices for runs of a mesh already set, same vertex count and indices (only
+// positions / normals moved). runs = run_count pairs [first vertex, count] (mesh-local, rt_set_mesh order);
+// vertices = the runs' RtGpuVertex back to back (vertex_count = the sum of the counts). The engine patches only those
+// vertices into its GPU vertex buffer and refits the mesh's BLAS in place (MODE_UPDATE; ALLOW_UPDATE BLAS), never a
+// scene re-upload or another mesh's BLAS rebuild; uv1 / mask / face map / links / transforms stay. 1 = taken;
+// 0 = nothing changed (no such mesh, a run past its vertex count, counts that don't add up): call rt_set_mesh.
+int32_t rt_update_mesh_verts(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const uint32_t* runs,
+    uint32_t run_count,
+    const RtGpuVertex* vertices,
+    uint32_t vertex_count
+);
+// Luna M5 Slice E: each instance's shutter-open (t0) / shutter-close (t1) transform, 16 column-major floats per
+// instance each; count = the mesh's instance count (0 / null clears). 1 = taken, 0 = no such mesh / wrong count.
+int32_t rt_set_mesh_motion_transforms(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const float* t0_col_major_f32,
+    const float* t1_col_major_f32,
+    uint32_t count
+);
+// Luna M5 Slice E: time slices per final render, 1..64 (1 = off, the default): samples split over that many
+// shutter times when a mesh's motion pair moves.
+void rt_set_motion_slices(RtRenderer* ptr, uint32_t slices);
+// rt_set_mesh `opaque` flags (bit 0 = opaque; 0x200 hair, 0x400 shadow catcher, 0x800 pencil below)
+static constexpr int32_t RT_MESH_RAYMASK8 = 0x1000;  // bits 16..23 hold the 8-bit ray mask (RT_RAY_*)
+static constexpr int32_t RT_MESH_HOLDOUT = 0x2000;   // rostrumMatte = 1: object id tagged RT_PICK_TAG_HOLDOUT
+// The secondary UV set (`st1` / `uv1` / `UVMap.001`) of a mesh already set: 2 floats per vertex, count = its vertex
+// count (rt_set_mesh order); null / 0 clears (a mesh without one costs no memory). Call after each rt_set_mesh.
+// 1 = taken.
+int32_t rt_set_mesh_uv1(RtRenderer* ptr, uint64_t mesh_id, const float* uv1, uint32_t count);
+void rt_remove_mesh(RtRenderer* ptr, uint64_t mesh_id);
+// Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; ~0 = unlinked).
+// rt_set_mesh resets both to ~0; call after each rt_set_mesh. 1 = taken.
+int32_t rt_set_mesh_links(RtRenderer* ptr, uint64_t mesh_id, uint64_t light_mask, uint64_t shadow_mask);
+// A light's emission / gobo image (linear RGBA float): uploaded like rt_add_texture_rgbaf, and the engine keeps a
+// luminance copy (at most 256 px a side) to importance-sample textured rect / disk lights (Vose alias table, as the
+// dome). Returns the bindless index for RtGpuLight::tex_ies[0], or RT_TEX_NONE.
+uint32_t rt_add_light_texture(RtRenderer* ptr, uint32_t width, uint32_t height, const float* rgba32f);
+// Every light portal of the scene (count 0 / null clears). They mix with the dome's own sampling (MIS) for NEE at
+// bounces 0 and 1 when a dome is lit.
+void rt_set_light_portals(RtRenderer* ptr, const RtGpuPortal* portals, uint32_t count);
+// rostrum:rt:full_indirect_detail (render setting): SSS and full SVM detail at every bounce, not only the first ones.
+void rt_set_full_indirect_detail(RtRenderer* ptr, int32_t enable);
+void rt_set_materials(RtRenderer* ptr, const RtGpuMaterial* materials, uint32_t count);
+void rt_set_svm_program(
+    RtRenderer* ptr,
+    const RtSvmNode* nodes,
+    uint32_t num_nodes,
+    const float* data_f4,
+    uint32_t num_data_f4
+);
+void rt_set_world_fog(
+    RtRenderer* ptr,
+    float r,
+    float g,
+    float b,
+    float density,
+    float height,
+    float anisotropy
+);
+void rt_set_volumes(
+    RtRenderer* ptr,
+    const RtGpuVolume* volumes,
+    uint32_t num_volumes,
+    const uint32_t* voxels_f16x2,
+    uint32_t num_voxels
+);
+// Luna M5 Slice C: NanoVDB FloatGrid volumes. nvdb_bytes = the unmodified NanoVDB stream (grids concatenated, each
+// 32-byte aligned); volumes[i].dims_offset[3] = its density grid's byte offset; dims_offset[2] = 1 names a second
+// FloatGrid at byte dims_offset[1] (flame, or temperature in kK for blackbody = negative emission strength) driving
+// its emission (else the density grid does). The engine sets dims_offset[0] = 0: the NanoVDB tag. Replaces the
+// previous NanoVDB set; dense grids (rt_set_volumes) are kept, first; the shaders read every volume.
+void rt_set_nanovdb_volumes(
+    RtRenderer* ptr,
+    const RtGpuVolume* volumes,
+    uint32_t num_volumes,
+    const uint8_t* nvdb_bytes,
+    uint64_t num_bytes
+);
+void rt_set_camera_optics(
+    RtRenderer* ptr,
+    float aperture_radius,
+    float focus_distance,
+    int32_t blades,
+    float rotation_rad,
+    float ratio,
+    float filter_width,
+    int32_t pano_type,
+    float fisheye_fov_rad,
+    float fisheye_lens_mm,
+    float ev_gain,
+    float clamp_indirect,
+    float clamp_direct,
+    int32_t lock_accum
+);
+void rt_set_bounce_limits(RtRenderer* ptr, uint32_t diffuse_bounces, uint32_t glossy_bounces);
+void rt_set_volume_bounces(RtRenderer* ptr, int32_t volume_bounces);
+void rt_set_cancel(RtRenderer* ptr, int32_t cancel);
+float rt_get_progress(const RtRenderer* ptr);
+// Bytes of VRAM the renderer may still allocate now (the smallest of its GPUs; 0 = unknown): budgets per-mesh sizes
+// such as adaptive dicing's triangle cap.
+uint64_t rt_vram_free_headroom(const RtRenderer* ptr);
+void rt_set_lights(RtRenderer* ptr, const RtGpuLight* lights, uint32_t count);
+void rt_clear_textures(RtRenderer* ptr);
+// Frees the textures at `ids` (indices from rt_add_texture_* / rt_add_light_texture nothing references any more):
+// their GPU images and CPU copies go, each slot is reused by the next texture added, other indices never move.
+// Unknown, already freed or RT_TEX_NONE ids are skipped. Returns how many were freed.
+uint32_t rt_release_textures(RtRenderer* ptr, const uint32_t* ids, uint32_t count);
+// Sampled textures get a full mip chain and, with ROSTRUM_RT_TEX_COMPRESS unset or 1 on a GPU with BC support,
+// BC7 (8-bit, srgb = colour data, else linear: normal / data maps are never sRGB-compressed) or BC6H (float) when
+// both sides are >= 256 px; smaller textures and non-BC GPUs stay RGBA8 / RGBA16F. Bit 1 of `srgb` (RT_TEX_NORMAL_MAP)
+// marks a tangent-space normal map (linear, renormalised mips). Returns the bindless index or RT_TEX_NONE.
+static constexpr int32_t RT_TEX_SRGB = 1;
+static constexpr int32_t RT_TEX_NORMAL_MAP = 2;
+uint32_t rt_add_texture_rgba8(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* rgba, int32_t srgb);
+// High dynamic range (EXR / HDR / half / float images): 4 floats per pixel, linear. `flags` as rt_add_texture_rgba8
+// (RT_TEX_SRGB is ignored).
+uint32_t rt_add_texture_rgbaf(RtRenderer* ptr, uint32_t width, uint32_t height, const float* rgba, int32_t flags);
+// Disk texture cache fast path (engine tex_cache.rs stamp key): a picture file is known by its canonical absolute
+// path (UTF-8), file size, last write time (`mtime_ticks`: the host's file-clock count, only compared for equality)
+// and `host_version` (bump when the host's file decode changes the pixels it uploads), plus the upload `flags`.
+// rt_add_texture_cached: the cached chain of an unchanged file straight to a texture (no decode, no pixel hash),
+// identical to what rt_add_texture_rgba8 / rt_add_texture_rgbaf build from the decoded pixels with the same `flags`.
+// Returns the bindless index, or RT_TEX_NONE on a miss (cache off, unknown / changed file, stale entry, another
+// format on this device, table full): then decode and upload with the *_stamped call, which records the stamp so
+// the next load hits. rt_tex_cache_probe: 1 when rt_add_texture_cached would likely hit (reads only a tiny alias
+// file), else 0. The *_stamped uploads behave exactly as rt_add_texture_rgba8 / rt_add_texture_rgbaf (`srgb` /
+// `flags` the same, and the same value as the stamp's flags); a null `path_utf8` records nothing.
+uint32_t rt_add_texture_cached(RtRenderer* ptr, const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                               uint32_t host_version, int32_t flags);
+int32_t rt_tex_cache_probe(const RtRenderer* ptr, const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                           uint32_t host_version, int32_t flags);
+uint32_t rt_add_texture_rgba8_stamped(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* rgba,
+                                      int32_t srgb, const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                                      uint32_t host_version);
+uint32_t rt_add_texture_rgbaf_stamped(RtRenderer* ptr, uint32_t width, uint32_t height, const float* rgba,
+                                      int32_t flags, const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                                      uint32_t host_version);
+int32_t rt_set_dome_hdri(
+    RtRenderer* ptr,
+    uint32_t width,
+    uint32_t height,
+    const float* rgba32f,
+    float r_col,
+    float g_col,
+    float b_col,
+    float intensity,
+    float rot_rad,
+    int32_t visible
+);
+// The dome HDRI by file stamp (as the texture cache above: canonical absolute path UTF-8, size, last write time,
+// host decoder version). rt_set_dome_hdri_cached: the cached pixels + importance table of an unchanged file become
+// the dome with no decode and no table build; 1 = set, 0 = a miss (nothing changed): decode the file and call
+// rt_set_dome_hdri_stamped, which sets it exactly as rt_set_dome_hdri and writes pixels + table to the disk cache on
+// a background thread (a null path_utf8 records nothing). rt_dome_cache_probe: 1 when the cached call would likely
+// hit (reads only a tiny alias file), else 0.
+int32_t rt_dome_cache_probe(const RtRenderer* ptr, const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                            uint32_t host_version);
+int32_t rt_set_dome_hdri_cached(RtRenderer* ptr, const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                                uint32_t host_version, float r_col, float g_col, float b_col, float intensity,
+                                float rot_rad, int32_t visible);
+int32_t rt_set_dome_hdri_stamped(RtRenderer* ptr, uint32_t width, uint32_t height, const float* rgba32f, float r_col,
+                                 float g_col, float b_col, float intensity, float rot_rad, int32_t visible,
+                                 const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
+                                 uint32_t host_version);
+int32_t rt_render_frame(
+    RtRenderer* ptr,
+    uint32_t width,
+    uint32_t height,
+    const float* view_col_major,
+    const float* proj_col_major,
+    uint32_t spp,
+    uint32_t max_bounces,
+    int32_t denoise,
+    int32_t reset_accum,
+    float* out_color_rgba32f,
+    float* out_depth_f32
+);
+
+// Interactive 5-pass mode (G-Buffer -> ReSTIR DI -> Indirect GI + Spatial Hash Cache -> SVGF -> Composite)
+int32_t rt_render_interactive(
+    RtRenderer* ptr,
+    uint32_t width,
+    uint32_t height,
+    const float* view_col_major,
+    const float* proj_col_major,
+    int32_t enable_gi,
+    int32_t enable_svgf,
+    int32_t reset_history,
+    float* out_color_rgba32f,
+    float* out_depth_f32
+);
+
+// Zero-copy Vulkan -> OpenGL Win32 external memory / semaphore interop
+int32_t rt_get_interop_handles(
+    const RtRenderer* ptr,
+    intptr_t* out_color_handle,
+    uint64_t* out_color_size,
+    intptr_t* out_depth_handle,
+    uint64_t* out_depth_size,
+    intptr_t* out_sem_ready,
+    intptr_t* out_sem_done
+);
+
+void rt_notify_gl_done(RtRenderer* ptr);
+void rt_wait_idle(RtRenderer* ptr);
+void rt_set_idle_refine(RtRenderer* ptr, int32_t enable);
+void rt_set_render_flags(RtRenderer* ptr, int32_t cast_shadows, int32_t transparent_bg);
+void rt_set_aov_mask(RtRenderer* ptr, uint32_t mask);
+void rt_set_dome_light_group(RtRenderer* ptr, uint32_t lg_one_based);
+// rostrum:rt:path_guiding (default 1): 0 keeps final renders unguided. Guiding runs only for final renders of
+// >= 32 spp (the table is sized from free VRAM); ROSTRUM_RT_PATH_GUIDING=0 turns it off whatever this says.
+void rt_set_path_guiding(RtRenderer* ptr, int32_t enable);
+// rostrum:rt:noise_threshold (Cycles' adaptive_threshold, default 0.01; 0 = adaptive sampling off: every pixel takes
+// every sample) and rostrum:rt:min_samples (0 = automatic: max(ceil(16 / threshold^0.3), 16, spp / 4)).
+void rt_set_adaptive_sampling(RtRenderer* ptr, float noise_threshold, uint32_t min_samples);
+// rostrum:rt:caustics (default 1): 0 turns MNEE and the caustic photon map off; smooth glass then casts the
+// approximate transparent shadow of rough glass (no focused spots, no black shadow).
+void rt_set_caustics(RtRenderer* ptr, int32_t enable);
+// rostrum:rt:pixel_filter: "box" | "tent" | "gaussian" | "blackman_harris" (default, as Cycles) | "mitchell", any
+// case; null / unknown = blackman_harris. Width in pixels: rt_set_camera_optics' filter_width (1.5 default).
+void rt_set_pixel_filter(RtRenderer* ptr, const char* name);
+// rostrum:rt:temporal_denoise (default 0): 1 = each denoised final frame of a sequence is blended with the previous
+// frames' (motion-reprojected, disocclusion-rejected). Add RT_AOV_MOTION and RT_AOV_PRIM_DEPTH_SC to the AOV mask.
+void rt_set_temporal_denoise(RtRenderer* ptr, int32_t enable);
+// Wave 24: a final render that will be denoised with OIDN is coming: OIDN's DLL load + device init start on a worker
+// thread now (overlapping the scene sync and the path tracing), joined by the first denoise. Call before the sync.
+void rt_oidn_prewarm(RtRenderer* ptr);
+// rostrum:rt:deep_samples (default 0): final renders keep up to 8 deep samples per pixel (OpenEXR deep data: one
+// per surface depth the pixel's samples first hit, front to back; misses add none).
+void rt_set_deep_samples(RtRenderer* ptr, int32_t enable);
+// One pixel's deep samples (std430, 272 bytes; the engine's DeepPixelList). z / zBack: camera-space depth along the
+// view axis (scene units); alpha: coverage 0..1; rgb: colour premultiplied by alpha (linear, scene-referred).
+struct RtDeepSample {
+    float z, zBack, alpha, _pad;
+    float r, g, b, _pad2;
+};
+struct RtDeepPixel {
+    uint32_t count;  // samples[0 .. count - 1] are valid, sorted by z
+    uint32_t _pad[3];
+    RtDeepSample samples[8];
+};
+// The last final render's deep pixels (width x height, row-major in the colour readback's order) into dst
+// (dst_bytes >= width * height * sizeof(RtDeepPixel)); out_w / out_h get the size. 1 = copied, 0 = off / none / small.
+int32_t rt_read_deep_samples(const RtRenderer* ptr, void* dst, uint64_t dst_bytes, uint32_t* out_w, uint32_t* out_h);
+int32_t rt_read_aov(const RtRenderer* ptr, uint32_t aov_id, float* dst, uint32_t floats_per_pixel);
+
+static constexpr uint32_t RT_AOV_TRANS = 0u;
+static constexpr uint32_t RT_AOV_EMIT = 1u;
+static constexpr uint32_t RT_AOV_BG = 2u;
+static constexpr uint32_t RT_AOV_VOL = 3u;
+static constexpr uint32_t RT_AOV_DIFF_DIRECT = 4u;
+static constexpr uint32_t RT_AOV_POS = 5u;
+static constexpr uint32_t RT_AOV_UV = 6u;
+static constexpr uint32_t RT_AOV_AO = 7u;
+static constexpr uint32_t RT_AOV_PRIM_DEPTH_SC = 8u;
+static constexpr uint32_t RT_AOV_MOTION = 9u;
+static constexpr uint32_t RT_AOV_CRYPTO0 = 10u;
+static constexpr uint32_t RT_AOV_CRYPTO1 = 11u;
+static constexpr uint32_t RT_AOV_CRYPTO2 = 12u;
+static constexpr uint32_t RT_AOV_LG0 = 13u;
+static constexpr uint32_t RT_AOV_LG1 = 14u;
+static constexpr uint32_t RT_AOV_LG2 = 15u;
+static constexpr uint32_t RT_AOV_LG3 = 16u;
+static constexpr uint32_t RT_AOV_LG4 = 17u;
+static constexpr uint32_t RT_AOV_LG5 = 18u;
+static constexpr uint32_t RT_AOV_LG6 = 19u;
+static constexpr uint32_t RT_AOV_LG7 = 20u;
+static constexpr uint32_t RT_AOV_LG_REST = 21u;
+static constexpr uint32_t RT_AOV_BUILTIN_BIT = 22u;
+static constexpr uint32_t RT_AOV_BUILTIN_DIFFUSE = 100u;
+static constexpr uint32_t RT_AOV_BUILTIN_GLOSSY = 101u;
+static constexpr uint32_t RT_AOV_BUILTIN_ALBEDO = 102u;
+static constexpr uint32_t RT_AOV_BUILTIN_NORMAL = 103u;
+
+void rt_log_tag(const char* msg);
+
+// --- Luna Raster viewport (engine/src/raster.rs): view modes, clay mask, pick ---
+// View modes (rostrum:rt:view_mode). Outside RENDERED, rt_render_interactive draws Luna Raster and the
+// BLAS / TLAS builds wait until RENDERED (or a final render) needs them.
+static constexpr int32_t RT_VIEW_SOLID = 0;
+static constexpr int32_t RT_VIEW_WIREFRAME = 1;
+static constexpr int32_t RT_VIEW_MATERIAL = 2;
+static constexpr int32_t RT_VIEW_RENDERED = 3;
+// rt_set_raster_options flags
+static constexpr uint32_t RT_RASTER_XRAY = 1u;
+static constexpr uint32_t RT_RASTER_CAVITY = 2u;
+static constexpr uint32_t RT_RASTER_WIRE_OVERLAY = 4u;
+static constexpr uint32_t RT_RASTER_TEXTURED = 16u;
+static constexpr uint32_t RT_RASTER_SINGLE_COLOR = 32u;
+// rt_pick_region: object id of an empty pixel; tag bits on a hit's object id
+static constexpr uint32_t RT_PICK_NONE = 0xFFFFFFFFu;
+static constexpr uint32_t RT_PICK_TAG_HAIR = 0x80000000u;
+static constexpr uint32_t RT_PICK_TAG_SHADOW_CATCHER = 0x40000000u;
+static constexpr uint32_t RT_PICK_TAG_HOLDOUT = 0x20000000u;
+static constexpr uint32_t RT_PICK_ID_MASK = 0x1FFFFFFFu;
+
+int32_t rt_is_vulkan_supported();
+int32_t rt_engine_supports_rt(const RtRenderer* ptr);
+int32_t rt_view_mode_from_str(const char* text);  // -1 = not a view mode
+void rt_set_view_mode(RtRenderer* ptr, int32_t mode);
+int32_t rt_get_view_mode(const RtRenderer* ptr);
+
+// --- Live viewport AI denoise (engine/src/dlss_rr.rs ViewportDlssMode): DLSS 4.5 Ray Reconstruction in
+// rt_render_interactive on an NVIDIA RTX GPU (rostrum:rt:viewport_dlss), else SVGF + OIDN idle refine ---
+static constexpr int32_t RT_VIEWPORT_DLSS_AUTO = 0;     // Quality's input size while moving, DLAA when still
+static constexpr int32_t RT_VIEWPORT_DLSS_QUALITY = 1;  // always Quality's input size, upscaled
+static constexpr int32_t RT_VIEWPORT_DLSS_DLAA = 2;     // always the full size ("native")
+static constexpr int32_t RT_VIEWPORT_DLSS_OFF = 3;      // SVGF + OIDN
+// 1 when this engine's viewport can use DLSS-RR (makes NVIDIA NGX's state on the first call: render thread)
+int32_t rt_engine_supports_dlss_rr(RtRenderer* ptr);
+int32_t rt_viewport_dlss_from_str(const char* text);  // "auto" | "quality" | "dlaa" | "native" | "off"; -1 = none
+void rt_set_viewport_dlss(RtRenderer* ptr, int32_t mode);
+void rt_set_raster_options(
+    RtRenderer* ptr,
+    uint32_t flags,
+    float xray_alpha,
+    float wire_width_px,
+    float cavity_strength,
+    float rim_strength,
+    const float* wire_rgba,  // 4 floats or null
+    const float* clay_rgb    // 3 floats or null
+);
+// Raster look beyond rt_set_raster_options: material mode's dome IBL strength (1 = the path tracer's dome), hair
+// ribbons' width against the curves' own widths (1 = as authored), VDB proxies' bounds-grid opacity (0 = none).
+void rt_set_raster_look(RtRenderer* ptr, float ibl_strength, float hair_width_scale, float volume_grid_alpha);
+// Projected decals: Luna Raster's material view (deferred, against its depth) and the path tracer (over each surface
+// hit's base colour, before lighting). Per decal: 16 floats world -> unit box (a GfMatrix4f's own memory), a texture
+// id (rt_add_texture_*), opacity 0..1, angle fade in degrees (180 = none), a target count (0 = every surface, at most
+// 4), 4 target object ids (rt_set_mesh object ids) and a blend (`multiply`: 1 = Multiply, 0 = Mix; null = all Mix).
+// count 0 clears. The same set again changes nothing. 1 = applied.
+int32_t rt_set_raster_decals(
+    RtRenderer* ptr,
+    uint32_t count,
+    const float* world_to_box_col_major,
+    const uint32_t* texture_ids,
+    const float* opacity,
+    const float* fade_deg,
+    const uint32_t* target_counts,
+    const uint32_t* targets,
+    const uint32_t* multiply
+);
+// rt_set_mesh `opaque` flag: a Grease Pencil mesh, drawn flat in its display colour in Luna Raster's solid view.
+static constexpr int32_t RT_MESH_PENCIL = 0x800;
+// count = the mesh's vertex count (rt_set_mesh order), or 0 / null to clear. Call after each rt_set_mesh.
+int32_t rt_set_mesh_mask_shade(RtRenderer* ptr, uint64_t mesh_id, const float* shade, uint32_t count);
+int32_t rt_render_raster(
+    RtRenderer* ptr,
+    uint32_t width,
+    uint32_t height,
+    const float* view_col_major,
+    const float* proj_col_major,
+    float* out_color_rgba32f,
+    float* out_depth_f32
+);
+// Region of the last raster frame, rows bottom-up. out_ids: 4 uint32 per pixel (object id | tags, instance,
+// Hydra face (rt_set_mesh_face_map; the triangle when the mesh has no table, RT_PICK_NO_ELEMENT past its end;
+// hair: its segment's prism triangle), triangle in mesh); out_depth: 1 float per pixel or null.
+int32_t rt_pick_region(
+    RtRenderer* ptr,
+    uint32_t x,
+    uint32_t y,
+    uint32_t w,
+    uint32_t h,
+    uint32_t* out_ids,
+    float* out_depth
+);
+static constexpr uint32_t RT_PICK_NO_ELEMENT = 0xFFFFFFFFu;
+// Hydra's face for each triangle of a mesh (rt_set_mesh order, count = index count / 3); null / 0 clears.
+// Call after each rt_set_mesh (it drops the old table). 1 = taken.
+int32_t rt_set_mesh_face_map(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* faces, uint32_t count);
+// Makes the pick target hold the width x height picture through view / proj (GL, column-major): the last raster
+// frame when it is that picture, else one pick-only raster frame (of any size: refused only while the live targets
+// are shared with another device at another size). 1 = ready for rt_pick_region; 0 = refused or failed.
+int32_t rt_pick_prepare(
+    RtRenderer* ptr, uint32_t width, uint32_t height, const float* view_col_major, const float* proj_col_major);
+// As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them; tag bits ignored) left out of
+// the pick frame. hidden_count > 0 always draws a pick-only raster frame without them, never kept for a later reuse.
+int32_t rt_pick_prepare_hiding(RtRenderer* ptr, uint32_t width, uint32_t height, const float* view_col_major,
+                               const float* proj_col_major, const uint32_t* hidden, uint32_t hidden_count);
+// World-space unit geometric normal of a picked triangle (object id, instance, triangle = rt_pick_region slots
+// 0, 1, 3). 1 = written.
+int32_t rt_pick_normal(const RtRenderer* ptr, uint32_t object_id, uint32_t instance, uint32_t triangle, float* out_xyz);
+
+}  // extern "C"

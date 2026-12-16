@@ -1,0 +1,105 @@
+#pragma once
+
+#include "scene.h"
+
+#include <pxr/base/vt/dictionary.h>
+#include <pxr/imaging/hd/command.h>
+#include <pxr/imaging/hd/renderDelegate.h>
+#include <pxr/imaging/hd/resourceRegistry.h>
+
+#include <map>
+#include <string>
+
+PXR_NAMESPACE_OPEN_SCOPE
+
+class HdRostrumRTRenderPass;
+
+class HdRostrumRTDelegate final : public HdRenderDelegate {
+public:
+    explicit HdRostrumRTDelegate(HdRenderSettingsMap const &settings);
+    ~HdRostrumRTDelegate() override = default;
+
+    TfTokenVector const &GetSupportedRprimTypes() const override;
+    TfTokenVector const &GetSupportedSprimTypes() const override;
+    TfTokenVector const &GetSupportedBprimTypes() const override;
+    HdResourceRegistrySharedPtr GetResourceRegistry() const override { return _registry; }
+    HdRenderParam *GetRenderParam() const override { return nullptr; }
+
+    HdRenderPassSharedPtr CreateRenderPass(HdRenderIndex *index,
+                                           HdRprimCollection const &collection) override;
+    HdInstancer *CreateInstancer(HdSceneDelegate *delegate, SdfPath const &id) override;
+    void DestroyInstancer(HdInstancer *instancer) override;
+    HdRprim *CreateRprim(TfToken const &typeId, SdfPath const &id) override;
+    void DestroyRprim(HdRprim *prim) override;
+    HdSprim *CreateSprim(TfToken const &typeId, SdfPath const &id) override;
+    HdSprim *CreateFallbackSprim(TfToken const &typeId) override;
+    void DestroySprim(HdSprim *prim) override;
+    HdBprim *CreateBprim(TfToken const &typeId, SdfPath const &id) override;
+    HdBprim *CreateFallbackBprim(TfToken const &typeId) override;
+    void DestroyBprim(HdBprim *prim) override;
+    void CommitResources(HdChangeTracker *) override {}
+    // rostrum:rt:pick (core hydra.cpp Hydra::pick / Hydra::ids): a pick through the live viewport pass's engine,
+    // answered in GetRenderStats' "rostrum:rt:pick" (renderPass.cpp Pick for the keys); false = no live pass or
+    // Luna refused, and the answer is empty.
+    // rostrum:rt:rhi_done (core hydra.cpp Hydra::rhi_done): the window's native view took the last shared picture
+    // (renderPass.cpp RhiDone); false = no live pass.
+    // rostrum:rt:write_rows (core hydra.cpp Hydra::write_rows): a live sculpt step's rows into the mesh `path` in
+    // place (mesh.cpp RtWriteMeshRows); args "path" (SdfPath), "rows" (uint64: the prim's point count), "runs"
+    // (VtUIntArray [first, count, ...]), "points" / "normals" (VtVec3fArray, the runs' rows back to back). False =
+    // not taken (the caller sets the stage): see _liveRows for when Luna's mesh may be behind the stage.
+    HdCommandDescriptors GetCommandDescriptors() const override;
+    bool InvokeCommand(TfToken const &command, HdCommandArgs const &args) override;
+
+    HdAovDescriptor GetDefaultAovDescriptor(TfToken const &name) const override;
+    TfTokenVector GetMaterialRenderContexts() const override;
+
+    RtScene &Scene() { return _scene; }
+    float SettingFloat(char const *key, float fallback) const;
+    int SettingInt(char const *key, int fallback) const;
+    bool SettingBool(char const *key, bool fallback) const;
+    VtValue const *SettingValue(char const *key) const;
+    VtDictionary GetRenderStats() const override;
+    void SetProgress(double frac) { _progressDone = frac; }
+    // The interactive pass (the viewport's) and whether its engine has hardware RT: picks go through it, and
+    // GetRenderStats says "rostrum:rt:supportsRt" (core luna_policy.h sends Rendered to Cycles without it).
+    void SetLivePass(HdRostrumRTRenderPass *pass, bool supportsRt)
+    {
+        _livePass = pass;
+        _supportsRt = supportsRt ? 1 : 0;
+    }
+    // Whether the live viewport's engine can use DLSS-RR (rt_engine_supports_dlss_rr, asked by the pass in Rendered):
+    // GetRenderStats says "rostrum:rt:supportsDlssRr" (the window shows its AI denoise control only when it is 1)
+    void SetSupportsDlssRr(bool supported) { _supportsDlssRr = supported ? 1 : 0; }
+    void ClearLivePass(HdRostrumRTRenderPass const *pass)
+    {
+        if (_livePass == pass) _livePass = nullptr;
+    }
+    // The last live picture for the window's native Qt RHI view (renderPass.cpp _ExecuteRhi: its keys), published by
+    // GetRenderStats as "rostrum:rt:rhi"; empty when the live pass drew none
+    void SetRhiFrame(VtDictionary frame) { _rhiFrame = std::move(frame); }
+
+private:
+    HdResourceRegistrySharedPtr _registry;
+    RtScene _scene;
+    double _progressDone = 0.0;
+    HdRostrumRTRenderPass *_livePass = nullptr;
+    int _supportsRt = -1;  // -1 = no live engine yet
+    int _supportsDlssRr = -1;  // -1 = not asked yet (no live Rendered frame yet)
+    VtDictionary _pickResult;
+    VtDictionary _rhiFrame;
+    // rostrum:rt:write_rows per mesh: the geomVersion its rows were last written at (`pending` false), or, after a
+    // step it didn't take (the caller then set the stage's arrays whole), the geomVersion Luna's mesh had then
+    // (`pending` true). Rows are taken only onto a mesh that holds everything the stage does: one this command last
+    // wrote (same version), or one Sync rebuilt since the stage was last set whole (a new version). A version this
+    // command didn't make while not pending: Hydra re-synced the prim from the stage, which lacks the rows taken
+    // since; not taken, so the caller sets the stage whole again. The first step on a mesh is never taken (it may
+    // have a stage change Luna has not synced yet).
+    struct LiveRows {
+        uint32_t version = 0;
+        bool pending = true;
+    };
+    std::map<SdfPath, LiveRows> _liveRows;
+    bool _WriteRows(HdCommandArgs const &args);
+};
+
+PXR_NAMESPACE_CLOSE_SCOPE

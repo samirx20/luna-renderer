@@ -1,0 +1,19 @@
+Luna renderer
+Copyright 2026 Samrendra Maurya
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Luna was built as the ray-traced renderer of Rostrum 3D.
+
+Parts of the shading code (engine/shaders/bsdf.slang and related files) are
+written to match the behaviour and formulas of Blender's Cycles renderer
+(Principled BSDF, bump, thin glass, thin-film iridescence, hair).
+Cycles is Copyright Blender Foundation and is licensed under the Apache
+License, Version 2.0.
+
+Not included in this repository (each under its own licence, fetched or
+installed separately):
+- OpenUSD / Hydra (Tomorrow Open Source Technology License 1.0)
+- Intel Open Image Denoise 2 (Apache License 2.0), loaded at run time
+- Slang shader compiler (Apache License 2.0 with LLVM exception), build time
+- NVIDIA DLSS SDK (NVIDIA's own licence), optional, build time only

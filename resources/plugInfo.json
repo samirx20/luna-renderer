@@ -1,0 +1,20 @@
+{
+    "Plugins": [
+        {
+            "Info": {
+                "Types": {
+                    "HdRostrumRTPlugin": {
+                        "bases": [ "HdRendererPlugin" ],
+                        "displayName": "Luna",
+                        "priority": 0
+                    }
+                }
+            },
+            "LibraryPath": "../hdRostrumRT.dll",
+            "Name": "hdRostrumRT",
+            "ResourcePath": "resources",
+            "Root": "..",
+            "Type": "library"
+        }
+    ]
+}

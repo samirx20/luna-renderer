@@ -1,0 +1,24 @@
+[workspace]
+
+[package]
+name = "rostrum-rt"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Hardware Ray-Query (Vulkan 1.3 + Slang) fast GPU renderer for Rostrum3D"
+
+[lib]
+name = "rostrum_rt"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "rt_bench"
+path = "src/bin/rt_bench.rs"
+
+[dependencies]
+ash = "0.38"
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = "0.32"
+half = "2.7"
+libloading = "0.9"
+png = "0.18"
