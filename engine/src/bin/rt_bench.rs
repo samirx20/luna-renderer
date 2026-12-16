@@ -218,7 +218,12 @@ fn run_cornell_bench(r: &mut RtRenderer, out_dir: &PathBuf) -> Result<(), String
 }
 
 fn main() {
-    let out_dir = PathBuf::from(r"C:\Users\Sam\.gemini\antigravity\brain\5b09e573-c27e-479f-85eb-f48eeef7ce70\scratch\rt_bench");
+    // Where the pictures go: the first argument, else rt_bench in the system's temp folder.
+    let out_dir = std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("rt_bench"));
+    std::fs::create_dir_all(&out_dir).expect("could not make the output folder");
     let mut r = RtRenderer::new(false).expect("RtRenderer::new failed");
     println!("Rostrum Fast RT GPU: {}", r.ctx.device_name);
     run_white_furnace(&mut r).expect("white furnace failed");
