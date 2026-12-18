@@ -24,6 +24,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <initializer_list>
+#include <filesystem>
 #include <sstream>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -175,7 +176,7 @@ float IesLerp(std::vector<double> const &angles, double const *vals, double a, f
 RtIesProfile ParseIes(std::string const &path)
 {
     RtIesProfile p;
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);  // UTF-8 (USD's asset paths): a narrow name is ANSI
     if (!f) { p.error = "cannot open"; return p; }
     // Keyword lines until TILT=
     std::string line, tilt;
@@ -293,8 +294,8 @@ void HdRostrumRTLight::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *b
     if (auto m = HdXformSchema::GetFromParent(prim.dataSource).GetMatrix()) l.xform = m->GetTypedValue(0.0f);
     l.color = r.Typed<GfVec3f>(HdLightTokens->color, GfVec3f(1));
     if (r.Typed<bool>(HdLightTokens->enableColorTemperature, false)) {
-        l.color = GfCompMult(l.color, UsdLuxBlackbodyTemperatureAsRgb(
-                                          r.Typed<float>(HdLightTokens->colorTemperature, 6500.0f)));
+        l.colorTemperature = r.Typed<float>(HdLightTokens->colorTemperature, 6500.0f);
+        l.color = GfCompMult(l.color, UsdLuxBlackbodyTemperatureAsRgb(l.colorTemperature));
     }
     l.intensity = r.Typed<float>(HdLightTokens->intensity, 1.0f) *
                   std::exp2(r.Typed<float>(HdLightTokens->exposure, 0.0f));

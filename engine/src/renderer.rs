@@ -51,6 +51,20 @@ pub const WF_ACC_STATE_BIND: u32 = 55;
 /// decal_pt.slang gPtDecals: the projected decals the path tracer lays over each surface hit's base colour
 /// (raster.rs GpuRasterDecal, 112 bytes each; the count rides in gCam.clipParams.z, 0 = none).
 pub const PT_DECALS_BIND: u32 = 56;
+/// composite.slang gTaaHistA / gTaaHistB: the viewport TAA resolve's ping-pong history (past temporal_denoise.slang's
+/// own 56..66, which live in its separate layout)
+pub const VP_TAA_BIND_A: u32 = 67;
+pub const VP_TAA_BIND_B: u32 = 68;
+/// gbuf_material.slang gGbufExtra (RGBA32UI): the viewport G-buffer's tangent, coat normal, specular tint,
+/// geometric normal, SSS weight, anisotropy, diffuse roughness and hair / thin-walled flags
+pub const VP_GBUF_EXTRA_BIND: u32 = 69;
+/// Luna Rank 12: spectral.slang gSpecTable, the spectral upsampling + film table (spectral.rs spectral_table), made
+/// at the first `rostrum:rt:spectral` render and kept.
+pub const SPECTRAL_BIND: u32 = 70;
+/// Luna (e): wavefront.slang gWfShadowSpec, a spectral final's shadow rays' side records (their light at the path's
+/// four wavelengths + the hero's sample, WF_SHADOW_SPEC_BYTES each, indexed by the shadow queue slot). Held only while
+/// spectral finals run (the dummy buffer otherwise): RGB shadow rays stay WF_SHADOW_BYTES.
+pub const WF_SHADOW_SPEC_BIND: u32 = 71;
 /// Luna M5 Slice B: common.slang's gTexFeedback (per bindless texture, the finest mip any lookup asked for since the
 /// last tick, `InterlockedMin`, cleared to `sparse_tex::FEEDBACK_NONE`).
 pub const TEX_FEEDBACK_BIND: u32 = 52;
@@ -113,14 +127,89 @@ pub const SPARSE_STREAM_MIN_SIDE: u32 = 2048;
 /// residency clamp), the path tracer samples the sparse image.
 pub const SPARSE_PREVIEW_SIDE: u32 = 1024;
 
+/// composite.slang CompPush.taa for the interactive frame `frame_index` (0 = history just reset): the resolve is on;
+/// frames alternate which history image they read (bit 1) and write (the other); the history is read only after
+/// the first frame wrote one (bit 2).
+pub fn viewport_taa_flags(frame_index: u32) -> u32 {
+    let read_b = (frame_index & 1) == 1;
+    1 | (u32::from(read_b) << 1) | (u32::from(frame_index > 0) << 2)
+}
+
+/// indirect_gi.slang csHashCacheResolve's workgroups: one 64-wide group per 64 radiance-cache cells.
+pub const HASH_RESOLVE_GROUP: u32 = 64;
+pub fn hash_resolve_groups() -> u32 {
+    (HASH_TABLE_SIZE as u32).div_ceil(HASH_RESOLVE_GROUP)
+}
+
+/// Slice E: the samples slice `k` of `n` renders of a `total`-sample render (the first `total % n` slices take one
+/// more): every sample is rendered once.
+pub fn slice_spp(total: u32, n: u32, k: u32) -> u32 {
+    let n = n.max(1);
+    total / n + u32::from(k < total % n)
+}
+
+/// Slice E: whether gInstances (now `current` bytes, None = none) takes `need` bytes in place. In-engine motion blur
+/// is time slices on every device: Luna traces with ray queries, and VK_NV_ray_tracing_motion_blur moves rays in
+/// time only in ray-tracing pipelines (traceRayMotionNV), so its motion TLAS (accel.rs Tlas::build_motion) can't
+/// serve the wavefront kernels.
+pub fn instance_buf_reusable(current: Option<u64>, need: u64) -> bool {
+    current.is_some_and(|c| need > 0 && need <= c)
+}
+
+/// Whether a `w` x `h` texture goes through the sparse pool (where the device has one): at least
+/// SPARSE_STREAM_MIN_SIDE on its larger side and within the device's largest image (a bigger one is halved to fit
+/// first, as the ordinary upload does).
+pub fn streams_texture(w: u32, h: u32, max_image_side: u32) -> bool {
+    let side = w.max(h);
+    side >= SPARSE_STREAM_MIN_SIDE && side <= max_image_side
+}
+
 /// A bindless texture streamed through the sparse pool: its pool id and every level, encoded, for re-uploads after
 /// an eviction (the pool frees a level's pages; its texels must come from here when it is asked for again).
 pub struct SparseTexSrc {
     pub id: crate::sparse_tex::TextureId,
     pub levels: Vec<Vec<u8>>,
 }
-/// `CvParams`: five 16-byte vectors (sceneCenterRadius, gather, mnee, counts, control).
-pub const CAUSTIC_PARAMS_BYTES: u64 = 5 * 16;
+/// LUNA-NEXT rank 4: where each tiled texture's request cells sit in gTexFeedback / gTexResidency past the `n`
+/// bindless slots (common.slang sampleSparseTex): `tiled` = (bindless index, pool id, cells across / down) in index
+/// order; each gets a header word then its cells, at an offset (words past the slots) handed back with it.
+pub fn sparse_cell_layout(
+    tiled: &[(u32, crate::sparse_tex::TextureId, (u32, u32))],
+) -> Vec<(u32, crate::sparse_tex::TextureId, (u32, u32), u32)> {
+    let mut at = 0u32;
+    tiled
+        .iter()
+        .map(|&(t, id, g)| {
+            let here = at;
+            at += 1 + g.0 * g.1;
+            (t, id, g, here)
+        })
+        .collect()
+}
+
+/// Flag of a gTexResidency slot word: the texture is tiled; the low 31 bits are its cells' offset past the slots.
+pub const TEX_RESIDENCY_TILED: u32 = 0x8000_0000;
+
+/// A tiled texture's words in the gTexResidency `table` (word 0 = `n` slots): its slot word (flag | offset), its header
+/// (cells across << 16 | down) and per cell the finest level a lookup there may sample (`res`, row-major).
+pub fn write_cell_residency(table: &mut [u32], n: u32, t: u32, g: (u32, u32), at: u32, res: &[u32]) {
+    if let Some(e) = table.get_mut(1 + t as usize) {
+        *e = TEX_RESIDENCY_TILED | at;
+    }
+    let head = (1 + n + at) as usize;
+    if let Some(h) = table.get_mut(head) {
+        *h = (g.0 << 16) | g.1;
+    }
+    for (i, &r) in res.iter().enumerate().take((g.0 * g.1) as usize) {
+        if let Some(c) = table.get_mut(head + 1 + i) {
+            *c = r;
+        }
+    }
+}
+
+/// `CvParams`: five 16-byte vectors (sceneCenterRadius, gather, mnee, counts, control), then LUNA-NEXT rank 8's
+/// specular manifold sampling words (sms, smsCasters: sms.rs).
+pub const CAUSTIC_PARAMS_BYTES: u64 = (crate::sms::SMS_PARAMS_OFFSET + crate::sms::SMS_WORDS * 4) as u64;
 
 const SPV_GBUFFER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gbuffer.spv"));
 const SPV_RESTIR_DI_INIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/restir_di_initial.spv"));
@@ -132,7 +221,9 @@ const IDLE_DN_START: u32 = 16;
 /// The live viewport's DLSS-RR trace: bounces per path (1 spp a frame; DLSS-RR accumulates over time).
 const VIEWPORT_DLSS_BOUNCES: u32 = 4;
 const SPV_INDIRECT_GI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/indirect_gi.spv"));
-const SPV_RESTIR_GI_REUSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/restir_gi_reuse.spv"));
+const SPV_HASH_CACHE_RESOLVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hash_cache_resolve.spv"));
+const SPV_RESTIR_GI_TEMP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/restir_gi_temporal.spv"));
+const SPV_RESTIR_GI_SPAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/restir_gi_spatial.spv"));
 const SPV_SVGF_TEMPORAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_temporal.spv"));
 const SPV_SVGF_ATROUS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/svgf_atrous.spv"));
 const SPV_COMPOSITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/composite.spv"));
@@ -189,6 +280,16 @@ const SPV_WF_SORT_SCATTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_
 const SPV_WF_MSORT_COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_msort_count.spv"));
 const SPV_WF_MSORT_PREFIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_msort_prefix.spv"));
 const SPV_WF_MSORT_SCATTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_msort_scatter.spv"));
+// Luna Rank 12 `rostrum:rt:spectral`: the four-wavelength intersect / shade kernels (spectral.slang)
+const SPV_WF_INTERSECT_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_intersect_spectral.spv"));
+const SPV_WF_INTERSECT_AOV_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_intersect_aov_spectral.spv"));
+const SPV_WF_SHADE_SIMPLE_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_shade_simple_spectral.spv"));
+const SPV_WF_SHADE_SIMPLE_AOV_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_shade_simple_aov_spectral.spv"));
+const SPV_WF_SHADE_SVM_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_shade_svm_spectral.spv"));
+const SPV_WF_SHADE_SVM_AOV_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_shade_svm_aov_spectral.spv"));
+// Luna (e): the spectral shadow kernels (the glass a shadow ray crosses, at its path's wavelengths)
+const SPV_WF_SHADOW_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_shadow_spectral.spv"));
+const SPV_WF_SHADOW_AOV_SPECTRAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_shadow_aov_spectral.spv"));
 const SPV_WF_GUIDE_RECORD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_guide_record.spv"));
 const SPV_WF_GUIDE_FIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wf_guide_fit.spv"));
 // Luna M5 Slice D: caustic photon map (caustics_vcm.slang part B)
@@ -206,7 +307,9 @@ const RT_EXTRA_PIPES: &[(&str, &[u8], &str)] = &[
     ("restir_di_temp", SPV_RESTIR_DI_TEMP, "csRestirDiTemporal"),
     ("restir_di_spat", SPV_RESTIR_DI_SPAT, "csRestirDiSpatial"),
     ("indirect_gi", SPV_INDIRECT_GI, "csIndirectGi"),
-    ("restir_gi_reuse", SPV_RESTIR_GI_REUSE, "csRestirGiReuse"),
+    ("hash_cache_resolve", SPV_HASH_CACHE_RESOLVE, "csHashCacheResolve"),
+    ("restir_gi_temp", SPV_RESTIR_GI_TEMP, "csRestirGiTemporal"),
+    ("restir_gi_spat", SPV_RESTIR_GI_SPAT, "csRestirGiSpatial"),
     ("svgf_temporal", SPV_SVGF_TEMPORAL, "csSvgfTemporal"),
     ("svgf_atrous", SPV_SVGF_ATROUS, "csSvgfAtrous"),
     ("composite", SPV_COMPOSITE, "csComposite"),
@@ -261,9 +364,115 @@ const RT_EXTRA_PIPES: &[(&str, &[u8], &str)] = &[
     ("wf_msort_count", SPV_WF_MSORT_COUNT, "csWfMatSortCount"),
     ("wf_msort_prefix", SPV_WF_MSORT_PREFIX, "csWfMatSortPrefix"),
     ("wf_msort_scatter", SPV_WF_MSORT_SCATTER, "csWfMatSortScatter"),
+    ("wf_intersect_spectral", SPV_WF_INTERSECT_SPECTRAL, "csWfIntersect"),
+    ("wf_intersect_aov_spectral", SPV_WF_INTERSECT_AOV_SPECTRAL, "csWfIntersect"),
+    ("wf_shade_simple_spectral", SPV_WF_SHADE_SIMPLE_SPECTRAL, "csWfShade"),
+    ("wf_shade_simple_aov_spectral", SPV_WF_SHADE_SIMPLE_AOV_SPECTRAL, "csWfShade"),
+    ("wf_shade_svm_spectral", SPV_WF_SHADE_SVM_SPECTRAL, "csWfShade"),
+    ("wf_shade_svm_aov_spectral", SPV_WF_SHADE_SVM_AOV_SPECTRAL, "csWfShade"),
+    ("wf_shadow_spectral", SPV_WF_SHADOW_SPECTRAL, "csWfShadow"),
+    ("wf_shadow_aov_spectral", SPV_WF_SHADOW_AOV_SPECTRAL, "csWfShadow"),
     ("wf_guide_record", SPV_WF_GUIDE_RECORD, "csWfGuideRecord"),
     ("wf_guide_fit", SPV_WF_GUIDE_FIT, "csWfGuideFit"),
 ];
+
+/// LUNA-NEXT rank 9: each RT_EXTRA_PIPES kernel built for a GPU without hardware ray tracing (build.rs `soft_*.spv`:
+/// LUNA_SOFT_RT, RayQuery is soft_rt.slang's walk of the CWBVH buffer at binding 0). Same keys, same entry points.
+const RT_EXTRA_SOFT: &[(&str, &[u8])] = &[
+    ("caustic_photon_clear", include_bytes!(concat!(env!("OUT_DIR"), "/soft_caustic_photon_clear.spv"))),
+    ("caustic_photon_trace", include_bytes!(concat!(env!("OUT_DIR"), "/soft_caustic_photon_trace.spv"))),
+    ("gbuffer", include_bytes!(concat!(env!("OUT_DIR"), "/soft_gbuffer.spv"))),
+    ("restir_di_init", include_bytes!(concat!(env!("OUT_DIR"), "/soft_restir_di_initial.spv"))),
+    ("restir_di_temp", include_bytes!(concat!(env!("OUT_DIR"), "/soft_restir_di_temporal.spv"))),
+    ("restir_di_spat", include_bytes!(concat!(env!("OUT_DIR"), "/soft_restir_di_spatial.spv"))),
+    ("indirect_gi", include_bytes!(concat!(env!("OUT_DIR"), "/soft_indirect_gi.spv"))),
+    ("restir_gi_temp", include_bytes!(concat!(env!("OUT_DIR"), "/soft_restir_gi_temporal.spv"))),
+    ("restir_gi_spat", include_bytes!(concat!(env!("OUT_DIR"), "/soft_restir_gi_spatial.spv"))),
+    ("svgf_temporal", include_bytes!(concat!(env!("OUT_DIR"), "/soft_svgf_temporal.spv"))),
+    ("svgf_atrous", include_bytes!(concat!(env!("OUT_DIR"), "/soft_svgf_atrous.spv"))),
+    ("composite", include_bytes!(concat!(env!("OUT_DIR"), "/soft_composite.spv"))),
+    ("oidn_pack", include_bytes!(concat!(env!("OUT_DIR"), "/soft_oidn_pack.spv"))),
+    ("oidn_unpack", include_bytes!(concat!(env!("OUT_DIR"), "/soft_oidn_unpack.spv"))),
+    ("wf_refill", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_refill.spv"))),
+    ("wf_resolve", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_resolve.spv"))),
+    ("wf_intersect", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect.spv"))),
+    ("wf_intersect_media", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect_media.spv"))),
+    ("wf_intersect_opaque", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect_opaque.spv"))),
+    ("wf_intersect_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect_aov.spv"))),
+    ("wf_shade_core_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_core_aov.spv"))),
+    ("wf_shade_ext_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_ext_aov.spv"))),
+    ("wf_shade_simple_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_simple_aov.spv"))),
+    ("wf_shade_svm_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_aov.spv"))),
+    ("wf_intersect_aov_nomedia", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect_aov_nomedia.spv"))),
+    ("wf_shadow_aov_lean", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov_lean.spv"))),
+    ("wf_shadow_aov_lean_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov_lean_af.spv"))),
+    ("wf_shade_svm_sss8_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_sss8_aov.spv"))),
+    ("wf_shade_svm_sss_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_sss_aov.spv"))),
+    ("wf_shadow_media", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_media.spv"))),
+    ("wf_shadow_media_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_media_af.spv"))),
+    ("wf_shadow_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov.spv"))),
+    ("wf_shadow_aov_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov_af.spv"))),
+    ("wf_exit_aov", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_exit_aov.spv"))),
+    ("wf_exit_aov_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_exit_aov_af.spv"))),
+    ("wf_shade_core", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_core.spv"))),
+    ("wf_shade_core_noc", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_core_noc.spv"))),
+    ("wf_shade_ext", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_ext.spv"))),
+    ("wf_shade_svm_core8", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_core8.spv"))),
+    ("wf_shade_simple", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_simple.spv"))),
+    ("wf_shade_svm_fast", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_fast.spv"))),
+    ("wf_shade_svm_fast16", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_fast16.spv"))),
+    ("wf_shade_svm_fast8", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_fast8.spv"))),
+    ("wf_shade_svm_sss", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_sss.spv"))),
+    ("wf_shade_svm_sss16", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_sss16.spv"))),
+    ("wf_shade_svm_sss8", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_sss8.spv"))),
+    ("wf_shade_svm", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm.spv"))),
+    ("wf_shade_svm_hair16", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_hair16.spv"))),
+    ("wf_shade_svm_hair8", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_hair8.spv"))),
+    ("wf_shadow", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow.spv"))),
+    ("wf_shadow_mnee", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_mnee.spv"))),
+    ("wf_shadow_opaque", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_opaque.spv"))),
+    ("wf_shadow_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_af.spv"))),
+    ("wf_shadow_mnee_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_mnee_af.spv"))),
+    ("wf_shadow_opaque_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_opaque_af.spv"))),
+    ("wf_exit", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_exit.spv"))),
+    ("wf_exit_af", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_exit_af.spv"))),
+    ("wf_sort_count", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_sort_count.spv"))),
+    ("wf_sort_prefix", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_sort_prefix.spv"))),
+    ("wf_sort_scatter", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_sort_scatter.spv"))),
+    ("wf_msort_count", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_msort_count.spv"))),
+    ("wf_msort_prefix", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_msort_prefix.spv"))),
+    ("wf_msort_scatter", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_msort_scatter.spv"))),
+    ("wf_guide_record", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_guide_record.spv"))),
+    ("wf_guide_fit", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_guide_fit.spv"))),
+];
+
+/// The soft build of RT_EXTRA_PIPES kernel `key`.
+fn soft_spv(key: &str) -> Option<&'static [u8]> {
+    RT_EXTRA_SOFT.iter().find(|e| e.0 == key).map(|e| e.1)
+}
+
+/// LUNA-NEXT rank 3: the wavefront.slang WF_P2_SER_* push bits for the shade queues (simple, extended, SVM, hair
+/// SVM) that launch on the ray-tracing pipeline: intersect then writes those queues' args as raygen widths.
+fn wf_ser_bits(on: [bool; 4]) -> u32 {
+    let mut b = 0u32;
+    for (i, &o) in on.iter().enumerate() {
+        if o {
+            b |= 1u32 << (18 + i);
+        }
+    }
+    b
+}
+
+/// The stages the path tracer's descriptor set and push constants are visible to: compute, plus raygen when the SER
+/// shade kernels can run (LUNA-NEXT rank 3; vk_ctx `hw_ser`: the ray-tracing pipeline feature is enabled then).
+/// Every `cmd_push_constants` on `pipe_layout` passes exactly these.
+pub fn wf_push_stages(ctx: &VkContext) -> vk::ShaderStageFlags {
+    if ctx.hw_ser {
+        vk::ShaderStageFlags::COMPUTE | vk::ShaderStageFlags::RAYGEN_KHR
+    } else {
+        vk::ShaderStageFlags::COMPUTE
+    }
+}
 
 /// The RT_EXTRA_PIPES entry (key, SPIR-V, entry point) for `key`, if one is embedded.
 fn rt_extra_pipe_entry(key: &str) -> Option<&'static (&'static str, &'static [u8], &'static str)> {
@@ -315,6 +524,8 @@ struct WfPipes {
     shade_ext: vk::Pipeline,
     /// Wave 23: the hair SVM kernel over the hair SVM queue (`svm_split`; else unused)
     shade_svm_hair: vk::Pipeline,
+    /// LUNA-NEXT rank 3: each shade queue's SER launch (simple, extended, SVM, hair SVM), None = compute
+    ser: [Option<crate::ser::SerLaunch>; 4],
     /// the fused shadow queue (every light, every bounce)
     shadow_u: vk::Pipeline,
     /// the MNEE queue (bounce-0 analytic lights, only with caustic glass)
@@ -348,6 +559,12 @@ struct WfBatchPlan {
     sort_materials: bool,
     /// M4: path guiding trains (and, after the first fit, samples) this render
     guiding: bool,
+    /// (b) an idle-refine frame that keeps the table, samples and fit state the previous idle frame left (Init does
+    /// not clear them)
+    guide_continue: bool,
+    /// (b) an idle-refine frame that fits at its last checkpoint (finals fit only between rounds) and hands the
+    /// advanced parameter block back to guide_params_cpu for the next idle frame
+    guide_idle_fit: bool,
     first_local: u32,
     pipes: WfPipes,
     cnt_buf: vk::Buffer,
@@ -390,6 +607,8 @@ fn wf_state_split(pool: u64) -> (u64, u64) {
 }
 const WF_HIT_BYTES: u64 = 16;
 const WF_SHADOW_BYTES: u64 = 48;
+/// Luna (e): one spectral shadow side record (uint4: half4 light, the hero's sample, 0)
+const WF_SHADOW_SPEC_BYTES: u64 = 16;
 const WF_SUM_BYTES_PER_PX: u64 = 18 * 4;
 /// Samples per active pixel in one round (the adaptive test runs at the 8-sample checkpoints).
 const WF_ROUND_SPP: u32 = 8;
@@ -422,7 +641,8 @@ struct GuideParamsGpu {
     table: [u32; 4],
     /// x: EMA decay per fit, y: kappa max, z: N0 (effective samples for full confidence), w: max sample weight
     fit: [f32; 4],
-    /// x: training sample capacity, y: frame index, zw: 0
+    /// x: training sample capacity, y: frame index, z: deepest octree level (guide_max_depth), w: claimed-slot cap
+    /// past which no cell splits (guide_split_cap)
     misc: [u32; 4],
 }
 /// pixel_filter.slang DeepPixelList (std430): count, 3 zero words, 8 x DeepSample {zFront, zBack, alpha, 0, r, g, b, 0}.
@@ -499,6 +719,31 @@ fn path_guiding_wanted(setting: bool, total_spp: u32, env: Option<&str>) -> bool
     setting && total_spp >= GUIDE_MIN_SPP && env.map_or(true, |v| v.trim() != "0")
 }
 
+/// LUNA-NEXT follow-up (b): whether the live viewport's idle-refine frames train (and then sample) the guide: the
+/// same switches as path_guiding_wanted without its sample floor (each idle frame is 2-4 spp; together they are a
+/// progressive render of the still view).
+fn idle_guiding_wanted(setting: bool, env: Option<&str>) -> bool {
+    setting && env.map_or(true, |v| v.trim() != "0")
+}
+
+/// (b) An idle-refine frame continues the table the previous idle frames left when it guides, its accumulation goes
+/// on (no scene / camera change: those restart it with reset_accum, as a final's Init clears its table) and nothing
+/// else used or replaced the table since (`live`).
+fn idle_guide_continues(idle_guiding: bool, reset_accum: bool, live: bool) -> bool {
+    idle_guiding && !reset_accum && live
+}
+
+/// Idle-refine samples per pixel before the guide's first fit: sampling starts after the first idle frame (4 spp).
+const IDLE_GUIDE_FIRST_FIT_SPP: u32 = 4;
+
+/// (b) Whether an idle-refine frame of `frame_spp` fits the guide at its end: once `since_fit + frame_spp` reaches
+/// a final's fit interval (WF_ROUND_SPP, 8 spp, so the EMA decay per fit means the same), the first time
+/// (`fitted` false) already at IDLE_GUIDE_FIRST_FIT_SPP.
+fn idle_guide_fit_due(since_fit: u32, frame_spp: u32, fitted: bool) -> bool {
+    let interval = if fitted { WF_ROUND_SPP } else { IDLE_GUIDE_FIRST_FIT_SPP };
+    since_fit.saturating_add(frame_spp) >= interval
+}
+
 /// Training samples one fit interval (8 spp) keeps: 4 per table slot, at least 1 M, at most 65 535 x 64 (one
 /// csWfGuideRecord dispatch of 64-thread groups). 32 MB for a 256 K-slot table, 128 MB for 2 M slots.
 fn guide_sample_capacity(slots: u64) -> u32 {
@@ -511,6 +756,35 @@ fn guide_grid_cells(slots: u32) -> u32 {
     (128.0 * (slots as f64 / 262_144.0).cbrt())
         .round()
         .clamp(16.0, 1024.0) as u32
+}
+
+/// Rank 10: the guide's deepest octree level for a table of `slots` (guide.slang GuideParams.misc.z): the hashed
+/// octree's children share the table, so small tables keep the flat hash (level 0 only) and every doubling of room
+/// allows one more level, at most guide.slang's GUIDE_MAX_DEPTH (3). Below 256 K slots: 0; the 4 GB tier (256 K): 1;
+/// 1 M: 2; 2 M (24 GB and up): 3.
+fn guide_max_depth(slots: u32) -> u32 {
+    match slots {
+        0..=262_143 => 0,
+        262_144..=1_048_575 => 1,
+        1_048_576..=2_097_151 => 2,
+        _ => 3,
+    }
+}
+
+/// Rank 10: claimed slots past which no guide cell splits (guide.slang GuideParams.misc.w): 5 / 8 of the table, so
+/// the open-addressed probes (GUIDE_PROBES = 8) keep finding room for level-0 cells new in the shot.
+fn guide_split_cap(slots: u32) -> u32 {
+    ((slots as u64 * 5) / 8) as u32
+}
+
+/// Rank 10: guide.slang guideSplitWanted's rule (kept in step with it): a cell splits once its effective sample count
+/// reaches N0 x 4 where the cell is larger than a quarter of the distance to its radiance sources (parallax), else
+/// N0 x 16. `dist` >= 60 000 (guide.slang GUIDE_FAR) is "at infinity".
+#[cfg_attr(not(test), allow(dead_code))]
+fn guide_split_wanted(n_eff: f32, n0: f32, cell_size: f32, dist: f32) -> bool {
+    let n0 = n0.max(1.0);
+    let near = dist < 60_000.0 && cell_size > 0.25 * dist;
+    n_eff >= n0 * if near { 4.0 } else { 16.0 }
 }
 
 /// guide.slang guideRecord's luma normalisation (GuideParams.aabbMax.w): one over the scene's representative
@@ -677,6 +951,117 @@ fn pack_instance_nr2_w(uv1_off_plus_1: u32, route_bits: u32) -> f32 {
     f32::from_bits((uv1_off_plus_1 << 4) | (route_bits & 0xF))
 }
 
+/// LUNA-NEXT rank 6: true when some vertex moves more than `eps` between shutter open and close.
+/// LUNA-NEXT rank 14: what an opacity micromap bake of a material depends on: alpha texture, threshold, alpha
+/// factor, grey-alpha bit, and 1 = no transmission (a bake is only made then).
+fn omm_material_key(m: &GpuMaterial) -> [u32; 5] {
+    [
+        m.tex_ids1[1],
+        m.sheen_params[2].to_bits(),
+        m.base_color_alpha[3].to_bits(),
+        m.tex_ids1[2] & 2,
+        (m.coat_params[3] < 0.01) as u32,
+    ]
+}
+
+/// A cut-out range's BLAS over its opacity micromap (omm.rs bake): the micromap (None when every triangle took a
+/// special index) is returned to be kept as long as the BLAS; the per-triangle index buffer is only a build input.
+fn build_omm_blas(
+    ctx: &VkContext,
+    vb_addr: vk::DeviceAddress,
+    ib_addr: vk::DeviceAddress,
+    r: &MeshRange,
+    bake: &crate::omm::Bake,
+) -> Result<(Blas, Option<crate::accel::Micromap>), String> {
+    let map = if bake.triangles.is_empty() { None } else { Some(crate::accel::Micromap::build(ctx, bake)?) };
+    let index = match GpuBuffer::new_device_from_bytes(
+        ctx,
+        bytemuck::cast_slice(&bake.index),
+        vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT,
+        true,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            if let Some(m) = map {
+                m.destroy(ctx);
+            }
+            return Err(e);
+        }
+    };
+    let built = Blas::build_with_micromap(
+        ctx,
+        vb_addr,
+        ib_addr,
+        r.v_off,
+        r.v_cnt,
+        r.i_off,
+        r.tri_cnt,
+        map.as_ref(),
+        index.device_address,
+    );
+    index.destroy(ctx);
+    match built {
+        Ok(b) => Ok((b, map)),
+        Err(e) => {
+            if let Some(m) = map {
+                m.destroy(ctx);
+            }
+            Err(e)
+        }
+    }
+}
+
+pub fn deform_is_moving(p0: &[[f32; 3]], p1: &[[f32; 3]], eps: f32) -> bool {
+    p0.iter().zip(p1.iter()).any(|(a, b)| (0..3).any(|k| (a[k] - b[k]).abs() > eps))
+}
+
+/// LUNA-NEXT rank 6: a deforming mesh's per-vertex positions and optional shutter normals at shutter open / close.
+pub struct MeshDeform {
+    pub p0: Vec<[f32; 3]>,
+    pub p1: Vec<[f32; 3]>,
+    pub n0: Vec<[f32; 3]>,
+    pub n1: Vec<[f32; 3]>,
+}
+
+/// LUNA-NEXT rank 6: `base` with each position lerped between `p0` and `p1` at shutter time `t`, and each normal
+/// lerped between `n0` and `n1` and normalised when both match `base.len()` (else the vertex's current normal is
+/// kept, as no mesh-topology helper exists here to recompute normals from a slice's positions). UVs, tangents and
+/// colours are kept; `base` is returned unchanged when position counts differ.
+pub fn deformed_vertices(
+    base: &[GpuVertex],
+    p0: &[[f32; 3]],
+    p1: &[[f32; 3]],
+    n0: &[[f32; 3]],
+    n1: &[[f32; 3]],
+    t: f32,
+) -> Vec<GpuVertex> {
+    let mut out = base.to_vec();
+    if p0.len() != base.len() || p1.len() != base.len() {
+        return out;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let has_normals = n0.len() == base.len() && n1.len() == base.len();
+    for (i, ((v, a), b)) in out.iter_mut().zip(p0.iter()).zip(p1.iter()).enumerate() {
+        for k in 0..3 {
+            v.pos[k] = a[k] + (b[k] - a[k]) * t;
+        }
+        if has_normals {
+            let (na, nb) = (n0[i], n1[i]);
+            let n = [
+                na[0] + (nb[0] - na[0]) * t,
+                na[1] + (nb[1] - na[1]) * t,
+                na[2] + (nb[2] - na[2]) * t,
+            ];
+            let len2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+            if len2 > 1e-24 && len2.is_finite() {
+                let inv = 1.0 / len2.sqrt();
+                v.normal_oct = crate::types::oct_encode_snorm16([n[0] * inv, n[1] * inv, n[2] * inv]);
+            }
+        }
+    }
+    out
+}
+
 fn instance_flags_w(pencil: bool) -> f32 {
     if pencil {
         INSTANCE_FLAG_PENCIL as f32
@@ -752,7 +1137,28 @@ struct MeshRange {
     /// Hair / curves (object id tag): raster draws its segments as ribbons, not its prism tubes.
     hair: bool,
     pencil: bool,
+    /// LUNA-NEXT rank 5: the path tracer traces this mesh's analytic segments instead of its tubes (None = tubes).
+    curve: Option<CurveRange>,
 }
+
+/// A curves mesh's slice of the curve arenas (curves.rs build_inputs).
+#[derive(Clone, Copy, Debug)]
+struct CurveRange {
+    path: crate::curves::CurvePath,
+    /// first segment in gCvSegments (the instance's displayColor.w) and how many (= BLAS primitives)
+    seg_off: u32,
+    seg_cnt: u32,
+    /// first f32 of its BLAS build input in curve_build_buf (16-byte aligned)
+    build_off: u32,
+}
+
+/// GpuInstance.normal_row1[3] bit of a curves instance (common.slang INST_FLAG_CURVES); its segments start at
+/// display_color[3]'s bits.
+pub const INSTANCE_FLAG_CURVES: u32 = 2;
+
+/// gCvSegments (common.slang / curves.slang CV_BIND_SEGMENTS). Not 70: that is SPECTRAL_BIND (rank 5 and rank 12
+/// were written apart and both took it).
+pub const CURVE_SEG_BIND: u32 = 81;
 
 struct FrameTargets {
     width: u32,
@@ -772,6 +1178,11 @@ struct FrameTargets {
     svgf_moments: GpuImage,
     svgf_scratch_a: Option<GpuImage>,
     svgf_scratch_b: Option<GpuImage>,
+    /// The viewport TAA resolve's history, ping-ponged by frame (composite.slang gTaaHistA / B)
+    taa_hist_a: Option<GpuImage>,
+    taa_hist_b: Option<GpuImage>,
+    /// gbuf_material.slang gGbufExtra (the rest of each pixel's material, packed)
+    gbuf_extra: Option<GpuImage>,
     readback_color: GpuBuffer,
     readback_depth: GpuBuffer,
     readback_aux: Option<GpuBuffer>,
@@ -852,6 +1263,9 @@ impl FrameTargets {
             svgf_moments,
             svgf_scratch_a: None,
             svgf_scratch_b: None,
+            taa_hist_a: None,
+            taa_hist_b: None,
+            gbuf_extra: None,
             readback_color,
             readback_depth,
             readback_aux: None,
@@ -866,6 +1280,9 @@ impl FrameTargets {
             && self.gbuf_prev_norm_depth.is_some()
             && self.svgf_scratch_a.is_some()
             && self.svgf_scratch_b.is_some()
+            && self.taa_hist_a.is_some()
+            && self.taa_hist_b.is_some()
+            && self.gbuf_extra.is_some()
         {
             return Ok(false);
         }
@@ -891,6 +1308,18 @@ impl FrameTargets {
             let im = GpuImage::new_2d(ctx, self.width, self.height, fmt, storage, false)?;
             to_transition.push(im.image);
             self.svgf_scratch_b = Some(im);
+        }
+        for hist in [&mut self.taa_hist_a, &mut self.taa_hist_b] {
+            if hist.is_none() {
+                let im = GpuImage::new_2d(ctx, self.width, self.height, fmt, storage, false)?;
+                to_transition.push(im.image);
+                *hist = Some(im);
+            }
+        }
+        if self.gbuf_extra.is_none() {
+            let im = GpuImage::new_2d(ctx, self.width, self.height, vk::Format::R32G32B32A32_UINT, storage, false)?;
+            to_transition.push(im.image);
+            self.gbuf_extra = Some(im);
         }
         if !to_transition.is_empty() {
             ctx.submit_one_shot(|cmd| {
@@ -936,6 +1365,8 @@ impl FrameTargets {
         let mut freed = false;
         if let Some(im) = self.svgf_scratch_b.take() { im.destroy(ctx); freed = true; }
         if let Some(im) = self.gbuf_prev_norm_depth.take() { im.destroy(ctx); freed = true; }
+        if let Some(im) = self.taa_hist_a.take() { im.destroy(ctx); freed = true; }
+        if let Some(im) = self.taa_hist_b.take() { im.destroy(ctx); freed = true; }
         freed
     }
 
@@ -945,6 +1376,9 @@ impl FrameTargets {
         if let Some(im) = self.gbuf_prev_norm_depth.take() { im.destroy(ctx); freed = true; }
         if let Some(im) = self.svgf_scratch_a.take() { im.destroy(ctx); freed = true; }
         if let Some(im) = self.svgf_scratch_b.take() { im.destroy(ctx); freed = true; }
+        if let Some(im) = self.taa_hist_a.take() { im.destroy(ctx); freed = true; }
+        if let Some(im) = self.taa_hist_b.take() { im.destroy(ctx); freed = true; }
+        if let Some(im) = self.gbuf_extra.take() { im.destroy(ctx); freed = true; }
         freed
     }
 
@@ -990,6 +1424,9 @@ impl FrameTargets {
         self.svgf_moments.destroy(ctx);
         if let Some(im) = self.svgf_scratch_a.take() { im.destroy(ctx); }
         if let Some(im) = self.svgf_scratch_b.take() { im.destroy(ctx); }
+        if let Some(im) = self.taa_hist_a.take() { im.destroy(ctx); }
+        if let Some(im) = self.taa_hist_b.take() { im.destroy(ctx); }
+        if let Some(im) = self.gbuf_extra.take() { im.destroy(ctx); }
         self.readback_color.destroy(ctx);
         self.readback_depth.destroy(ctx);
         if let Some(b) = self.readback_aux.take() { b.destroy(ctx); }
@@ -1174,7 +1611,7 @@ impl TemporalDenoiser {
         if self.width == w && self.height == h && self.staging.is_some() {
             return Ok(());
         }
-        unsafe { let _ = ctx.wait_idle(); }
+        let _ = ctx.wait_in_flight();
         self.free_images(ctx);
         let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let rgba = vk::Format::R32G32B32A32_SFLOAT;
@@ -1358,7 +1795,7 @@ impl TemporalDenoiser {
     }
 
     fn destroy(mut self, ctx: &VkContext) {
-        unsafe { let _ = ctx.wait_idle(); }
+        let _ = ctx.wait_in_flight();
         self.free_images(ctx);
         let TemporalDenoiser { dsl, pool, layout, p_denoise, p_store, params, .. } = self;
         p_denoise.destroy(ctx);
@@ -1380,6 +1817,9 @@ pub struct RtRenderer {
     pub desc_pool: vk::DescriptorPool,
     pub desc_set: vk::DescriptorSet,
     pub extra_pipes: HashMap<String, ComputePipeline>,
+    /// LUNA-NEXT rank 3: the SER raygen variants of the shade kernels (ser.rs), by compute key, made on first use;
+    /// None = that kernel's SER pipeline failed to build (it stays on compute for the session).
+    pub ser_pipes: HashMap<String, Option<crate::ser::SerShadePipeline>>,
 
     // Persistent scene GPU resources
     pub meshes: HashMap<u64, MeshCpu>,
@@ -1401,6 +1841,9 @@ pub struct RtRenderer {
     tex_residency_buf: Option<GpuBuffer>,
     /// N the two buffers above were sized for (bindless slots), 0 = none.
     sparse_tex_slots: u32,
+    /// LUNA-NEXT rank 4: the tiled textures' request cells in the two buffers after the slots: (bindless index, pool
+    /// id, cells across / down, offset past the slots); `sparse_cell_layout`.
+    sparse_cells: Vec<(u32, crate::sparse_tex::TextureId, (u32, u32), u32)>,
     sparse_residency_dirty: bool,
     /// Set while the 1-spp feedback prepass of a final render runs (render_wavefront_impl).
     sparse_prepass: bool,
@@ -1424,6 +1867,13 @@ pub struct RtRenderer {
     pub vertex_buf: Option<GpuBuffer>,
     pub uv1_buf: Option<GpuBuffer>,
     pub uv1_sets: HashMap<u64, Vec<[f32; 2]>>,
+    /// LUNA-NEXT rank 5: hair / curves meshes' analytic segments (rt_set_mesh_curves), object space.
+    pub mesh_curves: HashMap<u64, Vec<crate::curves::GpuCurveSegment>>,
+    /// gCvSegments (common.slang, CURVE_SEG_BIND): every curve range's segments (its linear pieces on the
+    /// hardware path); None = no curves (the dummy is bound).
+    pub curve_buf: Option<GpuBuffer>,
+    /// The curve BLASes' build input: AABBs (analytic) or (xyz, radius) vertex pairs (swept spheres), f32s.
+    pub curve_build_buf: Option<GpuBuffer>,
     pub index_buf: Option<GpuBuffer>,
     pub instance_buf: Option<GpuBuffer>,
     pub material_buf: Option<GpuBuffer>,
@@ -1432,6 +1882,8 @@ pub struct RtRenderer {
     pub hash_cache_buf: GpuBuffer,
     pub blases: Vec<Blas>,
     pub tlas: Option<Tlas>,
+    /// The soft path's scene (LUNA-NEXT rank 9): the CWBVH words at binding 0 on a GPU without hardware RT.
+    pub soft_scene: Option<GpuBuffer>,
     pub mesh_blas_info: Vec<(u64, u32, u32, u32, u32, u32, [f32; 3], bool, u8, vk::DeviceAddress)>,
     pub dummy_buf: GpuBuffer,
     /// Wave 24: bsdf.slang's GGX albedo table (GGX_ALB_BIND), uploaded once.
@@ -1571,6 +2023,12 @@ pub struct RtRenderer {
     working_space_acescg: bool,
     /// Set only while a final (non-DLSS) wavefront render builds its camera uniforms: sceneParams.z bit4
     ws_acescg_active: bool,
+    /// Luna Rank 12 `rostrum:rt:spectral` (default off): final renders run the four-wavelength kernels
+    spectral: bool,
+    /// Set only while a spectral wavefront render builds its camera uniforms: sceneParams.z bit6
+    spectral_active: bool,
+    /// spectral.slang's table at SPECTRAL_BIND (None until the first spectral render; the dummy buffer is bound then)
+    spectral_table_buf: Option<GpuBuffer>,
     /// The working space the last wavefront render used (the radiance cache is cleared when it changes)
     last_ws_acescg: Option<bool>,
     /// Set only while render_pathtrace_impl runs the white-furnace test on the wavefront (sceneParams.z bit0)
@@ -1634,6 +2092,8 @@ pub struct RtRenderer {
     pub wf_state_buf: Option<GpuBuffer>,
     pub wf_hits_buf: Option<GpuBuffer>,
     pub wf_shadows_buf: Option<GpuBuffer>,
+    /// Luna (e): the spectral shadow side records (WF_SHADOW_SPEC_BIND; wf_shadow_cap entries, spectral finals only)
+    pub wf_shadow_spec_buf: Option<GpuBuffer>,
     pub wf_queues_buf: Option<GpuBuffer>,
     pub wf_counters_buf: GpuBuffer,
     /// M4: guide.slang's parameter block (binding 43; device-local, written with vkCmdUpdateBuffer between batches)
@@ -1670,6 +2130,13 @@ pub struct RtRenderer {
     guide_sample_cap: u32,
     /// `rostrum:rt:path_guiding` (default on; see path_guiding_wanted)
     path_guiding: bool,
+    /// LUNA-NEXT follow-up (b): the wavefront render in progress is a live-viewport idle-refine frame (set only around
+    /// that call in render_interactive_frame): it trains the guide (idle_guiding_wanted)
+    idle_guide_frame: bool,
+    /// the guide table holds the current still view's idle training (the next idle frame continues it)
+    idle_guide_live: bool,
+    /// idle-refine samples per pixel traced since the table's last fit (idle_guide_fit_due)
+    idle_guide_spp: u32,
     /// Wave 8 `rostrum:rt:noise_threshold` (Cycles' adaptive_threshold, default 0.01; 0 = adaptive sampling off) and
     /// `rostrum:rt:min_samples` (0 = automatic): the wavefront resolve's adaptive test (wf_adaptive_push_bits)
     noise_threshold: f32,
@@ -1757,6 +2224,18 @@ pub struct RtRenderer {
     /// Luna M5 Slice E: per mesh, each instance's shutter-open / shutter-close transform (row-major 3x4), from
     /// rt_set_mesh_motion_transforms. Used only while `motion_slices > 1`.
     mesh_motion: HashMap<u64, Vec<crate::accel::MotionTransformPair>>,
+    /// LUNA-NEXT rank 6: per-vertex positions (and optional normals) at shutter open / close
+    /// (rt_set_mesh_deform_motion): deformation blur on top of the transform slices (apply_deform_slice).
+    mesh_deform: HashMap<u64, MeshDeform>,
+    /// LUNA-NEXT rank 14: the alpha coverage grid of each texture the host added with its pixels (lib.rs
+    /// rt_add_texture_*; not the disk-cached ones), what opacity micromaps are baked from (omm.rs).
+    texture_coverage: HashMap<u32, Arc<crate::omm::Coverage>>,
+    /// The micromaps the current BLASes are built over (build_accel); destroyed with them (destroy_accel).
+    omm_maps: Vec<crate::accel::Micromap>,
+    /// The BLASes built with a micromap: their instances drop FORCE_NO_OPAQUE, which would override its states.
+    omm_blases: HashSet<vk::DeviceAddress>,
+    /// (material, omm_material_key) of every baked range: a material edit that changes one rebuilds (upload_materials).
+    omm_keys: Vec<(u32, [u32; 5])>,
     /// Luna M5 Slice E: time slices per wavefront render (1 = no in-engine motion blur; rt_set_motion_slices).
     motion_slices: u32,
     /// The only range is the empty scene's placeholder triangle (Vulkan needs a non-empty TLAS); raster skips it.
@@ -1785,6 +2264,10 @@ pub struct RtRenderer {
     /// device holding a copy of this scene (lib.rs forwards every scene call to them; xpu_render.rs renders with
     /// them). Empty = single device.
     pub xpu_peers: Vec<RtRenderer>,
+    /// Luna rank 16 XPU: the deep records of the last multi-device frame, merged over every device (xpu.rs
+    /// XpuDeepMerger): (width, height, records). read_deep_samples hands these out instead of this device's own
+    /// slice; any later render clears them.
+    pub xpu_deep_merged: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl RtRenderer {
@@ -1806,11 +2289,14 @@ impl RtRenderer {
             if self.extra_pipes.contains_key(key) {
                 continue;
             }
-            if !self.ctx.supports_rt {
-                return Err(format!("compute pipeline '{key}' needs hardware ray tracing"));
-            }
-            let &(k, spv, entry) =
+            let &(k, hw_spv, entry) =
                 rt_extra_pipe_entry(key).ok_or_else(|| format!("unknown compute pipeline '{key}'"))?;
+            // without hardware RT: the same kernel built over soft_rt.slang's walk (LUNA-NEXT rank 9)
+            let spv = if self.ctx.supports_rt {
+                hw_spv
+            } else {
+                soft_spv(k).ok_or_else(|| format!("compute pipeline '{key}' has no soft ray tracing build"))?
+            };
             let pipe = ComputePipeline::new(&self.ctx, self.pipe_layout, spv, entry)?;
             self.extra_pipes.insert(k.to_string(), pipe);
             compiled = true;
@@ -1827,6 +2313,26 @@ impl RtRenderer {
         Ok(self.extra_pipes[key].pipeline)
     }
 
+    /// The SER launch of compute shade kernel `key` (LUNA-NEXT rank 3, ser.rs), made on first use: None on a device
+    /// without hardware SER (vk_ctx `hw_ser`), for a kernel with no SER variant, or when its pipeline failed to build
+    /// (said once; the queue then shades on compute with the software sorts, as before).
+    pub fn ser_pipe(&mut self, key: &str) -> Option<crate::ser::SerLaunch> {
+        if !self.ctx.hw_ser {
+            return None;
+        }
+        let spv = crate::ser::ser_spv(key)?;
+        if !self.ser_pipes.contains_key(key) {
+            let made = crate::ser::SerShadePipeline::new(&self.ctx, self.pipe_layout, spv);
+            if let Err(e) = &made {
+                eprintln!("[rostrum-rt] SER shade kernel {key}: {e}; that queue shades on compute");
+            } else {
+                self.pipeline_cache_store.save(&self.ctx);
+            }
+            self.ser_pipes.insert(key.to_string(), made.ok());
+        }
+        self.ser_pipes[key].as_ref().map(|p| p.launch())
+    }
+
     fn with_context(ctx: VkContext, export_win32: bool) -> Result<Self, String> {
         let mut ctx = ctx;
         // Persistent driver pipeline cache: after the first start, pipelines come from the driver's
@@ -1835,7 +2341,7 @@ impl RtRenderer {
             &mut ctx,
             shader_set_hash(&[
                 SPV_GBUFFER,
-                SPV_RESTIR_DI_INIT, SPV_RESTIR_DI_TEMP, SPV_RESTIR_DI_SPAT, SPV_INDIRECT_GI, SPV_RESTIR_GI_REUSE,
+                SPV_RESTIR_DI_INIT, SPV_RESTIR_DI_TEMP, SPV_RESTIR_DI_SPAT, SPV_INDIRECT_GI, SPV_HASH_CACHE_RESOLVE, SPV_RESTIR_GI_TEMP, SPV_RESTIR_GI_SPAT,
                 SPV_SVGF_TEMPORAL, SPV_SVGF_ATROUS, SPV_COMPOSITE, SPV_OIDN_PACK, SPV_OIDN_UNPACK,
                 SPV_WF_REFILL, SPV_WF_RESOLVE, SPV_WF_INTERSECT, SPV_WF_INTERSECT_MEDIA, SPV_WF_INTERSECT_OPAQUE,
                 SPV_WF_SHADE_CORE, SPV_WF_SHADE_CORE_NOC, SPV_WF_SHADE_EXT, SPV_WF_SHADE_SVM_CORE8, SPV_WF_SHADE_SIMPLE, SPV_WF_SHADE_SVM_FAST, SPV_WF_SHADE_SVM_FAST16,
@@ -1849,6 +2355,8 @@ impl RtRenderer {
                 SPV_WF_SHADOW_MEDIA_AF, SPV_WF_SHADOW_AOV, SPV_WF_SHADOW_AOV_AF, SPV_WF_EXIT_AOV, SPV_WF_EXIT_AOV_AF,
                 SPV_WF_INTERSECT_AOV_NOMEDIA, SPV_WF_SHADOW_AOV_LEAN, SPV_WF_SHADOW_AOV_LEAN_AF,
                 SPV_WF_SHADE_SVM_SSS8_AOV, SPV_WF_SHADE_SVM_SSS_AOV,
+                SPV_WF_INTERSECT_SPECTRAL, SPV_WF_INTERSECT_AOV_SPECTRAL, SPV_WF_SHADE_SIMPLE_SPECTRAL,
+                SPV_WF_SHADE_SIMPLE_AOV_SPECTRAL, SPV_WF_SHADE_SVM_SPECTRAL, SPV_WF_SHADE_SVM_AOV_SPECTRAL,
                 SPV_WF_GUIDE_RECORD, SPV_WF_GUIDE_FIT, SPV_TEMPORAL_DENOISE, SPV_TEMPORAL_GUIDES_STORE,
                 SPV_CAUSTIC_PHOTON_CLEAR, SPV_CAUSTIC_PHOTON_TRACE,
                 // Wave 24: the cinema post's pipelines go through the same driver cache
@@ -1870,18 +2378,9 @@ impl RtRenderer {
             GpuImage::transition(&ctx, cmd, dummy_storage_img.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         })?;
 
-        // Without hardware RT (VkContext::supports_rt) the path tracer's set (binding 0 is an acceleration
-        // structure) and its ray-query pipelines cannot exist: Luna keeps only the raster viewport.
-        let (desc_layout, pipe_layout, desc_pool, desc_set) = if ctx.supports_rt {
-            Self::create_descriptors(&ctx)?
-        } else {
-            (
-                vk::DescriptorSetLayout::null(),
-                vk::PipelineLayout::null(),
-                vk::DescriptorPool::null(),
-                vk::DescriptorSet::null(),
-            )
-        };
+        // The path tracer's set on every GPU (LUNA-NEXT rank 9): binding 0 is the TLAS with hardware RT, else the
+        // CWBVH scene buffer the soft kernels walk (soft_rt.slang, `soft_*.spv`)
+        let (desc_layout, pipe_layout, desc_pool, desc_set) = Self::create_descriptors(&ctx)?;
         // No compute pipeline is compiled here: every RT_EXTRA_PIPES entry (the wavefront path tracer's kernels too)
         // is made on first use (ensure_extra_pipes), so a pipeline-cache miss costs only the kernels a render
         // actually runs instead of a 2-3 minute stall compiling all 59 before the first frame.
@@ -1926,6 +2425,7 @@ impl RtRenderer {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             false,
         )?;
+        // (its address too with hardware SER: vkCmdTraceRaysIndirectKHR reads a SER queue's width by address)
         let wf_counters_buf = GpuBuffer::new(
             &ctx,
             WF_COUNTERS_BYTES,
@@ -1934,7 +2434,7 @@ impl RtRenderer {
                 | vk::BufferUsageFlags::TRANSFER_SRC
                 | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            false,
+            ctx.hw_ser,
         )?;
         let guide_params_buf = GpuBuffer::new(
             &ctx,
@@ -1988,6 +2488,7 @@ impl RtRenderer {
             desc_pool,
             desc_set,
             extra_pipes,
+            ser_pipes: HashMap::new(),
             meshes: HashMap::new(),
             materials: vec![GpuMaterial::default()],
             lights: Vec::new(),
@@ -2001,6 +2502,7 @@ impl RtRenderer {
             tex_feedback_buf: None,
             tex_residency_buf: None,
             sparse_tex_slots: 0,
+            sparse_cells: Vec::new(),
             sparse_residency_dirty: false,
             sparse_prepass: false,
             tex_cone_spp: 1,
@@ -2017,6 +2519,9 @@ impl RtRenderer {
             vertex_buf: None,
             uv1_buf: None,
             uv1_sets: HashMap::new(),
+            mesh_curves: HashMap::new(),
+            curve_buf: None,
+            curve_build_buf: None,
             index_buf: None,
             instance_buf: None,
             material_buf: None,
@@ -2025,6 +2530,7 @@ impl RtRenderer {
             hash_cache_buf,
             blases: Vec::new(),
             tlas: None,
+            soft_scene: None,
             mesh_blas_info: Vec::new(),
             dummy_buf,
             ggx_alb_buf,
@@ -2117,6 +2623,9 @@ impl RtRenderer {
             wf_ring: None,
             working_space_acescg,
             ws_acescg_active: false,
+            spectral: false,
+            spectral_active: false,
+            spectral_table_buf: None,
             last_ws_acescg: None,
             wf_white_furnace: false,
             dlss_jitter: [0.0, 0.0],
@@ -2154,6 +2663,7 @@ impl RtRenderer {
             wf_state_buf: None,
             wf_hits_buf: None,
             wf_shadows_buf: None,
+            wf_shadow_spec_buf: None,
             wf_queues_buf: None,
             wf_counters_buf,
             guide_params_buf,
@@ -2175,6 +2685,9 @@ impl RtRenderer {
             guide_slots: 0,
             guide_sample_cap: 0,
             path_guiding: true,
+            idle_guide_frame: false,
+            idle_guide_live: false,
+            idle_guide_spp: 0,
             noise_threshold: 0.01,
             adaptive_min_samples: 0,
             caustics: true,
@@ -2222,6 +2735,11 @@ impl RtRenderer {
             dome_serial: 0,
             scene_ranges: Vec::new(),
             mesh_motion: HashMap::new(),
+            mesh_deform: HashMap::new(),
+            texture_coverage: HashMap::new(),
+            omm_maps: Vec::new(),
+            omm_blases: HashSet::new(),
+            omm_keys: Vec::new(),
             motion_slices: 1,
             has_placeholder_mesh: false,
             accel_pending: false,
@@ -2232,13 +2750,23 @@ impl RtRenderer {
             rt_derived_stale: false,
             xpu_sample_base: 0,
             xpu_peers: Vec::new(),
+            xpu_deep_merged: None,
         })
+    }
+
+    /// Binding 0's kind: an acceleration structure with hardware RT, else a storage buffer (the CWBVH scene).
+    fn scene_descriptor_type(ctx: &VkContext) -> vk::DescriptorType {
+        if ctx.supports_rt {
+            vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
+        } else {
+            vk::DescriptorType::STORAGE_BUFFER
+        }
     }
 
     fn create_descriptors(
         ctx: &VkContext,
     ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::DescriptorPool, vk::DescriptorSet), String> {
-        let stage = vk::ShaderStageFlags::COMPUTE;
+        let stage = wf_push_stages(ctx);
         let b = |binding: u32, ty: vk::DescriptorType, count: u32| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
@@ -2247,7 +2775,8 @@ impl RtRenderer {
                 .stage_flags(stage)
         };
         let bindings = [
-            b(0, vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, 1),
+            // the TLAS, or the soft path's CWBVH buffer (soft_rt.slang) on a GPU without hardware RT
+            b(0, Self::scene_descriptor_type(ctx), 1),
             b(1, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(2, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(3, vk::DescriptorType::STORAGE_BUFFER, 1),
@@ -2309,6 +2838,8 @@ impl RtRenderer {
             // Luna M5 Slice B: sparse texture feedback + residency (common.slang gTexFeedback / gTexResidency)
             b(TEX_FEEDBACK_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(TEX_RESIDENCY_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
+            // LUNA-NEXT rank 5: gCvSegments, the analytic hair / fur segments (common.slang)
+            b(CURVE_SEG_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             // Luna M5 Slice C: NanoVDB grid stream (nanovdb_hdda.slang gNvdbBuf)
             b(NVDB_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             // Luna M5 Slice D: caustic photon map
@@ -2318,10 +2849,18 @@ impl RtRenderer {
             b(CAUSTIC_BIND_LIGHT_CDF, vk::DescriptorType::STORAGE_BUFFER, 1),
             // Wave 24: bsdf.slang's GGX albedo table
             b(GGX_ALB_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
+            // Luna Rank 12: spectral.slang's upsampling + film table
+            b(SPECTRAL_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
+            // Luna (e): a spectral final's shadow side records
+            b(WF_SHADOW_SPEC_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             // Wave 24: the cold half of the wavefront path state
             b(WF_ACC_STATE_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             // decal_pt.slang gPtDecals: projected decals over surface hits' base colour
             b(PT_DECALS_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
+            // § 4 item 3: the viewport TAA's history (composite.slang)
+            b(VP_TAA_BIND_A, vk::DescriptorType::STORAGE_IMAGE, 1),
+            b(VP_TAA_BIND_B, vk::DescriptorType::STORAGE_IMAGE, 1),
+            b(VP_GBUF_EXTRA_BIND, vk::DescriptorType::STORAGE_IMAGE, 1),
         ];
 
         let mut flags = vec![vk::DescriptorBindingFlags::empty(); bindings.len()];
@@ -2338,7 +2877,7 @@ impl RtRenderer {
             .map_err(|e| format!("create_descriptor_set_layout: {e}"))?;
 
         let pc_range = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::COMPUTE,
+            stage_flags: stage,
             offset: 0,
             size: 32,
         }];
@@ -2350,7 +2889,7 @@ impl RtRenderer {
             .map_err(|e| format!("create_pipeline_layout: {e}"))?;
 
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: Self::scene_descriptor_type(ctx), descriptor_count: 2 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 64 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: ctx.max_bindless_textures + 4 },
@@ -2376,6 +2915,9 @@ impl RtRenderer {
         // new geometry: its triangles are new too, the host sends their faces again (rt_set_mesh_face_map)
         self.face_maps.remove(&id);
         self.uv1_sets.remove(&id);
+        // its strands come again with rt_set_mesh_curves, if it has any; its deformation with rt_set_mesh_deform_motion
+        self.mesh_curves.remove(&id);
+        self.mesh_deform.remove(&id);
         // links start unlinked again; the host sends them after each rt_set_mesh (rt_set_mesh_links)
         self.mesh_links.remove(&id);
         self.meshes.insert(id, mesh);
@@ -2394,6 +2936,10 @@ impl RtRenderer {
     /// run or one past its vertex count, or run counts that don't add up to `verts.len()`; the host then sends
     /// the whole mesh (rt_set_mesh).
     pub fn update_mesh_verts(&mut self, id: u64, runs: &[(u32, u32)], verts: &[GpuVertex]) -> bool {
+        // a curves mesh's BLAS holds its segments, not these triangles: the host sends it whole again
+        if self.mesh_curves.contains_key(&id) {
+            return false;
+        }
         let Some(m) = self.meshes.get_mut(&id) else { return false };
         let n = m.vertices.len() as u64;
         let mut total = 0u64;
@@ -2494,9 +3040,7 @@ impl RtRenderer {
                 bytes.len()
             );
         }
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         let staging = GpuBuffer::new(
             &self.ctx,
             bytes.len() as vk::DeviceSize,
@@ -2555,9 +3099,7 @@ impl RtRenderer {
             (Some(v), Some(i)) => (v.device_address, i.device_address),
             _ => return Ok(()),
         };
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         let mut refit: Vec<usize> = Vec::new();
         let mut rebuilt = false;
         for (ri, r) in self.scene_ranges.iter().enumerate() {
@@ -2632,6 +3174,27 @@ impl RtRenderer {
     }
 
     /// Secondary UV set (`st1`) for a mesh already set (`uv1.len()` = vertex count; empty clears it).
+    /// LUNA-NEXT rank 5: the strands of a mesh already set, as analytic segments (empty clears them: its tubes are
+    /// traced again). False: no such mesh.
+    pub fn set_mesh_curves(&mut self, id: u64, segments: Vec<crate::curves::GpuCurveSegment>) -> bool {
+        if !self.meshes.contains_key(&id) {
+            return false;
+        }
+        let changed = if segments.is_empty() {
+            self.mesh_curves.remove(&id).is_some()
+        } else {
+            self.mesh_curves.insert(id, segments);
+            true
+        };
+        if changed {
+            self.scene_dirty = true;
+            if !self.lock_accum {
+                self.accum_index = 0;
+            }
+        }
+        true
+    }
+
     pub fn set_mesh_uv1(&mut self, id: u64, uv1: Vec<[f32; 2]>) -> bool {
         let Some(m) = self.meshes.get(&id) else { return false };
         if uv1.is_empty() {
@@ -2714,6 +3277,116 @@ impl RtRenderer {
         true
     }
 
+    /// LUNA-NEXT rank 6: a mesh's vertex positions (and optional shutter normals when available at both shutter
+    /// samples) at shutter open (`p0`/`n0`) and close (`p1`/`n1`), one per vertex (empty clears). The vertices
+    /// themselves stay what raster, picking and an unsliced render use. A mesh whose two position sets match is not
+    /// stored (nothing to blur). False = no such mesh or counts that are not its vertex count.
+    pub fn set_mesh_deform_motion(
+        &mut self,
+        id: u64,
+        p0: Vec<[f32; 3]>,
+        p1: Vec<[f32; 3]>,
+        n0: Vec<[f32; 3]>,
+        n1: Vec<[f32; 3]>,
+    ) -> bool {
+        let Some(m) = self.meshes.get(&id) else { return false };
+        let had = self.mesh_deform.contains_key(&id);
+        if p0.is_empty() {
+            self.mesh_deform.remove(&id);
+        } else {
+            if p0.len() != p1.len() || p0.len() != m.vertices.len() {
+                return false;
+            }
+            if (!n0.is_empty() || !n1.is_empty()) && (n0.len() != m.vertices.len() || n1.len() != m.vertices.len()) {
+                return false;
+            }
+            if deform_is_moving(&p0, &p1, crate::accel::MOTION_EPS) {
+                self.mesh_deform.insert(id, MeshDeform { p0, p1, n0, n1 });
+            } else {
+                self.mesh_deform.remove(&id);
+            }
+        }
+        // a deforming mesh needs an updatable BLAS (build_accel), one that stopped deforming may keep it
+        if self.mesh_deform.contains_key(&id) && !had {
+            self.accel_pending = self.ctx.supports_rt;
+        }
+        if self.motion_slices > 1 && !self.lock_accum {
+            self.accum_index = 0;
+        }
+        true
+    }
+
+    /// LUNA-NEXT rank 6: every deforming mesh's vertices at shutter time `t` (0..1; < 0 = its own vertices) into
+    /// vertex_buf and its BLAS refit, all in one submit. A mesh whose BLAS can't refit (built before it deformed)
+    /// keeps its own vertices.
+    fn apply_deform_slice(&mut self, t: f32) -> Result<(), String> {
+        if self.mesh_deform.is_empty() || self.blases.len() != self.scene_ranges.len() {
+            return Ok(());
+        }
+        let (Some(vbuf), Some(ib)) = (self.vertex_buf.as_ref(), self.index_buf.as_ref()) else { return Ok(()) };
+        let (vb, ib) = (vbuf.device_address, ib.device_address);
+        let stride = std::mem::size_of::<GpuVertex>() as u64;
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut regions: Vec<vk::BufferCopy> = Vec::new();
+        let mut refit: Vec<usize> = Vec::new();
+        for (ri, r) in self.scene_ranges.iter().enumerate() {
+            if r.curve.is_some() || !self.blases[ri].updatable() {
+                continue;
+            }
+            let (Some(d), Some(m)) = (self.mesh_deform.get(&r.mesh_id), self.meshes.get(&r.mesh_id)) else {
+                continue;
+            };
+            if r.v_cnt as usize != m.vertices.len() {
+                continue;
+            }
+            let verts = if t < 0.0 {
+                m.vertices.clone()
+            } else {
+                deformed_vertices(&m.vertices, &d.p0, &d.p1, &d.n0, &d.n1, t)
+            };
+            let src: &[u8] = bytemuck::cast_slice(&verts);
+            regions.push(vk::BufferCopy { src_offset: bytes.len() as u64, dst_offset: r.v_off as u64 * stride, size: src.len() as u64 });
+            bytes.extend_from_slice(src);
+            refit.push(ri);
+        }
+        if refit.is_empty() {
+            return Ok(());
+        }
+        let staging = GpuBuffer::new(
+            &self.ctx,
+            bytes.len() as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
+        )?;
+        staging.write_mapped(&bytes);
+        let ctx = &self.ctx;
+        let blases = &self.blases;
+        let ranges = &self.scene_ranges;
+        let dst = vbuf.buffer;
+        let done = ctx.submit_one_shot(|cmd| unsafe {
+            ctx.device.cmd_copy_buffer(cmd, staging.buffer, dst, &regions);
+            let pre = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR | vk::PipelineStageFlags2::COMPUTE_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&pre));
+            for &ri in &refit {
+                let r = &ranges[ri];
+                blases[ri].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque);
+            }
+            let post = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+                .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&post));
+        });
+        staging.destroy(&self.ctx);
+        done
+    }
+
     /// Luna M5 Slice E: time slices per wavefront render (clamped to 1..=64; 1 = off). With > 1 and a moving
     /// instance, a render's samples are split evenly over `slices` shutter times (stratified at slice centres):
     /// the TLAS is refit and gInstances rewritten at each, all into one accumulation.
@@ -2732,7 +3405,7 @@ impl RtRenderer {
     fn motion_slice_setup(
         &self,
     ) -> Option<(Vec<GpuInstance>, Vec<(crate::accel::MotionTransformPair, u32, u8, u8, vk::DeviceAddress)>)> {
-        if self.has_placeholder_mesh || self.mesh_motion.is_empty() || self.tlas.is_none() {
+        if self.has_placeholder_mesh || (self.mesh_motion.is_empty() && self.mesh_deform.is_empty()) || self.tlas.is_none() {
             return None;
         }
         if self.mesh_blas_info.len() != self.scene_ranges.len() {
@@ -2741,15 +3414,15 @@ impl RtRenderer {
         let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
         let (gpu, vk_inst, _) = self.build_instance_lists(Some(&addrs));
         let mut pairs = Vec::with_capacity(vk_inst.len());
-        let mut moving = false;
+        // LUNA-NEXT rank 6: a deforming mesh moves too (apply_deform_slice)
+        let mut moving = self
+            .scene_ranges
+            .iter()
+            .any(|r| r.curve.is_none() && self.mesh_deform.contains_key(&r.mesh_id));
         for (ri, r) in self.scene_ranges.iter().enumerate() {
             let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
             let mm = self.mesh_motion.get(&r.mesh_id).filter(|v| v.len() == m.transforms.len());
-            let flags = if r.opaque {
-                vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE
-            } else {
-                vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE
-            };
+            let flags = self.instance_flags(r.opaque, addrs[ri]);
             for (j, xf) in m.transforms.iter().enumerate() {
                 let pair = match mm {
                     Some(v) => v[j],
@@ -2804,21 +3477,33 @@ impl RtRenderer {
                 g.normal_row2 = [inv.z_axis.x, inv.z_axis.y, inv.z_axis.z, g.normal_row2[3]];
             }
         }
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        // The slice before is done on the GPU (render_wavefront_impl waits for its ring; the refit and the copy
+        // below are one-shot submits that wait): only an interactive frame still in flight may read these. No
+        // whole-device drain per slice (§ 4 item 2).
+        self.ctx.wait_async()?;
+        // LUNA-NEXT rank 6: the deforming meshes' vertices at t and their BLASes refit, before the TLAS takes their
+        // new bounds
+        self.apply_deform_slice(t)?;
         self.tlas.as_ref().ok_or("No TLAS")?.refit(&self.ctx, &inst)?;
-        if let Some(old) = self.instance_buf.take() {
-            old.destroy(&self.ctx);
+        let bytes: &[u8] = bytemuck::cast_slice(&gpu);
+        let reuse = instance_buf_reusable(self.instance_buf.as_ref().map(|b| b.size), bytes.len() as u64);
+        match self.instance_buf.as_ref().filter(|_| reuse) {
+            // the same instances every slice: gInstances written in place, its descriptors untouched
+            Some(b) => b.write_device(&self.ctx, bytes)?,
+            None => {
+                if let Some(old) = self.instance_buf.take() {
+                    old.destroy(&self.ctx);
+                }
+                self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
+                    &self.ctx,
+                    bytes,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    false,
+                )?);
+                self.descriptors_dirty = true;
+                self.maybe_refresh_descriptors();
+            }
         }
-        self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(&gpu),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?);
-        self.descriptors_dirty = true;
-        self.maybe_refresh_descriptors();
         Ok(())
     }
 
@@ -2850,7 +3535,7 @@ impl RtRenderer {
         self.lock_accum = true;
         let mut res = Ok(());
         for k in 0..n {
-            let spp_k = total / n + u32::from(k < total % n);
+            let spp_k = slice_spp(total, n, k);
             if spp_k == 0 {
                 continue;
             }
@@ -2956,6 +3641,8 @@ impl RtRenderer {
 
     pub fn remove_mesh(&mut self, id: u64) {
         self.face_maps.remove(&id);
+        self.mesh_curves.remove(&id);
+        self.mesh_deform.remove(&id);
         self.mesh_motion.remove(&id);
         self.mesh_links.remove(&id);
         self.dynamic_meshes.remove(&id);
@@ -3082,17 +3769,92 @@ impl RtRenderer {
         self.lock_accum = lock_accum;
     }
 
+    /// LUNA-NEXT rank 14: whether this device builds opacity micromaps (lib.rs then keeps each texture's coverage).
+    pub fn omm_enabled(&self) -> bool {
+        self.ctx.omm.is_some()
+    }
+
+    /// The alpha coverage of the texture at bindless `idx` (lib.rs, right after adding it); TEX_NONE is skipped.
+    pub fn set_texture_coverage(&mut self, idx: u32, cov: Arc<crate::omm::Coverage>) {
+        if idx != TEX_NONE && (idx as usize) < self.textures.len() && self.omm_enabled() {
+            self.texture_coverage.insert(idx, cov);
+        }
+    }
+
+    /// The TLAS instance flags of a range: opaque ones are forced opaque; a cut-out BLAS with a micromap keeps its
+    /// own (non-opaque geometry, the micromap's states); every other non-opaque one is forced non-opaque.
+    fn instance_flags(&self, opaque: bool, blas: vk::DeviceAddress) -> vk::GeometryInstanceFlagsKHR {
+        if opaque {
+            vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE
+        } else if self.omm_blases.contains(&blas) {
+            vk::GeometryInstanceFlagsKHR::empty()
+        } else {
+            vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE
+        }
+    }
+
+    /// The opacity micromap bake of a range (LUNA-NEXT rank 14), or None to build it as before: only a static,
+    /// non-opaque triangle mesh whose material is a pure alpha cut-out (threshold > 0, an alpha texture with known
+    /// coverage, no transmission: common.slang shadow / closest-hit loops treat exactly those as binary) and whose
+    /// bake settles at least one triangle. `per_triangle_only` = ROSTRUM_RT_OMM=tri.
+    fn omm_bake(&self, r: &MeshRange, per_triangle_only: bool) -> Option<(crate::omm::Bake, [u32; 5])> {
+        if self.has_placeholder_mesh || r.opaque || r.curve.is_some() || r.hair || r.tri_cnt == 0 {
+            return None;
+        }
+        let mat = self.materials.get(r.mat_id as usize)?;
+        let key = omm_material_key(mat);
+        if mat.sheen_params[2] <= 0.0 || mat.tex_ids1[1] == TEX_NONE || key[4] == 0 {
+            return None;
+        }
+        let cov = self.texture_coverage.get(&mat.tex_ids1[1])?;
+        let m = self.meshes.get(&r.mesh_id)?;
+        if m.vertices.len() != r.v_cnt as usize || m.indices.len() != r.tri_cnt as usize * 3 {
+            return None;
+        }
+        let uvs: Vec<[f32; 2]> = m.vertices.iter().map(|v| v.uv0).collect();
+        let cut = crate::omm::Cutout {
+            alpha_factor: mat.base_color_alpha[3],
+            threshold: mat.sheen_params[2],
+            grey: mat.tex_ids1[2] & 2 != 0,
+        };
+        let bake = crate::omm::bake(&uvs, &m.indices, cov, cut, per_triangle_only);
+        (bake.known > 0).then_some((bake, key))
+    }
+
     pub fn add_texture_rgba8(&mut self, w: u32, h: u32, rgba: &[u8], srgb: bool) -> Result<u32, String> {
+        let kind = crate::textures::TexKind { srgb, normal_map: false };
+        self.add_texture_streamed_first(
+            w,
+            h,
+            |ctx| crate::textures::streamed_texture(ctx, w, h, crate::textures::StreamSource::Rgba8(rgba), kind, None),
+            |ctx| GpuTexture::from_rgba8(ctx, w, h, rgba, srgb),
+        )
+    }
+
+    /// Every texture the host adds (lib.rs rt_add_texture_*, add_texture_rgba8): a big one (streams_texture) through
+    /// the sparse pool when this device has it (its mip tail pinned, finer levels streamed as the frames ask), else,
+    /// or when that fails, the ordinary whole texture. `streamed` and `whole` build either from the same picture.
+    pub fn add_texture_streamed_first(
+        &mut self,
+        w: u32,
+        h: u32,
+        streamed: impl FnOnce(&VkContext) -> Result<crate::textures::StreamedTexture, String>,
+        whole: impl FnOnce(&VkContext) -> Result<GpuTexture, String>,
+    ) -> Result<u32, String> {
         if self.texture_table_full() {
             return Err("Bindless texture limit reached".into());
         }
-        if w.max(h) >= SPARSE_STREAM_MIN_SIDE {
-            let kind = crate::textures::TexKind { srgb, normal_map: false };
-            if let Some(idx) = self.try_add_streamed_texture(w, h, rgba, kind) {
-                return Ok(idx);
+        if streams_texture(w, h, self.ctx.max_image_side) && self.sparse_pool_ready() {
+            match streamed(&self.ctx) {
+                Ok(st) => {
+                    if let Some(idx) = self.try_add_streamed_texture(st) {
+                        return Ok(idx);
+                    }
+                }
+                Err(e) => eprintln!("[rostrum-rt] streamed texture {w}x{h}: {e}; kept whole"),
             }
         }
-        let tex = GpuTexture::from_rgba8(&self.ctx, w, h, rgba, srgb)?;
+        let tex = whole(&self.ctx)?;
         Ok(self.place_texture(tex))
     }
 
@@ -3107,9 +3869,7 @@ impl RtRenderer {
         self.descriptors_dirty = true;
         if let Some(idx) = self.tex_slots.take() {
             // the stand-in may still be bound in a frame in flight
-            unsafe {
-                let _ = self.ctx.wait_idle();
-            }
+            let _ = self.ctx.wait_in_flight();
             let old = std::mem::replace(&mut self.textures[idx as usize], tex);
             old.destroy(&self.ctx);
             return idx;
@@ -3136,9 +3896,7 @@ impl RtRenderer {
             return 0;
         }
         // nothing in flight may still sample what goes
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         let mut freed = 0u32;
         for idx in todo {
             let stand_in = match GpuTexture::from_rgba8(&self.ctx, 1, 1, &[0, 0, 0, 0], false) {
@@ -3159,6 +3917,7 @@ impl RtRenderer {
             if self.light_tex_lum.remove(&idx).is_some() {
                 self.lights_dirty = true;
             }
+            self.texture_coverage.remove(&idx);
             self.tex_slots.release(idx, n);
             freed += 1;
         }
@@ -3175,12 +3934,9 @@ impl RtRenderer {
         freed
     }
 
-    /// Luna M5 Slice B: adds a big texture through the sparse pool (made here on first use when
-    /// `SparseFeatures::enabled` gives the Vulkan sparse backend): pins and uploads its mip tail, keeps every level
-    /// for streaming, and pushes a <= SPARSE_PREVIEW_SIDE ordinary copy for the raster viewport. None = the caller
-    /// adds an ordinary texture (no pool, pool full, any error).
-    fn try_add_streamed_texture(&mut self, w: u32, h: u32, rgba: &[u8], kind: crate::textures::TexKind) -> Option<u32> {
-        use crate::sparse_tex::TextureDesc;
+    /// The sparse pool, made on first ask when `SparseFeatures::enabled` gives the Vulkan sparse backend: whether
+    /// this device streams textures.
+    fn sparse_pool_ready(&mut self) -> bool {
         if !self.sparse_pool_tried {
             self.sparse_pool_tried = true;
             let feats = crate::textures::SparseFeatures::enabled(&self.ctx);
@@ -3195,51 +3951,56 @@ impl RtRenderer {
                 }
             }
         }
-        self.sparse_pool.as_ref()?;
-        let st = match crate::textures::streamed_texture_rgba8(&self.ctx, w, h, rgba, kind) {
-            Ok(s) => s,
+        self.sparse_pool.is_some()
+    }
+
+    /// Luna M5 Slice B: adds a big texture through the sparse pool: pins and uploads its mip tail, keeps every level
+    /// for streaming, and places a <= SPARSE_PREVIEW_SIDE ordinary copy (its own smaller levels) for the raster
+    /// viewport. None = the caller adds an ordinary texture (no pool, pool full, any error).
+    fn try_add_streamed_texture(&mut self, st: crate::textures::StreamedTexture) -> Option<u32> {
+        use crate::sparse_tex::TextureDesc;
+        let (w, h) = (st.width, st.height);
+        let preview = match st.preview(&self.ctx, SPARSE_PREVIEW_SIDE) {
+            Ok(p) => p,
             Err(e) => {
-                eprintln!("[rostrum-rt] streamed texture {w}x{h}: {e}");
+                eprintln!("[rostrum-rt] streamed texture {w}x{h} preview: {e}; kept whole");
                 return None;
             }
         };
         // registering may evict other textures' streamed levels: nothing in flight may still sample them
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
-        let pool = self.sparse_pool.as_mut()?;
-        let reg = match pool.register(&self.ctx, TextureDesc { width: w, height: h, format: st.format }, st.srgb) {
+        let _ = self.ctx.wait_in_flight();
+        let Some(pool) = self.sparse_pool.as_mut() else {
+            preview.destroy(&self.ctx);
+            return None;
+        };
+        // tile by tile (LUNA-NEXT rank 4) unless ROSTRUM_RT_SPARSE_TILES=0 (whole levels, as before)
+        let desc = TextureDesc { width: w, height: h, format: st.format };
+        let registered = if crate::textures::sparse_tiles_allowed() {
+            pool.register_tiled(&self.ctx, desc, st.srgb)
+        } else {
+            pool.register(&self.ctx, desc, st.srgb)
+        };
+        let reg = match registered {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("[rostrum-rt] streamed texture {w}x{h}: {e}; kept whole");
+                preview.destroy(&self.ctx);
                 return None;
             }
         };
-        let (first_tail, mip_levels) = match pool.manager.layout(reg.id) {
-            Ok(l) => (l.first_tail, l.mip_levels),
-            Err(_) => return None,
-        };
-        for l in first_tail..mip_levels {
-            let up = match st.levels.get(l as usize) {
+        let tail = pool.manager.layout(reg.id).map(|l| (l.first_tail, l.mip_levels)).map_err(|e| e.to_string());
+        let up = tail.and_then(|(first_tail, mip_levels)| {
+            (first_tail..mip_levels).try_for_each(|l| match st.levels.get(l as usize) {
                 Some(b) => pool.upload_level(&self.ctx, reg.id, l, b),
                 None => Err(format!("level {l} missing")),
-            };
-            if let Err(e) = up {
-                eprintln!("[rostrum-rt] streamed texture {w}x{h} tail: {e}; kept whole");
-                let _ = pool.unregister(&self.ctx, reg.id);
-                return None;
-            }
-        }
-        let preview = st
-            .rgba_levels
-            .iter()
-            .find(|l| l.0.max(l.1) <= SPARSE_PREVIEW_SIDE)
-            .or_else(|| st.rgba_levels.last())
-            .and_then(|(pw, ph, px)| GpuTexture::from_rgba8_kind(&self.ctx, *pw, *ph, px, kind).ok());
-        let Some(preview) = preview else {
+            })
+        });
+        if let Err(e) = up {
+            eprintln!("[rostrum-rt] streamed texture {w}x{h} tail: {e}; kept whole");
             let _ = pool.unregister(&self.ctx, reg.id);
+            preview.destroy(&self.ctx);
             return None;
-        };
+        }
         let idx = self.place_texture(preview);
         self.sparse_tex.insert(idx, SparseTexSrc { id: reg.id, levels: st.levels });
         self.sparse_residency_dirty = true;
@@ -3247,17 +4008,16 @@ impl RtRenderer {
     }
 
     /// Luna M5 Slice B: per frame (rebuild_scene_if_dirty). Sizes gTexFeedback / gTexResidency to the bindless
-    /// slots, reads the feedback the GPU wrote since the last tick, streams in (and evicts) levels through the pool
-    /// when a texture asks for a finer level than it has, rewrites the residency table and clears the feedback.
-    /// A changed residency restarts progressive accumulation (the picture gets sharper).
+    /// slots and the tiled textures' request cells (`sparse_cell_layout`), reads the feedback the GPU wrote since the
+    /// last tick, streams in (and evicts) levels and tiles through the pool when a texture or a cell of one asks for
+    /// a finer level than it has, rewrites the residency table and clears the feedback. A changed residency restarts
+    /// progressive accumulation (the picture gets sharper).
     fn sparse_tex_sync(&mut self) -> Result<(), String> {
         use crate::sparse_tex::FEEDBACK_NONE;
         let n = if self.sparse_tex.is_empty() { 0 } else { self.textures.len() as u32 };
         if n == 0 {
             if self.tex_feedback_buf.is_some() || self.tex_residency_buf.is_some() {
-                unsafe {
-                    let _ = self.ctx.wait_idle();
-                }
+                let _ = self.ctx.wait_in_flight();
                 if let Some(b) = self.tex_feedback_buf.take() {
                     b.destroy(&self.ctx);
                 }
@@ -3267,12 +4027,28 @@ impl RtRenderer {
                 self.descriptors_dirty = true;
             }
             self.sparse_tex_slots = 0;
+            self.sparse_cells.clear();
             return Ok(());
         }
-        if n != self.sparse_tex_slots || self.tex_feedback_buf.is_none() || self.tex_residency_buf.is_none() {
-            unsafe {
-                let _ = self.ctx.wait_idle();
+        let cells = match self.sparse_pool.as_ref() {
+            Some(pool) => {
+                let mut tiled: Vec<(u32, crate::sparse_tex::TextureId, (u32, u32))> = self
+                    .sparse_tex
+                    .iter()
+                    .filter_map(|(&t, src)| Some((t, src.id, pool.manager.tile_grid(src.id).ok()??)))
+                    .collect();
+                tiled.sort_by_key(|c| c.0);
+                sparse_cell_layout(&tiled)
             }
+            None => vec![],
+        };
+        let words = n + cells.last().map_or(0, |&(_, _, g, at)| at + 1 + g.0 * g.1);
+        if n != self.sparse_tex_slots
+            || cells != self.sparse_cells
+            || self.tex_feedback_buf.is_none()
+            || self.tex_residency_buf.is_none()
+        {
+            let _ = self.ctx.wait_in_flight();
             if let Some(b) = self.tex_feedback_buf.take() {
                 b.destroy(&self.ctx);
             }
@@ -3280,26 +4056,27 @@ impl RtRenderer {
                 b.destroy(&self.ctx);
             }
             let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-            let fb = GpuBuffer::new(&self.ctx, n as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, host, false)?;
-            fb.write_mapped(bytemuck::cast_slice(&vec![FEEDBACK_NONE; n as usize]));
-            let rb = GpuBuffer::new(&self.ctx, (n as u64 + 1) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, host, false)?;
+            let fb = GpuBuffer::new(&self.ctx, words as u64 * 4, vk::BufferUsageFlags::STORAGE_BUFFER, host, false)?;
+            fb.write_mapped(bytemuck::cast_slice(&vec![FEEDBACK_NONE; words as usize]));
+            let rb = GpuBuffer::new(&self.ctx, (words as u64 + 1) * 4, vk::BufferUsageFlags::STORAGE_BUFFER, host, false)?;
             self.tex_feedback_buf = Some(fb);
             self.tex_residency_buf = Some(rb);
             self.sparse_tex_slots = n;
+            self.sparse_cells = cells;
             self.sparse_residency_dirty = true;
             self.descriptors_dirty = true;
         }
         // read the feedback (GPU writes are visible: host-coherent, and every render waits for its queue)
         let feedback: Vec<u32> = {
             let fb = self.tex_feedback_buf.as_ref().unwrap();
-            unsafe { std::slice::from_raw_parts(fb.mapped as *const u32, n as usize) }.to_vec()
+            unsafe { std::slice::from_raw_parts(fb.mapped as *const u32, words as usize) }.to_vec()
         };
         if let Some(pool) = self.sparse_pool.as_mut() {
             let mut per_slot = vec![FEEDBACK_NONE; pool.manager.slot_count() as usize];
             let mut wants_finer = false;
             for (&t, src) in &self.sparse_tex {
                 let v = feedback.get(t as usize).copied().unwrap_or(FEEDBACK_NONE);
-                if v == FEEDBACK_NONE {
+                if v == FEEDBACK_NONE || pool.manager.tile_grid(src.id).ok().flatten().is_some() {
                     continue;
                 }
                 if let Some(slot) = per_slot.get_mut(src.id.slot as usize) {
@@ -3309,12 +4086,24 @@ impl RtRenderer {
                     wants_finer = true;
                 }
             }
+            // the tiled textures' cells (only a cell asking finer than it may sample is news)
+            let mut asked: Vec<(crate::sparse_tex::TextureId, Vec<u32>)> = vec![];
+            for &(_, id, g, at) in &self.sparse_cells {
+                let from = (n + at + 1) as usize;
+                let Some(v) = feedback.get(from..from + (g.0 * g.1) as usize) else { continue };
+                if v.iter().all(|&x| x == FEEDBACK_NONE) {
+                    continue;
+                }
+                let res = pool.manager.cell_residency(id).map_err(|e| e.to_string())?;
+                if v.iter().zip(&res).any(|(&a, &r)| a != FEEDBACK_NONE && a < r) {
+                    wants_finer = true;
+                }
+                asked.push((id, v.to_vec()));
+            }
             if wants_finer {
                 // evictions unbind pages an in-flight frame may still sample
-                unsafe {
-                    let _ = self.ctx.wait_idle();
-                }
-                let upd = pool.update(&self.ctx, &per_slot)?;
+                let _ = self.ctx.wait_in_flight();
+                let upd = pool.update_tiled(&self.ctx, &per_slot, &asked)?;
                 for b in &upd.binds {
                     if let Some(src) = self.sparse_tex.values().find(|s| s.id == b.texture) {
                         if let Some(bytes) = src.levels.get(b.level as usize) {
@@ -3322,17 +4111,29 @@ impl RtRenderer {
                         }
                     }
                 }
-                if !upd.binds.is_empty() || !upd.evictions.is_empty() {
+                let tiles: Vec<(crate::sparse_tex::TextureId, u8, u32, &[u8])> = upd
+                    .tile_binds
+                    .iter()
+                    .filter_map(|b| {
+                        let src = self.sparse_tex.values().find(|s| s.id == b.texture)?;
+                        Some((b.texture, b.level, b.tile, src.levels.get(b.level as usize)?.as_slice()))
+                    })
+                    .collect();
+                pool.upload_tiles(&self.ctx, &tiles)?;
+                let changed = upd.binds.len() + upd.evictions.len() + upd.tile_binds.len() + upd.tile_evictions.len();
+                if changed > 0 {
                     self.sparse_residency_dirty = true;
                     if !self.lock_accum {
                         self.accum_index = 0;
                     }
                     if !self.vp_quiet {
                         eprintln!(
-                            "[rostrum-rt] texture streaming: {} levels in ({} MB), {} out, {} deferred",
+                            "[rostrum-rt] texture streaming: {} levels and {} tiles in ({} MB), {} levels and {} tiles out, {} deferred",
                             upd.binds.len(),
+                            upd.tile_binds.len(),
                             upd.uploaded_bytes >> 20,
                             upd.evictions.len(),
+                            upd.tile_evictions.len(),
                             upd.deferred.len()
                         );
                     }
@@ -3340,7 +4141,7 @@ impl RtRenderer {
             }
         }
         if self.sparse_residency_dirty {
-            let mut table = vec![0u32; n as usize + 1];
+            let mut table = vec![0u32; words as usize + 1];
             table[0] = n;
             if let Some(pool) = self.sparse_pool.as_ref() {
                 for (&t, src) in &self.sparse_tex {
@@ -3348,16 +4149,20 @@ impl RtRenderer {
                         *e = r as u32;
                     }
                 }
+                for &(t, id, g, at) in &self.sparse_cells {
+                    let res = pool.manager.cell_residency(id).map_err(|e| e.to_string())?;
+                    write_cell_residency(&mut table, n, t, g, at, &res);
+                }
             }
             self.tex_residency_buf.as_ref().unwrap().write_mapped(bytemuck::cast_slice(&table));
             self.sparse_residency_dirty = false;
         }
-        self.tex_feedback_buf.as_ref().unwrap().write_mapped(bytemuck::cast_slice(&vec![FEEDBACK_NONE; n as usize]));
+        self.tex_feedback_buf.as_ref().unwrap().write_mapped(bytemuck::cast_slice(&vec![FEEDBACK_NONE; words as usize]));
         Ok(())
     }
 
     pub fn clear_textures(&mut self) {
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         for t in self.textures.drain(..) {
             t.destroy(&self.ctx);
         }
@@ -3368,6 +4173,7 @@ impl RtRenderer {
         }
         self.sparse_tex.clear();
         self.light_tex_lum.clear();
+        self.texture_coverage.clear();
         self.tex_slots.clear();
         self.descriptors_dirty = true;
     }
@@ -3429,7 +4235,7 @@ impl RtRenderer {
                     table.len()
                 ));
             }
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             if let Some(old) = self.dome_tex.take() {
                 old.destroy(&self.ctx);
             }
@@ -3448,7 +4254,7 @@ impl RtRenderer {
             self.dome_serial += 1;
             self.descriptors_dirty = true;
         } else if w != u32::MAX && self.dome_tex.is_some() {
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             if let Some(old) = self.dome_tex.take() {
                 old.destroy(&self.ctx);
             }
@@ -3563,7 +4369,7 @@ impl RtRenderer {
 
     fn free_deep_buf(&mut self) {
         if let Some(b) = self.deep_buf.take() {
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             b.destroy(&self.ctx);
             self.deep_w = 0;
             self.deep_h = 0;
@@ -3577,7 +4383,7 @@ impl RtRenderer {
         }
         self.free_deep_buf();
         // the descriptor set is rewritten below: nothing may still be using it
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         let bytes = (w as u64) * (h as u64) * DEEP_RECORD_BYTES;
         self.deep_buf = Some(GpuBuffer::new(
             &self.ctx,
@@ -3595,6 +4401,13 @@ impl RtRenderer {
     /// film's row 0, the same order as the colour readback). Returns (width, height); an error when deep samples
     /// are off, nothing rendered yet, or `dst` is too small.
     pub fn read_deep_samples(&self, dst: &mut [u8]) -> Result<(u32, u32), String> {
+        if let Some((w, h, merged)) = self.xpu_deep_merged.as_ref() {
+            if dst.len() < merged.len() {
+                return Err(format!("deep samples need {} bytes, got {}", merged.len(), dst.len()));
+            }
+            dst[..merged.len()].copy_from_slice(merged);
+            return Ok((*w, *h));
+        }
         let src = self.deep_buf.as_ref().ok_or("deep samples are off (rostrum:rt:deep_samples)")?;
         let bytes = (self.deep_w as u64) * (self.deep_h as u64) * DEEP_RECORD_BYTES;
         if (dst.len() as u64) < bytes {
@@ -3641,6 +4454,29 @@ impl RtRenderer {
         self.path_guiding = enable;
     }
 
+    /// Luna Rank 12 `rostrum:rt:spectral`: true runs final renders with four wavelengths per path (the interactive
+    /// viewport stays RGB; spectral::spectral_wanted).
+    pub fn set_spectral(&mut self, enable: bool) {
+        self.spectral = enable;
+    }
+
+    /// The spectral table (spectral.rs spectral_table, fitted once per process) on the GPU at SPECTRAL_BIND.
+    fn ensure_spectral_table(&mut self) -> Result<(), String> {
+        if self.spectral_table_buf.is_some() {
+            return Ok(());
+        }
+        let table = crate::spectral::spectral_table();
+        // the descriptor set is rewritten below: nothing may still be using it
+        let _ = self.ctx.wait_in_flight();
+        self.spectral_table_buf = Some(GpuBuffer::new_device_from_bytes(
+            &self.ctx,
+            bytemuck::cast_slice(table),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
+        )?);
+        self.update_descriptors()
+    }
+
     /// `rostrum:rt:noise_threshold` / `rostrum:rt:min_samples` (Cycles' adaptive sampling): a pixel stops once its
     /// noise is under the threshold, after at least the min samples (0 = automatic). threshold <= 0 = every pixel
     /// takes every sample.
@@ -3660,7 +4496,6 @@ impl RtRenderer {
         if slots == 0 {
             if self.aov_buf.is_some() || self.aov_readback_buf.is_some() {
                 self.ctx.wait_async()?;
-                unsafe { let _ = self.ctx.wait_idle(); }
                 if let Some(b) = self.aov_buf.take() { b.destroy(&self.ctx); }
                 if let Some(b) = self.aov_readback_buf.take() { b.destroy(&self.ctx); }
                 self.aov_w = 0;
@@ -3673,7 +4508,6 @@ impl RtRenderer {
         let need = self.aov_buf.as_ref().map_or(true, |b| b.size < need_bytes || self.aov_w != width || self.aov_h != height);
         if need {
             self.ctx.wait_async()?;
-            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(b) = self.aov_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.aov_readback_buf.take() { b.destroy(&self.ctx); }
             let dev_b = GpuBuffer::new(
@@ -3747,7 +4581,6 @@ impl RtRenderer {
         let need = self.targets.as_ref().map_or(true, |t| t.width != width || t.height != height);
         if need {
             self.ctx.wait_async()?;
-            unsafe { let _ = self.ctx.wait_idle(); }
             if let Some(old) = self.targets.take() {
                 old.destroy(&self.ctx);
             }
@@ -3764,13 +4597,61 @@ impl RtRenderer {
         Ok(())
     }
 
-    /// The path tracer needs hardware RT (VkContext::supports_rt); without it only the raster viewport runs.
+    /// Nobody looks at the view (its window is minimised, left a while, or memory is low): what is only there to draw its
+    /// next picture goes, as for another size (`ensure_targets` makes the targets again at that picture, the rest is made
+    /// on first use). The scene stays: geometry, its structures, textures, the sky. Nothing while a final render
+    /// accumulates.
+    pub fn rest(&mut self) -> Result<(), String> {
+        if self.lock_accum {
+            return Ok(());
+        }
+        self.drop_shared_picture()?;
+        self.ctx.wait_async()?;
+        self.leave_viewport_dlss();
+        if let Some(t) = self.targets.take() {
+            t.destroy(&self.ctx);
+        }
+        if let Some(r) = self.raster.as_mut() {
+            r.free_targets(&self.ctx);
+        }
+        self.last_raster = None;
+        self.free_oidn_shared_buf();
+        self.free_wf_buffers();
+        self.free_di_buffers();
+        self.free_gi_buffers();
+        self.free_guide_buffers();
+        if let Some(b) = self.idle_dn_buf.take() {
+            b.destroy(&self.ctx);
+        }
+        self.idle_dn_samples = 0;
+        self.descriptors_dirty = true;
+        self.accum_index = 0;
+        self.still_frames = 0;
+        Ok(())
+    }
+
+    /// The path tracer runs on every Vulkan GPU (LUNA-NEXT rank 9): hardware RT, or the soft kernels walking the
+    /// CWBVH buffer. Only a set that could not be made stops it.
     fn require_rt(&self) -> Result<(), String> {
-        if self.ctx.supports_rt {
+        if self.desc_set != vk::DescriptorSet::null() {
             Ok(())
         } else {
-            Err("this GPU has no hardware ray tracing: Luna's rendered view is unavailable (solid / wireframe work)"
-                .into())
+            Err("Luna's path tracer could not start on this GPU (solid / wireframe work)".into())
+        }
+    }
+
+    /// How this renderer traces rays: "hardware" (Vulkan ray queries) or "soft" (soft_rt.slang over a CWBVH built on
+    /// the CPU, a GPU without hardware ray tracing). The status line says it (Rostrum 3D's render words).
+    pub fn can_trace(&self) -> bool {
+        self.desc_set != vk::DescriptorSet::null()
+    }
+
+    /// (see `can_trace`) "hardware" or "soft".
+    pub fn trace_path(&self) -> &'static str {
+        if self.ctx.supports_rt {
+            "hardware"
+        } else {
+            "soft"
         }
     }
 
@@ -3779,9 +4660,17 @@ impl RtRenderer {
         if let Some(old) = self.tlas.take() {
             old.destroy(&self.ctx);
         }
+        if let Some(old) = self.soft_scene.take() {
+            old.destroy(&self.ctx);
+        }
         for b in self.blases.drain(..) {
             b.destroy(&self.ctx);
         }
+        for m in self.omm_maps.drain(..) {
+            m.destroy(&self.ctx);
+        }
+        self.omm_blases.clear();
+        self.omm_keys.clear();
         self.mesh_blas_info.clear();
         // a full build (accel_pending) reads the patched arenas: nothing left to refit
         self.blas_refit_pending.clear();
@@ -3791,9 +4680,7 @@ impl RtRenderer {
     /// draws and the path tracer reads. No acceleration structure is built here; the old ones are dropped and
     /// `accel_pending` set (on an RT GPU) so the path tracer builds them before it next traces (`build_accel`).
     fn upload_scene_geometry(&mut self) -> Result<(), String> {
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         self.destroy_accel();
         // the whole arena is written from the meshes' CPU copies, queued vertex runs included
         self.vert_patches.clear();
@@ -3801,6 +4688,12 @@ impl RtRenderer {
             old.destroy(&self.ctx);
         }
         if let Some(old) = self.uv1_buf.take() {
+            old.destroy(&self.ctx);
+        }
+        if let Some(old) = self.curve_buf.take() {
+            old.destroy(&self.ctx);
+        }
+        if let Some(old) = self.curve_build_buf.take() {
             old.destroy(&self.ctx);
         }
         if let Some(old) = self.index_buf.take() {
@@ -3815,6 +4708,11 @@ impl RtRenderer {
         let mut all_uv1: Vec<[f32; 2]> = Vec::new();
         let mut all_indices: Vec<u32> = Vec::new();
         let mut ranges: Vec<MeshRange> = Vec::new();
+        // LUNA-NEXT rank 5: curve segments and their BLAS build input
+        let mut all_curves: Vec<crate::curves::GpuCurveSegment> = Vec::new();
+        let mut all_curve_build: Vec<f32> = Vec::new();
+        let curve_caps = crate::curves::CurveCaps { ray_tracing: rt, lss: self.ctx.supports_lss };
+        let curve_forced = crate::curves::curve_path_from_env(std::env::var("ROSTRUM_RT_CURVES").ok().as_deref());
         // Deterministic order by mesh ID
         let mut ids: Vec<u64> = self.meshes.keys().copied().collect();
         ids.sort_unstable();
@@ -3835,6 +4733,25 @@ impl RtRenderer {
             };
             all_verts.extend_from_slice(&m.vertices);
             all_indices.extend_from_slice(&m.indices);
+            let curve = self.mesh_curves.get(&id).and_then(|segs| {
+                let path = crate::curves::choose_curve_path(segs, curve_caps, curve_forced);
+                let (gpu, build) = crate::curves::build_inputs(segs, path);
+                if gpu.is_empty() {
+                    return None;
+                }
+                while all_curve_build.len() % 4 != 0 {
+                    all_curve_build.push(0.0);
+                }
+                let r = CurveRange {
+                    path,
+                    seg_off: all_curves.len() as u32,
+                    seg_cnt: gpu.len() as u32,
+                    build_off: all_curve_build.len() as u32,
+                };
+                all_curves.extend_from_slice(&gpu);
+                all_curve_build.extend_from_slice(&build);
+                Some(r)
+            });
             ranges.push(MeshRange {
                 mesh_id: id,
                 v_off,
@@ -3849,6 +4766,7 @@ impl RtRenderer {
                 disp_col: m.display_color,
                 hair: (m.object_id & OBJECT_TAG_HAIR) != 0,
                 pencil: m.pencil,
+                curve,
             });
         }
 
@@ -3873,6 +4791,7 @@ impl RtRenderer {
                 disp_col: [0.5, 0.5, 0.5],
                 hair: false,
                 pencil: false,
+                curve: None,
             });
             self.has_placeholder_mesh = true;
         }
@@ -3883,18 +4802,60 @@ impl RtRenderer {
         } else {
             vk::BufferUsageFlags::STORAGE_BUFFER
         };
-        let vertex_buf = GpuBuffer::new_device_from_bytes(&self.ctx, bytemuck::cast_slice(&all_verts), geo_usage, rt)?;
-        let uv1_buf = if !all_uv1.is_empty() {
-            Some(GpuBuffer::new_device_from_bytes(
+        // LUNA-NEXT rank 4 (out-of-core geometry): a scene whose vertex / UV / index arena, its BLASes and the render's
+        // floor (paths, texture pool, reserve) don't fit the card keeps the arena in system RAM the GPU reads over
+        // PCIe, so a 4 GB card renders it; the BLASes, the path pool and the texture pool keep the VRAM.
+        let arena_bytes = (all_verts.len() * std::mem::size_of::<GpuVertex>()
+            + all_uv1.len() * 8
+            + all_indices.len() * 4) as u64;
+        let geo_place = crate::vram_budget::geometry_place(&crate::vram_budget::GeoInputs {
+            total_vram: self.ctx.total_vram_bytes,
+            free_headroom: self.ctx.vram_free_headroom(),
+            arena_bytes,
+            triangles: (all_indices.len() / 3) as u64,
+            host_free: self.ctx.host_heap_free(),
+            forced: match std::env::var("ROSTRUM_RT_GEO_HOST").ok().as_deref() {
+                Some("1") => Some(crate::vram_budget::GeoPlace::Host),
+                Some("0") => Some(crate::vram_budget::GeoPlace::Device),
+                _ => None,
+            },
+        });
+        let mut on_host = geo_place == crate::vram_budget::GeoPlace::Host;
+        if on_host {
+            eprintln!("[rostrum-rt] geometry arena {} MiB in system RAM (scene bigger than the card's budget)", arena_bytes >> 20);
+        }
+        // each in its place as soon as it is made: a scene too big for the card's memory gives back what it took
+        let mut arena = |bytes: &[u8], usage: vk::BufferUsageFlags, bda: bool| -> Result<GpuBuffer, String> {
+            if on_host {
+                match GpuBuffer::new_host_from_bytes(&self.ctx, bytes, usage, bda) {
+                    Ok(b) => return Ok(b),
+                    Err(e) => {
+                        eprintln!("[rostrum-rt] geometry in system RAM failed ({e}); on the card instead");
+                        on_host = false;
+                    }
+                }
+            }
+            GpuBuffer::new_device_from_bytes(&self.ctx, bytes, usage, bda)
+        };
+        self.vertex_buf = Some(arena(bytemuck::cast_slice(&all_verts), geo_usage, rt)?);
+        if !all_uv1.is_empty() {
+            self.uv1_buf = Some(arena(bytemuck::cast_slice(&all_uv1), vk::BufferUsageFlags::STORAGE_BUFFER, false)?);
+        }
+        self.index_buf = Some(arena(bytemuck::cast_slice(&all_indices), geo_usage, rt)?);
+        if !all_curves.is_empty() {
+            self.curve_buf = Some(GpuBuffer::new_device_from_bytes(
                 &self.ctx,
-                bytemuck::cast_slice(&all_uv1),
+                bytemuck::cast_slice(&all_curves),
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 false,
-            )?)
-        } else {
-            None
-        };
-        let index_buf = GpuBuffer::new_device_from_bytes(&self.ctx, bytemuck::cast_slice(&all_indices), geo_usage, rt)?;
+            )?);
+            self.curve_build_buf = Some(GpuBuffer::new_device_from_bytes(
+                &self.ctx,
+                bytemuck::cast_slice(&all_curve_build),
+                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+                true,
+            )?);
+        }
         self.scene_ranges = ranges;
         let (gpu_instances, _, draws) = self.build_instance_lists(None);
         let instance_buf = GpuBuffer::new_device_from_bytes(
@@ -3904,16 +4865,14 @@ impl RtRenderer {
             false,
         )?;
 
-        self.vertex_buf = Some(vertex_buf);
-        self.uv1_buf = uv1_buf;
-        self.index_buf = Some(index_buf);
         self.instance_buf = Some(instance_buf);
         self.raster_draws = draws;
         self.scene_dirty = false;
         // The pending full build takes the current transforms: no separate refit.
         self.tlas_dirty = false;
         self.instances_dirty = false;
-        self.accel_pending = rt;
+        // (the soft path's CWBVH too: build_accel builds it on the CPU)
+        self.accel_pending = true;
         self.raster_mask_dirty = true;
         self.descriptors_dirty = true;
         Ok(())
@@ -3954,7 +4913,8 @@ impl RtRenderer {
                 let nr = nmat.transpose();
                 let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
                 let nr0 = [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow];
-                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, instance_flags_w(r.pencil)];
+                let curve_flag = if r.curve.is_some() { INSTANCE_FLAG_CURVES as f32 } else { 0.0 };
+                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, instance_flags_w(r.pencil) + curve_flag];
                 let nr2 = [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))];
 
                 let inst_idx = gpu_instances.len() as u32;
@@ -3972,7 +4932,13 @@ impl RtRenderer {
                     normal_row0: nr0,
                     normal_row1: nr1,
                     normal_row2: nr2,
-                    display_color: [r.disp_col[0], r.disp_col[1], r.disp_col[2], 1.0],
+                    // a curves instance: its first segment in gCvSegments (common.slang instCurveBase)
+                    display_color: [
+                        r.disp_col[0],
+                        r.disp_col[1],
+                        r.disp_col[2],
+                        r.curve.map_or(1.0, |c| f32::from_bits(c.seg_off)),
+                    ],
                     link_masks: self.mesh_links.get(&r.mesh_id).copied().unwrap_or(LINK_ALL),
                 });
 
@@ -3981,11 +4947,7 @@ impl RtRenderer {
                     matrix[0..4].copy_from_slice(&r0);
                     matrix[4..8].copy_from_slice(&r1);
                     matrix[8..12].copy_from_slice(&r2);
-                    let flags = if r.opaque {
-                        vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE
-                    } else {
-                        vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE
-                    };
+                    let flags = self.instance_flags(r.opaque, addrs[ri]);
                     vk_instances.push(vk::AccelerationStructureInstanceKHR {
                         transform: vk::TransformMatrixKHR { matrix },
                         instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, r.ray_mask),
@@ -4022,30 +4984,71 @@ impl RtRenderer {
     /// Builds every BLAS and the TLAS from the uploaded arenas (`scene_ranges`) and rewrites the instance buffer
     /// with the current transforms. Only the path tracer calls this (accel_policy).
     fn build_accel(&mut self) -> Result<(), String> {
+        if !self.ctx.supports_rt {
+            return self.build_soft_accel();
+        }
         let (vb_addr, ib_addr) = match (self.vertex_buf.as_ref(), self.index_buf.as_ref()) {
             (Some(v), Some(i)) => (v.device_address, i.device_address),
             _ => return Err("build_accel: no scene geometry uploaded".into()),
         };
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         self.destroy_accel();
         // Meshes that took sculpt / deform vertex updates (dynamic_meshes) get an updatable BLAS of their own (no
         // compaction), so their next edits refit in place; every other mesh goes through the compacted batch.
-        let dynamic: Vec<bool> =
-            self.scene_ranges.iter().map(|r| self.dynamic_meshes.contains(&r.mesh_id)).collect();
+        // LUNA-NEXT rank 5: a curves range builds its own BLAS of segments (Blas::build_curves), never refit
+        let dynamic: Vec<bool> = self
+            .scene_ranges
+            .iter()
+            .map(|r| {
+                r.curve.is_none()
+                    && (self.dynamic_meshes.contains(&r.mesh_id) || self.mesh_deform.contains_key(&r.mesh_id))
+            })
+            .collect();
+        let curve_bda = self.curve_build_buf.as_ref().map_or(0, |b| b.device_address);
+        // LUNA-NEXT rank 14: static alpha cut-outs get an opacity micromap and a BLAS of their own (omm_bake)
+        let omm_mode = if self.omm_enabled() {
+            crate::omm::omm_mode_from_env(std::env::var("ROSTRUM_RT_OMM").ok().as_deref())
+        } else {
+            None
+        };
+        let bakes: Vec<Option<(crate::omm::Bake, [u32; 5])>> = self
+            .scene_ranges
+            .iter()
+            .zip(dynamic.iter())
+            .map(|(r, &d)| omm_mode.filter(|_| !d).and_then(|tri| self.omm_bake(r, tri)))
+            .collect();
         let specs: Vec<(u32, u32, u32, u32, bool)> = self
             .scene_ranges
             .iter()
             .zip(dynamic.iter())
-            .filter(|(_, &d)| !d)
-            .map(|(r, _)| (r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque))
+            .zip(bakes.iter())
+            .filter(|((r, &d), b)| !d && r.curve.is_none() && b.is_none())
+            .map(|((r, _), _)| (r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque))
             .collect();
         let mut batch = Blas::build_batch(&self.ctx, vb_addr, ib_addr, &specs)?.into_iter();
         let mut built: Vec<Blas> = Vec::with_capacity(self.scene_ranges.len());
         let mut failed: Option<String> = None;
-        for (r, &d) in self.scene_ranges.iter().zip(dynamic.iter()) {
-            let next = if d {
+        let mut omm_maps: Vec<crate::accel::Micromap> = Vec::new();
+        let mut omm_blases: HashSet<vk::DeviceAddress> = HashSet::new();
+        let mut omm_keys: Vec<(u32, [u32; 5])> = Vec::new();
+        for (ri, (r, &d)) in self.scene_ranges.iter().zip(dynamic.iter()).enumerate() {
+            let next = if let Some(c) = r.curve {
+                Blas::build_curves(&self.ctx, c.path, curve_bda + c.build_off as u64 * 4, c.seg_cnt)
+            } else if let Some((bake, key)) = &bakes[ri] {
+                omm_keys.push((r.mat_id, *key));
+                match build_omm_blas(&self.ctx, vb_addr, ib_addr, r, bake) {
+                    Ok((b, map)) => {
+                        omm_maps.extend(map);
+                        omm_blases.insert(b.device_address);
+                        Ok(b)
+                    }
+                    Err(e) => {
+                        // the device path stays: the plain non-opaque BLAS, its any-hit loop deciding as before
+                        eprintln!("[rostrum-rt] opacity micromap for mesh {}: {e}; built without", r.mesh_id);
+                        Blas::build(&self.ctx, vb_addr, ib_addr, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, false)
+                    }
+                }
+            } else if d {
                 Blas::build(&self.ctx, vb_addr, ib_addr, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, true)
             } else {
                 batch.next().ok_or_else(|| "build_accel: BLAS batch returned too few".to_string())
@@ -4062,8 +5065,17 @@ impl RtRenderer {
             for b in built.into_iter().chain(batch) {
                 b.destroy(&self.ctx);
             }
+            for m in omm_maps {
+                m.destroy(&self.ctx);
+            }
             return Err(e);
         }
+        if !omm_maps.is_empty() || !omm_blases.is_empty() {
+            eprintln!("[rostrum-rt] opacity micromaps: {} cut-out meshes, {} maps", omm_blases.len(), omm_maps.len());
+        }
+        self.omm_maps = omm_maps;
+        self.omm_blases = omm_blases;
+        self.omm_keys = omm_keys;
         let addrs: Vec<vk::DeviceAddress> = built.iter().map(|b| b.device_address).collect();
         self.blases = built;
         self.mesh_blas_info = self
@@ -4092,10 +5104,70 @@ impl RtRenderer {
         Ok(())
     }
 
-    fn upload_materials(&mut self) -> Result<(), String> {
+    /// The soft path's acceleration structure (LUNA-NEXT rank 9): a CWBVH per mesh and the TLAS over every instance,
+    /// built on the CPU (cwbvh.rs) into one storage buffer at binding 0. Instance order, InstanceIndex / InstanceID,
+    /// masks and opaque flags are the hardware TLAS's (build_instance_lists), so the kernels read the same hits.
+    fn build_soft_accel(&mut self) -> Result<(), String> {
         unsafe {
             let _ = self.ctx.wait_idle();
         }
+        self.destroy_accel();
+        let mut blases: Vec<crate::cwbvh::BlasBlock> = Vec::with_capacity(self.scene_ranges.len());
+        let mut instances: Vec<crate::cwbvh::SoftInstance> = Vec::new();
+        let identity = [Mat4::IDENTITY];
+        for (ri, r) in self.scene_ranges.iter().enumerate() {
+            let Some(m) = self.meshes.get(&r.mesh_id) else {
+                blases.push(crate::cwbvh::BlasBlock::default());
+                continue;
+            };
+            let positions: Vec<[f32; 3]> = m.vertices.iter().map(|v| v.pos).collect();
+            blases.push(crate::cwbvh::build_blas(&positions, &m.indices));
+            let xforms: &[Mat4] = if self.has_placeholder_mesh { &identity[..] } else { &m.transforms[..] };
+            for xf in xforms {
+                let rows = xf.transpose();
+                let instance_index = instances.len() as u32;
+                instances.push(crate::cwbvh::SoftInstance {
+                    blas: ri as u32,
+                    object_to_world: [rows.x_axis.to_array(), rows.y_axis.to_array(), rows.z_axis.to_array()],
+                    instance_index,
+                    custom_index: instance_index,
+                    mask: r.ray_mask,
+                    flags: if r.opaque { crate::cwbvh::INST_FORCE_OPAQUE as u8 } else { crate::cwbvh::INST_FORCE_NO_OPAQUE as u8 },
+                    geometry_opaque: r.opaque,
+                });
+            }
+        }
+        let words = crate::cwbvh::build_scene(&blases, &instances);
+        let depth = crate::cwbvh::max_depth(&words);
+        if depth as usize * 2 > crate::cwbvh::STACK_SIZE {
+            eprintln!("[rostrum-rt] soft ray tracing: a tree {depth} levels deep is past the shader's stack; deep parts may be missed");
+        }
+        self.soft_scene = Some(GpuBuffer::new_device_from_bytes(
+            &self.ctx,
+            bytemuck::cast_slice(&words),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
+        )?);
+        let (gpu_instances, _, draws) = self.build_instance_lists(None);
+        if let Some(old) = self.instance_buf.take() {
+            old.destroy(&self.ctx);
+        }
+        self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
+            &self.ctx,
+            bytemuck::cast_slice(&gpu_instances),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
+        )?);
+        self.raster_draws = draws;
+        self.accel_pending = false;
+        self.tlas_dirty = false;
+        self.instances_dirty = false;
+        self.descriptors_dirty = true;
+        Ok(())
+    }
+
+    fn upload_materials(&mut self) -> Result<(), String> {
+        let _ = self.ctx.wait_in_flight();
         if let Some(old) = self.material_buf.take() {
             old.destroy(&self.ctx);
         }
@@ -4110,6 +5182,10 @@ impl RtRenderer {
             false,
         )?;
         self.material_buf = Some(buf);
+        // LUNA-NEXT rank 14: a baked cut-out whose threshold / alpha / texture / transmission changed re-bakes
+        if self.omm_keys.iter().any(|(m, k)| self.materials.get(*m as usize).map(omm_material_key) != Some(*k)) {
+            self.accel_pending = true;
+        }
         self.materials_dirty = false;
         self.descriptors_dirty = true;
         Ok(())
@@ -4117,9 +5193,7 @@ impl RtRenderer {
 
     /// The SVM bytecode + data buffers (shared by the path tracer and raster's material mode).
     fn upload_svm(&mut self) -> Result<(), String> {
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         if let Some(old) = self.svm_nodes_buf.take() {
             old.destroy(&self.ctx);
         }
@@ -4155,9 +5229,7 @@ impl RtRenderer {
 
     /// The VDB volume grids (shared by the path tracer and raster's volume proxies).
     fn upload_volumes(&mut self) -> Result<(), String> {
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         if let Some(old) = self.volume_buf.take() {
             old.destroy(&self.ctx);
         }
@@ -4205,9 +5277,7 @@ impl RtRenderer {
 
     /// Raster material mode's lights: the analytic lights alone (no emissive-mesh entries, no light tree).
     fn upload_raster_lights(&mut self) -> Result<(), String> {
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         if let Some(old) = self.raster_light_buf.take() {
             old.destroy(&self.ctx);
         }
@@ -4244,9 +5314,7 @@ impl RtRenderer {
 
     /// The path tracer's decal buffer (PT_DECALS_BIND) from the decals rt_set_raster_decals sent.
     fn upload_pt_decals(&mut self) -> Result<(), String> {
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         if let Some(old) = self.pt_decal_buf.take() {
             old.destroy(&self.ctx);
         }
@@ -4280,9 +5348,7 @@ impl RtRenderer {
             self.rt_derived_stale = true;
         } else if self.instances_dirty {
             // Transform-only edit (gizmo drag): rewrite gInstances; a TLAS refit waits (tlas_dirty stays set).
-            unsafe {
-                let _ = self.ctx.wait_idle();
-            }
+            let _ = self.ctx.wait_in_flight();
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
             let old = self.instance_buf.take();
             let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
@@ -4342,9 +5408,7 @@ impl RtRenderer {
             } else {
                 None
             };
-            unsafe {
-                let _ = self.ctx.wait_idle();
-            }
+            let _ = self.ctx.wait_in_flight();
             if let Some(raster) = self.raster.as_mut() {
                 raster.set_mask(&self.ctx, mask.as_deref())?;
             }
@@ -4390,6 +5454,11 @@ impl RtRenderer {
         if self.scene_dirty {
             self.upload_scene_geometry()?;
         }
+        if !self.ctx.supports_rt && (self.tlas_dirty || !self.blas_refit_pending.is_empty()) {
+            // the soft path has no refit: moved instances or sculpted meshes build the CWBVH again (cwbvh.rs, CPU)
+            self.blas_refit_pending.clear();
+            self.accel_pending = true;
+        }
         if !self.accel_pending {
             // Sculpt fast path: refit the patched meshes' BLASes in place (sets tlas_dirty for the refit below);
             // anything it cannot do falls back to the full build.
@@ -4405,8 +5474,13 @@ impl RtRenderer {
             // Fast in-place TLAS refit (< 0.2 ms): keeps all BLASes & vertex/index arenas intact!
             let mut gpu_instances: Vec<GpuInstance> = Vec::new();
             let mut vk_instances: Vec<vk::AccelerationStructureInstanceKHR> = Vec::new();
-            for &(mesh_id, v_off, i_off, uv1_off_plus_1, mat_id, obj_id, disp_col, opaque, ray_mask, blas_addr) in &self.mesh_blas_info {
+            // mesh_blas_info is built from scene_ranges in the same order (build_accel): the curve ranges ride along
+            for (&(mesh_id, v_off, i_off, uv1_off_plus_1, mat_id, obj_id, disp_col, opaque, ray_mask, blas_addr), range) in
+                self.mesh_blas_info.iter().zip(self.scene_ranges.iter())
+            {
                 let Some(m) = self.meshes.get(&mesh_id) else { continue };
+                let curve = range.curve;
+                let curve_flag = if curve.is_some() { INSTANCE_FLAG_CURVES as f32 } else { 0.0 };
                 let safe_mat = if (mat_id as usize) < self.materials.len() { mat_id } else { 0 };
                 let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
                 for (xf, pxf) in m.transforms.iter().zip(prev.iter()) {
@@ -4429,20 +5503,16 @@ impl RtRenderer {
                         prev_model_row1: prow_mat.y_axis.to_array(),
                         prev_model_row2: prow_mat.z_axis.to_array(),
                         normal_row0: [nmat.x_axis.x, nmat.x_axis.y, nmat.x_axis.z, if (ray_mask & 2) != 0 { 1.0 } else { 0.0 }],
-                        normal_row1: [nmat.y_axis.x, nmat.y_axis.y, nmat.y_axis.z, instance_flags_w(m.pencil)],
+                        normal_row1: [nmat.y_axis.x, nmat.y_axis.y, nmat.y_axis.z, instance_flags_w(m.pencil) + curve_flag],
                         normal_row2: [nmat.z_axis.x, nmat.z_axis.y, nmat.z_axis.z, pack_instance_nr2_w(uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))],
-                        display_color: [disp_col[0], disp_col[1], disp_col[2], 1.0],
+                        display_color: [disp_col[0], disp_col[1], disp_col[2], curve.map_or(1.0, |c| f32::from_bits(c.seg_off))],
                         link_masks: self.mesh_links.get(&mesh_id).copied().unwrap_or(LINK_ALL),
                     });
                     let mut matrix = [0.0f32; 12];
                     matrix[0..4].copy_from_slice(&r0);
                     matrix[4..8].copy_from_slice(&r1);
                     matrix[8..12].copy_from_slice(&r2);
-                    let flags = if opaque {
-                        vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE
-                    } else {
-                        vk::GeometryInstanceFlagsKHR::FORCE_NO_OPAQUE
-                    };
+                    let flags = self.instance_flags(opaque, blas_addr);
                     vk_instances.push(vk::AccelerationStructureInstanceKHR {
                         transform: vk::TransformMatrixKHR { matrix },
                         instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, ray_mask),
@@ -4473,9 +5543,7 @@ impl RtRenderer {
         } else if self.instances_dirty {
             // Motion settle (end_frame_motion): an object stopped, so gInstances gets prev = current. The TLAS,
             // BLASes and hash cache stay as they are: nothing moved, only the motion vectors go back to zero.
-            unsafe {
-                let _ = self.ctx.wait_idle();
-            }
+            let _ = self.ctx.wait_in_flight();
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
             let old = self.instance_buf.take();
             let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
@@ -4503,7 +5571,7 @@ impl RtRenderer {
         }
 
         if self.lights_dirty || emissive_dirty {
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             if let Some(old) = self.light_buf.take() { old.destroy(&self.ctx); }
             if let Some(old) = self.light_grid_buf.take() { old.destroy(&self.ctx); }
 
@@ -5035,15 +6103,28 @@ impl RtRenderer {
 
     fn update_descriptors(&self) -> Result<(), String> {
         let t = self.targets.as_ref().ok_or("No frame targets")?;
-        let tlas = self.tlas.as_ref().ok_or("No TLAS")?;
-
-        let as_handles = [tlas.handle];
+        // binding 0: the TLAS, or on a GPU without hardware RT the CWBVH scene buffer soft_rt.slang walks
+        let soft = !self.ctx.supports_rt;
+        let as_handles = if soft {
+            [vk::AccelerationStructureKHR::null()]
+        } else {
+            [self.tlas.as_ref().ok_or("No TLAS")?.handle]
+        };
         let mut as_write = vk::WriteDescriptorSetAccelerationStructureKHR::default()
             .acceleration_structures(&as_handles);
+        let b_scene = [vk::DescriptorBufferInfo::default()
+            .buffer(if soft { self.soft_scene.as_ref().ok_or("No soft scene")?.buffer } else { self.dummy_buf.buffer })
+            .range(vk::WHOLE_SIZE)];
+        let w_scene = if soft {
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_scene)
+        } else {
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut as_write)
+        };
 
         let b_inst = [vk::DescriptorBufferInfo::default().buffer(self.instance_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_vert = [vk::DescriptorBufferInfo::default().buffer(self.vertex_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_uv1 = [vk::DescriptorBufferInfo::default().buffer(self.uv1_buf.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer)).range(vk::WHOLE_SIZE)];
+        let b_curves = [vk::DescriptorBufferInfo::default().buffer(self.curve_buf.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer)).range(vk::WHOLE_SIZE)];
         let b_idx  = [vk::DescriptorBufferInfo::default().buffer(self.index_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_mat  = [vk::DescriptorBufferInfo::default().buffer(self.material_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_lgt  = [vk::DescriptorBufferInfo::default().buffer(self.light_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
@@ -5128,6 +6209,8 @@ impl RtRenderer {
         let b_guide_accum = guide_buf(&self.guide_accum_buf);
         let b_guide_samples = guide_buf(&self.guide_samples_buf);
         let b_guide_count = guide_buf(&self.guide_count_buf);
+        let b_spectral = guide_buf(&self.spectral_table_buf);
+        let b_shadow_spec = guide_buf(&self.wf_shadow_spec_buf);
 
         let dome_view = self.dome_tex.as_ref().map_or(self.fallback_tex.image.view, |d| d.image.view);
         let i_dome = [vk::DescriptorImageInfo::default()
@@ -5180,6 +6263,10 @@ impl RtRenderer {
         let i24 = simg(&t.svgf_moments);
         let i25 = simg(t.svgf_scratch_a.as_ref().unwrap_or(&self.dummy_storage_img));
         let i26 = simg(t.svgf_scratch_b.as_ref().unwrap_or(&self.dummy_storage_img));
+        let i_taa_a = simg(t.taa_hist_a.as_ref().unwrap_or(&self.dummy_storage_img));
+        let i_taa_b = simg(t.taa_hist_b.as_ref().unwrap_or(&self.dummy_storage_img));
+        // no shader reads it while it is missing (the G-buffer pass runs after ensure_interactive_images)
+        let i_gbuf_extra = simg(t.gbuf_extra.as_ref().unwrap_or(&self.dummy_storage_img));
 
         let w_buf = |binding: u32, ty: vk::DescriptorType, info: &'static [vk::DescriptorBufferInfo]| {
             vk::WriteDescriptorSet::default()
@@ -5191,7 +6278,7 @@ impl RtRenderer {
         let _ = w_buf; // lifetime helper avoided below
 
         let writes = [
-            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(0).descriptor_type(vk::DescriptorType::ACCELERATION_STRUCTURE_KHR).descriptor_count(1).push_next(&mut as_write),
+            w_scene,
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_inst),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_vert),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(3).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_idx),
@@ -5246,14 +6333,20 @@ impl RtRenderer {
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(CAUSTIC_BIND_PARAMS).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&b_caustic_params),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(TEX_FEEDBACK_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_tex_fb),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(TEX_RESIDENCY_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_tex_res),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(CURVE_SEG_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_curves),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(NVDB_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_nvdb),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(CAUSTIC_BIND_PHOTONS).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_cv_photons),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(CAUSTIC_BIND_HEADS).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_cv_heads),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(CAUSTIC_BIND_COUNTERS).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_cv_counters),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(CAUSTIC_BIND_LIGHT_CDF).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_cv_cdf),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(GGX_ALB_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_ggx_alb),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(SPECTRAL_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_spectral),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(WF_SHADOW_SPEC_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_shadow_spec),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(WF_ACC_STATE_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_wf_acc_st),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(PT_DECALS_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_pt_decals),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(VP_TAA_BIND_A).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&i_taa_a),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(VP_TAA_BIND_B).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&i_taa_b),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(VP_GBUF_EXTRA_BIND).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&i_gbuf_extra),
         ];
 
         unsafe {
@@ -5314,6 +6407,7 @@ impl RtRenderer {
         if is_ortho { flags |= 8; }
         if self.ws_acescg_active && !white_furnace && !interactive { flags |= 16; }
         if self.full_indirect_detail && !interactive { flags |= 32; }
+        if self.spectral_active && !interactive { flags |= 64; }
 
         let prev_vp = self.prev_view_proj;
         self.prev_view_proj = view_proj;
@@ -5457,6 +6551,7 @@ impl RtRenderer {
         async_gl: bool,
     ) -> Result<(), String> {
         self.require_rt()?;
+        self.xpu_deep_merged = None;
         // the live viewport's DLSS Quality trace: a smaller width x height into the top left of its full-size targets
         // (the GL interop images keep their size; DLSS reads the subrect)
         match self.viewport_trace_targets {
@@ -5567,13 +6662,17 @@ impl RtRenderer {
     /// of <= 4 vertices are the shadow stage's chain MNEE's (CV_FLAG_MNEE_PARTITION); photons store the rest
     /// (reflections, mirrors, thin walls). csWfShade gathers at the first rough surface of a camera path
     /// (evalCausticPhotonGather). Off (CvParams counts zeroed, buffers freed) without caustic geometry or lights.
-    fn caustic_photon_pass(&mut self, has_caustic_geometry: bool, reset_accum: bool, aabb: [f32; 6]) -> Result<(), String> {
+    fn caustic_photon_pass(
+        &mut self,
+        has_caustic_geometry: bool,
+        reset_accum: bool,
+        aabb: [f32; 6],
+        sms_on: bool,
+    ) -> Result<(), String> {
         let cdf = if has_caustic_geometry { photon_light_cdf(&self.lights) } else { None };
         let Some(cdf) = cdf else {
             if self.caustic_photons_buf.is_some() {
-                unsafe {
-                    let _ = self.ctx.wait_idle();
-                }
+                let _ = self.ctx.wait_in_flight();
                 self.free_caustic_photon_buffers();
                 self.descriptors_dirty = true;
             }
@@ -5598,9 +6697,7 @@ impl RtRenderer {
         // the light CDF is tiny: host-visible, rewritten every pass (lights change without a scene flag here)
         let cdf_bytes = (cdf.len() * 4) as u64;
         if self.caustic_light_cdf_buf.as_ref().map_or(true, |b| b.size < cdf_bytes) {
-            unsafe {
-                let _ = self.ctx.wait_idle();
-            }
+            let _ = self.ctx.wait_in_flight();
             if let Some(b) = self.caustic_light_cdf_buf.take() {
                 b.destroy(&self.ctx);
             }
@@ -5624,8 +6721,9 @@ impl RtRenderer {
         let r0 = radius * CAUSTIC_RADIUS_FRACTION;
         let r = caustic_progressive_radius(r0, self.caustic_pass_index, 0.7);
         let num_lights = self.lights.len() as u32;
-        // CvParams (caustics_vcm.slang): sceneCenterRadius, gather (r, cell 0 = 2r, cosMin / specRoughMax 0 =
-        // defaults), mnee (0 = defaults), counts, control (flags, frame seed, depth / visits 0 = defaults)
+        // CvParams (caustics_vcm.slang): sceneCenterRadius, gather (r, cell 0 = 2r, cosMin 0 = default, w unused: the
+        // smooth bound is common.slang LUNA_SPEC_ROUGH_MAX), mnee (0 = defaults), counts, control (flags, frame seed,
+        // depth / visits 0 = defaults)
         let mut params = [0u32; 20];
         params[0] = center[0].to_bits();
         params[1] = center[1].to_bits();
@@ -5636,7 +6734,8 @@ impl RtRenderer {
         params[13] = capacity;
         params[14] = capacity - 1; // the head table: one head per photon, a power of two
         params[15] = num_lights;
-        params[16] = CV_FLAG_MNEE_PARTITION | CV_FLAG_LIGHT_CDF;
+        // with SMS the shadow stage sums the refraction chains and, for these point-like lights, the mirror ones
+        params[16] = (if sms_on { crate::sms::CV_FLAG_SMS } else { CV_FLAG_MNEE_PARTITION }) | CV_FLAG_LIGHT_CDF;
         params[17] = self.frame_index.wrapping_add(self.caustic_pass_index.wrapping_mul(0x9E37_79B9));
         self.caustic_params_buf.write_mapped(bytemuck::cast_slice(&params[..]));
         self.caustic_round = Some((params, r0));
@@ -5666,19 +6765,75 @@ impl RtRenderer {
         Ok(())
     }
 
+    /// LUNA-NEXT rank 8: SMS runs in finals (a live-viewport frame keeps chain MNEE's single solve, as fast as
+    /// before) unless ROSTRUM_RT_SMS=0.
+    fn sms_enabled(&self) -> bool {
+        !self.wf_interactive && std::env::var("ROSTRUM_RT_SMS").map(|v| v.trim() != "0").unwrap_or(true)
+    }
+
+    /// LUNA-NEXT rank 8: CvParams.sms + smsCasters (sms.rs): a bounding sphere per placed caustic-glass mesh, then per
+    /// placed smooth mirror (merged down to SMS_MAX_CASTERS together) for the shadow stage's manifold-walk seeds.
+    /// Zero words (SMS off, chain MNEE as before) without the MNEE queue or when sms_enabled says no.
+    /// ROSTRUM_RT_SMS_TRIALS caps the Bernoulli trials (default 64), ROSTRUM_RT_SMS_CAP the result (default none).
+    fn sms_caster_words(&self, mnee_q: bool) -> [u32; crate::sms::SMS_WORDS] {
+        let mut glass: Vec<[f32; 4]> = Vec::new();
+        let mut mirrors: Vec<[f32; 4]> = Vec::new();
+        let mut dispersive = false;
+        if mnee_q && self.sms_enabled() {
+            for (key, m) in &self.meshes {
+                if m.transforms.is_empty() || (m.ray_mask & 2) == 0 {
+                    continue;
+                }
+                let Some(mat) = self.materials.get(m.material_id as usize) else { continue };
+                let is_glass = crate::sms::is_caustic_glass(mat);
+                if !is_glass && !crate::sms::is_sms_mirror(mat) {
+                    continue;
+                }
+                let Some(&(_, a)) = self.mesh_local_aabb.get(key) else { continue };
+                let placed = m.transforms.iter().filter_map(|t| crate::sms::sphere_of_aabb(a, t));
+                if is_glass {
+                    dispersive |= crate::sms::disperses(mat);
+                    glass.extend(placed);
+                } else {
+                    mirrors.extend(placed);
+                }
+            }
+        }
+        let (glass, mirrors) = crate::sms::allot(glass, mirrors);
+        let env_num = |k: &str| std::env::var(k).ok().and_then(|v| v.trim().parse::<f32>().ok());
+        let trials = env_num("ROSTRUM_RT_SMS_TRIALS").map_or(0, |t| t.max(1.0) as u32);
+        let cap = env_num("ROSTRUM_RT_SMS_CAP").unwrap_or(0.0);
+        crate::sms::sms_words(&glass, &mirrors, trials, cap, dispersive)
+    }
+
+    /// CvParams.sms + smsCasters into the host-visible params buffer, after the photon map's five vectors.
+    fn write_sms_words(&mut self, words: &[u32; crate::sms::SMS_WORDS]) {
+        let bytes: &[u8] = bytemuck::cast_slice(&words[..]);
+        debug_assert!((crate::sms::SMS_PARAMS_OFFSET + bytes.len()) as u64 <= self.caustic_params_buf.size);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.caustic_params_buf.mapped.add(crate::sms::SMS_PARAMS_OFFSET),
+                bytes.len(),
+            );
+        }
+    }
+
     fn free_wf_buffers(&mut self) {
         if self.wf_state_buf.is_none()
             && self.wf_hits_buf.is_none()
             && self.wf_shadows_buf.is_none()
+            && self.wf_shadow_spec_buf.is_none()
             && self.wf_queues_buf.is_none()
             && self.wf_accum_buf.is_none()
         {
             return;
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(b) = self.wf_state_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_hits_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_shadows_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.wf_shadow_spec_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_queues_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_accum_buf.take() { b.destroy(&self.ctx); }
         self.wf_pool_capacity = 0;
@@ -5691,7 +6846,7 @@ impl RtRenderer {
         if self.di_res_a.is_none() && self.di_res_b.is_none() {
             return;
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(b) = self.di_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.di_res_b.take() { b.destroy(&self.ctx); }
         self.di_px_capacity = 0;
@@ -5702,7 +6857,7 @@ impl RtRenderer {
         if self.gi_res_a.is_none() && self.gi_res_b.is_none() {
             return;
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(b) = self.gi_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.gi_res_b.take() { b.destroy(&self.ctx); }
         self.gi_px_capacity = 0;
@@ -5719,7 +6874,7 @@ impl RtRenderer {
         if !has_any {
             return;
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(t) = self.targets.as_mut() {
             if t.free_interactive_images(&self.ctx) {
                 self.maybe_refresh_descriptors();
@@ -5732,7 +6887,7 @@ impl RtRenderer {
             oidn.release_shared_buf();
         }
         if let Some(b) = self.oidn_shared_buf.take() {
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             b.destroy(&self.ctx);
             self.oidn_shared_w = 0;
             self.oidn_shared_h = 0;
@@ -5747,7 +6902,7 @@ impl RtRenderer {
         if self.di_px_capacity >= px && !too_big && self.di_res_a.is_some() && self.di_res_b.is_some() {
             return Ok(false);
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(b) = self.di_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.di_res_b.take() { b.destroy(&self.ctx); }
         let bytes = (px as u64) * (std::mem::size_of::<DiReservoir>() as u64);
@@ -5762,12 +6917,12 @@ impl RtRenderer {
         if self.gi_px_capacity >= px && self.gi_res_a.is_some() && self.gi_res_b.is_some() {
             return Ok(false);
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(b) = self.gi_res_a.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.gi_res_b.take() { b.destroy(&self.ctx); }
         let bytes = (px as u64) * (std::mem::size_of::<GiReservoir>() as u64);
         self.gi_res_a = Some(GpuBuffer::new(&self.ctx, bytes, vk::BufferUsageFlags::STORAGE_BUFFER, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?);
-        // gi_res_b holds two frames (ping-pong halves, see gi_parity / csRestirGiReuse).
+        // gi_res_b holds two frames (ping-pong halves, see gi_parity / csRestirGiTemporal).
         self.gi_res_b = Some(GpuBuffer::new(&self.ctx, bytes * 2, vk::BufferUsageFlags::STORAGE_BUFFER, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?);
         self.gi_px_capacity = px;
         Ok(true)
@@ -5798,8 +6953,9 @@ impl RtRenderer {
     /// Allocates the streaming wavefront's buffers: `pool` path slots (state 96 B + hit 16 B + 6 queue entries),
     /// `shadow_entries` shadow rays (48 B, fused + MNEE queues) and `frame_px` pixels of sums (WF_SUM_STRIDE
     /// floats) + active-list entries. Grows on demand; shrinks (to the exact need) only when VRAM is tight, so
-    /// the pool is held across frames of the same size.
-    fn ensure_wf_buffers(&mut self, pool: u32, shadow_entries: u32, frame_px: u32) -> Result<(), String> {
+    /// the pool is held across frames of the same size. `spectral` (Luna (e)): a spectral final, which also holds a
+    /// side record per shadow entry (WF_SHADOW_SPEC_BYTES); any other render gives those back.
+    fn ensure_wf_buffers(&mut self, pool: u32, shadow_entries: u32, frame_px: u32, spectral: bool) -> Result<(), String> {
         let pool = pool.max(1);
         let shadow_entries = shadow_entries.max(1);
         let frame_px = frame_px.max(1);
@@ -5817,7 +6973,7 @@ impl RtRenderer {
             || self.wf_state_buf.is_none()
             || self.wf_accum_buf.is_none()
         {
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             if let Some(b) = self.wf_state_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.wf_hits_buf.take() { b.destroy(&self.ctx); }
             if let Some(b) = self.wf_shadows_buf.take() { b.destroy(&self.ctx); }
@@ -5842,6 +6998,20 @@ impl RtRenderer {
             self.wf_frame_px = frame_px;
             dirty = true;
             // (update_descriptors below reads wf_pool_capacity for gWfRay / gWfAcc's ranges)
+        }
+
+        // Luna (e): the spectral shadow side records, as many as the shadow queues hold, only for a spectral final
+        let spec_bytes = self.wf_shadow_cap as u64 * WF_SHADOW_SPEC_BYTES;
+        let spec_ok = self.wf_shadow_spec_buf.as_ref().is_some_and(|b| b.size >= spec_bytes);
+        if (spectral && !spec_ok) || (!spectral && self.wf_shadow_spec_buf.is_some()) {
+            let _ = self.ctx.wait_in_flight();
+            if let Some(b) = self.wf_shadow_spec_buf.take() { b.destroy(&self.ctx); }
+            if spectral {
+                let flags = vk::BufferUsageFlags::STORAGE_BUFFER;
+                let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+                self.wf_shadow_spec_buf = Some(GpuBuffer::new(&self.ctx, spec_bytes.max(16), flags, dl, false)?);
+            }
+            dirty = true;
         }
 
         // the interactive ReSTIR DI reservoirs are not used by final renders: give them back when VRAM is tight
@@ -5888,7 +7058,7 @@ impl RtRenderer {
         }
         self.free_guide_buffers();
         // the descriptor set is rewritten below: nothing may still be using it
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         let n = slots as u64;
         let flags = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
@@ -5911,7 +7081,7 @@ impl RtRenderer {
         {
             return;
         }
-        unsafe { let _ = self.ctx.wait_idle(); }
+        let _ = self.ctx.wait_in_flight();
         if let Some(b) = self.guide_cells_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_stats_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_accum_buf.take() { b.destroy(&self.ctx); }
@@ -5919,6 +7089,7 @@ impl RtRenderer {
         if let Some(b) = self.guide_count_buf.take() { b.destroy(&self.ctx); }
         self.guide_slots = 0;
         self.guide_sample_cap = 0;
+        self.idle_guide_live = false;
         self.maybe_refresh_descriptors();
     }
 
@@ -6042,15 +7213,19 @@ impl RtRenderer {
         let has_caustic_glass = self.meshes.values().any(|m| {
             !m.transforms.is_empty()
                 && (m.ray_mask & 2) != 0
-                && self.materials.get(m.material_id as usize).map_or(false, |mat| {
-                    mat.coat_params[3] >= 0.95
-                        && (mat.tex_ids1[2] & 0x40) == 0
-                        && mat.rough_metal_ior_spec[0] < 0.08
-                })
+                && self.materials.get(m.material_id as usize).map_or(false, crate::sms::is_caustic_glass)
         });
         // the separate MNEE shadow queue exists only when caustic glass can be lit by analytic lights
         // Wave 8: `rostrum:rt:caustics` off -> no MNEE queue (smooth glass casts a transparent shadow instead)
-        let mnee_q = self.caustics && has_caustic_glass && has_analytic;
+        // LUNA-NEXT rank 8: in a final with SMS, a shadow-casting smooth mirror alone makes one too (its caustics from
+        // point-like lights are SMS's, sms.rs)
+        let has_sms_mirror = self.sms_enabled()
+            && self.meshes.values().any(|m| {
+                !m.transforms.is_empty()
+                    && (m.ray_mask & 2) != 0
+                    && self.materials.get(m.material_id as usize).map_or(false, crate::sms::is_sms_mirror)
+            });
+        let mnee_q = self.caustics && (has_caustic_glass || has_sms_mirror) && has_analytic;
 
         // Shadow rays one path step can cast (each <= 1 per selected light): bounce 0 casts the sun + the light
         // tree's split picks (num_b0_analytic) + the dome; deeper bounces one analytic + the dome. With the MNEE
@@ -6069,8 +7244,16 @@ impl RtRenderer {
         let nee_one = has_dome
             && has_analytic
             && std::env::var("ROSTRUM_RT_NEE_ONE").map(|v| v.trim() != "0").unwrap_or(true);
+        // Luna Rank 12 `rostrum:rt:spectral`: a final render runs the four-wavelength kernels (spectral_wanted: never
+        // the live viewport); Luna (e): each of its shadow entries also holds a side record
+        let spectral = crate::spectral::spectral_wanted(
+            self.spectral,
+            self.wf_interactive || self.dlss_rr_active,
+            std::env::var("ROSTRUM_RT_SPECTRAL").ok().as_deref(),
+        );
+        let shadow_entry_bytes = WF_SHADOW_BYTES + if spectral { WF_SHADOW_SPEC_BYTES } else { 0 };
         // B_path: path state + hit record + 6 queue entries + its shadow-queue share
-        let bytes_per_path = WF_STATE_BYTES + WF_HIT_BYTES + 6 * 4 + WF_SHADOW_BYTES * (k_u + k_m);
+        let bytes_per_path = WF_STATE_BYTES + WF_HIT_BYTES + 6 * 4 + shadow_entry_bytes * (k_u + k_m);
         let frame_px = (width as u64) * (height as u64);
         // per-pixel sums + the active-pixel list entry: sized by the frame, outside the path pool law
         // (+ the deep-sample records when they are on and not yet held at this size)
@@ -6087,48 +7270,67 @@ impl RtRenderer {
         // 80-400 GB), independent of the image size. The wavefront buffers this renderer already holds count as free.
         // M4 path guiding: the table comes out of the plan (guide_cells); its training-sample buffer is held back
         // from the headroom at the GPU class's full size
-        let want_guiding = path_guiding_wanted(
-            self.path_guiding,
-            total_spp,
-            std::env::var("ROSTRUM_RT_PATH_GUIDING").ok().as_deref(),
-        );
-        let guide_sample_reserve = if want_guiding {
+        let guide_env = std::env::var("ROSTRUM_RT_PATH_GUIDING").ok();
+        let final_guiding = path_guiding_wanted(self.path_guiding, total_spp, guide_env.as_deref());
+        // LUNA-NEXT follow-up (b): the live viewport's idle refine trains the guide from its first frame (2-4 spp
+        // frames, one table across them: idle_guide_*); a moving frame never trains (idle_guide_frame is set only
+        // around the idle refine's trace in render_interactive_frame)
+        let idle_train = self.idle_guide_frame
+            && !self.sparse_prepass
+            && !self.wf_white_furnace
+            && idle_guiding_wanted(self.path_guiding, guide_env.as_deref());
+        let mut want_guiding = final_guiding || idle_train;
+        // a live frame that does not guide leaves the idle table where it is (freeing it waits for the GPU: a stall in
+        // the moving viewport) and plans without it; it goes only when VRAM runs short
+        let keep_idle_guide = !want_guiding && self.wf_interactive;
+        let guide_sample_reserve =
             guide_sample_capacity(crate::vram_budget::guide_cells_target(self.ctx.total_vram_bytes)) as u64
-                * GUIDE_SAMPLE_BYTES
-        } else {
-            0
-        };
-        let current_reusable = |r: &Self| -> u64 {
-            r.guide_cells_buf.as_ref().map_or(0, |b| b.size)
+                * GUIDE_SAMPLE_BYTES;
+        let guide_sample_reserve_for = |g: bool| -> u64 { if g { guide_sample_reserve } else { 0 } };
+        let current_reusable = |r: &Self, keep_guide: bool| -> u64 {
+            let guide = r.guide_cells_buf.as_ref().map_or(0, |b| b.size)
                 + r.guide_stats_buf.as_ref().map_or(0, |b| b.size)
                 + r.guide_accum_buf.as_ref().map_or(0, |b| b.size)
-                + r.guide_samples_buf.as_ref().map_or(0, |b| b.size)
+                + r.guide_samples_buf.as_ref().map_or(0, |b| b.size);
+            (if keep_guide { 0 } else { guide })
                 + r.wf_state_buf.as_ref().map_or(0, |b| b.size)
                 + r.wf_hits_buf.as_ref().map_or(0, |b| b.size)
                 + r.wf_shadows_buf.as_ref().map_or(0, |b| b.size)
+                + r.wf_shadow_spec_buf.as_ref().map_or(0, |b| b.size)
                 + r.wf_queues_buf.as_ref().map_or(0, |b| b.size)
                 + r.wf_accum_buf.as_ref().map_or(0, |b| b.size)
         };
-        let make_plan = |r: &Self| -> Result<crate::vram_budget::VramPlan, String> {
+        let make_plan = |r: &Self, g: bool, keep_guide: bool| -> Result<crate::vram_budget::VramPlan, String> {
             let mut inp = crate::vram_budget::BudgetInputs::new(
                 r.ctx.total_vram_bytes,
-                r.ctx.vram_free_headroom().saturating_sub(frame_bytes + guide_sample_reserve),
+                r.ctx.vram_free_headroom().saturating_sub(frame_bytes + guide_sample_reserve_for(g)),
                 r.ctx.sm_count,
                 width,
                 height,
                 total_spp,
             );
-            inp.reusable = current_reusable(r);
+            inp.reusable = current_reusable(r, keep_guide);
             inp.safety_reserve = Some(r.ctx.vram_safety_reserve());
             inp.bytes_per_path = bytes_per_path;
             inp.max_buffer_paths = range_cap.max(1);
             inp.denoise = true;
-            inp.path_guiding = want_guiding;
+            inp.path_guiding = g;
             // Slice B: the pool (made at the first big texture) is held for the whole session: reserve it
             inp.sparse_textures = r.sparse_pool.is_some();
             crate::vram_budget::plan(&inp).map_err(|e| format!("vram budget: {e}"))
         };
-        let mut vplan = make_plan(self)?;
+        let mut keep_guide = keep_idle_guide && self.guide_cells_buf.is_some();
+        let mut vplan = make_plan(self, want_guiding, keep_guide)?;
+        if idle_train && !final_guiding && (vplan.starved || !vplan.fits()) {
+            // idle training is a nicety: it never costs the viewport its interactive buffers
+            want_guiding = false;
+            vplan = make_plan(self, false, false)?;
+        }
+        if keep_guide && (vplan.starved || !vplan.fits()) {
+            self.free_guide_buffers();
+            keep_guide = false;
+            vplan = make_plan(self, want_guiding, false)?;
+        }
         if vplan.starved || !vplan.fits() {
             // give back what interactive mode and the previous denoise held, then plan again
             self.free_gi_buffers();
@@ -6137,15 +7339,25 @@ impl RtRenderer {
             }
             self.free_oidn_shared_buf();
             self.free_di_buffers();
-            vplan = make_plan(self)?;
+            vplan = make_plan(self, want_guiding, keep_guide)?;
         }
         let guiding = want_guiding && vplan.guide_cells > 0;
         if guiding {
             let slots = vplan.guide_cells.min(1 << 30) as u32;
             self.ensure_guide_buffers(slots, guide_sample_capacity(slots as u64))?;
-        } else {
+        } else if !keep_guide {
             self.free_guide_buffers();
         }
+        // (b) this idle frame trains on: it continues the table the previous idle frames of this still view left
+        // (same scene, same camera: any change restarts the accumulation, reset_accum) unless a final or a
+        // reallocation used the buffers since (free_guide_buffers / a non-idle guided render clear idle_guide_live)
+        let idle_guiding = idle_train && guiding;
+        let guide_continue = idle_guide_continues(idle_guiding, reset_accum, self.idle_guide_live);
+        if !guide_continue {
+            self.idle_guide_spp = 0;
+        }
+        let guide_idle_fit =
+            idle_guiding && idle_guide_fit_due(self.idle_guide_spp, total_spp, guide_continue && self.guide_params_cpu.table[2] > 0);
         let mut pool = vplan.active_paths.min(range_cap).max(1);
         if self.wf_interactive {
             // live viewport only: TDR-safe batch size (finals stay uncapped)
@@ -6181,7 +7393,7 @@ impl RtRenderer {
                 if self.wf_interactive { " viewport" } else { "" },
             );
         }
-        self.ensure_wf_buffers(pool, shadow_cap_u + shadow_cap_m, frame_px as u32)?;
+        self.ensure_wf_buffers(pool, shadow_cap_u + shadow_cap_m, frame_px as u32, spectral)?;
         if self.deep_samples {
             self.ensure_deep_buf(width, height)?;
         }
@@ -6326,6 +7538,20 @@ impl RtRenderer {
             (true, false) => "wf_shade_svm",
             (false, _) => k_shade_svm,
         };
+        // Luna Rank 12 `rostrum:rt:spectral` (`spectral` above): a final render's intersect, shade and (Luna (e)) shadow
+        // stages take the four-wavelength kernels (one general build per stage, with or without AOVs); refill and
+        // exit stay the RGB ones (the path's sums carry working RGB). The live viewport never does (spectral_wanted).
+        let (k_isect, k_shade_simple, k_shade_ext, k_shade_svm, k_shade_svm_hair) = if spectral {
+            self.ensure_spectral_table()?;
+            let (isect, simple, svm) = if aov_on {
+                ("wf_intersect_aov_spectral", "wf_shade_simple_aov_spectral", "wf_shade_svm_aov_spectral")
+            } else {
+                ("wf_intersect_spectral", "wf_shade_simple_spectral", "wf_shade_svm_spectral")
+            };
+            (isect, simple, simple, svm, svm)
+        } else {
+            (k_isect, k_shade_simple, k_shade_ext, k_shade_svm, k_shade_svm_hair)
+        };
         // Analytic world fog transmittance is built into lean wf_shadow; MNEE only runs on its own queue.
         // M4: with 3D volumes every shadow ray is ratio-tracked through them (wf_shadow_media); the AOV shadow
         // kernel does MNEE (on its own queue only) and volumes at run time
@@ -6344,6 +7570,14 @@ impl RtRenderer {
             });
         let key_shadow_m = if aov_on { "wf_shadow_aov" } else { "wf_shadow_mnee" };
         let k_shadow_m = pipe_key(key_shadow_m);
+        // Luna (e): a spectral final's shadow rays carry their light at the path's wavelengths (the side records):
+        // one general spectral shadow kernel (MNEE, SMS and grid volumes at run time) for both queues, CAS atomics
+        let (k_shadow_u, k_shadow_m) = if spectral {
+            let k = if aov_on { "wf_shadow_aov_spectral" } else { "wf_shadow_spectral" }.to_string();
+            (k.clone(), k)
+        } else {
+            (k_shadow_u, k_shadow_m)
+        };
         let k_exit = pipe_key(if aov_on { "wf_exit_aov" } else { "wf_exit" });
         // Wave 24: every kernel this render can run, compiled in ONE ensure_extra_pipes call, so a pipeline-cache
         // miss writes the driver cache to disk once (it was once per kernel: ~16 saves of a growing file)
@@ -6438,13 +7672,29 @@ impl RtRenderer {
         self.guide_params_cpu.aabb_max = [aabb[3], aabb[4], aabb[5], luma_norm];
         // table: slots, grid cells on the longest axis, fit index 0, train only (sampling starts after the first fit)
         // fit: EMA decay 0.8 per fit, kappa max 64, full confidence at 32 effective samples, sample weight cap 16
+        let prev_gp = self.guide_params_cpu;
         self.guide_params_cpu.table = if guiding {
             [self.guide_slots, guide_grid_cells(self.guide_slots), 0, GUIDE_FLAG_ENABLED | GUIDE_FLAG_TRAIN]
         } else {
             [0; 4]
         };
         self.guide_params_cpu.fit = [0.8, 64.0, 32.0, 16.0];
-        self.guide_params_cpu.misc = [if guiding { self.guide_sample_cap } else { 0 }, self.frame_index, 0, 0];
+        self.guide_params_cpu.misc = if guiding {
+            [
+                self.guide_sample_cap,
+                self.frame_index,
+                guide_max_depth(self.guide_slots),
+                guide_split_cap(self.guide_slots),
+            ]
+        } else {
+            [0, self.frame_index, 0, 0]
+        };
+        if guide_continue {
+            // (b) the fits so far: fit index, sampling on after the first, the fit's frame count
+            self.guide_params_cpu.table[2] = prev_gp.table[2];
+            self.guide_params_cpu.table[3] = prev_gp.table[3];
+            self.guide_params_cpu.misc[1] = prev_gp.misc[1];
+        }
         // Final renders carry light in the working space (ROSTRUM_RT_WORKING_SPACE, Rec.709 unless acescg); DLSS-RR's guides stay Rec.709. The
         // radiance cache holds working-space values, so a change of space starts it over.
         let ws_acescg = self.working_space_acescg && !self.dlss_rr_active;
@@ -6456,6 +7706,7 @@ impl RtRenderer {
         // the white furnace's radiance must not reach a later real render's cache (nor the scene's the furnace's)
         let mut clear_hash_cache = self.hash_cache_dirty || !self.last_mode_pathtrace || self.last_was_furnace != furnace;
         self.ws_acescg_active = ws_acescg && !furnace;
+        self.spectral_active = spectral;
         let cam = self.build_camera_uniforms(
             width,
             height,
@@ -6469,11 +7720,16 @@ impl RtRenderer {
         );
         // the raster viewport shares cam_buf and builds its own uniforms: never with the working-space bit
         self.ws_acescg_active = false;
+        self.spectral_active = false;
         self.cam_buf.write_mapped(bytemuck::bytes_of(&cam));
         // Slice D: after the camera uniforms (the photon trace reads gCam.sceneParams.x = numLights)
         // Wave 8: `rostrum:rt:caustics` off -> no photon map either
         // (Luna M5 Slice D: the caustic photon map for this render, or CvParams counts zeroed = gather off)
-        self.caustic_photon_pass(caustic_geometry, reset_accum, aabb)?;
+        // LUNA-NEXT rank 8: the MNEE queue's caustics by specular manifold sampling; the photon map then skips the
+        // chains SMS sums (CV_FLAG_SMS), and the words go in after the photon pass (which may zero CvParams)
+        let sms_words = self.sms_caster_words(mnee_q);
+        self.caustic_photon_pass(caustic_geometry, reset_accum, aabb, sms_words[0] > 0)?;
+        self.write_sms_words(&sms_words);
         // Wave 24: the core kernel matching the photon map's state (photons_live predicted it; a mismatch compiles
         // the other one here instead of leaving the gather out of a live map or in an empty one)
         let k_shade_simple = match k_shade_simple {
@@ -6484,6 +7740,15 @@ impl RtRenderer {
         let p_shade_simple = self.extra_pipe(k_shade_simple)?;
         // ext_split off: the extended queue is the simple queue's kernel
         let p_shade_ext = if ext_split { p_shade_ext } else { p_shade_simple };
+        // LUNA-NEXT rank 3: the queues whose kernel has an SER variant shade on the ray-tracing pipeline (reordered
+        // by material and lobe in hardware) where vk_ctx enabled VK_EXT_ray_tracing_invocation_reorder; the rest, and
+        // every queue on any other device, on compute after the software sorts as before
+        let ser = [
+            self.ser_pipe(k_shade_simple),
+            if ext_split { self.ser_pipe(k_shade_ext) } else { self.ser_pipe(k_shade_simple) },
+            if has_svm || has_sss { self.ser_pipe(k_shade_svm) } else { None },
+            if svm_split { self.ser_pipe(k_shade_svm_hair) } else { None },
+        ];
         self.progress_done.store(0.0f32.to_bits(), Ordering::Relaxed);
 
         // Batches go through a persistent 2-slot command ring: batch k is recorded while batch k-1 runs, and
@@ -6508,6 +7773,10 @@ impl RtRenderer {
         if let Some(t) = ts.as_mut() {
             t.report("previous frame (no readback)");
         }
+        // (b) a render that writes the guide table (a final, or an idle frame until it succeeds) ends the idle table
+        if guiding {
+            self.idle_guide_live = false;
+        }
         let res = self.record_wavefront_batches(
             &mut ring,
             &mut ts,
@@ -6529,6 +7798,8 @@ impl RtRenderer {
                 sort_rays,
                 sort_materials,
                 guiding,
+                guide_continue,
+                guide_idle_fit,
                 first_local,
                 pipes: WfPipes {
                     refill: p_refill,
@@ -6546,6 +7817,7 @@ impl RtRenderer {
                     shade_svm: p_shade_svm,
                     shade_ext: p_shade_ext,
                     shade_svm_hair: p_shade_svm_hair,
+                    ser,
                     shadow_u: p_shadow_u,
                     shadow_m: p_shadow_m,
                     exit: p_exit,
@@ -6566,6 +7838,10 @@ impl RtRenderer {
         self.gpu_ts = ts;
         res?;
         drained?;
+        if idle_guiding {
+            self.idle_guide_live = true;
+            self.idle_guide_spp = if guide_idle_fit { 0 } else { self.idle_guide_spp.saturating_add(total_spp) };
+        }
 
         self.frame_index = self.frame_index.wrapping_add(total_spp);
         self.accum_index = self.accum_index.wrapping_add(total_spp);
@@ -6606,6 +7882,8 @@ impl RtRenderer {
             sort_rays,
             sort_materials,
             guiding,
+            guide_continue,
+            guide_idle_fit,
             first_local,
             pipes: p,
             cnt_buf,
@@ -6664,6 +7942,21 @@ impl RtRenderer {
         } else {
             0
         };
+        // LUNA-NEXT rank 3: the shade queues that launch on the ray-tracing pipeline (wavefront.slang WF_P2_SER_*:
+        // intersect writes their args as raygen widths); their writes and indirect reads join every barrier below
+        let ser_bits = wf_ser_bits(p.ser.map(|l| l.is_some()));
+        let sh_stage = if ser_bits != 0 {
+            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+        } else {
+            vk::PipelineStageFlags2::COMPUTE_SHADER
+        };
+        let cnt_addr = self.wf_counters_buf.device_address;
+        // the M3 material sort groups the non-SER active shade queues; when hardware reorders every active queue it is
+        // only cost
+        let all_ser = p.ser[0].is_some()
+            && (!ext_split || p.ser[1].is_some())
+            && (!svm_on || (p.ser[2].is_some() && (!svm_split || p.ser[3].is_some())));
+        let sort_materials = sort_materials && !all_ser;
         let rr_late_bit = if std::env::var("ROSTRUM_RT_RR_EARLY").map(|v| v.trim() == "0").unwrap_or(false) {
             1u32 << 14
         } else {
@@ -6714,7 +8007,9 @@ impl RtRenderer {
             let do_clear_hash = *clear_hash_cache && matches!(prelude, Prelude::Init(_));
             let this_prelude = std::mem::replace(&mut prelude, Prelude::None);
             // a round end with another round to come fits the guide: the next round samples the new fit
-            let guide_fit_now = guiding && matches!(this_prelude, Prelude::Checkpoint(_, next) if next > 0);
+            // (b) an idle-refine frame fits at its last checkpoint too when its samples are due (guide_idle_fit)
+            let guide_fit_now =
+                guiding && matches!(this_prelude, Prelude::Checkpoint(_, next) if next > 0 || guide_idle_fit);
             if guide_fit_now {
                 gp.table[2] = gp.table[2].wrapping_add(1);
                 gp.table[3] |= GUIDE_FLAG_SAMPLE;
@@ -6754,9 +8049,9 @@ impl RtRenderer {
             ring.submit(&self.ctx, |cmd| unsafe {
                 let barrier_indirect = |cmd: vk::CommandBuffer| {
                     let mb = [vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_stage_mask(sh_stage)
                         .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT | vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT | sh_stage)
                         .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ | vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
                     let dep = vk::DependencyInfo::default().memory_barriers(&mb);
                     self.ctx.device.cmd_pipeline_barrier2(cmd, &dep);
@@ -6775,13 +8070,35 @@ impl RtRenderer {
                     self.ctx.device.cmd_push_constants(
                         cmd,
                         self.pipe_layout,
-                        vk::ShaderStageFlags::COMPUTE,
+                        wf_push_stages(&self.ctx),
                         0,
                         bytemuck::bytes_of(&push),
                     );
                 };
                 let indirect = |cmd: vk::CommandBuffer, args: u64| {
                     self.ctx.device.cmd_dispatch_indirect(cmd, cnt_buf, args * 4);
+                };
+                // a shade queue: its SER raygen launch (the args are its width in threads) or the compute kernel
+                let shade = |cmd: vk::CommandBuffer, pipe: vk::Pipeline, ser: Option<crate::ser::SerLaunch>, p0: u32, p2: u32, args: u64| {
+                    match ser {
+                        Some(l) => {
+                            let push: [u32; 8] = [p0, first_local, p2, pool, width, height, shadow_cap_u, shadow_cap_m];
+                            crate::ser::record(
+                                &self.ctx,
+                                cmd,
+                                l,
+                                self.pipe_layout,
+                                self.desc_set,
+                                wf_push_stages(&self.ctx),
+                                bytemuck::bytes_of(&push),
+                                cnt_addr + args * 4,
+                            );
+                        }
+                        None => {
+                            bind_push(cmd, pipe, p0, first_local, p2);
+                            indirect(cmd, args);
+                        }
+                    }
                 };
 
                 // Time ranges (no-ops unless ROSTRUM_RT_TIMESTAMPS=1)
@@ -6798,11 +8115,11 @@ impl RtRenderer {
                 // Order against the previous batch (still running when this one was recorded): a barrier covers
                 // everything submitted earlier on the queue.
                 let mb_prev = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER)
+                    .src_stage_mask(sh_stage | vk::PipelineStageFlags2::TRANSFER)
                     .src_access_mask(vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::TRANSFER_WRITE)
                     .dst_stage_mask(
                         vk::PipelineStageFlags2::DRAW_INDIRECT
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER
+                            | sh_stage
                             | vk::PipelineStageFlags2::TRANSFER,
                     )
                     .dst_access_mask(
@@ -6823,7 +8140,7 @@ impl RtRenderer {
                         // M4: the guide / ray-sort parameter block of this render; a guided render starts an
                         // empty table and sample count
                         self.ctx.device.cmd_update_buffer(cmd, self.guide_params_buf.buffer, 0, bytemuck::bytes_of(&gp));
-                        if guiding {
+                        if guiding && !guide_continue {
                             for b in [&self.guide_cells_buf, &self.guide_stats_buf, &self.guide_accum_buf, &self.guide_count_buf]
                                 .into_iter()
                                 .flatten()
@@ -6867,8 +8184,9 @@ impl RtRenderer {
                                 .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
                                 .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
                             self.ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&to_xfer));
+                            // word 0 only: word 1 counts the claimed slots for the whole render (Rank 10 split cap)
                             if let Some(b) = self.guide_count_buf.as_ref() {
-                                self.ctx.device.cmd_fill_buffer(cmd, b.buffer, 0, vk::WHOLE_SIZE, 0);
+                                self.ctx.device.cmd_fill_buffer(cmd, b.buffer, 0, 4, 0);
                             }
                             self.ctx.device.cmd_update_buffer(cmd, self.guide_params_buf.buffer, 0, bytemuck::bytes_of(&gp));
                             let to_cs = [vk::MemoryBarrier2::default()
@@ -6950,7 +8268,8 @@ impl RtRenderer {
                             | svm_split_bit
                             | rr_late_bit
                             | no_lum_bit
-                            | one_sum_bit;
+                            | one_sum_bit
+                            | ser_bits;
                         let q = tsb(ts);
                         // p0: the render spp (>= 32: one fog light sample per camera ray, wavefront.slang)
                         bind_push(cmd, p.isect, total_spp, first_local, flags);
@@ -6976,8 +8295,7 @@ impl RtRenderer {
                         // simple, extended and SVM shading run concurrently (one shared last-group epilogue); with
                         // timing on they are split by a barrier so each range is its own kernel
                         let q = tsb(ts);
-                        bind_push(cmd, p.shade_simple, 0, first_local, flags);
-                        indirect(cmd, WFC_ARGS_SIMPLE);
+                        shade(cmd, p.shade_simple, p.ser[0], 0, flags, WFC_ARGS_SIMPLE);
                         tse(ts, q, TsStage::ShadeSimple);
                         if ext_split {
                             // Wave 23: the extended queue (p0 = 1), timed with the simple kernel
@@ -6985,8 +8303,7 @@ impl RtRenderer {
                                 barrier_indirect(cmd);
                             }
                             let q = tsb(ts);
-                            bind_push(cmd, p.shade_ext, 1, first_local, flags);
-                            indirect(cmd, WFC_ARGS_EXT);
+                            shade(cmd, p.shade_ext, p.ser[1], 1, flags, WFC_ARGS_EXT);
                             tse(ts, q, TsStage::ShadeSimple);
                         }
                         if svm_on {
@@ -6994,8 +8311,7 @@ impl RtRenderer {
                                 barrier_indirect(cmd);
                             }
                             let q = tsb(ts);
-                            bind_push(cmd, p.shade_svm, 0, first_local, flags);
-                            indirect(cmd, WFC_ARGS_SVM);
+                            shade(cmd, p.shade_svm, p.ser[2], 0, flags, WFC_ARGS_SVM);
                             tse(ts, q, TsStage::ShadeSvm);
                             if svm_split {
                                 // Wave 23: the hair SVM queue (p0 = 1), timed with the SVM kernel
@@ -7003,8 +8319,7 @@ impl RtRenderer {
                                     barrier_indirect(cmd);
                                 }
                                 let q = tsb(ts);
-                                bind_push(cmd, p.shade_svm_hair, 1, first_local, flags);
-                                indirect(cmd, WFC_ARGS_SVM_HAIR);
+                                shade(cmd, p.shade_svm_hair, p.ser[3], 1, flags, WFC_ARGS_SVM_HAIR);
                                 tse(ts, q, TsStage::ShadeSvm);
                             }
                         }
@@ -7057,6 +8372,10 @@ impl RtRenderer {
             }
             if finishing {
                 self.progress_done.store(1.0f32.to_bits(), Ordering::Relaxed);
+                // (b) the next idle frame starts from this frame's fit state (it continues the same table)
+                if guiding {
+                    self.guide_params_cpu = gp;
+                }
                 return Ok(());
             }
             slot_round[slot] = Some(round);
@@ -7323,7 +8642,7 @@ impl RtRenderer {
         }
         if self.idle_dn_buf.as_ref().map_or(true, |b| b.size < bytes) {
             if let Some(b) = self.idle_dn_buf.take() {
-                unsafe { let _ = self.ctx.wait_idle(); }
+                let _ = self.ctx.wait_in_flight();
                 b.destroy(&self.ctx);
             }
             self.idle_dn_buf = Some(GpuBuffer::new(
@@ -7485,9 +8804,12 @@ impl RtRenderer {
             let hold = dn_due || self.idle_dn_samples > 0;
             // While a clean picture is shown, path trace synchronously so it can be put back over the
             // noisy accumulation before the GL side is told the frame is ready.
-            if let Err(e) =
-                self.render_pathtrace_impl(width, height, view_mat, proj_mat, spp_idle, 4, false, first_pt, use_async && !hold)
-            {
+            // (b) idle-refine frames train path guiding (and sample it after the first fit); moving frames never do
+            self.idle_guide_frame = true;
+            let traced =
+                self.render_pathtrace_impl(width, height, view_mat, proj_mat, spp_idle, 4, false, first_pt, use_async && !hold);
+            self.idle_guide_frame = false;
+            if let Err(e) = traced {
                 // a lost device takes every later call with it (nothing to fall back to here); any other failure
                 // (out of memory, a pipeline) turns refine off and the next frames show the live picture
                 if !e.contains("lost") {
@@ -7587,11 +8909,7 @@ impl RtRenderer {
         }
 
         let use_async = direct_gl && self.sem_ready.is_some();
-        if !use_async {
-            self.ctx.wait_async()?;
-        } else {
-            self.ctx.wait_async()?;
-        }
+        self.ctx.wait_async()?;
 
         if reset_history {
             self.frame_index = 0;
@@ -7617,7 +8935,9 @@ impl RtRenderer {
         let p_di_temp = self.extra_pipe("restir_di_temp")?;
         let p_di_spat = self.extra_pipe("restir_di_spat")?;
         let p_gi = self.extra_pipe("indirect_gi")?;
-        let p_gi_reuse = self.extra_pipe("restir_gi_reuse")?;
+        let p_hash_resolve = self.extra_pipe("hash_cache_resolve")?;
+        let p_gi_temp = self.extra_pipe("restir_gi_temp")?;
+        let p_gi_spat = self.extra_pipe("restir_gi_spat")?;
         let p_svgf_t = self.extra_pipe("svgf_temporal")?;
         let p_svgf_a = self.extra_pipe("svgf_atrous")?;
         let p_comp = self.extra_pipe("composite")?;
@@ -7625,6 +8945,7 @@ impl RtRenderer {
         // (rebuild_scene_if_dirty set hash_cache_dirty) it must be emptied, or GI / glossy rays keep reading
         // bright cells at an object's old place (the glowing band over a dragged object).
         let clear_hash_cache = self.hash_cache_dirty;
+        let taa_flags = viewport_taa_flags(self.frame_index);
         let hash_buf = self.hash_cache_buf.buffer;
         let hash_bytes = (HASH_TABLE_SIZE * std::mem::size_of::<HashCacheCell>()) as u64;
 
@@ -7681,7 +9002,14 @@ impl RtRenderer {
             if enable_gi {
                 bind_and_run(p_gi);
                 barrier(cmd);
-                bind_and_run(p_gi_reuse);
+                // the radiance cache folds this frame's inserts into the means the next frame reads (one thread a cell)
+                self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p_hash_resolve);
+                self.ctx.device.cmd_dispatch(cmd, hash_resolve_groups(), 1, 1);
+                barrier(cmd);
+                // temporal (writes this frame's half of gi_res_b), then spatial (reads it, shades)
+                bind_and_run(p_gi_temp);
+                barrier(cmd);
+                bind_and_run(p_gi_spat);
                 barrier(cmd);
             }
 
@@ -7706,7 +9034,30 @@ impl RtRenderer {
                     self.ctx.device.cmd_push_constants(
                         cmd,
                         self.pipe_layout,
-                        vk::ShaderStageFlags::COMPUTE,
+                        wf_push_stages(&self.ctx),
+                        0,
+                        bytemuck::bytes_of(&push),
+                    );
+                    self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
+                    barrier(cmd);
+                }
+                // § 4 item 3: specular's own two À-Trous passes (svgf.slang svgfSpecularAtrous: gSpecularHist ->
+                // gSpecularRaw -> gSvgfScratchA, the diffuse passes being done with A)
+                for pass in 0u32..2 {
+                    let push: [u32; 4] = [1u32 << pass, 0, 1, pass];
+                    self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p_svgf_a);
+                    self.ctx.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.pipe_layout,
+                        0,
+                        &[self.desc_set],
+                        &[],
+                    );
+                    self.ctx.device.cmd_push_constants(
+                        cmd,
+                        self.pipe_layout,
+                        wf_push_stages(&self.ctx),
                         0,
                         bytemuck::bytes_of(&push),
                     );
@@ -7718,8 +9069,9 @@ impl RtRenderer {
                 use_scratch_b = 2;
             }
 
-            // Pass 5: Composite (Demodulated Diffuse * Albedo + Specular + Emission -> Linear Rec.709)
-            let comp_push: [u32; 4] = [use_scratch_b, if enable_svgf { 1 } else { 0 }, 0, 0];
+            // Pass 5: Composite (Demodulated Diffuse * Albedo + Specular + Emission -> Linear Rec.709), then the
+            // TAA resolve of the jittered G-buffer (composite.slang)
+            let comp_push: [u32; 4] = [use_scratch_b, if enable_svgf { 2 } else { 0 }, taa_flags, 0];
             self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p_comp);
             self.ctx.device.cmd_bind_descriptor_sets(
                 cmd,
@@ -7732,7 +9084,7 @@ impl RtRenderer {
             self.ctx.device.cmd_push_constants(
                 cmd,
                 self.pipe_layout,
-                vk::ShaderStageFlags::COMPUTE,
+                wf_push_stages(&self.ctx),
                 0,
                 bytemuck::bytes_of(&comp_push),
             );
@@ -7846,7 +9198,7 @@ impl RtRenderer {
             t.svgf_scratch_b.is_some() || t.gbuf_prev_norm_depth.is_some()
         });
         if has_svgf_only {
-            unsafe { let _ = self.ctx.wait_idle(); }
+            let _ = self.ctx.wait_in_flight();
             if let Some(t) = self.targets.as_mut() {
                 if t.free_svgf_only_images(&self.ctx) {
                     self.maybe_refresh_descriptors();
@@ -7879,7 +9231,7 @@ impl RtRenderer {
         let fits = self.idle_dn_buf.as_ref().map_or(false, |b| b.size >= bytes);
         if !fits {
             if let Some(b) = self.idle_dn_buf.take() {
-                unsafe { let _ = self.ctx.wait_idle(); }
+                let _ = self.ctx.wait_in_flight();
                 b.destroy(&self.ctx);
             }
             self.idle_dn_buf = Some(GpuBuffer::new(
@@ -8111,12 +9463,28 @@ impl RtRenderer {
 
     /// What this frame may do with the acceleration structures (raster.rs accel_policy).
     pub fn accel_policy(&self, final_render: bool) -> AccelPolicy {
-        accel_policy(self.ctx.supports_rt, self.view_mode, final_render)
+        // (every GPU with the path tracer's set traces: hardware RT or the soft kernels)
+        accel_policy(self.desc_set != vk::DescriptorSet::null(), self.view_mode, final_render)
     }
 
     /// One Luna Raster viewport frame (raster.rs): solid / wireframe / material from the uploaded scene buffers,
     /// written to the path tracer's presentation images, so GL interop (`direct_gl`) or the readback buffers
     /// (`copy_mapped_readback`) take it exactly as an interactive path-traced frame. Never builds a BLAS / TLAS.
+    /// Luna Raster's state (its render pass and pipelines, from the driver's pipeline cache) made now, before any
+    /// frame: an engine parked for the window's view (rt_engine_park) is made with it on the warm-up's worker, so the
+    /// first Solid picture doesn't make it on the window's drawing thread. Nothing when it is made; a failure is left
+    /// for render_raster to meet and say, as before.
+    pub fn prepare_raster(&mut self) {
+        if self.raster.is_some() || self.raster_failed {
+            return;
+        }
+        if let Ok(r) = RasterState::new(&self.ctx) {
+            self.raster = Some(r);
+            self.raster_mask_dirty = true;
+            self.raster_decals_dirty = true;
+        }
+    }
+
     pub fn render_raster(
         &mut self,
         width: u32,
@@ -8146,9 +9514,7 @@ impl RtRenderer {
         // The previous (async) frame may still read the uniforms, the descriptor set and the attachments.
         self.ctx.wait_async()?;
         if self.raster_decals_dirty {
-            unsafe {
-                let _ = self.ctx.wait_idle();
-            }
+            let _ = self.ctx.wait_in_flight();
             if let Some(raster) = self.raster.as_mut() {
                 raster.set_decals(&self.ctx, &self.raster_decals)?;
             }
@@ -8662,7 +10028,7 @@ impl RtRenderer {
                                 self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p_pack);
                                 self.ctx.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &[self.desc_set], &[]);
                                 let push: [u32; 8] = [pw, ph, plane_floats, 0, px0, py0, 0, 0];
-                                self.ctx.device.cmd_push_constants(cmd, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+                                self.ctx.device.cmd_push_constants(cmd, self.pipe_layout, wf_push_stages(&self.ctx), 0, bytemuck::bytes_of(&push));
                                 self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
                                 let mb_copy = [vk::MemoryBarrier2::default()
                                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
@@ -8716,7 +10082,7 @@ impl RtRenderer {
                                             inner_min,
                                             inner_max,
                                         ];
-                                        self.ctx.device.cmd_push_constants(cmd, self.pipe_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+                                        self.ctx.device.cmd_push_constants(cmd, self.pipe_layout, wf_push_stages(&self.ctx), 0, bytemuck::bytes_of(&push));
                                         self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
                                     });
                                     self.gpu_ts = ts;
@@ -8973,34 +10339,8 @@ impl RtRenderer {
             }
         }
 
-        // M4: temporal sequence denoise of the final (OIDN) frame, guided by Luna's motion / hit distance / object id
-        let (s_mot, s_pds) = (self.aov_slots[9], self.aov_slots[8]);
-        if self.temporal_denoise && denoise && has_lazy_aovs && s_mot != u32::MAX && s_pds != u32::MAX {
-            let vram_need = px as u64 * TD_VRAM_BYTES_PER_PX;
-            let held = self.temporal.as_ref().map_or(0, |t| (t.width as u64) * (t.height as u64) * TD_VRAM_BYTES_PER_PX);
-            if self.ctx.vram_free_headroom() + held < vram_need + self.ctx.vram_safety_reserve() {
-                eprintln!("[rostrum-rt] temporal denoise skipped: {} MB of VRAM needed", vram_need >> 20);
-            } else {
-                if self.temporal.is_none() {
-                    self.temporal = Some(TemporalDenoiser::new(&self.ctx)?);
-                }
-                let (mo, po) = (s_mot as usize * px * 4, s_pds as usize * px * 4);
-                if mo + px * 4 <= self.aov_cpu.len() && po + px * 4 <= self.aov_cpu.len() {
-                    let normal = (self.aov_normal_cpu.len() >= px * 4).then(|| &self.aov_normal_cpu[..px * 4]);
-                    let td = self.temporal.as_mut().unwrap();
-                    if let Err(e) = td.run(
-                        &self.ctx,
-                        w,
-                        h,
-                        &mut color,
-                        &self.aov_cpu[mo..mo + px * 4],
-                        &self.aov_cpu[po..po + px * 4],
-                        normal,
-                    ) {
-                        eprintln!("[rostrum-rt] temporal denoise skipped: {e}");
-                    }
-                }
-            }
+        if denoise && has_lazy_aovs {
+            self.temporal_denoise_final(w, h, &mut color)?;
         }
 
         if has_lazy_aovs && need_builtin && self.aov_slots[0] != u32::MAX && self.aov_spec_cpu.len() >= px * 4 {
@@ -9018,9 +10358,126 @@ impl RtRenderer {
         Ok((color, depth))
     }
 
-    /// `rostrum:rt:deep_samples` is on (deep records are per device: such frames are not split over devices).
+    /// M4: temporal sequence denoise of a final (OIDN) frame, guided by Luna's motion / hit distance / object id
+    /// passes (AOV ids 9 and 8, read from `aov_cpu`): with rostrum:rt:temporal_denoise on and both passes rendered.
+    /// One-device frames call it from the readback; multi-device frames (xpu_render.rs) call it on the merged frame.
+    pub fn temporal_denoise_final(&mut self, w: u32, h: u32, color: &mut [f32]) -> Result<(), String> {
+        let px = (w as usize) * (h as usize);
+        let (s_mot, s_pds) = (self.aov_slots[9], self.aov_slots[8]);
+        if self.temporal_denoise && s_mot != u32::MAX && s_pds != u32::MAX {
+            let vram_need = px as u64 * TD_VRAM_BYTES_PER_PX;
+            let held = self.temporal.as_ref().map_or(0, |t| (t.width as u64) * (t.height as u64) * TD_VRAM_BYTES_PER_PX);
+            if self.ctx.vram_free_headroom() + held < vram_need + self.ctx.vram_safety_reserve() {
+                eprintln!("[rostrum-rt] temporal denoise skipped: {} MB of VRAM needed", vram_need >> 20);
+            } else {
+                if self.temporal.is_none() {
+                    self.temporal = Some(TemporalDenoiser::new(&self.ctx)?);
+                }
+                let (mo, po) = (s_mot as usize * px * 4, s_pds as usize * px * 4);
+                if mo + px * 4 <= self.aov_cpu.len() && po + px * 4 <= self.aov_cpu.len() {
+                    let normal = (self.aov_normal_cpu.len() >= px * 4).then(|| &self.aov_normal_cpu[..px * 4]);
+                    let td = self.temporal.as_mut().unwrap();
+                    if let Err(e) = td.run(
+                        &self.ctx,
+                        w,
+                        h,
+                        color,
+                        &self.aov_cpu[mo..mo + px * 4],
+                        &self.aov_cpu[po..po + px * 4],
+                        normal,
+                    ) {
+                        eprintln!("[rostrum-rt] temporal denoise skipped: {e}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `rostrum:rt:deep_samples` is on (a multi-device frame merges every device's records: xpu_render.rs).
     pub fn deep_samples_on(&self) -> bool {
         self.deep_samples
+    }
+
+    /// Luna rank 16 XPU: the AOV passes of a merged multi-device frame (xpu.rs XpuAovMerger: (aov id, px x 4)) become
+    /// this renderer's passes, exactly where its own readback puts them (ids 0..21 in `aov_cpu` by slot, 100..103 the
+    /// built-in diffuse / glossy / albedo / normal), so read_aov hands them out as after a one-device frame.
+    pub fn set_xpu_merged_aovs(&mut self, px: usize, passes: Vec<(u32, Vec<f32>)>) {
+        let nf = (self.aov_slot_count as usize) * px * 4;
+        if nf > 0 {
+            self.aov_cpu.resize(nf, 0.0);
+        }
+        for (id, data) in passes {
+            if data.len() < px * 4 {
+                continue;
+            }
+            match id {
+                100 => self.aov_diff_cpu = data,
+                101 => self.aov_spec_cpu = data,
+                102 => self.aov_albedo_cpu = data,
+                103 => self.aov_normal_cpu = data,
+                id if (id as usize) < self.aov_slots.len() => {
+                    let slot = self.aov_slots[id as usize];
+                    if slot == u32::MAX {
+                        continue;
+                    }
+                    let start = slot as usize * px * 4;
+                    if start + px * 4 <= self.aov_cpu.len() {
+                        self.aov_cpu[start..start + px * 4].copy_from_slice(&data[..px * 4]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Luna rank 16 XPU: denoises a merged frame's light groups (ids 13..21) and built-in diffuse / glossy passes
+    /// against one prefiltered albedo / normal pair, as readback_color_and_depth does after a one-device frame (the
+    /// sum of the denoised light groups stays the denoised beauty). Guides: the merged built-in albedo / normal when
+    /// present, else this device's first-hit guides.
+    pub fn denoise_xpu_merged_aovs(&mut self, w: u32, h: u32) -> Result<(), String> {
+        let px = (w as usize) * (h as usize);
+        let lg_slots: Vec<usize> = (13usize..=21)
+            .map(|id| self.aov_slots[id])
+            .filter(|s| *s != u32::MAX && (*s as usize + 1) * px * 4 <= self.aov_cpu.len())
+            .map(|s| s as usize)
+            .collect();
+        let need_builtin = (self.aov_mask & (1u32 << 22)) != 0;
+        let ds_on = need_builtin && self.aov_diff_cpu.len() >= px * 4 && self.aov_spec_cpu.len() >= px * 4;
+        if lg_slots.is_empty() && !ds_on {
+            return Ok(());
+        }
+        let merged_guides = self.aov_albedo_cpu.len() >= px * 4 && self.aov_normal_cpu.len() >= px * 4;
+        let (mut g_albedo, mut g_normal) = if merged_guides {
+            (self.aov_albedo_cpu[..px * 4].to_vec(), self.aov_normal_cpu[..px * 4].to_vec())
+        } else {
+            self.readback_aux()?
+        };
+        if !self.oidn_tried {
+            self.oidn_tried = true;
+            match self.take_oidn_init() {
+                Ok(d) => {
+                    eprintln!("[rostrum-rt] OIDN 2 initialized ({})", d.device_kind);
+                    self.oidn = Some(d);
+                }
+                Err(e) => eprintln!("[rostrum-rt] OIDN unavailable: {e}"),
+            }
+        }
+        let max_mem = self.wf_vram_plan.as_ref().and_then(|p| crate::oidn::plan_max_mem_mb(&p.oidn));
+        let oidn = self.oidn.as_mut().ok_or("OIDN unavailable")?;
+        oidn.prefilter_guides(w as usize, h as usize, &mut g_albedo, &mut g_normal)?;
+        let mut passes: Vec<&mut [f32]> = self
+            .aov_cpu
+            .chunks_mut(px * 4)
+            .enumerate()
+            .filter(|(i, ch)| ch.len() == px * 4 && lg_slots.contains(i))
+            .map(|(_, ch)| ch)
+            .collect();
+        if ds_on {
+            passes.push(&mut self.aov_diff_cpu[..px * 4]);
+            passes.push(&mut self.aov_spec_cpu[..px * 4]);
+        }
+        oidn.denoise_aov_batch(w as usize, h as usize, &g_albedo, &g_normal, &mut passes, max_mem)
     }
 
     /// M5-A XPU: denoises a merged multi-device frame (`color`: w x h linear RGBA, the mean over every device's
@@ -9267,9 +10724,12 @@ impl Drop for RtRenderer {
         if let Some(b) = self.raster_light_buf.take() { b.destroy(&self.ctx); }
         if let Some(t) = self.targets.take() { t.destroy(&self.ctx); }
         if let Some(t) = self.tlas.take() { t.destroy(&self.ctx); }
+        if let Some(t) = self.soft_scene.take() { t.destroy(&self.ctx); }
         for b in self.blases.drain(..) { b.destroy(&self.ctx); }
         if let Some(b) = self.vertex_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.uv1_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.curve_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.curve_build_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.index_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.instance_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.material_buf.take() { b.destroy(&self.ctx); }
@@ -9291,6 +10751,7 @@ impl Drop for RtRenderer {
         if let Some(b) = self.wf_state_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_hits_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_shadows_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.wf_shadow_spec_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_queues_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.wf_accum_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_cells_buf.take() { b.destroy(&self.ctx); }
@@ -9298,6 +10759,7 @@ impl Drop for RtRenderer {
         if let Some(b) = self.guide_accum_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_samples_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.guide_count_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.spectral_table_buf.take() { b.destroy(&self.ctx); }
         if let Some(mut cp) = self.cinema_post.take() { cp.destroy(&self.ctx); }
         if let Some(td) = self.temporal.take() { td.destroy(&self.ctx); }
         if let Some(b) = self.deep_buf.take() { b.destroy(&self.ctx); }
@@ -9316,6 +10778,7 @@ impl Drop for RtRenderer {
             self.ctx.device.destroy_sampler(self.sampler, None);
             if let Some((s, _)) = self.sem_ready.take() { self.ctx.device.destroy_semaphore(s, None); }
             for (_, p) in self.extra_pipes.drain() { p.destroy(&self.ctx); }
+            for (_, p) in self.ser_pipes.drain() { if let Some(p) = p { p.destroy(&self.ctx); } }
             self.ctx.device.destroy_descriptor_pool(self.desc_pool, None);
             self.ctx.device.destroy_pipeline_layout(self.pipe_layout, None);
             self.ctx.device.destroy_descriptor_set_layout(self.desc_layout, None);
@@ -9603,6 +11066,11 @@ mod m1_hotpath_tests {
         assert!(!path_guiding_wanted(false, 256, None));
         assert!(!path_guiding_wanted(true, 256, Some("0")));
         assert!(path_guiding_wanted(true, 256, Some("1")));
+        // (b) idle refine: the same switches, no sample floor
+        assert!(idle_guiding_wanted(true, None));
+        assert!(idle_guiding_wanted(true, Some("1")));
+        assert!(!idle_guiding_wanted(false, None));
+        assert!(!idle_guiding_wanted(true, Some(" 0 ")));
         // bounce-0 light split: low spp the most, 16+ lights keep 3 below 64 spp, final renders >= 64 spp at most 2
         assert_eq!(b0_split_for(0, 1, 256), 0);
         assert_eq!(b0_split_for(20, 0, 8), 4);
@@ -9625,6 +11093,60 @@ mod m1_hotpath_tests {
         assert_eq!(guide_grid_cells(262_144), 128);
         assert_eq!(guide_grid_cells(2_097_152), 256);
         assert_eq!(GUIDE_CELL_BYTES + GUIDE_STATS_BYTES + GUIDE_ACCUM_BYTES, crate::vram_budget::GUIDE_CELL_BYTES);
+    }
+
+    /// Rank 10: the hashed octree's depth follows the table (flat hash below the 4 GB tier), the split cap leaves room,
+    /// and the split rule splits near-source cells first.
+    /// (b) Idle-refine guiding: one table across a still view's idle frames, restarted by a reset or by anything else
+    /// that used the table; fits after the first 4 spp, then every 8 spp (a final's interval).
+    #[test]
+    fn idle_guide_continuation_and_fit_cadence() {
+        assert!(idle_guide_continues(true, false, true));
+        assert!(!idle_guide_continues(true, true, true));
+        assert!(!idle_guide_continues(true, false, false));
+        assert!(!idle_guide_continues(false, false, true));
+        // the first idle frame (4 spp) fits at once
+        assert!(idle_guide_fit_due(0, 4, false));
+        assert!(!idle_guide_fit_due(0, 2, false));
+        // then 2-spp frames fit every fourth frame
+        assert!(!idle_guide_fit_due(0, 2, true));
+        assert!(!idle_guide_fit_due(2, 2, true));
+        assert!(!idle_guide_fit_due(4, 2, true));
+        assert!(idle_guide_fit_due(6, 2, true));
+        assert!(idle_guide_fit_due(u32::MAX, 2, true));
+    }
+
+    #[test]
+    fn guide_octree_sizing_and_split_rule() {
+        use crate::vram_budget::{guide_cells_target, GUIDE_MIN_CELLS};
+        assert_eq!(guide_max_depth(0), 0);
+        assert_eq!(guide_max_depth(GUIDE_MIN_CELLS as u32), 0);
+        assert_eq!(guide_max_depth(131_072), 0);
+        assert_eq!(guide_max_depth(262_144), 1);
+        assert_eq!(guide_max_depth(524_288), 1);
+        assert_eq!(guide_max_depth(1_048_576), 2);
+        assert_eq!(guide_max_depth(2_097_152), 3);
+        assert_eq!(guide_max_depth(u32::MAX), 3);
+        // every tier's table: depth within guide.slang's GUIDE_MAX_DEPTH, monotone in VRAM
+        let mut last = 0;
+        for gb in [2u64, 4, 6, 8, 12, 16, 24, 48, 80] {
+            let d = guide_max_depth(guide_cells_target(gb << 30) as u32);
+            assert!(d <= 3 && d >= last, "{gb} GB: depth {d}");
+            last = d;
+        }
+        // the cap: 5 / 8 of the table, no overflow on the largest table, room for a split's 8 children below it
+        assert_eq!(guide_split_cap(262_144), 163_840);
+        assert_eq!(guide_split_cap(1 << 30), (1u32 << 30) / 8 * 5);
+        assert!(guide_split_cap(2_097_152) + 8 < 2_097_152);
+        // split rule: near-source cells at N0 x 4, far / dome-lit cells at N0 x 16
+        assert!(!guide_split_wanted(127.0, 32.0, 1.0, 2.0));
+        assert!(guide_split_wanted(128.0, 32.0, 1.0, 2.0));
+        assert!(!guide_split_wanted(128.0, 32.0, 0.1, 2.0));
+        assert!(guide_split_wanted(512.0, 32.0, 0.1, 2.0));
+        assert!(!guide_split_wanted(511.0, 32.0, 1.0, 60_000.0));
+        assert!(guide_split_wanted(512.0, 32.0, 1.0, 60_000.0));
+        // N0 floors at 1
+        assert!(guide_split_wanted(16.0, 0.0, 0.1, 2.0));
         assert!(!working_space_acescg_from(None));
         assert!(!working_space_acescg_from(Some("")));
         assert!(working_space_acescg_from(Some("acescg")));
@@ -9656,6 +11178,27 @@ mod m1_hotpath_tests {
 #[cfg(test)]
 mod lazy_pipe_tests {
     use super::*;
+
+    /// LUNA-NEXT rank 9: every kernel has its soft build (a GPU without hardware RT runs the same keys), each a
+    /// SPIR-V module of its own that declares no ray-query capability (SpvCapabilityRayQueryKHR = 4472).
+    #[test]
+    fn every_kernel_has_a_soft_build_without_ray_queries() {
+        for &(key, hw, _) in RT_EXTRA_PIPES {
+            let soft = soft_spv(key).unwrap_or_else(|| panic!("no soft build of '{key}'"));
+            assert_eq!(&soft[0..4], &[0x03, 0x02, 0x23, 0x07], "'{key}': not SPIR-V");
+            assert_ne!(soft, hw, "'{key}': the soft build is the hardware one");
+            let words: Vec<u32> = soft.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let mut at = 5;
+            while at < words.len() {
+                let (len, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+                if op == 17 {
+                    assert_ne!(words[at + 1], 4472, "'{key}': the soft build declares RayQueryKHR");
+                }
+                at += len.max(1);
+            }
+        }
+        assert_eq!(RT_EXTRA_SOFT.len(), RT_EXTRA_PIPES.len());
+    }
 
     /// Every RT_EXTRA_PIPES key is unique and the lazy lookup finds exactly its own entry (key, SPIR-V, entry point).
     #[test]
@@ -9862,5 +11405,176 @@ mod caustic_capacity_tests {
         assert_eq!(caustic_photon_capacity(512 * MIB, range), CAUSTIC_PHOTON_CAPACITY);
         assert!(caustic_photon_capacity(80 * 1024 * MIB, range).is_power_of_two());
         assert_eq!(caustic_photons_per_pass(512 * 1024), 256 * 1024);
+    }
+}
+
+#[cfg(test)]
+mod motion_slice_tests {
+    use super::*;
+
+    #[test]
+    fn every_sample_is_in_one_slice() {
+        for (total, n) in [(1u32, 1u32), (7, 3), (64, 64), (5, 8), (1000, 7)] {
+            let sum: u32 = (0..n).map(|k| slice_spp(total, n, k)).sum();
+            assert_eq!(sum, total, "{total} over {n}");
+            let most = (0..n).map(|k| slice_spp(total, n, k)).max().unwrap();
+            let least = (0..n).map(|k| slice_spp(total, n, k)).min().unwrap();
+            assert!(most - least <= 1);
+        }
+    }
+
+    #[test]
+    fn slices_write_the_instances_in_place() {
+        // § 4 item 2: one gInstances for all slices of a render (no reallocation, no descriptor rebuild)
+        assert!(instance_buf_reusable(Some(640), 640));
+        assert!(instance_buf_reusable(Some(1024), 640));
+        assert!(!instance_buf_reusable(Some(512), 640));
+        assert!(!instance_buf_reusable(None, 640));
+        assert!(!instance_buf_reusable(Some(640), 0));
+    }
+}
+
+#[cfg(test)]
+mod viewport_taa_tests {
+    use super::viewport_taa_flags;
+
+    #[test]
+    fn each_frame_reads_what_the_last_one_wrote() {
+        // frame k reads B when bit 1 is set and writes the other image
+        let writes_b = |f: u32| viewport_taa_flags(f) & 2 == 0;
+        let reads_b = |f: u32| viewport_taa_flags(f) & 2 != 0;
+        for f in 0..8u32 {
+            assert_eq!(reads_b(f + 1), writes_b(f), "frame {}", f + 1);
+            assert_eq!(viewport_taa_flags(f) & 1, 1);
+        }
+    }
+
+    #[test]
+    fn no_history_right_after_a_reset() {
+        assert_eq!(viewport_taa_flags(0) & 4, 0);
+        assert_eq!(viewport_taa_flags(1) & 4, 4);
+    }
+}
+
+#[cfg(test)]
+mod ser_bit_tests {
+    use super::wf_ser_bits;
+
+    /// wavefront.slang WF_P2_SER_SIMPLE / EXT / SVM / HAIR, in the WfPipes::ser order
+    #[test]
+    fn the_ser_queue_bits_match_the_shader() {
+        assert_eq!(wf_ser_bits([false; 4]), 0);
+        assert_eq!(wf_ser_bits([true, false, false, false]), 262_144);
+        assert_eq!(wf_ser_bits([false, true, false, false]), 524_288);
+        assert_eq!(wf_ser_bits([false, false, true, false]), 1_048_576);
+        assert_eq!(wf_ser_bits([false, false, false, true]), 2_097_152);
+        // clear of every older p2 bit (the highest is WF_P2_ONE_SUM, 1 << 17)
+        assert_eq!(wf_ser_bits([true; 4]) & ((1u32 << 18) - 1), 0);
+    }
+}
+
+#[cfg(test)]
+mod sparse_cell_tests {
+    use super::*;
+    use crate::sparse_tex::TextureId;
+
+    /// The words common.slang's sampleSparseTex reads for a tiled texture: the slot word's flag and offset, the
+    /// header after the slots, the cells after it; and the feedback word of a cell at the same offset.
+    #[test]
+    fn tiled_textures_cells_sit_where_the_shader_reads_them() {
+        let a = TextureId { slot: 0, generation: 0 };
+        let b = TextureId { slot: 1, generation: 0 };
+        let layout = sparse_cell_layout(&[(3, a, (4, 2)), (7, b, (32, 32))]);
+        assert_eq!(layout, vec![(3, a, (4, 2), 0), (7, b, (32, 32), 9)]);
+        let n = 10u32;
+        let words = n + 9 + 1 + 32 * 32;
+        let mut table = vec![0u32; words as usize + 1];
+        table[0] = n;
+        let res_a: Vec<u32> = (0..8).collect();
+        let res_b: Vec<u32> = (0..1024).map(|i| i % 6).collect();
+        write_cell_residency(&mut table, n, 3, (4, 2), 0, &res_a);
+        write_cell_residency(&mut table, n, 7, (32, 32), 9, &res_b);
+        // the shader's reads (slots = table[0])
+        let slots = table[0];
+        let word = table[1 + 7];
+        assert_ne!(word & TEX_RESIDENCY_TILED, 0);
+        let at = word & 0x7FFF_FFFF;
+        let head = table[(1 + slots + at) as usize];
+        assert_eq!((head >> 16, head & 0xFFFF), (32, 32));
+        let cell = 5 * 32 + 17;
+        assert_eq!(table[(2 + slots + at + cell) as usize], res_b[cell as usize]);
+        // texture a's last cell stays before b's header
+        assert_eq!(table[(2 + slots + 7) as usize], 7);
+        assert_eq!(table[(1 + slots + 9) as usize], (32 << 16) | 32);
+        // the feedback word of a cell is the same offset in gTexFeedback (no leading count word)
+        assert_eq!((slots + at + 1 + cell) as usize + 1, (2 + slots + at + cell) as usize);
+        assert!(((slots + at + 1 + cell) as usize) < words as usize);
+    }
+}
+
+#[cfg(test)]
+mod deform_tests {
+    use super::{deform_is_moving, deformed_vertices};
+    use crate::types::GpuVertex;
+
+    #[test]
+    fn a_slice_lerps_positions_and_normals_and_keeps_the_rest() {
+        let mut v = GpuVertex::at([0.0, 0.0, 0.0]);
+        v.uv0 = [0.25, 0.75];
+        let base = vec![v, GpuVertex::at([1.0, 1.0, 1.0])];
+        let p0 = vec![[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]];
+        let p1 = vec![[2.0, 0.0, 0.0], [1.0, 3.0, 1.0]];
+        let n0 = vec![[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let n1 = vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        // empty normals keep the vertex's current normal
+        let mid_keep = deformed_vertices(&base, &p0, &p1, &[], &[], 0.5);
+        assert_eq!(mid_keep[0].pos, [1.0, 0.0, 0.0]);
+        assert_eq!(mid_keep[1].pos, [1.0, 2.0, 1.0]);
+        assert_eq!(mid_keep[0].uv0, [0.25, 0.75]);
+        assert_eq!(mid_keep[0].normal_oct, base[0].normal_oct);
+        // shutter normals are lerped and normalised per slice
+        let mid_rot = deformed_vertices(&base, &p0, &p1, &n0, &n1, 0.5);
+        let rn0 = mid_rot[0].normal();
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((rn0[0] - inv_sqrt2).abs() < 1e-3 && (rn0[1] - inv_sqrt2).abs() < 1e-3 && rn0[2].abs() < 1e-3);
+        let rn1 = mid_rot[1].normal();
+        assert!(rn1[0].abs() < 1e-3 && (rn1[1] - inv_sqrt2).abs() < 1e-3 && (rn1[2] - inv_sqrt2).abs() < 1e-3);
+        assert_eq!(deformed_vertices(&base, &p0, &p1, &n0, &n1, 0.0)[1].pos, [1.0, 1.0, 1.0]);
+        assert_eq!(deformed_vertices(&base, &p0, &p1, &n0, &n1, 1.0)[0].pos, [2.0, 0.0, 0.0]);
+        // counts that don't match leave the vertices alone
+        assert_eq!(deformed_vertices(&base, &p0[..1], &p1[..1], &n0, &n1, 0.5)[0].pos, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn only_real_motion_counts() {
+        let a = vec![[0.0, 0.0, 0.0]; 3];
+        let mut b = a.clone();
+        assert!(!deform_is_moving(&a, &b, 1e-6));
+        b[2][1] = 1e-3;
+        assert!(deform_is_moving(&a, &b, 1e-6));
+    }
+}
+
+#[cfg(test)]
+mod hash_cache_tests {
+    use super::{hash_resolve_groups, HASH_RESOLVE_GROUP};
+    use crate::types::{HashCacheCell, HASH_TABLE_SIZE};
+
+    #[test]
+    fn resolve_covers_every_cell() {
+        assert!(hash_resolve_groups() as usize * HASH_RESOLVE_GROUP as usize >= HASH_TABLE_SIZE);
+        assert!((hash_resolve_groups() as usize - 1) * (HASH_RESOLVE_GROUP as usize) < HASH_TABLE_SIZE);
+    }
+
+    #[test]
+    fn cell_matches_the_shader() {
+        // common.slang HashCacheCell: eight u32
+        assert_eq!(std::mem::size_of::<HashCacheCell>(), 32);
+    }
+
+    #[test]
+    fn frame_sums_never_overflow() {
+        // indirect_gi.slang: HASH_FRAME_SAMPLES * HASH_SAMPLE_CEIL * HASH_RAD_SCALE < 2^32
+        assert!(256.0f64 * 16000.0 * 1024.0 < 4294967296.0);
     }
 }

@@ -23,9 +23,10 @@ use std::sync::OnceLock;
 
 /// Bump whenever the mip filter or a block encoder changes what it writes: every cached file becomes a miss.
 /// v2: BC7 mode 6 keeps all-opaque (all-transparent) block alpha bit-exact 255 (0); v1 could decode 254.
-pub const ENCODER_VERSION: u32 = 2;
+/// v3: stores opacity-micromap coverage (`omm::Coverage`) with the mip chain for non-normal textures.
+pub const ENCODER_VERSION: u32 = 3;
 const MAGIC: &[u8; 4] = b"RTXC";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u32 = 2;
 const EXT: &str = "rtx";
 /// Files bigger than this are never read (no texture's mip chain comes near).
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -155,10 +156,12 @@ pub fn alias_file_name(stamp: u128) -> String {
     format!("{stamp:032x}.{ALIAS_EXT}")
 }
 
-/// A finished mip chain: level 0 first, each tightly packed (texels or 4x4 blocks).
+/// A finished mip chain: level 0 first, each tightly packed (texels or 4x4 blocks), plus optional encoded opacity
+/// coverage (`omm::Coverage::encode`) for alpha-cut micromaps on warm cache loads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedLevels {
     pub levels: Vec<Vec<u8>>,
+    pub coverage: Option<Vec<u8>>,
 }
 
 const SEED_A: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -229,11 +232,15 @@ pub fn worker_threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
 }
 
-fn payload_hash(levels: &[Vec<u8>]) -> u64 {
+fn payload_hash(levels: &[Vec<u8>], coverage: Option<&[u8]>) -> u64 {
     let mut h = SEED_B;
     for l in levels {
         let (a, b) = chunk_hash(l);
         h = mix64(h ^ a ^ b.rotate_left(13) ^ l.len() as u64);
+    }
+    if let Some(cov) = coverage {
+        let (a, b) = chunk_hash(cov);
+        h = mix64(h ^ a.rotate_left(7) ^ b ^ cov.len() as u64);
     }
     h
 }
@@ -241,9 +248,10 @@ fn payload_hash(levels: &[Vec<u8>]) -> u64 {
 /// The size in bytes of the cache file for `c` (what [`write_file`] writes).
 pub fn encoded_len(c: &CachedLevels) -> u64 {
     let total: u64 = c.levels.iter().map(|l| l.len() as u64).sum();
+    let cov = c.coverage.as_ref().map_or(0, |b| b.len() as u64);
     // magic, file + encoder versions, content (16), width, height, format, kind, level count, a length per level,
-    // the levels, the payload hash
-    4 + 4 + 4 + 16 + 4 + 4 + 4 + 4 + 4 + 8 * c.levels.len() as u64 + total + 8
+    // coverage length (4), the levels, coverage bytes, the payload hash
+    4 + 4 + 4 + 16 + 4 + 4 + 4 + 4 + 4 + 8 * c.levels.len() as u64 + 4 + total + cov + 8
 }
 
 /// Writes the cache file for `key` holding `c` to `out` piece by piece (no copy of the levels).
@@ -260,10 +268,15 @@ pub fn write_file<W: Write>(key: &TexKey, c: &CachedLevels, out: &mut W) -> std:
     for l in &c.levels {
         out.write_all(&(l.len() as u64).to_le_bytes())?;
     }
+    let cov = c.coverage.as_deref().unwrap_or(&[]);
+    out.write_all(&(cov.len() as u32).to_le_bytes())?;
     for l in &c.levels {
         out.write_all(l)?;
     }
-    out.write_all(&payload_hash(&c.levels).to_le_bytes())
+    if !cov.is_empty() {
+        out.write_all(cov)?;
+    }
+    out.write_all(&payload_hash(&c.levels, c.coverage.as_deref()).to_le_bytes())
 }
 
 /// The bytes of a cache file for `key` holding `c`.
@@ -298,15 +311,17 @@ pub fn decode_file(key: &TexKey, bytes: &[u8]) -> Option<CachedLevels> {
     for _ in 0..count {
         lens.push(usize::try_from(r.u64()?).ok()?);
     }
+    let cov_len = r.u32()? as usize;
     let mut levels = Vec::with_capacity(count);
     for n in lens {
         levels.push(r.take(n)?.to_vec());
     }
+    let coverage = if cov_len > 0 { Some(r.take(cov_len)?.to_vec()) } else { None };
     let stored = r.u64()?;
-    if r.at != bytes.len() || stored != payload_hash(&levels) {
+    if r.at != bytes.len() || stored != payload_hash(&levels, coverage.as_deref()) {
         return None;
     }
-    Some(CachedLevels { levels })
+    Some(CachedLevels { levels, coverage })
 }
 
 struct Reader<'a> {
@@ -567,16 +582,111 @@ fn trim_to_cap(dir: &Path, cap: u64) {
     }
 }
 
+// --- Luna rank 16: one host chain per multi-device upload ---
+//
+// lib.rs each_device sends one texture upload to every XPU device in turn, on this thread, with the very same host
+// pixels. Without sharing, each device would filter (and BC-encode, or read from disk and decode) the same mip chain
+// again: N devices = N times the CPU work and N disk reads. Inside a [`FanoutScope`] the first device's finished
+// chain is kept, keyed by the source buffer and the output it was built for, and the other devices take a copy.
+// The scope lives for one each_device call only: the host buffer cannot change inside it, so its address and
+// length name its pixels; nothing is kept afterwards.
+
+/// The chain a fan-out upload built: the source buffer (address, length) and the output it was built for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanoutKey {
+    pub src_addr: usize,
+    pub src_len: usize,
+    pub width: u32,
+    pub height: u32,
+    pub format: i32,
+    pub kind: u32,
+}
+
+thread_local! {
+    /// (open scopes, chains built inside them).
+    static FANOUT: std::cell::RefCell<(u32, Vec<(FanoutKey, Vec<Vec<u8>>)>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// While alive (and made `active`), mip chains built on this thread are shared by key ([`fanout_get`] /
+/// [`fanout_put`]). Scopes nest; the chains go when the outermost one ends.
+pub struct FanoutScope {
+    active: bool,
+}
+
+impl FanoutScope {
+    pub fn new(active: bool) -> Self {
+        if active {
+            FANOUT.with(|f| f.borrow_mut().0 += 1);
+        }
+        Self { active }
+    }
+}
+
+impl Drop for FanoutScope {
+    fn drop(&mut self) {
+        if self.active {
+            FANOUT.with(|f| {
+                let mut f = f.borrow_mut();
+                f.0 = f.0.saturating_sub(1);
+                if f.0 == 0 {
+                    f.1 = Vec::new();
+                }
+            });
+        }
+    }
+}
+
+/// The chain an earlier device built for `key` in the open scope (None outside a scope, or not built yet).
+pub fn fanout_get(key: &FanoutKey) -> Option<Vec<Vec<u8>>> {
+    FANOUT.with(|f| {
+        let f = f.borrow();
+        if f.0 == 0 {
+            return None;
+        }
+        f.1.iter().find(|(k, _)| k == key).map(|(_, levels)| levels.clone())
+    })
+}
+
+/// Keeps `levels` for the other devices of the open scope (nothing outside a scope).
+pub fn fanout_put(key: FanoutKey, levels: &[Vec<u8>]) {
+    FANOUT.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.0 > 0 && !f.1.iter().any(|(k, _)| *k == key) {
+            f.1.push((key, levels.to_vec()));
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fanout_shares_only_inside_a_scope() {
+        let key = FanoutKey { src_addr: 0x1000, src_len: 64, width: 4, height: 4, format: 37, kind: 1 };
+        fanout_put(key, &[vec![1u8; 64]]);
+        assert_eq!(fanout_get(&key), None);
+        {
+            let _outer = FanoutScope::new(true);
+            {
+                let _inner = FanoutScope::new(true);
+                fanout_put(key, &[vec![2u8; 64]]);
+                fanout_put(key, &[vec![3u8; 64]]);
+            }
+            let _off = FanoutScope::new(false);
+            assert_eq!(fanout_get(&key), Some(vec![vec![2u8; 64]]));
+            assert_eq!(fanout_get(&FanoutKey { kind: 2, ..key }), None);
+        }
+        assert_eq!(fanout_get(&key), None);
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("rostrum-rt-tex-cache-test-{tag}-{}", std::process::id()))
     }
 
     fn sample() -> CachedLevels {
-        CachedLevels { levels: vec![(0..64u8).collect(), vec![7u8; 16], vec![1u8; 16]] }
+        CachedLevels { levels: vec![(0..64u8).collect(), vec![7u8; 16], vec![1u8; 16]], coverage: Some(vec![3u8; 12]) }
     }
 
     #[test]

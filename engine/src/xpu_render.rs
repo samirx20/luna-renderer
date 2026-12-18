@@ -17,8 +17,13 @@
 //! - `cpu`: Luna has no CPU renderer. `cpu` in a list is skipped (logged); a list of only `cpu`, or a machine with
 //!   no hardware-RT GPU, renders on the primary GPU alone (which needs hardware ray tracing).
 //!
-//! Limits (logged, the frame then renders on the primary alone): AOV / deep-sample renders (their passes are not
-//! merged), DLSS-RR frames, frames that continue an accumulation (`reset_accum == 0`).
+//! AOV passes and deep samples (rank 16) are merged as the beauty is: every device reads back its slice's passes
+//! (means of its samples) and deep lists, xpu.rs [`XpuAovMerger`] / [`XpuDeepMerger`] weigh them by sample count
+//! into the one-device result, and the primary holds the merged passes (read_aov / read_deep_samples hand them out;
+//! light groups and diffuse / glossy are denoised once, on the merged passes).
+//!
+//! Limits (logged, the frame then renders on the primary alone): DLSS-RR frames, frames that continue an
+//! accumulation (`reset_accum == 0`).
 
 use std::sync::{Arc, Mutex};
 
@@ -27,8 +32,8 @@ use glam::Mat4;
 use crate::renderer::RtRenderer;
 use crate::vk_ctx::{DeviceCandidate, VkContext};
 use crate::xpu::{
-    ChunkLayout, DeviceSelection, PartialFrame, WorkChunk, XpuDeviceInfo, XpuDeviceKind, XpuError, XpuFrameDesc,
-    XpuScheduler, XpuWorker,
+    ChunkLayout, DeviceSelection, PartialFrame, WorkChunk, XpuAovMerger, XpuDeepMerger, XpuDeviceInfo, XpuDeviceKind,
+    XpuError, XpuFrameDesc, XpuScheduler, XpuWorker, DEEP_RECORD,
 };
 
 /// Smallest sample slice handed to a device (`ROSTRUM_RT_XPU_MIN_SLICE`, default 4): each slice is one whole-frame
@@ -147,13 +152,9 @@ pub fn attach_devices(r: &mut RtRenderer) {
     }
 }
 
-/// Why a frame cannot be split over the devices (None = it can).
-pub fn xpu_frame_blocker(has_aovs: bool, deep: bool, dlss: bool, reset_accum: bool) -> Option<&'static str> {
-    if has_aovs {
-        Some("AOV passes are not merged across devices")
-    } else if deep {
-        Some("deep samples are not merged across devices")
-    } else if dlss {
+/// Why a frame cannot be split over the devices (None = it can). AOV and deep-sample frames split (rank 16).
+pub fn xpu_frame_blocker(dlss: bool, reset_accum: bool) -> Option<&'static str> {
+    if dlss {
         Some("DLSS-RR frames render on one device")
     } else if !reset_accum {
         Some("a continued accumulation renders on one device")
@@ -172,11 +173,29 @@ pub fn slice_layout(workers: u32, spp: u32, min_slice_env: Option<&str>) -> Chun
     ChunkLayout::GuidedSlices { workers: workers.max(1), min_slice }
 }
 
-/// Shared side channels of one XPU frame: alpha (coverage) sums and the depth of the first slice.
+/// Shared side channels of one XPU frame: alpha (coverage) sums, the depth of the first slice, the AOV passes and
+/// the deep samples.
 struct FrameExtras {
     /// Sum over slices of alpha x samples, per pixel.
     alpha_sum: Vec<f64>,
-    depth: Option<Vec<f32>>,
+    /// (s0 of the slice it came from, its depth): the slice holding sample 0 wins, as for primMatDepthSc.
+    depth: Option<(u32, Vec<f32>)>,
+    /// The AOV ids every device renders (the same on each: lib.rs mirrors the mask) and their merge.
+    aov_ids: Vec<u32>,
+    aovs: Option<XpuAovMerger>,
+    deep: Option<XpuDeepMerger>,
+    /// Slices whose passes or deep samples could not be read: the merged passes would be short of their samples.
+    side_errors: Vec<String>,
+}
+
+/// The AOV ids a renderer fills on a final frame: the enabled slots 0..21 and, with the built-in bit (22), the
+/// diffuse / glossy / albedo / normal passes 100..103.
+fn rendered_aov_ids(r: &RtRenderer) -> Vec<u32> {
+    let mut ids: Vec<u32> = (0..r.aov_slots.len() as u32).filter(|&i| r.aov_slots[i as usize] != u32::MAX).collect();
+    if (r.aov_mask & (1u32 << 22)) != 0 {
+        ids.extend(100..=103);
+    }
+    ids
 }
 
 /// One GPU renderer as an XPU worker: renders a whole-frame sample slice and hands back its sums.
@@ -218,12 +237,48 @@ impl XpuWorker for GpuSliceWorker {
         for (i, s) in p.rgb_sum.iter_mut().enumerate() {
             *s = [col[i * 4] * nf, col[i * 4 + 1] * nf, col[i * 4 + 2] * nf];
         }
+        // this slice's passes and deep lists, read before the lock (each device reads its own)
+        let aov_ids = self.extras.lock().unwrap_or_else(|e| e.into_inner()).aov_ids.clone();
+        let mut passes: Vec<(u32, Vec<f32>)> = Vec::with_capacity(aov_ids.len());
+        let mut side_err: Option<String> = None;
+        for &id in &aov_ids {
+            let mut buf = vec![0.0f32; px * 4];
+            match r.read_aov(id, &mut buf, 4) {
+                Ok(()) => passes.push((id, buf)),
+                Err(e) => side_err = Some(format!("AOV {id}: {e}")),
+            }
+        }
+        let deep = if r.deep_samples_on() {
+            let mut buf = vec![0u8; px * DEEP_RECORD];
+            match r.read_deep_samples(&mut buf) {
+                Ok((w, h)) if w == frame.width && h == frame.height => Some(buf),
+                Ok((w, h)) => {
+                    side_err = Some(format!("deep samples {w}x{h} for a {}x{} frame", frame.width, frame.height));
+                    None
+                }
+                Err(e) => {
+                    side_err = Some(format!("deep samples: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let mut ex = self.extras.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..px {
             ex.alpha_sum[i] += col[i * 4 + 3] as f64 * n as f64;
         }
-        if ex.depth.is_none() && dep.len() >= px {
-            ex.depth = Some(dep);
+        if dep.len() >= px && ex.depth.as_ref().map_or(true, |(s0, _)| chunk.s0 < *s0) {
+            ex.depth = Some((chunk.s0, dep));
+        }
+        if let Some(m) = ex.aovs.as_mut() {
+            m.add_slice(chunk.s0, n, &passes);
+        }
+        if let (Some(m), Some(d)) = (ex.deep.as_mut(), deep.as_ref()) {
+            m.add_slice(n, d);
+        }
+        if let Some(e) = side_err {
+            ex.side_errors.push(format!("{} slice {}: {e}", self.info.name, chunk.id));
         }
         Ok(p)
     }
@@ -248,7 +303,15 @@ pub fn render_frame_xpu(
         let workers_n = 1 + peers.len() as u32;
         let layout = slice_layout(workers_n, frame.spp, std::env::var(ENV_XPU_MIN_SLICE).ok().as_deref());
         let sched = XpuScheduler::new(frame, layout).map_err(|e| e.to_string())?;
-        let extras = Arc::new(Mutex::new(FrameExtras { alpha_sum: vec![0.0; px], depth: None }));
+        let aov_ids = rendered_aov_ids(r);
+        let extras = Arc::new(Mutex::new(FrameExtras {
+            alpha_sum: vec![0.0; px],
+            depth: None,
+            aovs: (!aov_ids.is_empty()).then(|| XpuAovMerger::new(px, frame.spp, &aov_ids)),
+            deep: r.deep_samples_on().then(|| XpuDeepMerger::new(px, frame.spp)),
+            aov_ids,
+            side_errors: Vec::new(),
+        }));
         let mut workers: Vec<Box<dyn XpuWorker>> = Vec::with_capacity(workers_n as usize);
         let mk = |rr: &mut RtRenderer| -> Box<dyn XpuWorker> {
             let mut info = XpuDeviceInfo::gpu(rr.ctx.device_index, rr.ctx.device_name.clone(), rr.ctx.device_uuid);
@@ -288,14 +351,34 @@ pub fn render_frame_xpu(
             color[i * 4 + 2] = m[2];
             color[i * 4 + 3] = (ex.alpha_sum[i] * inv) as f32;
         }
-        let depth = ex.depth.clone().unwrap_or_else(|| vec![f32::INFINITY; px]);
-        Ok::<_, String>((color, depth))
+        let depth = ex.depth.as_ref().map(|d| d.1.clone()).unwrap_or_else(|| vec![f32::INFINITY; px]);
+        for e in &ex.side_errors {
+            eprintln!("[rostrum-rt] XPU: {e}");
+        }
+        let aovs = ex.aovs.as_ref().map(|m| m.resolve());
+        let deep = ex.deep.as_ref().map(|m| m.resolve());
+        Ok::<_, String>((color, depth, aovs, deep))
     })();
     r.xpu_peers = peers;
-    let (mut color, depth) = result?;
+    let (mut color, depth, aovs, deep) = result?;
+    // the primary's own passes and deep records are its last slice's: the merged frame's replace them
+    let has_aovs = aovs.is_some();
+    if let Some(passes) = aovs {
+        r.set_xpu_merged_aovs(px, passes);
+    }
+    r.xpu_deep_merged = deep.map(|d| (width, height, d));
     if denoise {
         if let Err(e) = r.denoise_merged_rgba(width, height, &mut color) {
             eprintln!("[rostrum-rt] XPU: merged-frame denoise skipped ({e})");
+        }
+        if let Err(e) = r.denoise_xpu_merged_aovs(width, height) {
+            eprintln!("[rostrum-rt] XPU: light-group / AOV denoise skipped ({e})");
+        }
+        // the sequence's temporal blend, on the merged frame with the merged motion / depth passes
+        if has_aovs {
+            if let Err(e) = r.temporal_denoise_final(width, height, &mut color) {
+                eprintln!("[rostrum-rt] XPU: temporal denoise skipped ({e})");
+            }
         }
     }
     Ok((color, depth))
@@ -365,11 +448,9 @@ mod tests {
 
     #[test]
     fn frame_blockers() {
-        assert!(xpu_frame_blocker(false, false, false, true).is_none());
-        assert!(xpu_frame_blocker(true, false, false, true).is_some());
-        assert!(xpu_frame_blocker(false, true, false, true).is_some());
-        assert!(xpu_frame_blocker(false, false, true, true).is_some());
-        assert!(xpu_frame_blocker(false, false, false, false).is_some());
+        assert!(xpu_frame_blocker(false, true).is_none());
+        assert!(xpu_frame_blocker(true, true).is_some());
+        assert!(xpu_frame_blocker(false, false).is_some());
     }
 
     #[test]

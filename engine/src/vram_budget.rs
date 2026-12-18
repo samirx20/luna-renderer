@@ -77,7 +77,8 @@ pub const POOL_FRACTION_DEN: u64 = 20;
 pub const DEFAULT_BYTES_PER_PATH: u64 = 176;
 
 /// Bytes per path guiding hash cell (guide.slang: 16 B header + 32 B per lobe incl. accumulators, 3 lobes
-/// default -> 128 B; see its header comment).
+/// default -> 128 B; see its header comment). Rank 10: the hashed octree's finer cells are slots of the same table
+/// (renderer.rs guide_max_depth sets how deep it may go for the table this plan gives), so it costs no extra bytes.
 pub const GUIDE_CELL_BYTES: u64 = 128;
 /// Smallest guide table worth building; below this guiding is switched off (`guide_cells == 0`).
 pub const GUIDE_MIN_CELLS: u64 = 65_536;
@@ -160,6 +161,70 @@ pub fn guide_cells_target(total_vram: u64) -> u64 {
         GpuTier::Mainstream => 524_288,
         GpuTier::High => 1_048_576,
         GpuTier::Enthusiast | GpuTier::Datacenter => 2_097_152,
+    }
+}
+
+// ---- Out-of-core geometry (LUNA-NEXT rank 4) ----
+//
+// A scene's vertex / UV / index arena is read by shading (a hit's normal, UVs, colour) and by BLAS builds; the BLAS
+// itself holds its own copy of the positions. On a card too small for arena + BLAS + the render's floors, the arena
+// lives in system RAM the GPU reads over PCIe (a host-visible, not device-local memory type: Redshift's and Arnold
+// GPU's out-of-core geometry): each hit's few attribute reads cross the bus, and the VRAM it frees goes to the BLAS,
+// the texture pool and the path pool. A scene that fits stays on the card (no slower).
+
+/// BLAS bytes a triangle, compacted (NVIDIA / AMD drivers: ~40-60 B): the estimate the placement reserves.
+pub const BLAS_BYTES_PER_TRI: u64 = 64;
+/// Arenas smaller than this always stay on the card (nothing worth the bus).
+pub const GEO_HOST_MIN_ARENA: u64 = 64 * MIB;
+
+/// Where the geometry arena lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeoPlace {
+    /// Device-local VRAM (as before).
+    Device,
+    /// Host-visible system RAM the GPU reads in place.
+    Host,
+}
+
+/// What [`geometry_place`] needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GeoInputs {
+    pub total_vram: u64,
+    /// VRAM the driver budget still allows now, before the arena (`VkContext::vram_free_headroom`).
+    pub free_headroom: u64,
+    /// Bytes of the vertex, UV and index arena.
+    pub arena_bytes: u64,
+    /// Triangles the BLASes will hold.
+    pub triangles: u64,
+    /// System RAM the GPU can still map (`VkContext::host_heap_free`; 0 = unknown: the arena stays on the card).
+    pub host_free: u64,
+    /// `ROSTRUM_RT_GEO_HOST=1|0` forces one place.
+    pub forced: Option<GeoPlace>,
+}
+
+/// VRAM a render needs besides the scene: the safety reserve, the path pool's floor and the tier's texture pool.
+pub fn render_floor_bytes(total_vram: u64) -> u64 {
+    default_safety_reserve(total_vram) + MIN_POOL_PATHS * DEFAULT_BYTES_PER_PATH + texture_pool_target(total_vram)
+}
+
+/// Where the arena goes: on the card while arena + estimated BLAS + [`render_floor_bytes`] fit the free headroom,
+/// else in system RAM when it has the arena and half again to spare, else on the card anyway (the build then says
+/// it is out of memory, as before).
+pub fn geometry_place(inp: &GeoInputs) -> GeoPlace {
+    if let Some(f) = inp.forced {
+        return f;
+    }
+    if inp.arena_bytes < GEO_HOST_MIN_ARENA {
+        return GeoPlace::Device;
+    }
+    let need = inp.arena_bytes + inp.triangles * BLAS_BYTES_PER_TRI + render_floor_bytes(inp.total_vram);
+    if need <= inp.free_headroom {
+        return GeoPlace::Device;
+    }
+    if inp.host_free >= inp.arena_bytes + inp.arena_bytes / 2 {
+        GeoPlace::Host
+    } else {
+        GeoPlace::Device
     }
 }
 
@@ -798,4 +863,41 @@ mod tests {
             }
         }
     }
+
+    // ---- out-of-core geometry (LUNA-NEXT rank 4) ----
+
+    fn geo(total: u64, free: u64, arena: u64, tris: u64, host: u64) -> GeoInputs {
+        GeoInputs { total_vram: total, free_headroom: free, arena_bytes: arena, triangles: tris, host_free: host, forced: None }
+    }
+
+    #[test]
+    fn a_scene_that_fits_keeps_its_geometry_on_the_card() {
+        // 4 GB card, 3.2 GB free, a 200 MB arena of 2 M triangles
+        assert_eq!(geometry_place(&geo(4 * GIB, 3 * GIB + 200 * MIB, 200 * MIB, 2_000_000, 16 * GIB)), GeoPlace::Device);
+        // a small arena never moves, however full the card
+        assert_eq!(geometry_place(&geo(4 * GIB, 0, 32 * MIB, 300_000, 16 * GIB)), GeoPlace::Device);
+    }
+
+    #[test]
+    fn a_scene_bigger_than_a_4gb_card_puts_its_arena_in_system_ram() {
+        // 30 M triangles: a 1.5 GB arena and ~1.9 GB of BLAS; with the floors that is past 3.2 GB free
+        let inp = geo(4 * GIB, 3 * GIB + 200 * MIB, 1536 * MIB, 30_000_000, 12 * GIB);
+        assert_eq!(geometry_place(&inp), GeoPlace::Host);
+        // what it frees covers the BLAS and the floors
+        let left = inp.free_headroom - inp.triangles * BLAS_BYTES_PER_TRI;
+        assert!(left >= render_floor_bytes(4 * GIB), "{left}");
+        // no RAM to spare, or RAM unknown: on the card as before
+        assert_eq!(geometry_place(&GeoInputs { host_free: 2 * GIB, ..inp }), GeoPlace::Device);
+        assert_eq!(geometry_place(&GeoInputs { host_free: 0, ..inp }), GeoPlace::Device);
+        // the switch wins both ways
+        assert_eq!(geometry_place(&GeoInputs { forced: Some(GeoPlace::Device), ..inp }), GeoPlace::Device);
+        let small = geo(24 * GIB, 20 * GIB, 100 * MIB, 1_000_000, 12 * GIB);
+        assert_eq!(geometry_place(&GeoInputs { forced: Some(GeoPlace::Host), ..small }), GeoPlace::Host);
+    }
+
+    #[test]
+    fn a_big_card_keeps_a_big_scene_on_the_card() {
+        assert_eq!(geometry_place(&geo(24 * GIB, 20 * GIB, 1536 * MIB, 30_000_000, 12 * GIB)), GeoPlace::Device);
+    }
 }
+

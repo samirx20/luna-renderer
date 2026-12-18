@@ -149,12 +149,81 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
     gGbufPrevNormDepth[px] = float4(N, linDepth);
 }
 
+// Specular's spatial filter (§ 4 item 3: it had the temporal EMA only, so rough / glossy reflections stayed noisy
+// without DLSS). Two À-Trous passes over images free at this point of the frame: pass 0 gSpecularHist ->
+// gSpecularRaw (step 1, its 3x3 luma variance into .a), pass 1 gSpecularRaw -> gSvgfScratchA (step 2; the diffuse
+// passes are done with A, composite reads diffuse from B). The temporal history itself is never overwritten. Edge
+// stops: normal, depth, roughness and the variance-scaled luma; the blur fades out below roughness 0.05 (a mirror
+// stays sharp, as before) and in full above 0.25.
+void svgfSpecularAtrous(uint2 px, uint W, uint H) {
+    uint pass = gPush.passIdx;
+    float4 c = (pass == 0u) ? gSpecularHist[px] : gSpecularRaw[px];
+    float depth = gOutDepth[px];
+    float rough = gOutNormal[px].w;
+    float blur = saturate((rough - 0.05) / 0.2);
+    if (depth >= 0.9999 || blur <= 0.0 || luma(c.rgb) < 1e-5) {
+        if (pass == 0u) gSpecularRaw[px] = float4(c.rgb, 0.0);
+        else gSvgfScratchA[px] = float4(c.rgb, 0.0);
+        return;
+    }
+    float3 cNorm = normalize(gOutNormal[px].xyz);
+    float cDepth = gGbufMotion[px].z;
+    float cLum = luma(c.rgb);
+    uint step = (pass == 0u) ? 1u : 2u;
+
+    float var = c.a;
+    if (pass == 0u) {
+        float s1 = 0.0, s2 = 0.0, n = 0.0;
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int2 q = clamp(int2(px) + int2(dx, dy), int2(0), int2(int(W) - 1, int(H) - 1));
+                float l = luma(gSpecularHist[uint2(q)].rgb);
+                s1 += l;
+                s2 += l * l;
+                n += 1.0;
+            }
+        }
+        var = max(s2 / n - (s1 / n) * (s1 / n), 0.0);
+    }
+    float phiL = 4.0 * sqrt(max(var, 1e-6)) + 1e-3;
+    float phiZ = max(0.03 * cDepth, 1e-3);
+
+    static const float kK[3] = { 1.0, 2.0 / 3.0, 1.0 / 6.0 };
+    float3 sumCol = c.rgb;
+    float sumW = 1.0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            int2 q = int2(px) + int2(dx, dy) * int(step);
+            if (q.x < 0 || q.y < 0 || q.x >= int(W) || q.y >= int(H)) continue;
+            if (gOutDepth[uint2(q)] >= 0.9999) continue;
+            float3 qCol = (pass == 0u) ? gSpecularHist[uint2(q)].rgb : gSpecularRaw[uint2(q)].rgb;
+            float4 qNR = gOutNormal[uint2(q)];
+            // reflections turn with the normal faster than irradiance does: a tighter normal stop than diffuse's 64
+            float wN = pow(max(0.0, dot(cNorm, normalize(qNR.xyz))), 128.0);
+            float wZ = exp(-abs(cDepth - gGbufMotion[uint2(q)].z) / (phiZ * float(step)));
+            float wR = exp(-abs(rough - qNR.w) * 20.0);
+            float wL = exp(-abs(cLum - luma(qCol)) / phiL);
+            float w = kK[abs(dx)] * kK[abs(dy)] * wN * wZ * wR * wL;
+            sumCol += qCol * w;
+            sumW += w;
+        }
+    }
+    float3 outCol = lerp(c.rgb, sumCol / max(sumW, 1e-6), blur);
+    if (pass == 0u) gSpecularRaw[px] = float4(outCol, var);
+    else gSvgfScratchA[px] = float4(outCol, var);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
     uint W = gCam.frameParams.x;
     uint H = gCam.frameParams.y;
     if (tid.x >= W || tid.y >= H) return;
+    if (gPush.isSpecular != 0u) {
+        svgfSpecularAtrous(tid.xy, W, H);
+        return;
+    }
 
     uint2 px = tid.xy;
     float depth = gOutDepth[px];

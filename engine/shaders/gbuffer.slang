@@ -2,6 +2,22 @@
 #include "common.slang"
 #include "bsdf.slang"
 #include "lights.slang"
+#include "gbuf_material.slang"
+
+// The radical inverse of i in `base` (Halton's sequence): low-discrepancy points in [0, 1)
+float haltonRadical(uint i, uint base) {
+    float f = 1.0, r = 0.0;
+    while (i > 0u) {
+        f /= float(base);
+        r += f * float(i % base);
+        i /= base;
+    }
+    return r;
+}
+
+float2 haltonJitter(uint i) {
+    return float2(haltonRadical(i, 2u), haltonRadical(i, 3u));
+}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -14,8 +30,9 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
     uint frameIdx = gCam.frameParams.z;
     uint rng = initRng(px, frameIdx, 0x13579BDFu);
 
-    // Subtle subpixel jitter for temporal AA / SVGF
-    float2 jitter = float2(0.5, 0.5);
+    // Subpixel jitter for the viewport's temporal AA (composite.slang resolves it): Halton (2, 3) over 16 frames,
+    // starting over with the history (frameIdx 0, the pixel centre, after a reset)
+    float2 jitter = frameIdx == 0u ? float2(0.5, 0.5) : haltonJitter((frameIdx - 1u) % 16u + 1u);
     float3 origin, dir;
     generateCameraRay(px, jitter, rng, origin, dir);
 
@@ -32,6 +49,7 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
         gGbufMotion[px] = float4(0.0, 0.0, 1e6, asfloat(0xFFFFFFFFu));
         gDiffuseRaw[px] = float4(sky, domeVis ? 1.0 : 0.0);
         gSpecularRaw[px] = float4(0.0, 0.0, 0.0, 0.0);
+        gGbufExtra[px] = uint4(0u, 0u, 0u, 0u);
         return;
     }
 
@@ -51,6 +69,8 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
     gGbufPosObj[px] = float4(hit.pos, asfloat(hit.objectId));
     // Store motion.xy, linear hit.t, and packed materialIdx + instanceIdx
     gGbufMotion[px] = float4(motion.x, motion.y, hit.t, float(hit.materialIdx));
+    // the rest of the material the viewport's lighting passes shade with (gbuf_material.slang)
+    gGbufExtra[px] = gbufPackExtra(mat);
     // Pack emission temporarily into gAccum for composite pass (in interactive mode gAccum is free!)
     gAccum[px] = float4(mat.emission, mat.transmission);
 }

@@ -3,6 +3,7 @@
 #include "common.slang"
 #include "bsdf.slang"
 #include "lights.slang"
+#include "gbuf_material.slang"
 
 // --- World-Space Spatial Hash Radiance Cache ---
 uint hash32(uint x) {
@@ -24,105 +25,135 @@ void hashCacheKey(float3 pos, float3 normal, float cellSize, out uint slot, out 
     checksum = max(hash32(h1 + h2 * 31u + 17u), 1u);
 }
 
-// Per-sample clamp for cache inserts: one firefly may add at most this much to a cell
-// (max channel, hue kept). Low on purpose -- the cache feeds 2nd-bounce light only.
-static const float HASH_SAMPLE_MAX = 10.0;
-// A cell keeps a running mean over at most ~HASH_DECAY_AT samples: when it gets there, its sums
-// and count are halved, so old light (or a blotch) fades out instead of freezing in place.
-static const uint HASH_DECAY_AT = 64u;
+// A cell's resolved mean keeps at most HASH_HISTORY_MAX samples (an exponential window: old light fades out).
+static const uint HASH_HISTORY_MAX = 64u;
+// At most this many samples a frame land in one cell, so its fixed-point sums never overflow:
+// HASH_FRAME_SAMPLES * HASH_SAMPLE_CEIL * HASH_RAD_SCALE < 2^32.
+static const uint HASH_FRAME_SAMPLES = 256u;
+static const float HASH_SAMPLE_CEIL = 16000.0;
+// Firefly-safe weight (no fixed energy clamp): one sample may be at most HASH_FIREFLY_RATIO x the cell's resolved
+// mean (never below HASH_FIREFLY_FLOOR). A spike is cut; real bright light raises the mean by up to 16x a frame,
+// so a sunlit interior reaches its true level in a few frames instead of being held at a fixed ceiling.
+static const float HASH_FIREFLY_RATIO = 16.0;
+static const float HASH_FIREFLY_FLOOR = 1.0;
+// A cell with no sample for this many resolves is freed (its slot goes back to the table).
+static const uint HASH_STALE_FRAMES = 1024u;
+
+float3 hashCellMean(HashCacheCell c, out uint n) {
+    n = c.resBN >> 16u;
+    return float3(f16tof32(c.resRG & 0xFFFFu), f16tof32(c.resRG >> 16u), f16tof32(c.resBN & 0xFFFFu));
+}
 
 void hashCacheInsert(float3 pos, float3 normal, float cellSize, float3 radiance, uint frameIdx) {
     uint baseSlot, checksum;
     hashCacheKey(pos, normal, cellSize, baseSlot, checksum);
-    float3 clamped = max(radiance, float3(0.0));
-    float cm = max(clamped.r, max(clamped.g, clamped.b));
-    if (!(cm <= HASH_SAMPLE_MAX)) clamped = (cm > 0.0 && cm < 1e30) ? clamped * (HASH_SAMPLE_MAX / cm) : float3(0.0);
-    uint rFixed = uint(clamped.r * HASH_RAD_SCALE);
-    uint gFixed = uint(clamped.g * HASH_RAD_SCALE);
-    uint bFixed = uint(clamped.b * HASH_RAD_SCALE);
+    float3 r = max(radiance, float3(0.0));
+    float cm = max(r.r, max(r.g, r.b));
+    if (!(cm < 1e30)) return;  // NaN / inf
 
-    // 4-slot linear probing (lock-free atomic insert, no non-atomic shift race!)
+    // 4-slot linear probing; the slot is claimed with one compare-exchange, everything else is atomic adds.
     for (uint i = 0u; i < 4u; ++i) {
         uint s = (baseSlot + i) & HASH_TABLE_MASK;
         uint prev = 0u;
         InterlockedCompareExchange(gHashCache[s].checksum, 0u, checksum, prev);
         if (prev == 0u || prev == checksum) {
-            uint oldCnt = 0u;
-            InterlockedAdd(gHashCache[s].count, 0u, oldCnt);
-            if (oldCnt >= HASH_DECAY_AT) {
-                // Decay: exactly one thread wins the cell's decay lock (pad0) and halves sums + count.
-                // Order: lock -> sums -> count -> unlock. Readers skip a locked cell (see query).
-                uint lockPrev = 1u;
-                InterlockedCompareExchange(gHashCache[s].pad0, 0u, 1u, lockPrev);
-                if (lockPrev == 0u) {
-                    uint r = 0u, g = 0u, b = 0u, c = 0u;
-                    InterlockedAdd(gHashCache[s].radR, 0u, r);
-                    InterlockedAdd(gHashCache[s].radG, 0u, g);
-                    InterlockedAdd(gHashCache[s].radB, 0u, b);
-                    InterlockedAdd(gHashCache[s].count, 0u, c);
-                    // Subtract (two's complement add) so concurrent inserts are never lost.
-                    InterlockedAdd(gHashCache[s].radR, 0u - (r >> 1u));
-                    InterlockedAdd(gHashCache[s].radG, 0u - (g >> 1u));
-                    InterlockedAdd(gHashCache[s].radB, 0u - (b >> 1u));
-                    InterlockedAdd(gHashCache[s].count, 0u - (c >> 1u));
-                    uint unlockPrev = 0u;
-                    InterlockedExchange(gHashCache[s].pad0, 0u, unlockPrev);
-                }
+            // resolved state is written only by csHashCacheResolve (another dispatch): a plain read is stable here
+            uint n;
+            float3 mean = hashCellMean(gHashCache[s], n);
+            float lim = (n > 0u) ? max(HASH_FIREFLY_RATIO * max(mean.r, max(mean.g, mean.b)), HASH_FIREFLY_FLOOR)
+                                 : HASH_SAMPLE_CEIL;
+            lim = min(lim, HASH_SAMPLE_CEIL);
+            if (cm > lim) r *= lim / cm;  // hue kept
+            uint oldN = 0u;
+            InterlockedAdd(gHashCache[s].accN, 1u, oldN);
+            if (oldN >= HASH_FRAME_SAMPLES) {
+                InterlockedAdd(gHashCache[s].accN, 0u - 1u);  // the cell has its fill for this frame
+                return;
             }
-            // Sums first, count last: a reader that reads sums then count can only see a count
-            // that is ahead of the sums (slightly dark for one read), never sums without their count.
-            InterlockedAdd(gHashCache[s].radR, rFixed);
-            InterlockedAdd(gHashCache[s].radG, gFixed);
-            InterlockedAdd(gHashCache[s].radB, bFixed);
-            InterlockedAdd(gHashCache[s].count, 1u);
-            gHashCache[s].lastFrame = frameIdx;
+            InterlockedAdd(gHashCache[s].accR, uint(r.r * HASH_RAD_SCALE));
+            InterlockedAdd(gHashCache[s].accG, uint(r.g * HASH_RAD_SCALE));
+            InterlockedAdd(gHashCache[s].accB, uint(r.b * HASH_RAD_SCALE));
             return;
         }
     }
 }
 
-bool hashCacheQueryRaw(float3 pos, float3 normal, float cellSize, out float3 outRad) {
+// The resolved mean of the cell at (pos, normal, cellSize) and its sample count (0 = none)
+uint hashCacheQueryRaw(float3 pos, float3 normal, float cellSize, out float3 outRad) {
     uint baseSlot, checksum;
     hashCacheKey(pos, normal, cellSize, baseSlot, checksum);
     for (uint i = 0u; i < 4u; ++i) {
         uint s = (baseSlot + i) & HASH_TABLE_MASK;
-        if (gHashCache[s].checksum == checksum) {
-            // Skip a cell that is being decayed (sums and count briefly out of step).
-            uint lock0 = 0u;
-            InterlockedAdd(gHashCache[s].pad0, 0u, lock0);
-            if (lock0 != 0u) continue;
-            // Sums first, then count (inserts write in the opposite order: sums then count),
-            // so a torn read can only under-estimate by at most one sample.
-            uint r = 0u, g = 0u, b = 0u, cnt = 0u;
-            InterlockedAdd(gHashCache[s].radR, 0u, r);
-            InterlockedAdd(gHashCache[s].radG, 0u, g);
-            InterlockedAdd(gHashCache[s].radB, 0u, b);
-            InterlockedAdd(gHashCache[s].count, 0u, cnt);
-            uint lock1 = 0u;
-            InterlockedAdd(gHashCache[s].pad0, 0u, lock1);
-            if (lock1 != 0u) continue;
-            if (cnt >= 1u) {
-                float inv = 1.0 / (float(cnt) * HASH_RAD_SCALE);
-                outRad = min(float3(float(r), float(g), float(b)) * inv, float3(HASH_SAMPLE_MAX));
-                return true;
-            }
+        HashCacheCell c = gHashCache[s];
+        if (c.checksum == checksum) {
+            uint n;
+            outRad = hashCellMean(c, n);
+            if (n > 0u) return n;
         }
     }
     outRad = float3(0.0);
-    return false;
+    return 0u;
 }
 
-// Stochastic jittered lookup with coarse fallback (eliminates visible voxel seams in reflections)
-bool hashCacheQuery(float3 pos, float3 normal, float cellSize, inout uint rng, out float3 outRad) {
+// Once a frame, after the GI pass's inserts: fold each cell's frame sums into its resolved mean (a running mean over
+// at most HASH_HISTORY_MAX samples), clear the sums, and free cells unused for HASH_STALE_FRAMES.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void csHashCacheResolve(uint3 tid : SV_DispatchThreadID) {
+    uint s = tid.x;
+    if (s >= HASH_TABLE_SIZE) return;
+    HashCacheCell c = gHashCache[s];
+    if (c.checksum == 0u) return;
+    uint n;
+    float3 mean = hashCellMean(c, n);
+    if (c.accN > 0u) {
+        float3 sum = float3(float(c.accR), float(c.accG), float(c.accB)) * (1.0 / HASH_RAD_SCALE);
+        mean = (mean * float(n) + sum) / float(n + c.accN);
+        n = min(n + c.accN, HASH_HISTORY_MAX);
+        c.age = 0u;
+    } else if (++c.age > HASH_STALE_FRAMES) {
+        gHashCache[s] = (HashCacheCell)0;
+        return;
+    }
+    mean = min(mean, float3(65000.0));
+    c.resRG = f32tof16(mean.r) | (f32tof16(mean.g) << 16u);
+    c.resBN = f32tof16(mean.b) | (n << 16u);
+    c.accR = 0u;
+    c.accG = 0u;
+    c.accB = 0u;
+    c.accN = 0u;
+    gHashCache[s] = c;
+}
+
+// A cell with at least this many samples answers on its own; a sparser one gives way to the coarser level
+static const uint HASH_CONFIDENT = 8u;
+
+// Multi-level lookup (SHARC style): the fine cell (jittered: no voxel seams in reflections), then the fine cell
+// at pos, then the 2.5x coarser level; the first that holds HASH_CONFIDENT samples answers, else the level with the
+// most samples (a sparse fine cell is noisier than a well-filled coarse one).
+uint hashCacheQueryN(float3 pos, float3 normal, float cellSize, inout uint rng, out float3 outRad) {
     float3 T, B;
     buildOnb(normal, T, B);
     float2 j = (rand02(rng) - 0.5) * cellSize * 0.75;
     float3 pJit = pos + T * j.x + B * j.y;
-    if (hashCacheQueryRaw(pJit, normal, cellSize, outRad)) return true;
-    if (hashCacheQueryRaw(pos, normal, cellSize, outRad)) return true;
-    if (hashCacheQueryRaw(pos, normal, cellSize * 2.5, outRad)) return true;
-    outRad = float3(0.0);
-    return false;
+    float3 best = float3(0.0);
+    uint bestN = 0u;
+    float3 r;
+    uint n = hashCacheQueryRaw(pJit, normal, cellSize, r);
+    if (n >= HASH_CONFIDENT) { outRad = r; return n; }
+    if (n > bestN) { best = r; bestN = n; }
+    n = hashCacheQueryRaw(pos, normal, cellSize, r);
+    if (n >= HASH_CONFIDENT) { outRad = r; return n; }
+    if (n > bestN) { best = r; bestN = n; }
+    n = hashCacheQueryRaw(pos, normal, cellSize * 2.5, r);
+    if (n >= HASH_CONFIDENT) { outRad = r; return n; }
+    if (n > bestN) { best = r; bestN = n; }
+    outRad = best;
+    return bestN;
+}
+
+bool hashCacheQuery(float3 pos, float3 normal, float cellSize, inout uint rng, out float3 outRad) {
+    return hashCacheQueryN(pos, normal, cellSize, rng, outRad) > 0u;
 }
 
 // Evaluate direct light at secondary hit point (4-candidate RIS + 1 shadow ray -> kills 50-light reflection fireflies!)
@@ -170,7 +201,11 @@ float3 evalSecondaryDirect(HitSurface hit, EvalMaterial mat, float3 wo, inout ui
             }
             uint lflags = uint(gl.extra.z + 0.5);
             float area = max(gl.colorArea.w, 1e-4);
-            float pwr = max(luma(gl.colorArea.rgb) * gl.dirIntensity.w * (((lflags & 1u) != 0u) ? 1.0 : area), 1e-4);
+            // A distant light's intensity is already the irradiance it gives (sampleAnalyticLight: radiance
+            // intensity / omega over its solid angle omega), with no area and no falloff; a local light's is its
+            // radiance, times its area unless normalized: both score as the irradiance they give here.
+            float scale = (lt == LIGHT_DISTANT || (lflags & 1u) != 0u) ? 1.0 : area;
+            float pwr = max(luma(gl.colorArea.rgb) * gl.dirIntensity.w * scale, 1e-4);
             float w = pwr * max(dot(mat.normal, dirApprox), 0.06) * invD2;
             if (w > 0.0) {
                 wSum += w;
@@ -197,6 +232,82 @@ float3 evalSecondaryDirect(HitSurface hit, EvalMaterial mat, float3 wo, inout ui
         }
     }
     return clamp(rad, float3(0.0), float3(60.0));
+}
+
+// ReSTIR PT path suffix (Lin et al. 2022, reconnection shift at x2): the radiance leaving x2 toward the visible
+// point, as a path of up to GI_SUFFIX_BOUNCES more bounces from x2 (BSDF-sampled, NEE at every vertex), ended by the
+// radiance cache wherever it already knows the answer. A cache miss continues the path instead of returning black
+// (the old one probe gave 0 there and a Lambert-only estimate where it hit), and every vertex's Lo is put back into
+// the cache, so the cache fills from real paths.
+static const uint GI_SUFFIX_BOUNCES = 3u;
+static const uint GI_SUFFIX_CACHE_MIN = 4u;
+// GiReservoir.pad bit: the sample's x2 may be reconnected to from another visible point (see csIndirectGi)
+static const uint GI_RECONNECTABLE = 1u;
+static const float GI_RECONNECT_ROUGHNESS = 0.25;
+
+float3 giSuffixRadiance(HitSurface h2, EvalMaterial m2, float3 wo2, float3 direct2, float camDist, uint frameIdx,
+                        inout uint rng) {
+    float3 vPos[GI_SUFFIX_BOUNCES + 1u];
+    float3 vNorm[GI_SUFFIX_BOUNCES + 1u];
+    float vCell[GI_SUFFIX_BOUNCES + 1u];
+    float3 vDirect[GI_SUFFIX_BOUNCES + 1u];
+    float3 vWeight[GI_SUFFIX_BOUNCES + 1u];
+    uint n = 1u;
+    float3 tail = float3(0.0);
+
+    HitSurface h = h2;
+    EvalMaterial m = m2;
+    float3 wo = wo2;
+    float pathT = camDist + h2.t;
+    vDirect[0] = direct2;
+    vWeight[0] = float3(0.0);
+    float3 th = float3(1.0);
+    for (uint k = 0u; k < GI_SUFFIX_BOUNCES; ++k) {
+        if (m.transmission >= 0.95) break;
+        BsdfSample bs = sampleBsdf(m, wo, true, rng);
+        if (bs.pdf <= 1e-6 || bs.isTransmission || all(bs.weight <= 0.0)) break;
+        float3 w = bs.weight;
+        if (k > 0u) {
+            // Russian roulette past the first bounce (throughput-based, unbiased)
+            float q = clamp(max(th.r * w.r, max(th.g * w.g, th.b * w.b)) / max(max(th.r, max(th.g, th.b)), 1e-6), 0.05, 0.95);
+            if (rand01(rng) >= q) break;
+            w /= q;
+        }
+        HitSurface hn;
+        // a miss is lit by the sky only: NEE at this vertex already sampled it (adding it here would count it twice)
+        if (!traceClosest(offsetRay(h.pos, h.geomNormal), bs.wi, 1e-4, 1e20, hn)) break;
+        vWeight[n - 1u] = w;
+        th *= w;
+        pathT += hn.t;
+        float cell = max(0.08, 0.035 * pathT);
+        float3 cached = float3(0.0);
+        // the cache ends the path where it holds a few samples already; a near-empty cell would hand its noise on
+        if (hashCacheQueryN(hn.pos, hn.shadeNormal, cell, rng, cached) >= GI_SUFFIX_CACHE_MIN) {
+            tail = cached;
+            break;
+        }
+        EvalMaterial mn = evaluateMaterial(hn, false);
+        vPos[n] = hn.pos;
+        vNorm[n] = mn.normal;
+        vCell[n] = cell;
+        vDirect[n] = evalSecondaryDirect(hn, mn, -bs.wi, rng);
+        vWeight[n] = float3(0.0);
+        n++;
+        h = hn;
+        m = mn;
+        wo = -bs.wi;
+    }
+
+    // Back to front: Lo(x_k) = direct_k + weight_k * Lo(x_k+1); x3.. go into the cache (x2: the caller)
+    float3 L = tail;
+    for (int k = int(n) - 1; k >= 0; --k) {
+        L = vDirect[k] + vWeight[k] * L;
+        if (k > 0) {
+            hashCacheInsert(vPos[k], vNorm[k], vCell[k], L, frameIdx);
+            hashCacheInsert(vPos[k], vNorm[k], vCell[k] * 2.5, L, frameIdx);
+        }
+    }
+    return L;
 }
 
 // --- Stage 3A: Trace 1-bounce Diffuse GI (+ Hash Cache) + Glossy/Transmission Specular ---
@@ -230,54 +341,14 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
     uint frameIdx = gCam.frameParams.z;
     uint rng = initRng(px, frameIdx, 0x91827364u);
 
-    float4 posObj = gGbufPosObj[px];
-    float4 albMet = gOutAlbedo[px];
-    float4 normRough = gOutNormal[px];
-    float4 mot = gGbufMotion[px];
-    float4 emTrans = gAccum[px];
-
-    float3 pos = posObj.xyz;
-    float3 N = normalize(normRough.xyz);
-    float roughness = clamp(normRough.w, 0.005, 1.0);
-    float metallic = albMet.a;
-    float transmission = emTrans.a;
-    float3 wo = normalize(gCam.camPosNear.xyz - pos);
-    float camDist = max(mot.z, 0.05);
-
-    uint matIdx = uint(max(mot.w, 0.0));
-    GpuMaterial gm = gMaterials[matIdx];
-    EvalMaterial mat = (EvalMaterial)0;
-    mat.baseColor = albMet.rgb;
-    mat.metallic = metallic;
-    mat.normal = N;
-    mat.roughness = roughness;
-    mat.alpha = max(roughness * roughness, 1e-4);
-    mat.ior = max(gm.roughMetalIorSpec.z, 1.01);
-    mat.specularLevel = max(gm.roughMetalIorSpec.w, 0.0);
-    mat.emission = emTrans.rgb;
-    mat.coatWeight = clamp(gm.coatParams.x, 0.0, 1.0);
-    mat.coatRoughness = clamp(gm.coatParams.y, 0.005, 1.0);
-    mat.coatAlpha = max(mat.coatRoughness * mat.coatRoughness, 1e-4);
-    mat.coatIor = max(gm.coatParams.z, 1.01);
-    mat.coatTint = clamp(gm.coatTintSubsurf.rgb, float3(0.0), float3(1.0));
-    mat.transmission = clamp(transmission, 0.0, 1.0);
-    mat.sheenWeight = clamp(gm.sheenParams.x, 0.0, 1.0);
-    mat.sheenRoughness = clamp(gm.sheenParams.y, 0.05, 1.0);
-    mat.sheenTint = clamp(gm.sheenTintAniso.rgb, float3(0.0), float3(1.0));
-    mat.opacity = 1.0;
-    mat.alphaThreshold = 0.0;
-    mat.tangent = float3(1.0, 0.0, 0.0);
-    mat.anisotropy = clamp(gm.sheenTintAniso.w, 0.0, 0.99);
-    mat.anisoRotation = gm.sssAnisoHair.y;
-    mat.specTint = clamp(gm.specTintSssG.rgb, float3(0.0), float3(4.0));  // M3 (spec tint texture not read here)
-    mat.coatNormal = mat.normal;
-    mat.sssG = clamp(gm.specTintSssG.w, -0.9, 0.9);
-    mat.subsurfWeight = 0.0;
-    mat.subsurfRadius = float3(0.01);
-    mat.subsurfScale = 0.05;
-    mat.hairRadialRoughness = 0.3;
-    mat.hairShiftRad = 0.034906585;
-    mat.isHair = false;
+    float3 pos, wo;
+    float linDepth;
+    EvalMaterial mat = gbufMaterial(px, pos, wo, linDepth);
+    float3 N = mat.normal;
+    float roughness = mat.roughness;
+    float metallic = mat.metallic;
+    float transmission = mat.transmission;
+    float camDist = max(linDepth, 0.05);
 
     float3 rayOrig = offsetRay(pos, N);
 
@@ -292,33 +363,17 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
         float3 sampleRad = float3(0.0);
         float3 samplePos = pos + wi * 100.0;
         float3 sampleNorm = -wi;
+        bool reconnect = false;
 
         if (traceClosest(rayOrig, wi, 1e-4, 1e20, h2)) {
             EvalMaterial m2 = evaluateMaterial(h2, false);
             float3 direct2 = evalSecondaryDirect(h2, m2, -wi, rng);
 
-            // Exact radiative transfer for infinite-bounce indoor GI:
-            // Trace 1 cheap probe ray from h2 -> h3 and query Spatial Hash Radiance Cache at h3!
-            float3 indirectAtH2 = float3(0.0);
-            if (m2.metallic < 0.99 && m2.transmission < 0.95) {
-                float3 T2, B2;
-                buildOnb(m2.normal, T2, B2);
-                float3 wi2Local = sampleCosineHemisphere(rand02(rng));
-                float3 wi2 = normalize(T2 * wi2Local.x + B2 * wi2Local.y + m2.normal * wi2Local.z);
-                float3 o2 = offsetRay(h2.pos, h2.geomNormal);
-                HitSurface h3;
-                if (traceClosest(o2, wi2, 1e-4, 1e20, h3)) {
-                    float cell3 = max(0.08, 0.035 * (camDist + h2.t + h3.t));
-                    float3 cached3 = float3(0.0);
-                    if (hashCacheQuery(h3.pos, h3.shadeNormal, cell3, rng, cached3)) {
-                        indirectAtH2 = m2.baseColor * (1.0 - m2.metallic) * cached3;
-                    }
-                }
-                // Note: if h2->h3 misses to sky, do NOT add evalDome(wi2) here because evalSecondaryDirect(h2)
-                // already accounts for direct dome sky illumination at h2!
-            }
-
-            sampleRad = direct2 + indirectAtH2;
+            sampleRad = giSuffixRadiance(h2, m2, -wi, direct2, camDist, frameIdx, rng);
+            // x2 is a reconnection vertex (its Lo may be reused from another visible point) only where Lo barely
+            // depends on direction (rough, not a mirror) and x2 is not too close (the shift's Jacobian stays tame)
+            reconnect = m2.roughness >= GI_RECONNECT_ROUGHNESS && m2.metallic < 0.5 && m2.transmission < 0.5
+                && h2.t > 0.02 * camDist;
             // Insert true outgoing radiance L_o(h2) into fine + coarse hash cache levels
             float cell2 = max(0.08, 0.035 * (camDist + h2.t));
             hashCacheInsert(h2.pos, m2.normal, cell2, sampleRad, frameIdx);
@@ -345,6 +400,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
         giRes.weightSum = luma(sampleRad) * PI;
         giRes.W = (pHat > 1e-8) ? (PI / NoL) : 0.0;
         giRes.M = 1u;
+        giRes.pad = reconnect ? GI_RECONNECTABLE : 0u;
     }
     gGiResA[idx] = giRes;
 
@@ -492,10 +548,95 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
     }
 }
 
-// --- Stage 3B: Spatiotemporal ReSTIR GI Reuse -> add indirect irradiance to gDiffuseRaw ---
+// --- Stage 3B/3C: ReSTIR GI reuse ---
+// A GI sample is a point on a surface (samplePos / sampleNormal / its outgoing radiance). Reservoirs are combined in
+// area measure on that point, so a sample borrowed from another shading point is scored with THIS point's
+// geometry (cosines and distance: the solid-angle Jacobian), and every input gets a balance-heuristic MIS weight
+// against the other inputs' own targets (each reservoir keeps its shading point: visiblePos / visibleNormal).
+// The initial reservoir's W (solid angle at its point) is W_A = W * d^2 / cosS in area measure.
+
+// Area-measure target of sample (s, ns, L) at shading point (v, n): luma(L) * cosV * cosS / d^2.
+float giTargetA(float3 v, float3 n, float3 sPos, float3 sNorm, float3 L) {
+    float3 toS = sPos - v;
+    float d2 = dot(toS, toS);
+    if (d2 < 1e-6) return 0.0;
+    float3 dir = toS * rsqrt(d2);
+    float cosV = dot(n, dir);
+    if (cosV <= 0.01) return 0.0;
+    float cosS = max(abs(dot(sNorm, dir)), 1e-3);
+    return max(luma(L), 0.0) * cosV * cosS / d2;
+}
+
+// d^2 / cosS from v to sample (s, ns): converts a solid-angle W at v into area measure (and back by dividing).
+float giSolidToArea(float3 v, float3 sPos, float3 sNorm) {
+    float3 toS = sPos - v;
+    float d2 = max(dot(toS, toS), 1e-6);
+    float cosS = max(abs(dot(sNorm, toS * rsqrt(d2))), 1e-3);
+    return d2 / cosS;
+}
+
+float giTargetOf(GiReservoir r, float3 v, float3 n) {
+    return giTargetA(v, n, r.samplePos, r.sampleNormal, r.sampleRadiance);
+}
+
+// The target of r's sample at another visible point (v, n): the reconnection shift exists only where r's x2 is
+// reconnectable (else its Lo is not the radiance toward v: the shift fails, target 0, and MIS gives the sample to
+// the reservoir it came from)
+float giTargetShifted(GiReservoir r, float3 v, float3 n) {
+    return ((r.pad & GI_RECONNECTABLE) != 0u) ? giTargetOf(r, v, n) : 0.0;
+}
+
+bool giStream(inout GiReservoir acc, GiReservoir r, float pHat, float w, inout uint rng) {
+    acc.weightSum += w;
+    if (w > 0.0 && rand01(rng) * acc.weightSum < w) {
+        acc.samplePos = r.samplePos;
+        acc.sampleNormal = r.sampleNormal;
+        acc.sampleRadiance = r.sampleRadiance;
+        acc.pad = r.pad;
+        acc.targetPdf = pHat;
+        return true;
+    }
+    return false;
+}
+
+// The solid-angle W at (pos, N) of a combined reservoir; W * NoS caps at 4 (a fresh cosine sample has pi).
+float giFinishW(GiReservoir r, float3 pos, float3 N) {
+    if (r.targetPdf <= 0.0) return 0.0;
+    float wA = r.weightSum / r.targetPdf;
+    float3 toS = r.samplePos - pos;
+    float d = max(length(toS), 1e-3);
+    float NoS = max(dot(N, toS / d), 1e-3);
+    return min(wA / giSolidToArea(pos, r.samplePos, r.sampleNormal), 4.0 / NoS);
+}
+
+struct GiPixel {
+    float3 pos;
+    float3 N;
+    float linDepth;
+    float metallic;
+    float transmission;
+};
+
+GiPixel giPixel(uint2 px) {
+    GiPixel g;
+    g.pos = gGbufPosObj[px].xyz;
+    g.N = normalize(gOutNormal[px].xyz);
+    g.linDepth = gGbufMotion[px].z;
+    g.metallic = gOutAlbedo[px].a;
+    g.transmission = gAccum[px].a;
+    return g;
+}
+
+// gGiResB holds two frames (ping-pong halves): the temporal pass writes half `cur` and reads the other half,
+// which the previous frame wrote; the spatial pass reads half `cur` (this frame's temporal result).
+uint giCurBase(uint W, uint H) {
+    return ((gCam.orthoParams.x >= 0.5) ? 1u : 0u) * (W * H);
+}
+
+// Stage 3B: temporal reuse, gGiResA (this frame's sample) + previous frame's temporal result -> gGiResB[cur]
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
+void csRestirGiTemporal(uint3 tid : SV_DispatchThreadID) {
     uint W = gCam.frameParams.x;
     uint H = gCam.frameParams.y;
     if (tid.x >= W || tid.y >= H) return;
@@ -506,138 +647,171 @@ void csRestirGiReuse(uint3 tid : SV_DispatchThreadID) {
 
     uint frameIdx = gCam.frameParams.z;
     uint rng = initRng(px, frameIdx, 0x31415926u);
-
     GiReservoir curr = gGiResA[idx];
-    float3 pos = gGbufPosObj[px].xyz;
-    float3 N = normalize(gOutNormal[px].xyz);
-    float linDepth = gGbufMotion[px].z;
-    float metallic = gOutAlbedo[px].a;
-    float transmission = gAccum[px].a;
+    GiPixel g = giPixel(px);
+    uint curBase = giCurBase(W, H);
+    uint prevBase = (W * H) - curBase;
 
-    // gGiResB holds two frames (ping-pong): this frame writes half `cur`, temporal reuse reads the
-    // other half, which the previous frame wrote. No pixel ever reads a slot another pixel is
-    // writing in the same dispatch (was a read/write race on one buffer).
-    uint giParity = (gCam.orthoParams.x >= 0.5) ? 1u : 0u;
-    uint curBase = giParity * (W * H);
-    uint prevBase = (1u - giParity) * (W * H);
-
-    if (metallic >= 0.99 || transmission >= 0.95) {
+    if (g.metallic >= 0.99 || g.transmission >= 0.95 || frameIdx == 0u) {
         gGiResB[curBase + idx] = curr;
         return;
     }
 
-    GiReservoir combined = curr;
-    bool reusedSample = false;
-
-    // 1. Temporal GI reuse
-    if (frameIdx > 0u) {
-        float2 motion = gGbufMotion[px].xy;
-        float2 prevUv = (float2(px) + 0.5) / float2(W, H) + motion;
-        int2 prevPx = int2(floor(prevUv * float2(W, H)));
-        if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(W) && prevPx.y < int(H)) {
-            float4 prevND = gGbufPrevNormDepth[uint2(prevPx)];
-            if (prevND.w > 0.0 && abs(linDepth - prevND.w) / max(linDepth, 1e-3) < 0.08 && dot(N, prevND.xyz) > 0.85) {
-                GiReservoir prev = gGiResB[prevBase + uint(prevPx.y) * W + uint(prevPx.x)];
+    GiReservoir prev = curr;
+    prev.M = 0u;
+    float2 motion = gGbufMotion[px].xy;
+    float2 prevUv = (float2(px) + 0.5) / float2(W, H) + motion;
+    int2 prevPx = int2(floor(prevUv * float2(W, H)));
+    if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(W) && prevPx.y < int(H)) {
+        float4 prevND = gGbufPrevNormDepth[uint2(prevPx)];
+        if (prevND.w > 0.0 && abs(g.linDepth - prevND.w) / max(g.linDepth, 1e-3) < 0.08 && dot(g.N, prevND.xyz) > 0.85) {
+            GiReservoir p = gGiResB[prevBase + uint(prevPx.y) * W + uint(prevPx.x)];
+            // The reservoir's shading point must be this one: on a moved / rotated object the reprojected
+            // reservoir sits at the surface's OLD world position, and its sample (world space) is stale.
+            float3 dVis = p.visiblePos - g.pos;
+            bool samePoint = abs(dot(dVis, g.N)) < 0.02 * max(g.linDepth, 0.05)
+                && length(dVis) < 0.05 * max(g.linDepth, 0.05);
+            if (samePoint) {
+                prev = p;
                 // Short history while anything moves: a moving object's bounce light / occlusion changes on
                 // static surfaces too, and 16 frames of it would trail behind it.
-                uint cM = min(prev.M, sceneInMotion() ? 4u : 16u);
-                // The reservoir's shading point must be this one: on a moved / rotated object the reprojected
-                // reservoir sits at the surface's OLD world position, and its sample (world space) is stale.
-                float3 dVis = prev.visiblePos - pos;
-                bool samePoint = abs(dot(dVis, N)) < 0.02 * max(linDepth, 0.05)
-                    && length(dVis) < 0.05 * max(linDepth, 0.05);
-                if (cM > 0u && prev.W > 0.0 && samePoint) {
-                    float3 toS = prev.samplePos - pos;
-                    float NoS = dot(N, normalize(toS));
-                    if (NoS > 0.01) {
-                        float pHat = luma(prev.sampleRadiance) * NoS;
-                        float w = pHat * prev.W * float(cM);
-                        combined.weightSum += w;
-                        combined.M += cM;
-                        if (combined.weightSum > 0.0 && rand01(rng) * combined.weightSum < w) {
-                            combined.samplePos = prev.samplePos;
-                            combined.sampleNormal = prev.sampleNormal;
-                            combined.sampleRadiance = prev.sampleRadiance;
-                            combined.targetPdf = pHat;
-                            reusedSample = true;
-                        }
-                    }
-                }
+                prev.M = min(p.M, sceneInMotion() ? 4u : 16u);
             }
         }
     }
 
-    // 2. Spatial GI reuse (3 neighbors)
-    for (uint s = 0u; s < 3u; ++s) {
+    float Mc = float(curr.M);
+    float Mp = float(prev.M);
+    GiReservoir combined = curr;
+    combined.weightSum = 0.0;
+    combined.targetPdf = 0.0;
+    bool reused = false;
+    if (curr.M > 0u && curr.W > 0.0) {
+        float pc = giTargetOf(curr, g.pos, g.N);
+        float pp = (prev.M > 0u) ? giTargetOf(curr, prev.visiblePos, prev.visibleNormal) : 0.0;
+        float d = Mc * pc + Mp * pp;
+        float m = d > 0.0 ? Mc * pc / d : 0.0;
+        giStream(combined, curr, pc, m * pc * curr.W * giSolidToArea(curr.visiblePos, curr.samplePos, curr.sampleNormal), rng);
+    }
+    if (prev.M > 0u && prev.W > 0.0) {
+        float pc = giTargetOf(prev, g.pos, g.N);
+        float pp = giTargetOf(prev, prev.visiblePos, prev.visibleNormal);
+        float d = Mc * pc + Mp * pp;
+        float m = d > 0.0 ? Mp * pp / d : 0.0;
+        reused = giStream(combined, prev, pc,
+                          m * pc * prev.W * giSolidToArea(prev.visiblePos, prev.samplePos, prev.sampleNormal), rng);
+    }
+    combined.M = curr.M + prev.M;
+    combined.visiblePos = g.pos;
+    combined.visibleNormal = g.N;
+    combined.W = giFinishW(combined, g.pos, g.N);
+
+    // Last frame's sample was visible from this same point; it can only have become hidden if something moved.
+    if (reused && combined.W > 0.0 && sceneInMotion()) {
+        float3 toS = combined.samplePos - g.pos;
+        float dS = length(toS);
+        if (dS > 1e-3 && !traceVisibility(offsetRay(g.pos, g.N), toS / dS, 1e-4, max(dS * 0.98 - 2e-3, 1e-4))) {
+            combined.W = 0.0;
+        }
+    }
+    gGiResB[curBase + idx] = combined;
+}
+
+// Stage 3C: spatial reuse of this frame's temporal results (gGiResB[cur]) with pairwise MIS, then shading:
+// adds demodulated indirect irradiance L_i * W * (NoS / PI) to gDiffuseRaw. Writes no reservoir (the next frame's
+// temporal pass reuses temporal results only, so spatial reuse does not feed back into history).
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void csRestirGiSpatial(uint3 tid : SV_DispatchThreadID) {
+    uint W = gCam.frameParams.x;
+    uint H = gCam.frameParams.y;
+    if (tid.x >= W || tid.y >= H) return;
+
+    uint2 px = tid.xy;
+    uint idx = px.y * W + px.x;
+    if (gOutDepth[px] >= 0.9999) return;
+    GiPixel g = giPixel(px);
+    if (g.metallic >= 0.99 || g.transmission >= 0.95) return;
+
+    uint rng = initRng(px, gCam.frameParams.z, 0x27182818u);
+    uint curBase = giCurBase(W, H);
+    GiReservoir center = gGiResB[curBase + idx];
+    bool centerValid = center.M > 0u && center.W > 0.0;
+
+    // Neighbours whose shading point lies on our surface (plane distance and world distance both small vs. depth)
+    static const uint GI_TAPS = 3u;
+    uint nbIdx[GI_TAPS];
+    uint k = 0u;
+    float T = float(center.M);
+    for (uint s = 0u; s < GI_TAPS; ++s) {
         float2 u = rand02(rng);
         float ang = TWO_PI * u.x;
         float rad = 18.0 * sqrt(u.y);
         int2 nPx = int2(px) + int2(round(cos(ang) * rad), round(sin(ang) * rad));
-        if (nPx.x < 0 || nPx.y < 0 || nPx.x >= int(W) || nPx.y >= int(H)) continue;
+        if (nPx.x < 0 || nPx.y < 0 || nPx.x >= int(W) || nPx.y >= int(H) || all(nPx == int2(px))) continue;
         float nDepth = gGbufMotion[uint2(nPx)].z;
         float3 nNorm = normalize(gOutNormal[uint2(nPx)].xyz);
-        if (abs(linDepth - nDepth) / max(linDepth, 1e-3) > 0.08 || dot(N, nNorm) < 0.88) continue;
+        if (abs(g.linDepth - nDepth) / max(g.linDepth, 1e-3) > 0.08 || dot(g.N, nNorm) < 0.88) continue;
+        uint ni = curBase + uint(nPx.y) * W + uint(nPx.x);
+        GiReservoir nb = gGiResB[ni];
+        if (nb.M == 0u) continue;
+        float3 dv = nb.visiblePos - g.pos;
+        if (abs(dot(dv, g.N)) > 0.02 * max(g.linDepth, 0.05) || length(dv) > 0.25 * max(g.linDepth, 0.05)) continue;
+        nbIdx[k] = ni;
+        T += float(min(nb.M, 16u));
+        k++;
+    }
 
-        GiReservoir nb = gGiResA[uint(nPx.y) * W + uint(nPx.x)];
-        if (nb.M == 0u || nb.W <= 0.0) continue;
-        // Distance check: the neighbour's shading point must lie on our surface (plane distance
-        // and world distance both small vs. view depth), else its sample does not belong here.
-        float3 dv = nb.visiblePos - pos;
-        float planeDist = abs(dot(dv, N));
-        if (planeDist > 0.02 * max(linDepth, 0.05) || length(dv) > 0.25 * max(linDepth, 0.05)) continue;
-        float3 toS = nb.samplePos - pos;
-        float d = length(toS);
-        if (d < 1e-3) continue;
-        float3 dir = toS / d;
-        float NoS = dot(N, dir);
-        if (NoS <= 0.02) continue;
-
-        float pHat = luma(nb.sampleRadiance) * NoS;
-        float w = pHat * nb.W * float(nb.M);
-        combined.weightSum += w;
-        combined.M += nb.M;
-        if (combined.weightSum > 0.0 && rand01(rng) * combined.weightSum < w) {
-            combined.samplePos = nb.samplePos;
-            combined.sampleNormal = nb.sampleNormal;
-            combined.sampleRadiance = nb.sampleRadiance;
-            combined.targetPdf = pHat;
-            reusedSample = true;
+    // Pairwise MIS with confidence weights, as ReSTIR DI's spatial pass (restir_di.slang): a = M_c / k, b = M_i,
+    // each pair's share (a + b) / T; targets in area measure at each reservoir's own shading point.
+    GiReservoir combined = center;
+    combined.weightSum = 0.0;
+    combined.targetPdf = 0.0;
+    bool fromNeighbor = false;
+    float pcXc = centerValid ? giTargetOf(center, g.pos, g.N) : 0.0;
+    float mc = (k == 0u) ? 1.0 : 0.0;
+    float a = float(center.M) / float(max(k, 1u));
+    for (uint i = 0u; i < k; ++i) {
+        GiReservoir nb = gGiResB[nbIdx[i]];
+        float b = float(min(nb.M, 16u));
+        float share = (a + b) / max(T, 1.0);
+        if (centerValid) {
+            float piXc = giTargetShifted(center, nb.visiblePos, nb.visibleNormal);
+            float d = a * pcXc + b * piXc;
+            mc += d > 0.0 ? share * a * pcXc / d : 0.0;
+        }
+        if (nb.W > 0.0) {
+            float pcYi = giTargetShifted(nb, g.pos, g.N);
+            float piYi = giTargetOf(nb, nb.visiblePos, nb.visibleNormal);
+            float d = a * pcYi + b * piYi;
+            float mi = d > 0.0 ? share * b * piYi / d : 0.0;
+            float wA = nb.W * giSolidToArea(nb.visiblePos, nb.samplePos, nb.sampleNormal);
+            if (giStream(combined, nb, pcYi, mi * pcYi * wA, rng)) fromNeighbor = true;
         }
     }
+    if (centerValid) {
+        float wA = center.W * giSolidToArea(center.visiblePos, center.samplePos, center.sampleNormal);
+        if (giStream(combined, center, pcXc, mc * pcXc * wA, rng)) fromNeighbor = false;
+    }
+    float Wfinal = giFinishW(combined, g.pos, g.N);
 
-    if (combined.targetPdf > 1e-8 && combined.M > 0u) {
-        // Cap 4 (was 10): a bright sample borrowed from elsewhere cannot blow up into a blob.
-        combined.W = min(combined.weightSum / (float(combined.M) * combined.targetPdf), 4.0);
-    } else {
-        combined.W = 0.0;
+    // Visibility: a sample taken from a neighbour must be visible from THIS point, else it lights through walls
+    // and creases (bright off-surface bleed). One shadow ray.
+    float3 toS = combined.samplePos - g.pos;
+    float dS = length(toS);
+    if (fromNeighbor && Wfinal > 0.0 && dS > 1e-3) {
+        if (!traceVisibility(offsetRay(g.pos, g.N), toS / dS, 1e-4, max(dS * 0.98 - 2e-3, 1e-4))) Wfinal = 0.0;
     }
 
-    // Visibility: a sample taken from a neighbour / last frame must be visible from THIS point,
-    // else it lights through walls and creases (bright off-surface bleed). One shadow ray.
-    if (reusedSample && combined.W > 0.0) {
-        float3 toS = combined.samplePos - pos;
-        float dS = length(toS);
-        if (dS > 1e-3) {
-            float3 dirS = toS / dS;
-            if (!traceVisibility(offsetRay(pos, N), dirS, 1e-4, max(dS * 0.98 - 2e-3, 1e-4))) {
-                combined.W = 0.0;
-            }
-        }
-    }
-    gGiResB[curBase + idx] = combined;
-
-    // Add demodulated indirect irradiance to diffuseRaw: L_i * W * (NoS / PI)
-    if (combined.W > 0.0) {
-        float3 toS = combined.samplePos - pos;
-        float dS = length(toS);
-        float NoS = (dS > 1e-5) ? max(dot(N, toS / dS), 0.0) : 0.0;
+    if (Wfinal > 0.0) {
+        float NoS = (dS > 1e-5) ? max(dot(g.N, toS / dS), 0.0) : 0.0;
         if (NoS > 1e-4) {
-            float3 wo = normalize(gCam.camPosNear.xyz - pos);
-            float NoV = max(dot(N, wo), 1e-5);
+            float3 wo = normalize(gCam.camPosNear.xyz - g.pos);
+            float NoV = max(dot(g.N, wo), 1e-5);
             float roughness = clamp(gOutNormal[px].w, 0.005, 1.0);
             float rSpec = dielectricSpecReflectance(NoV, roughness, 0.04);
-            float kD = (1.0 - metallic) * (1.0 - transmission) * (1.0 - rSpec);
-            float3 indirect = kD * combined.sampleRadiance * combined.W * (NoS * INV_PI);
+            float kD = (1.0 - g.metallic) * (1.0 - g.transmission) * (1.0 - rSpec);
+            float3 indirect = kD * combined.sampleRadiance * Wfinal * (NoS * INV_PI);
             float im = max(indirect.r, max(indirect.g, indirect.b));
             if (im > 200.0) indirect *= 200.0 / im;
             float4 cur = gDiffuseRaw[px];

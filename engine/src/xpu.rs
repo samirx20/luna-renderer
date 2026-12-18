@@ -946,6 +946,385 @@ impl XpuScheduler {
 }
 
 // ---------------------------------------------------------------------------------------------
+// LUNA-NEXT rank 16: AOV passes and deep samples merged across devices
+// ---------------------------------------------------------------------------------------------
+//
+// A device that renders the slice [s0..s0 + n) hands back each AOV pass as the means of its n samples (renderer.rs
+// read_aov; wavefront.slang wfResolveAovs) and its deep pixels as finished lists (read_deep_samples). The merged frame
+// is the one-device frame of [0..spp):
+//   - every numeric pass (colours, light groups, position, uv, AO, motion, the built-in diffuse / glossy / albedo /
+//     normal) is the sample-weighted mean of the slices' means (sum n_d x mean_d / spp): a mean of means weighted by
+//     their sample counts is the mean of all the samples;
+//   - primMatDepthSc (8): x / y / z are sample 0's ids and depth, so the slice holding sample 0 (the lowest s0) gives
+//     them; w (the shadow-catcher value, a mean) is weighted as the rest;
+//   - cryptomatte (10..12): each slice's ranks (id, coverage mean) are pooled per pixel: one id's coverage is the
+//     weighted sum of its slices' coverages, and the ranks keep the one-device order of first claim (slice by slice
+//     in sample order, rank by rank inside a slice), at most two ranks per enabled slot;
+//   - deep pixels: each slice's samples go back to raw accumulators (coverage and colour x n_d), samples of the slices
+//     within deepEpsilon of one depth pool into one accumulator (the claim wfDeepClaim makes on one device), and the
+//     merged accumulators / spp go through the same K = 8 insert as the GPU resolve (pixel_filter.slang
+//     deepInsertSample, ported below), so the merged list obeys the same rules: sorted, never more than 8 samples,
+//     nothing dropped.
+
+/// wavefront.slang WF_AOV_PDS: sample 0's object id, material index, hit distance; w = the shadow-catcher mean.
+pub const AOV_PRIM_DEPTH_SC: u32 = 8;
+/// wavefront.slang WF_AOV_CRYPTO0: the first of the three cryptomatte slots (two ranks each).
+pub const AOV_CRYPTO0: u32 = 10;
+pub const AOV_CRYPTO_SLOTS: u32 = 3;
+
+/// How one AOV pass merges across slices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AovMerge {
+    /// Every component is a mean over the pixel's samples.
+    Mean,
+    /// x / y / z come from the slice holding sample 0; w is a mean.
+    FirstSample,
+    /// Cryptomatte ranks (id bits, coverage mean, id bits, coverage mean).
+    Crypto,
+}
+
+pub fn aov_merge_kind(aov_id: u32) -> AovMerge {
+    if aov_id == AOV_PRIM_DEPTH_SC {
+        AovMerge::FirstSample
+    } else if (AOV_CRYPTO0..AOV_CRYPTO0 + AOV_CRYPTO_SLOTS).contains(&aov_id) {
+        AovMerge::Crypto
+    } else {
+        AovMerge::Mean
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CryptoRank {
+    /// (s0 of the slice, rank inside it): the order of first claim.
+    first: (u32, u32),
+    /// id + 1 (wavefront.slang: 0 = an empty rank).
+    id: u32,
+    /// Sum over slices of coverage mean x n.
+    cov: f64,
+}
+
+/// The AOV passes of one multi-device frame, merged as the slices come in.
+pub struct XpuAovMerger {
+    px: usize,
+    spp: u32,
+    /// Mean passes: (aov id, px x 4 sums of mean x n).
+    mean: Vec<(u32, Vec<f64>)>,
+    /// primMatDepthSc: (lowest s0 seen, its x / y / z per pixel, w sums).
+    first: Option<(u32, Vec<[f32; 3]>, Vec<f64>)>,
+    /// Ranks available: 2 per consecutive enabled cryptomatte slot from AOV_CRYPTO0 (the shader stops at the first
+    /// disabled one).
+    crypto_ranks: u32,
+    crypto: Vec<Vec<CryptoRank>>,
+}
+
+impl XpuAovMerger {
+    /// `ids`: the AOV ids the devices render (the same on each: lib.rs mirrors the AOV mask).
+    pub fn new(px: usize, spp: u32, ids: &[u32]) -> Self {
+        let mut crypto_ranks = 0u32;
+        while crypto_ranks / 2 < AOV_CRYPTO_SLOTS && ids.contains(&(AOV_CRYPTO0 + crypto_ranks / 2)) {
+            crypto_ranks += 2;
+        }
+        let mean = ids
+            .iter()
+            .filter(|&&id| aov_merge_kind(id) == AovMerge::Mean)
+            .map(|&id| (id, vec![0.0f64; px * 4]))
+            .collect();
+        let first = ids.contains(&AOV_PRIM_DEPTH_SC).then(|| (u32::MAX, vec![[0.0f32; 3]; px], vec![0.0f64; px]));
+        let crypto = if crypto_ranks > 0 { vec![Vec::new(); px] } else { Vec::new() };
+        Self { px, spp: spp.max(1), mean, first, crypto_ranks, crypto }
+    }
+
+    /// One slice's passes: (aov id, px x 4 means of its `n` samples). Ids the merger was not made for, and passes of
+    /// the wrong size, are ignored.
+    pub fn add_slice(&mut self, s0: u32, n: u32, passes: &[(u32, Vec<f32>)]) {
+        let px = self.px;
+        let nf = n as f64;
+        let pass = |id: u32| passes.iter().find(|p| p.0 == id && p.1.len() >= px * 4).map(|p| &p.1[..px * 4]);
+        for (id, sums) in self.mean.iter_mut() {
+            if let Some(src) = pass(*id) {
+                for (s, v) in sums.iter_mut().zip(src) {
+                    if v.is_finite() {
+                        *s += *v as f64 * nf;
+                    }
+                }
+            }
+        }
+        if let (Some((best, xyz, w)), Some(src)) = (self.first.as_mut(), pass(AOV_PRIM_DEPTH_SC)) {
+            let take = s0 < *best;
+            if take {
+                *best = s0;
+            }
+            for i in 0..px {
+                if take {
+                    xyz[i] = [src[i * 4], src[i * 4 + 1], src[i * 4 + 2]];
+                }
+                if src[i * 4 + 3].is_finite() {
+                    w[i] += src[i * 4 + 3] as f64 * nf;
+                }
+            }
+        }
+        for r in 0..self.crypto_ranks {
+            let Some(src) = pass(AOV_CRYPTO0 + r / 2) else { continue };
+            let c = ((r & 1) * 2) as usize;
+            for (i, ranks) in self.crypto.iter_mut().enumerate() {
+                let id = src[i * 4 + c].to_bits();
+                let cov = src[i * 4 + c + 1];
+                if id == 0 || !cov.is_finite() {
+                    continue;
+                }
+                match ranks.iter_mut().find(|e| e.id == id) {
+                    Some(e) => {
+                        e.cov += cov as f64 * nf;
+                        e.first = e.first.min((s0, r));
+                    }
+                    None => ranks.push(CryptoRank { first: (s0, r), id, cov: cov as f64 * nf }),
+                }
+            }
+        }
+    }
+
+    /// The merged passes (aov id, px x 4), as one device's read_aov would give them.
+    pub fn resolve(&self) -> Vec<(u32, Vec<f32>)> {
+        let px = self.px;
+        let inv = 1.0 / self.spp as f64;
+        let mut out: Vec<(u32, Vec<f32>)> =
+            self.mean.iter().map(|(id, s)| (*id, s.iter().map(|v| (v * inv) as f32).collect())).collect();
+        if let Some((_, xyz, w)) = self.first.as_ref() {
+            let mut v = vec![0.0f32; px * 4];
+            for i in 0..px {
+                v[i * 4..i * 4 + 3].copy_from_slice(&xyz[i]);
+                v[i * 4 + 3] = (w[i] * inv) as f32;
+            }
+            out.push((AOV_PRIM_DEPTH_SC, v));
+        }
+        if self.crypto_ranks > 0 {
+            let slots = (self.crypto_ranks / 2) as usize;
+            let mut v = vec![vec![0.0f32; px * 4]; slots];
+            for (i, ranks) in self.crypto.iter().enumerate() {
+                let mut sorted = ranks.clone();
+                sorted.sort_by_key(|e| e.first);
+                for (r, e) in sorted.iter().take(self.crypto_ranks as usize).enumerate() {
+                    let (slot, c) = (r / 2, (r & 1) * 2);
+                    v[slot][i * 4 + c] = f32::from_bits(e.id);
+                    v[slot][i * 4 + c + 1] = (e.cov * inv) as f32;
+                }
+            }
+            for (k, pass) in v.into_iter().enumerate() {
+                out.push((AOV_CRYPTO0 + k as u32, pass));
+            }
+        }
+        out
+    }
+}
+
+/// pixel_filter.slang DEEP_MAX_SAMPLES and one DeepPixelList record (renderer.rs DEEP_RECORD_BYTES).
+pub const DEEP_MAX: usize = 8;
+pub const DEEP_RECORD: usize = 16 + DEEP_MAX * 32;
+
+/// pixel_filter.slang DeepSample: depth range, coverage, colour premultiplied by it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeepSample {
+    pub z_front: f32,
+    pub z_back: f32,
+    pub alpha: f32,
+    pub rgb: [f32; 3],
+}
+
+/// pixel_filter.slang deepEpsilon.
+pub fn deep_epsilon(z: f32) -> f32 {
+    1e-4 * z.abs().max(1.0)
+}
+
+/// pixel_filter.slang deepOver: front over back (premultiplied), the depth range spanning both.
+pub fn deep_over(f: DeepSample, b: DeepSample) -> DeepSample {
+    let t = 1.0 - f.alpha;
+    DeepSample {
+        z_front: f.z_front.min(b.z_front),
+        z_back: f.z_back.max(b.z_back).max(f.z_front.min(b.z_front)),
+        alpha: (f.alpha + t * b.alpha).clamp(0.0, 1.0),
+        rgb: [f.rgb[0] + t * b.rgb[0], f.rgb[1] + t * b.rgb[1], f.rgb[2] + t * b.rgb[2]],
+    }
+}
+
+/// pixel_filter.slang deepInsertSample, line for line: the list stays sorted by z_front, holds at most DEEP_MAX
+/// samples and drops nothing (a sample within deepEpsilon merges into the nearest; a full list merges its closest
+/// adjacent pair, the new sample counted).
+pub fn deep_insert(list: &mut Vec<DeepSample>, s: DeepSample) {
+    let DeepSample { z_front, mut z_back, alpha, rgb } = s;
+    if !z_front.is_finite() {
+        return;
+    }
+    if !z_back.is_finite() {
+        z_back = z_front;
+    }
+    if alpha.is_nan() || rgb.iter().any(|c| !c.is_finite()) {
+        return;
+    }
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 && rgb == [0.0; 3] {
+        return;
+    }
+    let ns = DeepSample { z_front, z_back: z_back.max(z_front), alpha, rgb };
+    list.truncate(DEEP_MAX);
+    let eps = deep_epsilon(z_front);
+    let mut near: Option<(usize, f32)> = None;
+    for (i, e) in list.iter().enumerate() {
+        let dz = (e.z_front - z_front).abs();
+        if dz <= eps && near.map_or(true, |(_, d)| dz < d) {
+            near = Some((i, dz));
+        }
+    }
+    if let Some((i, _)) = near {
+        let cur = list[i];
+        list[i] = if z_front < cur.z_front { deep_over(ns, cur) } else { deep_over(cur, ns) };
+        return;
+    }
+    let pos = list.iter().position(|e| e.z_front > z_front).unwrap_or(list.len());
+    if list.len() < DEEP_MAX {
+        list.insert(pos, ns);
+        return;
+    }
+    // full: the virtual list existing[..pos], new, existing[pos..] (9 samples); merge its closest adjacent pair
+    let zv = |k: usize| {
+        if k < pos {
+            list[k].z_front
+        } else if k == pos {
+            z_front
+        } else {
+            list[k - 1].z_front
+        }
+    };
+    let mut best_k = 0usize;
+    let mut best_gap = f32::MAX;
+    for k in 0..DEEP_MAX {
+        let gap = zv(k + 1) - zv(k);
+        if gap < best_gap {
+            best_gap = gap;
+            best_k = k;
+        }
+    }
+    if pos > 0 && best_k == pos - 1 {
+        list[pos - 1] = deep_over(list[pos - 1], ns);
+    } else if best_k == pos {
+        list[pos] = deep_over(ns, list[pos]);
+    } else if best_k < pos {
+        let j = best_k;
+        list[j] = deep_over(list[j], list[j + 1]);
+        for i in j + 1..pos - 1 {
+            list[i] = list[i + 1];
+        }
+        list[pos - 1] = ns;
+    } else {
+        let j = best_k - 1;
+        list[j + 1] = deep_over(list[j], list[j + 1]);
+        let mut i = j;
+        while i > pos {
+            list[i] = list[i - 1];
+            i -= 1;
+        }
+        list[pos] = ns;
+    }
+}
+
+fn f32_at(b: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// One DeepPixelList record (DEEP_RECORD bytes, std430) -> its samples.
+pub fn deep_decode(rec: &[u8]) -> Vec<DeepSample> {
+    let count = (u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize).min(DEEP_MAX);
+    (0..count)
+        .map(|k| {
+            let o = 16 + k * 32;
+            DeepSample {
+                z_front: f32_at(rec, o),
+                z_back: f32_at(rec, o + 4),
+                alpha: f32_at(rec, o + 8),
+                rgb: [f32_at(rec, o + 16), f32_at(rec, o + 20), f32_at(rec, o + 24)],
+            }
+        })
+        .collect()
+}
+
+/// Samples -> one DeepPixelList record (unused samples and pads zero).
+pub fn deep_encode(list: &[DeepSample], rec: &mut [u8]) {
+    rec[..DEEP_RECORD].fill(0);
+    let n = list.len().min(DEEP_MAX);
+    rec[0..4].copy_from_slice(&(n as u32).to_le_bytes());
+    for (k, s) in list.iter().take(n).enumerate() {
+        let o = 16 + k * 32;
+        for (j, v) in [s.z_front, s.z_back, s.alpha, 0.0, s.rgb[0], s.rgb[1], s.rgb[2], 0.0].iter().enumerate() {
+            rec[o + j * 4..o + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// The deep pixels of one multi-device frame, merged as the slices come in.
+pub struct XpuDeepMerger {
+    px: usize,
+    spp: u32,
+    /// Per pixel: raw accumulators (alpha and rgb are sums of coverage / colour x samples), one per depth.
+    raw: Vec<Vec<DeepSample>>,
+}
+
+impl XpuDeepMerger {
+    pub fn new(px: usize, spp: u32) -> Self {
+        Self { px, spp: spp.max(1), raw: vec![Vec::new(); px] }
+    }
+
+    /// One slice's deep records (px x DEEP_RECORD bytes, the lists of its `n` samples). A short buffer is ignored.
+    pub fn add_slice(&mut self, n: u32, records: &[u8]) {
+        if records.len() < self.px * DEEP_RECORD {
+            return;
+        }
+        let nf = n as f32;
+        for (i, acc) in self.raw.iter_mut().enumerate() {
+            for s in deep_decode(&records[i * DEEP_RECORD..(i + 1) * DEEP_RECORD]) {
+                if !s.z_front.is_finite() {
+                    continue;
+                }
+                let eps = deep_epsilon(s.z_front);
+                let near = acc
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| (e.z_front - s.z_front).abs() <= eps)
+                    .min_by(|a, b| (a.1.z_front - s.z_front).abs().total_cmp(&(b.1.z_front - s.z_front).abs()))
+                    .map(|(k, _)| k);
+                let add = DeepSample { alpha: s.alpha * nf, rgb: s.rgb.map(|c| c * nf), ..s };
+                match near {
+                    Some(k) => {
+                        let e = &mut acc[k];
+                        e.z_front = e.z_front.min(add.z_front);
+                        e.z_back = e.z_back.max(add.z_back);
+                        e.alpha += add.alpha;
+                        for c in 0..3 {
+                            e.rgb[c] += add.rgb[c];
+                        }
+                    }
+                    None => acc.push(add),
+                }
+            }
+        }
+    }
+
+    /// The merged records (px x DEEP_RECORD bytes), as one device's read_deep_samples would give them.
+    pub fn resolve(&self) -> Vec<u8> {
+        let inv = 1.0 / self.spp as f32;
+        let mut out = vec![0u8; self.px * DEEP_RECORD];
+        for (i, acc) in self.raw.iter().enumerate() {
+            let mut sorted = acc.clone();
+            sorted.sort_by(|a, b| a.z_front.total_cmp(&b.z_front));
+            let mut list = Vec::with_capacity(DEEP_MAX);
+            for s in sorted {
+                deep_insert(&mut list, DeepSample { alpha: s.alpha * inv, rgb: s.rgb.map(|c| c * inv), ..s });
+            }
+            deep_encode(&list, &mut out[i * DEEP_RECORD..(i + 1) * DEEP_RECORD]);
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
 
@@ -1323,5 +1702,98 @@ mod tests {
         assert_eq!(l.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["RTX 3060", "CPU"]);
         assert_eq!(DeviceSelection::parse("2").unwrap().select(&d), Err(XpuError::UnknownDevice("2".into())));
         assert_eq!(DeviceSelection::All.select(&[]), Err(XpuError::NoDevices));
+    }
+
+    #[test]
+    fn aov_merge_weights_by_samples() {
+        // 2 px; slice A = samples [0..3), slice B = [3..4)
+        let ids = [4, AOV_PRIM_DEPTH_SC, AOV_CRYPTO0, AOV_CRYPTO0 + 1, 100];
+        let mut m = XpuAovMerger::new(2, 4, &ids);
+        let id = |n: u32| f32::from_bits(n);
+        let a = vec![
+            (4, vec![1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            (AOV_PRIM_DEPTH_SC, vec![id(7), id(1), 5.0, 1.0, id(8), id(2), 6.0, 0.0]),
+            (AOV_CRYPTO0, vec![id(11), 0.75, 0.0, 0.0, id(12), 1.0, 0.0, 0.0]),
+            (AOV_CRYPTO0 + 1, vec![0.0; 8]),
+            (100, vec![2.0; 8]),
+        ];
+        let b = vec![
+            (4, vec![5.0, 5.0, 5.0, 1.0, 4.0, 4.0, 4.0, 4.0]),
+            (AOV_PRIM_DEPTH_SC, vec![id(9), id(9), 9.0, 0.0, id(9), id(9), 9.0, 1.0]),
+            (AOV_CRYPTO0, vec![id(13), 1.0, 0.0, 0.0, id(12), 1.0, 0.0, 0.0]),
+            (AOV_CRYPTO0 + 1, vec![0.0; 8]),
+            (100, vec![6.0; 8]),
+        ];
+        // the later slice arrives first: the merge must not depend on arrival order
+        m.add_slice(3, 1, &b);
+        m.add_slice(0, 3, &a);
+        let out = m.resolve();
+        let get = |k: u32| &out.iter().find(|p| p.0 == k).unwrap().1;
+        assert_eq!(get(4), &vec![2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(get(100), &vec![3.0; 8]);
+        let pds = get(AOV_PRIM_DEPTH_SC);
+        assert_eq!((pds[0].to_bits(), pds[1].to_bits(), pds[2], pds[3]), (7, 1, 5.0, 0.75));
+        assert_eq!((pds[4].to_bits(), pds[6], pds[7]), (8, 6.0, 0.25));
+        let c0 = get(AOV_CRYPTO0);
+        // px 0: id 11 (claimed first, 0.75 x 3 / 4) then id 13 (1 x 1 / 4); px 1: id 12 alone, full
+        assert_eq!((c0[0].to_bits(), c0[1], c0[2].to_bits(), c0[3]), (11, 0.5625, 13, 0.25));
+        assert_eq!((c0[4].to_bits(), c0[5], c0[6].to_bits(), c0[7]), (12, 1.0, 0, 0.0));
+        assert_eq!(get(AOV_CRYPTO0 + 1), &vec![0.0; 8]);
+    }
+
+    #[test]
+    fn crypto_ranks_stop_at_first_disabled_slot() {
+        let m = XpuAovMerger::new(1, 1, &[AOV_CRYPTO0, AOV_CRYPTO0 + 2]);
+        assert_eq!(m.crypto_ranks, 2);
+        assert_eq!(XpuAovMerger::new(1, 1, &[AOV_CRYPTO0 + 1]).crypto_ranks, 0);
+        assert_eq!(aov_merge_kind(9), AovMerge::Mean);
+        assert_eq!(aov_merge_kind(12), AovMerge::Crypto);
+        assert_eq!(aov_merge_kind(13), AovMerge::Mean);
+    }
+
+    fn ds(z: f32, a: f32, c: f32) -> DeepSample {
+        DeepSample { z_front: z, z_back: z, alpha: a, rgb: [c; 3] }
+    }
+
+    fn flatten(list: &[DeepSample]) -> (f32, f32) {
+        list.iter().fold((0.0, 0.0), |(c, a), s| (c + (1.0 - a) * s.rgb[0], a + (1.0 - a) * s.alpha))
+    }
+
+    #[test]
+    fn deep_insert_never_drops_and_stays_sorted() {
+        let mut l = Vec::new();
+        for k in 0..12 {
+            deep_insert(&mut l, ds(10.0 - k as f32 * 0.7, 0.1, 0.05));
+        }
+        assert_eq!(l.len(), DEEP_MAX);
+        assert!(l.windows(2).all(|w| w[0].z_front <= w[1].z_front));
+        // 12 samples of alpha 0.1 flatten to 1 - 0.9^12 whatever the merges
+        assert!((flatten(&l).1 - (1.0 - 0.9f32.powi(12))).abs() < 1e-5);
+        // within epsilon: merged, not added
+        let n = l.len();
+        deep_insert(&mut l, ds(l[0].z_front + 1e-5, 0.0, 0.0));
+        assert_eq!(l.len(), n);
+    }
+
+    #[test]
+    fn deep_merge_matches_one_device() {
+        // px 0: device A (3 samples) saw a surface at z 2 with full coverage; device B (1 sample) saw it at z 2 too
+        // and a second surface at z 5. One device of 4 samples would hold z 2 at coverage 1 and z 5 at 1/4.
+        let mut ra = vec![0u8; DEEP_RECORD];
+        deep_encode(&[ds(2.0, 1.0, 0.5)], &mut ra);
+        let mut rb = vec![0u8; DEEP_RECORD];
+        deep_encode(&[ds(2.0 + 1e-5, 1.0, 0.5), ds(5.0, 1.0, 1.0)], &mut rb);
+        let mut m = XpuDeepMerger::new(1, 4);
+        m.add_slice(3, &ra);
+        m.add_slice(1, &rb);
+        m.add_slice(1, &[0u8; 4]); // short: ignored
+        let l = deep_decode(&m.resolve());
+        assert_eq!(l.len(), 2);
+        assert!((l[0].z_front - 2.0).abs() < 1e-6 && (l[0].z_back - (2.0 + 1e-5)).abs() < 1e-6);
+        assert!((l[0].alpha - 1.0).abs() < 1e-6 && (l[0].rgb[0] - 0.5).abs() < 1e-6);
+        assert!((l[1].alpha - 0.25).abs() < 1e-6 && (l[1].rgb[2] - 0.25).abs() < 1e-6);
+        let mut back = vec![0u8; DEEP_RECORD];
+        deep_encode(&l, &mut back);
+        assert_eq!(deep_decode(&back), l);
     }
 }

@@ -273,6 +273,15 @@ pub struct GpuMaterial {
     /// x = specular tint texture, y = coat normal / height texture, z = flags (`MAT2_*`), w = fused bump height
     /// register + 1 (0 = none).
     pub tex_ids2: [u32; 4],
+    /// UDIM tile tables of the slots (svm data float4 offset + 1, 0 = a plain texture; udim.rs's layout): x = opacity,
+    /// y = specular tint, z = coat normal / height, w = base colour. The slot keeps the first tile for readers without them.
+    pub udim_tables: [u32; 4],
+    /// OpenPBR 1.1: x = coat_darkening [0, 1] (1 = full: the default, every Cycles material), y =
+    /// coat_roughness_anisotropy [0, 1], zw = 0.
+    pub coat_extra: [f32; 4],
+    /// rgb = scattering coefficient inside a solid dielectric (1 / scene unit; OpenPBR transmission_scatter /
+    /// transmission_depth, 0 = clear), w = its Henyey-Greenstein g ([-0.95, 0.95]).
+    pub sigma_s: [f32; 4],
 }
 
 /// GpuMaterial.tex_ids2[2] flags.
@@ -291,7 +300,8 @@ pub fn material_needs_ext_bsdf(m: &GpuMaterial) -> bool {
     let transmission = m.coat_params[3] > 1e-4;
     let thin_film = m.subsurf_color_radius[3] > 1.0;
     let sheen = m.sheen_params[0] > 1e-4;
-    let aniso = m.sheen_tint_aniso[3] > 1e-3 || (m.tex_ids1[2] >> 4) & 3 != 0;
+    // the coat's OpenPBR roughness anisotropy (bsdf.slang's anisotropic coat lives in the extended BSDF too)
+    let aniso = m.sheen_tint_aniso[3] > 1e-3 || (m.tex_ids1[2] >> 4) & 3 != 0 || m.coat_extra[1] > 1e-3;
     let hair = m.tex_ids1[2] & 8 != 0;
     let dispersion = (m.tex_ids1[3] >> 8) & 0xFF != 0;
     let proc_albedo = m.tex_ids1[3] & 0xFF != 0;
@@ -384,6 +394,9 @@ impl Default for GpuMaterial {
             sigma_a: [0.0; 4],
             coat_bump: [1.0, 0.1, 0.0, 0.0],
             tex_ids2: [TEX_NONE, TEX_NONE, 0, 0],
+            udim_tables: [0; 4],
+            coat_extra: [1.0, 0.0, 0.0, 0.0],
+            sigma_s: [0.0; 4],
         }
     }
 }
@@ -411,7 +424,8 @@ pub struct GpuLight {
     /// [0] = emission / gobo texture (TEX_NONE = none), [1] = its importance table offset in the light grid (written
     /// by the engine; 0 = none), [2] = IES profile texture (TEX_NONE = none), [3] = `LIGHTF_*` flags.
     pub tex_ies: [u32; 4],
-    /// [0] = IES multiplier (1 / profile mean when normalised, else 1), [1] = IES angle scale, [2], [3] = 0.
+    /// [0] = IES multiplier (1 / profile mean when normalised, else 1), [1] = IES angle scale, [2] = the colour
+    /// temperature (K) the light's colour carries (0 = none; the spectral kernels emit Planck's law), [3] = 0.
     pub ies_params: [f32; 4],
 }
 
@@ -455,7 +469,7 @@ pub struct GpuPortal {
 }
 
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 144);
-const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 320);
+const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 368);
 const _: () = assert!(std::mem::size_of::<GpuInstance>() == 192);
 const _: () = assert!(std::mem::size_of::<GpuPortal>() == 48);
 
@@ -534,15 +548,16 @@ pub struct GiReservoir {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+/// common.slang HashCacheCell: this frame's atomic sums (acc_*), then what csHashCacheResolve folded them into.
 pub struct HashCacheCell {
     pub checksum: u32,
-    pub rad_r: u32,
-    pub rad_g: u32,
-    pub rad_b: u32,
-    pub count: u32,
-    pub last_frame: u32,
-    pub pad0: u32,
-    pub pad1: u32,
+    pub acc_r: u32,
+    pub acc_g: u32,
+    pub acc_b: u32,
+    pub acc_n: u32,
+    pub age: u32,
+    pub res_rg: u32,
+    pub res_bn: u32,
 }
 
 #[cfg(test)]
@@ -613,6 +628,10 @@ mod tests {
         let mut glass = GpuMaterial::default();
         glass.coat_params[3] = 1.0;
         assert!(material_needs_ext_bsdf(&glass));
+        // an OpenPBR anisotropic coat is drawn by the extended BSDF
+        let mut brushed_coat = GpuMaterial::default();
+        brushed_coat.coat_extra[1] = 0.5;
+        assert!(material_needs_ext_bsdf(&brushed_coat));
         let set = |sub: u32| SvmNode { op: [25, 0xFF | (sub << 16), 0, 0], p0: [0.0; 4], p1: [0.0; 4] };
         assert!(!svm_needs_ext_bsdf(&[set(0), set(7)]));
         assert!(svm_needs_ext_bsdf(&[set(0), set(12)]));

@@ -150,6 +150,94 @@ uint lightShadowLinkTag(uint lightIdx) {
     return ((sm.x | sm.y) != 0u) ? (lightIdx + 1u) : 0u;
 }
 
+// GPU binary light tree (Conty & Kulla 2018; gLightGrid words, gLightGrid[0] == 2 when built, [1] = root,
+// [2] = local light count in it): the importance of node nodeIdx's lights seen from P, and a pick of one light
+// (its global index) under startNode with its selection probability. Shared by the path tracer's NEE
+// (wavefront.slang) and the viewport's ReSTIR DI candidates (restir_di.slang).
+bool lightTreeBuilt() {
+    return gLightGrid[0] == 2u && gLightGrid[2] > 0u;
+}
+
+float lightTreeImportance(float3 P, uint nodeIdx) {
+    uint b = 8u + nodeIdx * 16u;
+    float3 bmin = float3(asfloat(gLightGrid[b + 0u]), asfloat(gLightGrid[b + 1u]), asfloat(gLightGrid[b + 2u]));
+    float energy = asfloat(gLightGrid[b + 3u]);
+    float3 bmax = float3(asfloat(gLightGrid[b + 4u]), asfloat(gLightGrid[b + 5u]), asfloat(gLightGrid[b + 6u]));
+    if (energy <= 0.0) return 1e-10;
+
+    float3 center = 0.5 * (bmin + bmax);
+    float3 halfExt = 0.5 * (bmax - bmin);
+    float r2 = dot(halfExt, halfExt);
+    float3 closest = clamp(P, bmin, bmax);
+    float dClose2 = dot(P - closest, P - closest);
+    float dCenter2 = dot(P - center, P - center);
+    float d2 = max(dClose2, max(0.25 * r2, 0.04));
+
+    float3 axis = float3(asfloat(gLightGrid[b + 8u]), asfloat(gLightGrid[b + 9u]), asfloat(gLightGrid[b + 10u]));
+    float cosThetaO = asfloat(gLightGrid[b + 11u]);
+    float cosThetaE = asfloat(gLightGrid[b + 12u]);
+
+    float coneFactor = 1.0;
+    if (cosThetaO > -0.999 || cosThetaE > -0.999) {
+        // theta' = max(0, theta - theta_o - theta_u) without acos / asin / cos (Cycles light_tree.h): with
+        // a = theta_o + theta_u, cos / sin of a and of theta - a come from the angle-sum identities.
+        float sinThetaO = asfloat(gLightGrid[b + 15u]);
+        float dLen = sqrt(max(dCenter2, 1e-8));
+        float3 dirFromLight = (P - center) / dLen;
+        float cosTheta = clamp(dot(axis, dirFromLight), -1.0, 1.0);
+        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
+        float sinThetaU = min(sqrt(r2) / max(dLen, 1e-4), 1.0);
+        float cosThetaU = sqrt(max(1.0 - sinThetaU * sinThetaU, 0.0));
+        float cosA = cosThetaO * cosThetaU - sinThetaO * sinThetaU;
+        float sinA = sinThetaO * cosThetaU + cosThetaO * sinThetaU;
+        float cosPrime;
+        if (sinA < 0.0 || cosTheta >= cosA) {
+            cosPrime = 1.0; // a >= pi, or theta <= a: theta' = 0
+        } else {
+            cosPrime = cosTheta * cosA + sinTheta * sinA; // cos(theta - a), theta - a in (0, pi]
+        }
+        coneFactor = (cosPrime <= cosThetaE) ? 0.01 : max(cosPrime, 0.01);
+    }
+    return max(energy * coneFactor / d2, 1e-10);
+}
+
+bool lightTreePick(
+    float3 pos,
+    uint startNode,
+    float uTree,
+    out uint outLi,
+    out float outPSelect
+) {
+    uint node = startNode;
+    float pdf = 1.0;
+    float u = clamp(uTree, 0.0, 0.99999994);
+    for (uint depth = 0u; depth < 32u; ++depth) {
+        uint b = 8u + node * 16u;
+        uint child0 = gLightGrid[b + 7u];
+        uint child1 = gLightGrid[b + 13u];
+        if (child1 == 0xFFFFFFFFu) {
+            outLi = child0;
+            outPSelect = max(pdf, 1e-10);
+            return true;
+        }
+        float wL = lightTreeImportance(pos, child0);
+        float wR = lightTreeImportance(pos, child1);
+        float pL = wL / max(wL + wR, 1e-12);
+        if (u < pL) {
+            u = clamp(u / max(pL, 1e-10), 0.0, 0.99999994);
+            pdf *= pL;
+            node = child0;
+        } else {
+            u = clamp((u - pL) / max(1.0 - pL, 1e-10), 0.0, 0.99999994);
+            pdf *= (1.0 - pL);
+            node = child1;
+        }
+    }
+    outLi = 0u;
+    outPSelect = 0.0;
+    return false;
+}
+
 // One alias pick in a light-texture importance table (gLightGrid words, dome_alias.rs build_light_alias).
 uint lightAliasPick(uint offset, uint n, float u, out float uRemap) {
     float un = u * float(n);
@@ -235,6 +323,10 @@ struct LightSample {
     bool isDistant;
     bool castShadow;
     float3 lightPos;
+    // the light surface's normal at lightPos (local lights; zero for distant / dome) and whether it emits both ways:
+    // ReSTIR DI keeps its samples in area measure with them (restir_di.slang evalDiTarget)
+    float3 lightNormal;
+    bool twoSided;
 };
 
 // Urena et al. (EGSR 2013) Spherical Rectangle Solid-Angle Helper
@@ -594,6 +686,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         ls.radiance = toWorkingSpace(l.colorArea.rgb * texRgb) * (rad * spreadFactor * iesFactor(l, -dir));
         ls.pdf = usedSolidAngle ? (1.0 / max(solidAngle, 1e-8)) : (dist2 * max(texDens, 1e-8) / max(area * cosL, 1e-8));
         ls.lightPos = sampleP;
+        ls.lightNormal = lNorm;
         return true;
     }
 
@@ -617,6 +710,8 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         ls.pdf = dist2 / max(totalArea * cosL, 1e-8);
         ls.castShadow = true;
         ls.lightPos = sampleP;
+        ls.lightNormal = lNorm;
+        ls.twoSided = true;
         return true;
     }
 
@@ -640,6 +735,8 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         ls.pdf = dist2 / max(area * cosL, 1e-8);
         ls.castShadow = true;
         ls.lightPos = sampleP;
+        ls.lightNormal = lNorm;
+        ls.twoSided = true;
         return true;
     }
 
@@ -681,6 +778,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         ls.radiance = toWorkingSpace(l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, -dir));
         ls.pdf = dist2 * max(areaPdfScale, 1e-8) / max(area * cosL, 1e-8);
         ls.lightPos = sampleP;
+        ls.lightNormal = lNorm;
         return true;
     }
 
@@ -727,6 +825,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
             ls.radiance = toWorkingSpace(l.colorArea.rgb * shaping) * rad;
             ls.pdf = 1.0 / max(omega, 1e-8);
             ls.lightPos = P + dir * dist;
+            ls.lightNormal = normalize(ls.lightPos - center);
             return true;
         } else {
             // Inside sphere radius

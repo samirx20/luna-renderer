@@ -1,5 +1,6 @@
-// Material sync: reads Cycles Principled BSDF (`outputs:cycles:surface`) with 1:1 parameterization,
-// falling back cleanly to OpenPBR (`outputs:mtlx:surface`) and `UsdPreviewSurface`.
+// Material sync: reads Cycles Principled BSDF (`outputs:cycles:surface`) with 1:1 parameterization; a MaterialX
+// surface (`outputs:mtlx:surface`: OpenPBR or Standard Surface with its node graph) is lowered to the same Cycles
+// nodes (engine/src/mtlx.rs, rt_mtlx_lower) and compiled the same way; then `UsdPreviewSurface`.
 #include "prims.h"
 
 #include <pxr/imaging/hd/material.h>
@@ -8,7 +9,10 @@
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/usd/sdf/assetPath.h>
+#include <pxr/base/gf/vec2f.h>
+#include <pxr/base/gf/vec4f.h>
 
+#include "rostrum_rt_ffi.h"
 #include "svm_regalloc.h"
 
 #include <pxr/base/tf/diagnostic.h>
@@ -17,7 +21,10 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <optional>
+#include <sstream>
+#include <string>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -1572,6 +1579,15 @@ struct SvmCompiler {
                     Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(sl.slotId), GfVec4f(0));
                 }
             }
+            // OpenPBR geometry_coat_tangent (engine/src/mtlx.rs lowers it as Rostrum's own coat_tangent input): slot 20,
+            // the anisotropic coat's tangent (world space; svm.slang gSvmCoatTangent), wired or an authored constant
+            if (Reg rT = CompileSocket(n, {"coat_tangent"}, false, depth); rT != kNoReg) {
+                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rT), PackAux(20), GfVec4f(0));
+            } else if (NodeParams{n.parameters}.FindCI("coat_tangent")) {
+                GfVec3f const t = NodeParams{n.parameters}.Color("coat_tangent", GfVec3f(0.0f));
+                if (GfDot(t, t) > 1e-8f)
+                    Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(kNoReg), PackAux(20), GfVec4f(t[0], t[1], t[2], 0.0f));
+            }
             if (HdMaterialRelationship const *rel = FindRel(net, n.path, "normal")) {
                 if (HdMaterialNode const *nsrc = FindNode(net, rel->inputId)) {
                     std::string nid = Lower(nsrc->identifier.GetString());
@@ -1929,36 +1945,78 @@ void ReadUsdPreviewSurface(HdMaterialNetwork const &net, HdMaterialNode const &n
     if (!m.normalTex.empty()) m.normalMapIsTangent = true;
 }
 
-void ReadOpenPbr(HdMaterialNetwork const &net, HdMaterialNode const &n, RtMaterialData &m)
+// A material read into texture slots (UsdPreviewSurface: one texture per GpuMaterial slot) draws only a UDIM's first
+// tile there (renderPass.cpp ResolveUdimFirstTile). When a slot holds a UDIM, the material gets a small SVM program
+// instead: each UDIM slot as an image node (svm.slang svmSampleImage: every tile, engine/src/udim.rs's table) into the
+// Principled slot it fills, the normal map through a normal_map node, a height map through a bump. The other slots
+// and every constant stay as read; a material with no UDIM is untouched. Returns the fused bump register (-1 = none).
+int CompileUdimSlots(RtMaterialData &m)
 {
-    NodeParams p{n.parameters};
-    m.baseColor = p.Color("base_color", m.baseColor);
-    m.metallic = p.Float("base_metalness", m.metallic);
-    m.roughness = p.Float("specular_roughness", m.roughness);
-    m.ior = p.Float("specular_ior", m.ior);
-    m.coatWeight = p.Float("coat_weight", m.coatWeight);
-    m.coatRoughness = p.Float("coat_roughness", m.coatRoughness);
-    m.coatIor = p.Float("coat_ior", m.coatIor);
-    m.coatTint = p.Color("coat_color", m.coatTint);
-    m.transmission = p.Float("transmission_weight", m.transmission);
-    m.opacity = p.Float("geometry_opacity", m.opacity);
-    m.emission = p.Color("emission_color", m.emission);
-    m.emissionStrength = p.Float("emission_luminance", m.emissionStrength);
-    m.sheenWeight = p.Float("fuzz_weight", m.sheenWeight);
-    m.sheenRoughness = p.Float("fuzz_roughness", m.sheenRoughness);
-    m.sheenTint = p.Color("fuzz_color", m.sheenTint);
-    m.thinWalled = p.Float("geometry_thin_walled", 0.0f) > 0.5f;
-    float tfW = p.Float("thin_film_weight", 0.0f);
-    if (tfW > 1e-4f) {
-        m.thinFilmThickness = std::max(p.Float("thin_film_thickness", 0.0f) * 1000.0f, 0.0f);
-        m.thinFilmIor = std::max(p.Float("thin_film_ior", 1.33f), 1.0f);
-    }
+    auto udim = [](std::string const &p) {
+        return p.find("<UDIM>") != std::string::npos || p.find("<udim>") != std::string::npos;
+    };
+    if (!m.svmNodes.empty()) return -1;  // a graph already samples its own images
+    struct Slot {
+        std::string const *tex;
+        char const *sock;
+        char const *out;
+    };
+    Slot const slots[] = {
+        {&m.baseColorTex, "base_color", "color"},
+        {&m.roughnessTex, "roughness", "color"},
+        {&m.metallicTex, "metallic", "color"},
+        {&m.emissionTex, "emission_color", "color"},
+        {&m.opacityTex, "alpha", m.opacityFromGrey ? "color" : "alpha"},
+    };
+    bool any = udim(m.normalTex) || udim(m.bumpTex);
+    for (Slot const &s : slots) any = any || udim(*s.tex);
+    if (!any) return -1;
 
-    m.baseColorTex = FindTexture(net, n.path, "base_color");
-    m.roughnessTex = FindTexture(net, n.path, "specular_roughness");
-    m.metallicTex = FindTexture(net, n.path, "base_metalness");
-    m.emissionTex = FindTexture(net, n.path, "emission_color");
-    m.opacityTex = FindTexture(net, n.path, "geometry_opacity");
+    HdMaterialNetwork net;
+    SdfPath const bsdf("/udim_slots/bsdf");
+    int k = 0;
+    auto image = [&](std::string const &path) {
+        HdMaterialNode n;
+        n.path = SdfPath("/udim_slots/image" + std::to_string(k++));
+        n.identifier = TfToken("cycles_image_texture");
+        n.parameters[TfToken("filename")] = VtValue(SdfAssetPath(path, path));
+        net.nodes.push_back(n);
+        return n.path;
+    };
+    auto wire = [&](SdfPath const &src, char const *out, SdfPath const &dst, char const *in) {
+        HdMaterialRelationship r;
+        r.inputId = src;
+        r.inputName = TfToken(out);
+        r.outputId = dst;
+        r.outputName = TfToken(in);
+        net.relationships.push_back(r);
+    };
+    for (Slot const &s : slots) {
+        if (udim(*s.tex)) wire(image(*s.tex), s.out, bsdf, s.sock);
+    }
+    if (udim(m.normalTex)) {
+        HdMaterialNode nm;
+        nm.path = SdfPath("/udim_slots/normal_map");
+        nm.identifier = TfToken("cycles_normal_map");
+        nm.parameters[TfToken("strength")] = VtValue(1.0f);
+        net.nodes.push_back(nm);
+        wire(image(m.normalTex), "color", nm.path, "color");
+        wire(nm.path, "normal", bsdf, "normal");
+    } else if (udim(m.bumpTex)) {
+        HdMaterialNode b;
+        b.path = SdfPath("/udim_slots/bump");
+        b.identifier = TfToken("cycles_bump");
+        b.parameters[TfToken("strength")] = VtValue(m.bumpStrength);
+        b.parameters[TfToken("distance")] = VtValue(m.bumpDistance);
+        net.nodes.push_back(b);
+        wire(image(m.bumpTex), "color", b.path, "height");
+        wire(b.path, "normal", bsdf, "normal");
+    }
+    HdMaterialNode principled;
+    principled.path = bsdf;
+    principled.identifier = TfToken("cycles_principled_bsdf");
+    net.nodes.push_back(principled);
+    return CompileCyclesGraphToSvm(net, net.nodes.back(), m);
 }
 
 // --- M3 look-dev inputs (RtMaterialLookDev, prims.h) ---
@@ -2045,24 +2103,182 @@ void ReadLookDevCycles(HdMaterialNetwork const &net, HdMaterialNode const &n, Rt
     // Cycles' Principled has no medium depth: an absorption_distance on the node (Rostrum's own input) turns it on
     ld.absorptionDistance = ResolveFloat(net, n, "absorption_distance", 0.0f);
     ld.diffuseRoughness = std::clamp(ResolveFloat(net, n, "diffuse_roughness", 0.0f), 0.0f, 1.0f);
+    // Cycles' Principled tints glass by its base colour (the Sync's default); a lowered MaterialX surface carries
+    // its own transmission_color (white unless authored: mtlx.rs writes it)
+    if (Authored(net, n, "transmission_color"))
+        ld.transmissionColor = ResolveColor(net, n, "transmission_color", ld.transmissionColor);
+    // OpenPBR 1.1 inputs a lowered MaterialX surface carries (engine/src/mtlx.rs; Cycles' Principled has none of them,
+    // so a Cycles material keeps the defaults: a full-darkening, isotropic coat over a clear medium)
+    if (Authored(net, n, "coat_darkening"))
+        ld.coatDarkening = std::clamp(ResolveFloat(net, n, "coat_darkening", 1.0f), 0.0f, 1.0f);
+    if (Authored(net, n, "coat_roughness_anisotropy"))
+        ld.coatRoughnessAnisotropy = std::clamp(ResolveFloat(net, n, "coat_roughness_anisotropy", 0.0f), 0.0f, 1.0f);
+    if (Authored(net, n, "transmission_scatter")) {
+        GfVec3f const sc = ResolveColor(net, n, "transmission_scatter", GfVec3f(0.0f));
+        ld.transmissionScatter = GfVec3f(std::max(sc[0], 0.0f), std::max(sc[1], 0.0f), std::max(sc[2], 0.0f));
+    }
+    if (Authored(net, n, "transmission_scatter_anisotropy"))
+        ld.transmissionScatterAnisotropy = std::clamp(ResolveFloat(net, n, "transmission_scatter_anisotropy", 0.0f), -1.0f, 1.0f);
 }
 
-void ReadLookDevOpenPbr(HdMaterialNetwork const &net, HdMaterialNode const &n, RtMaterialLookDev &ld)
+// --- MaterialX (LUNA-NEXT rank 7): the network lowered to Cycles nodes by engine/src/mtlx.rs ---
+
+// The network's MaterialX surface (OpenPBR or Standard Surface nodedef), if any.
+HdMaterialNode const *FindMaterialXSurface(HdMaterialNetwork const &net)
 {
-    NodeParams p{n.parameters};
-    ReadCoatNormal(net, n, {"geometry_coat_normal", "coat_normal"}, ld.coatNormal);
-    ld.specularTint = p.Color("specular_color", ld.specularTint);
-    ld.specularTintTex = FindTexture(net, n.path, "specular_color");
-    for (char const *k : {"subsurface_scatter_anisotropy", "subsurface_anisotropy"}) {
-        if (p.FindCI(k)) {
-            ld.subsurfaceAnisotropy = p.Float(k, 0.0f);
-            ld.subsurfaceAnisotropyAuthored = true;
+    for (HdMaterialNode const &n : net.nodes) {
+        std::string const id = Lower(n.identifier.GetString());
+        if (id.rfind("nd_", 0) == 0 &&
+            (id.find("open_pbr_surface") != std::string::npos || id.find("standard_surface") != std::string::npos))
+            return &n;
+    }
+    return nullptr;
+}
+
+// One value as mtlx.rs's `P` line tail ("f 0.5", "v 1 0 0", "s text", "a path"); empty = a type it does not read.
+std::string MtlxValueText(VtValue const &v)
+{
+    std::ostringstream o;
+    o.precision(9);
+    if (v.IsHolding<float>()) o << "f " << v.UncheckedGet<float>();
+    else if (v.IsHolding<double>()) o << "f " << v.UncheckedGet<double>();
+    else if (v.IsHolding<int>()) o << "f " << v.UncheckedGet<int>();
+    else if (v.IsHolding<bool>()) o << "f " << (v.UncheckedGet<bool>() ? 1 : 0);
+    else if (v.IsHolding<GfVec2f>()) {
+        GfVec2f const c = v.UncheckedGet<GfVec2f>();
+        o << "v " << c[0] << ' ' << c[1];
+    } else if (v.IsHolding<GfVec3f>()) {
+        GfVec3f const c = v.UncheckedGet<GfVec3f>();
+        o << "v " << c[0] << ' ' << c[1] << ' ' << c[2];
+    } else if (v.IsHolding<GfVec3d>()) {
+        GfVec3d const c = v.UncheckedGet<GfVec3d>();
+        o << "v " << c[0] << ' ' << c[1] << ' ' << c[2];
+    } else if (v.IsHolding<GfVec4f>()) {
+        GfVec4f const c = v.UncheckedGet<GfVec4f>();
+        o << "v " << c[0] << ' ' << c[1] << ' ' << c[2] << ' ' << c[3];
+    } else if (v.IsHolding<TfToken>()) o << "s " << v.UncheckedGet<TfToken>().GetString();
+    else if (v.IsHolding<std::string>()) o << "s " << v.UncheckedGet<std::string>();
+    else if (v.IsHolding<SdfAssetPath>()) o << "a " << AssetPath(v);
+    else return "";
+    std::string t = o.str();
+    std::replace(t.begin(), t.end(), '\n', ' ');
+    return t;
+}
+
+using MtlxUnitMap = std::map<std::string, std::map<std::string, std::string>>;
+
+// The network lowered to the Cycles nodes CompileCyclesGraphToSvm takes (mtlx.rs's lines both ways). What has no
+// Cycles twin is said once per material.
+HdMaterialNetwork LowerMaterialX(HdMaterialNetwork const &net, HdMaterialNode const &surface, SdfPath const &matId,
+                                 float metersPerUnit, MtlxUnitMap const &units)
+{
+    std::string text;
+    {
+        // scene units per centimetre: OpenPBR's lengths are centimetres unless the input states a unit (mtlx.rs `U`/`D`)
+        std::ostringstream u;
+        u.precision(9);
+        u << "U " << (0.01 / std::max(double(metersPerUnit), 1e-9)) << "\n";
+        text += u.str();
+    }
+    for (HdMaterialNode const &n : net.nodes) text += "N " + n.path.GetString() + " " + n.identifier.GetString() + "\n";
+    for (HdMaterialNode const &n : net.nodes) {
+        for (auto const &[k, v] : n.parameters) {
+            std::string const ks = k.GetString();
+            if (ks.rfind("unit:", 0) == 0 && ks.size() > 5) {
+                std::string u;
+                if (v.IsHolding<TfToken>()) u = v.UncheckedGet<TfToken>().GetString();
+                else if (v.IsHolding<std::string>()) u = v.UncheckedGet<std::string>();
+                if (!u.empty()) text += "D " + n.path.GetString() + " " + ks.substr(5) + " " + u + "\n";
+                continue;
+            }
+            std::string const val = MtlxValueText(v);
+            if (!val.empty()) text += "P " + n.path.GetString() + " " + ks + " " + val + "\n";
+        }
+        if (auto uit = units.find(n.path.GetString()); uit != units.end()) {
+            for (auto const &[inName, u] : uit->second) {
+                if (!inName.empty() && !u.empty()) text += "D " + n.path.GetString() + " " + inName + " " + u + "\n";
+            }
+        }
+    }
+    for (HdMaterialRelationship const &r : net.relationships) {
+        text += "R " + r.inputId.GetString() + " " + r.inputName.GetString() + " " + r.outputId.GetString() + " " +
+                r.outputName.GetString() + "\n";
+    }
+    text += "T " + surface.path.GetString() + "\n";
+    size_t const len = rt_mtlx_lower(text.c_str(), nullptr, 0);
+    std::string out(len + 1, '\0');
+    rt_mtlx_lower(text.c_str(), out.data(), out.size());
+    out.resize(len);
+
+    HdMaterialNetwork low;
+    std::istringstream in(out);
+    std::string line;
+    std::string notes;
+    auto node = [&](std::string const &path) -> HdMaterialNode * {
+        for (HdMaterialNode &n : low.nodes)
+            if (n.path.GetString() == path) return &n;
+        return nullptr;
+    };
+    while (std::getline(in, line)) {
+        if (line.size() < 2) continue;
+        std::istringstream w(line.substr(2));
+        switch (line[0]) {
+        case 'N': {
+            std::string path, id;
+            w >> path >> id;
+            if (!SdfPath::IsValidPathString(path)) break;
+            HdMaterialNode n;
+            n.path = SdfPath(path);
+            n.identifier = TfToken(id);
+            low.nodes.push_back(std::move(n));
+            break;
+        }
+        case 'P': {
+            std::string path, name, kind;
+            w >> path >> name >> kind;
+            HdMaterialNode *n = node(path);
+            if (!n) break;
+            std::string rest;
+            std::getline(w, rest);
+            if (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+            if (kind == "f") {
+                n->parameters[TfToken(name)] = VtValue(std::strtof(rest.c_str(), nullptr));
+            } else if (kind == "v") {
+                std::istringstream vs(rest);
+                float x[4] = {0, 0, 0, 0};
+                int c = 0;
+                while (c < 4 && (vs >> x[c])) ++c;
+                if (c == 4) n->parameters[TfToken(name)] = VtValue(GfVec4f(x[0], x[1], x[2], x[3]));
+                else n->parameters[TfToken(name)] = VtValue(GfVec3f(x[0], x[1], x[2]));
+            } else if (kind == "s") {
+                n->parameters[TfToken(name)] = VtValue(TfToken(rest));
+            } else if (kind == "a") {
+                n->parameters[TfToken(name)] = VtValue(SdfAssetPath(rest, rest));
+            }
+            break;
+        }
+        case 'R': {
+            std::string src, srcOut, dst, dstIn;
+            w >> src >> srcOut >> dst >> dstIn;
+            if (!SdfPath::IsValidPathString(src) || !SdfPath::IsValidPathString(dst)) break;
+            HdMaterialRelationship r;
+            r.inputId = SdfPath(src);
+            r.inputName = TfToken(srcOut);
+            r.outputId = SdfPath(dst);
+            r.outputName = TfToken(dstIn);
+            low.relationships.push_back(std::move(r));
+            break;
+        }
+        case 'W':
+            notes += "\n  " + line.substr(2);
+            break;
+        default:
             break;
         }
     }
-    ld.transmissionColor = p.Color("transmission_color", ld.transmissionColor);
-    ld.absorptionDistance = p.Float("transmission_depth", p.Float("absorption_distance", 0.0f));
-    ld.diffuseRoughness = std::clamp(p.Float("base_diffuse_roughness", p.Float("diffuse_roughness", 0.0f)), 0.0f, 1.0f);
+    if (!notes.empty())
+        TF_WARN("Rostrum Fast RT: MaterialX material %s, drawn without:%s", matId.GetText(), notes.c_str());
+    return low;
 }
 
 // rostrum:rt:full_indirect_detail on the material prim (an attribute or primvar the scene index hands over) or as an
@@ -2111,7 +2327,7 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
         RtMaterialLookDev ld;
         HdMaterialNetworkMap const *nmPtr = nullptr;
         std::optional<GfVec3f> volumeSigmaA;   // Wave 18: Beer-Lambert from the Cycles volume terminal (per scene unit)
-        bool isOpenPbr = false;
+        bool ownTransmissionColor = false;  // the surface has its own glass colour (MaterialX transmission_color)
         VtValue res = sd->GetMaterialResource(GetId());
         if (res.IsHolding<HdMaterialNetworkMap>()) {
             HdMaterialNetworkMap const &nm = res.UncheckedGet<HdMaterialNetworkMap>();
@@ -2196,15 +2412,27 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                     ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, *cyclesTerm, m);
                     parsed = true;
                 }
+                // A MaterialX surface (OpenPBR / Standard Surface and its node graph): lowered to Cycles nodes and
+                // compiled like them, so every texture, pattern and wire reaches the SVM program as authored
                 if (!parsed) {
-                    for (HdMaterialNode const &n : net.nodes) {
-                        std::string idLow = Lower(n.identifier.GetString());
-                        if (idLow.find("open_pbr_surface") != std::string::npos) {
-                            ReadOpenPbr(net, n, m);
-                            ReadLookDevOpenPbr(net, n, ld);
-                            isOpenPbr = true;
+                    if (HdMaterialNode const *mx = FindMaterialXSurface(net)) {
+                        MtlxUnitMap units;
+                        {
+                            std::lock_guard<std::mutex> ug(_scene->mtlxUnitsLock);
+                            for (HdMaterialNode const &n : net.nodes) {
+                                if (auto uit = _scene->mtlxUnits.find(n.path.GetString());
+                                    uit != _scene->mtlxUnits.end())
+                                    units.emplace(uit->first, uit->second);
+                            }
+                        }
+                        HdMaterialNetwork const low =
+                            LowerMaterialX(net, *mx, GetId(), _scene->metersPerUnit.load(), units);
+                        if (HdMaterialNode const *pb = FindNode(low, mx->path)) {
+                            ReadCyclesPrincipled(low, *pb, m);
+                            ReadLookDevCycles(low, *pb, ld);
+                            ownTransmissionColor = Authored(low, *pb, "transmission_color");
+                            ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(low, *pb, m);
                             parsed = true;
-                            break;
                         }
                     }
                 }
@@ -2213,6 +2441,7 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                         std::string idLow = Lower(n.identifier.GetString());
                         if (idLow.find("usdpreviewsurface") != std::string::npos) {
                             ReadUsdPreviewSurface(net, n, m);
+                            ld.fusedBumpHeightReg = CompileUdimSlots(m);
                             parsed = true;
                             break;
                         }
@@ -2281,12 +2510,21 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
         ld.specularTint = GfVec3f(std::max(ld.specularTint[0], 0.0f), std::max(ld.specularTint[1], 0.0f),
                                   std::max(ld.specularTint[2], 0.0f));
         ld.absorptionDistance = std::max(ld.absorptionDistance, 0.0f);
-        // OpenPBR has its own transmission_color (default white); Cycles' glass colour is its base colour
-        if (!isOpenPbr) ld.transmissionColor = m.baseColor;
+        // MaterialX has its own transmission_color (default white); Cycles' glass colour is its base colour
+        if (!ownTransmissionColor) ld.transmissionColor = m.baseColor;
         if (ld.absorptionDistance > 0.0f && !m.thinWalled && m.transmission > 0.0f) {
+            // OpenPBR 1.1 translucent base medium: mu_t = -ln(T) / d, mu_s = S / d, mu_a = mu_t - mu_s, and when
+            // min(mu_a) < 0, mu_a -= min(mu_a) (the extinction becomes mu_a + mu_s). S = 0 (every Cycles material,
+            // an OpenPBR glass with no scatter): mu_a = mu_t, the Beer-Lambert medium as before.
             float const d = std::max(ld.absorptionDistance, 1e-4f);
-            for (int c = 0; c < 3; ++c)
-                ld.sigmaA[c] = -std::log(std::clamp(ld.transmissionColor[c], 1e-4f, 1.0f)) / d;
+            float minA = 0.0f;
+            for (int c = 0; c < 3; ++c) {
+                float const muT = -std::log(std::clamp(ld.transmissionColor[c], 1e-4f, 1.0f)) / d;
+                ld.sigmaS[c] = ld.transmissionScatter[c] / d;
+                ld.sigmaA[c] = muT - ld.sigmaS[c];
+                minA = std::min(minA, ld.sigmaA[c]);
+            }
+            for (int c = 0; c < 3; ++c) ld.sigmaA[c] -= minA;
         }
         // Wave 18: the volume Cycles renders inside the solid wins over Rostrum's own absorption_distance input
         if (volumeSigmaA && !m.thinWalled && m.transmission > 0.0f) ld.sigmaA = *volumeSigmaA;

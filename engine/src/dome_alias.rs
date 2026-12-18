@@ -293,7 +293,7 @@ pub fn cache_store(
         return Ok(());
     }
     let key = crate::tex_cache::TexKey::new(&pixels, width, height, CACHE_FORMAT, cache_kind());
-    cache.store(&key, &crate::tex_cache::CachedLevels { levels: vec![pixels, table] })?;
+    cache.store(&key, &crate::tex_cache::CachedLevels { levels: vec![pixels, table], coverage: None })?;
     cache.store_alias(stamp, &key)
 }
 

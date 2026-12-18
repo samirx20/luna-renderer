@@ -318,9 +318,7 @@ impl CinemaPostState {
             .as_ref()
             .map_or(true, |p| p.width != width || p.height != height);
         if need_alloc {
-            unsafe {
-                let _ = ctx.wait_idle();
-            }
+            let _ = ctx.wait_in_flight();
             if let Some(old) = self.pyramid.take() {
                 old.destroy(ctx);
             }
@@ -449,9 +447,7 @@ impl CinemaPostState {
 
     pub fn free_pyramid(&mut self, ctx: &VkContext) {
         if let Some(p) = self.pyramid.take() {
-            unsafe {
-                let _ = ctx.wait_idle();
-            }
+            let _ = ctx.wait_in_flight();
             p.destroy(ctx);
         }
     }

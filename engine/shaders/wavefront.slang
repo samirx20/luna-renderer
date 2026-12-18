@@ -36,6 +36,11 @@
 #ifndef WF_STAGE
 #define WF_STAGE 0
 #endif
+// LUNA-NEXT rank 3: 1 = the shade stage's raygen entry with hardware SER (rgWfShade), built only by build.rs's
+// `_ser` kernels; 0 = the compute kernels.
+#ifndef WF_SER
+#define WF_SER 0
+#endif
 #ifndef WF_ENABLE_MEDIA
 #define WF_ENABLE_MEDIA 1
 #endif
@@ -85,6 +90,119 @@
 #include "bsdf.slang"
 #endif
 
+// Luna Rank 12: the `_spectral` intersect / shade kernels (WF_SPECTRAL = 1, renderer.rs picks them for a final render
+// with `rostrum:rt:spectral`) carry four wavelengths per path (spectral.slang): WfTp, the throughput and every
+// colour factor along the path, is float4 there and float3 here. The wfSp* helpers below turn the RGB inputs into
+// the path's spectrum and a spectral contribution back into working RGB; in the RGB kernels each one is the identity,
+// so those kernels compile to what they were.
+#ifndef WF_SPECTRAL
+#define WF_SPECTRAL 0
+#endif
+#if WF_SPECTRAL
+#if (WF_STAGE == 3)
+#define SPECTRAL_WITH_BSDF 1
+#endif
+#include "spectral.slang"
+typedef float4 WfTp;
+#else
+typedef float3 WfTp;
+#endif
+// sceneParams.z bit 6 (renderer.rs build_camera_uniforms): this render runs the spectral kernels, so the path
+// state's guideEmit.y holds the normal guide in its low 16 bits and the 4th wavelength's throughput in its high 16
+// (the shared refill and exit kernels read it at run time)
+static const uint WF_SCENE_SPECTRAL = 64u;
+
+// Luna (e): a spectral render's shadow rays keep their light at the path's four wavelengths in a side record of their
+// own (an SoA buffer beside gWfShadows, indexed by the same queue slot; renderer.rs allocates it only when a spectral
+// final runs, so an RGB shadow ray stays 48 bytes): x = half2(L.xy), y = half2(L.zw), z = asuint(the hero's sample u,
+// spectral.slang specBeginU), w = 0. The spectral shadow kernel multiplies L by the glass it crosses at each wavelength
+// (traceVisibilitySpectral4) before the film turns it into RGB; radAB keeps the RGB contribution for everything else.
+// WF_SHADOW_SPEC_BIND = renderer.rs WF_SHADOW_SPEC_BIND.
+#if WF_SPECTRAL
+[[vk::binding(71, 0)]] RWStructuredBuffer<uint4> gWfShadowSpec;
+#endif
+
+// a working-space reflectance / multiplier (material, volume albedo, tint) at the path's wavelengths
+WfTp wfSpR(float3 c) {
+#if WF_SPECTRAL
+    return specReflect(c);
+#else
+    return c;
+#endif
+}
+
+// a working-space illuminant (the dome, emission, a light without a colour temperature)
+WfTp wfSpE(float3 c) {
+#if WF_SPECTRAL
+    return specIlluminant(c);
+#else
+    return c;
+#endif
+}
+
+// an analytic light's radiance: Planck's law where the light gives a colour temperature (GpuLight.iesParams.z)
+WfTp wfSpLight(uint li, float3 rad) {
+#if WF_SPECTRAL
+    float kelvin = gLights[li].iesParams.z;
+    return (kelvin > 0.0) ? specBlackbody(rad, kelvin) : specIlluminant(rad);
+#else
+    return rad;
+#endif
+}
+
+// Luna (e): the uniform scale clampLightSum (and the RGB sanitising) gave a contribution, applied to its form at the
+// path's wavelengths (rgb = wfSpRgb(v) before, clamped = after)
+WfTp wfSpClampLike(WfTp v, float3 rgb, float3 clamped) {
+    float m = max(rgb.r, max(rgb.g, rgb.b));
+    return (m > 0.0) ? v * (max(clamped.r, max(clamped.g, clamped.b)) / m) : v * 0.0;
+}
+
+// a contribution at the path's wavelengths -> working RGB (the film's estimate)
+float3 wfSpRgb(WfTp v) {
+#if WF_SPECTRAL
+    return specToRgb(v);
+#else
+    return v;
+#endif
+}
+
+float wfSpMax(WfTp v) {
+#if WF_SPECTRAL
+    return max(max(v.x, v.y), max(v.z, v.w));
+#else
+    return max(v.r, max(v.g, v.b));
+#endif
+}
+
+// Beer-Lambert over length t with absorption sigma (working-space colour)
+WfTp wfSpTransmit(float3 sigma, float t) {
+#if WF_SPECTRAL
+    return exp(-specReflect(sigma) * t);
+#else
+    return exp(-sigma * t);
+#endif
+}
+
+#if (WF_STAGE == 3)
+// An evaluated BSDF (diffuse + specular lobes) at the path's wavelengths; cosV = dot(N, wo)
+WfTp wfSpBsdf(EvalMaterial mat, BsdfEval ev, float cosV) {
+#if WF_SPECTRAL
+    return specReflect(ev.diffuse) + specSpecularLobe(mat, ev.specular, cosV);
+#else
+    return ev.diffuse + ev.specular;
+#endif
+}
+
+// A sampled bounce's weight (f |cos| / pdf, its diffuse fraction diffFrac) at the path's wavelengths
+WfTp wfSpWeight(EvalMaterial mat, float3 weight, float3 diffFrac, float cosV) {
+#if WF_SPECTRAL
+    return specReflect(weight * diffFrac) + specSpecularLobe(mat, weight * (1.0 - diffFrac), cosV);
+#else
+    return weight;
+#endif
+}
+#endif
+
 // Push constants (32 bytes, renderer.rs record_wavefront_batches). p2 bits shared by every stage:
 //   bit0 = rayQ parity (the queue intersect reads; shade writes the other), bits4..6 = bounce-0 light-tree split,
 //   bit8 = exit-queue parity (refill reads exitQ[bit8]; intersect / shade / exit use exitQ[bit8] as the queue this
@@ -121,6 +239,9 @@ static const uint WF_SM_DEEP_SHIFT = 9u;     // M4: bits 9..12 = the sample's de
 // PREVIOUS guided vertex (gGuideSamples, luma stored negated = not yet visible); csWfShadow makes it positive (x the
 // shadow ray's visibility) when the ray is unoccluded, so that vertex learns the light its bounce reached indirectly
 static const uint WF_SM_GUIDE_PROP = 0x2000u;
+// LUNA-NEXT rank 8: an MNEE-queue ray toward a point-like light (distant, or a spot / sphere of radius <= 1 mm: the
+// photon map's lights, renderer.rs photon_light_cdf): its SMS walks smooth mirrors too (caustics_vcm.slang A2)
+static const uint WF_SM_PHOTON_LIGHT = 0x4000u;
 // bits 16..31: M4 guiding training weight (f16: luma of the light's radiance / its sampling pdf)
 static const uint WF_SR_LINK_MASK = 0x0FFFFFFFu;  // radAB.w bits 0..27: shadow-link tag; bits 28..31: light group
 static const uint WF_P2_SVM_ON = 512u;
@@ -158,6 +279,14 @@ static const uint WF_P2_NO_LUM = 65536u;
 // instead of 6 (accum was 15.4 % of the GPU on optics_portrait). The beauty is the same sum; the resolve's gamut
 // compression then acts on diffuse + specular together (identical while both are inside Rec.709).
 static const uint WF_P2_ONE_SUM = 131072u;
+// LUNA-NEXT rank 3 (hardware Shader Execution Reordering): the queue's shade kernel runs as a ray-tracing raygen
+// launch (rgWfShade, VK_EXT_ray_tracing_invocation_reorder) instead of a compute dispatch: its indirect args are the
+// queue's thread count (vkCmdTraceRaysIndirectKHR's width), not its workgroups. One bit per queue (renderer.rs sets
+// a queue's bit only when its kernel has a SER variant): simple, extended, SVM, hair SVM.
+static const uint WF_P2_SER_SIMPLE = 262144u;
+static const uint WF_P2_SER_EXT = 524288u;
+static const uint WF_P2_SER_SVM = 1048576u;
+static const uint WF_P2_SER_HAIR = 2097152u;
 
 // A sample's diffuse and specular light into the pixel's sums (one sum under WF_P2_ONE_SUM)
 void wfAddDiffSpec(uint sb, float3 d, float3 s) {
@@ -206,8 +335,8 @@ static const uint WFC_WORK_TOTAL = 164u;   // work items of this round (active p
 static const uint WFC_ACTIVE_COUNT = 165u; // active pixels this round (gWfQueues[6P ..])
 static const uint WFC_LIST_APPEND = 166u;  // resolve's append cursor into the next round's active list
 static const uint WFC_FREE_IDENT = 167u;   // 1 = exitQ[0] is "every slot" (round start), no list stored
-static const uint WFC_MSORT_ON = 172u;     // M3 material sort: 1 = this step's shade queues were sorted into rayQ[ia]
-static const uint WFC_MSORT_HIST = 192u;   // 192..703: 512-bin histogram (queue * 256 + (material & 255))
+static const uint WFC_MSORT_ON = 172u;     // M3 material sort: bitmask of queues (0=simple,1=ext,2=svm,3=svmHair) sorted into rayQ[ia]
+static const uint WFC_MSORT_HIST = 192u;   // 192..703: 512-bin histogram across eligible queues (hashed past binsPerQ)
 static const uint WFC_MSORT_OFF = 704u;    // 704..1215: the bins' exclusive prefix offsets
 static const uint WF_MSORT_MIN_HITS = 32768u;
 static const uint WFC_SORT_SKIP = 173u;    // M4 ray sort: 1 = this step's queue was copied unsorted (< 128 K rays)
@@ -265,14 +394,20 @@ void wfWriteArgs(uint idx, uint groupsX) {
 // (after a group barrier and a device memory barrier, so the group's queue appends are visible), and exactly one
 // thread — thread 0 of the last group to finish — gets `true`, resets the done counter and writes the next stage's
 // indirect arguments (reading every counter with atomics).
+// `wfLastUnits`: the group counts `units` done instead of 1 (the shade epilogue counts threads: a compute shade group
+// is 64 of them, a SER raygen invocation one, so compute and raygen shade launches share one epilogue).
+#if !WF_SER
 groupshared uint gsWfIsLast;
 bool wfLastGroup(uint localIdx, uint doneIdx, uint totalGroups) {
+    return wfLastUnits(localIdx, doneIdx, totalGroups, 1u);
+}
+bool wfLastUnits(uint localIdx, uint doneIdx, uint totalUnits, uint units) {
     DeviceMemoryBarrier();
     GroupMemoryBarrierWithGroupSync();
     if (localIdx == 0u) {
         uint prev = 0u;
-        InterlockedAdd(gWfCounters[doneIdx], 1u, prev);
-        gsWfIsLast = (prev + 1u >= max(totalGroups, 1u)) ? 1u : 0u;
+        InterlockedAdd(gWfCounters[doneIdx], units, prev);
+        gsWfIsLast = (prev + units >= max(totalUnits, 1u)) ? 1u : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     bool last = (localIdx == 0u) && (gsWfIsLast != 0u);
@@ -282,6 +417,7 @@ bool wfLastGroup(uint localIdx, uint doneIdx, uint totalGroups) {
     }
     return last;
 }
+#endif
 
 uint wfPackOct(float3 n) {
     n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
@@ -293,6 +429,25 @@ uint wfPackOct(float3 n) {
 
 float3 wfUnpackOct(uint p) {
     float2 o = float2(float(p & 0xFFFFu), float(p >> 16u)) * (2.0 / 65535.0) - 1.0;
+    float3 n = float3(o.x, o.y, 1.0 - abs(o.x) - abs(o.y));
+    if (n.z < 0.0) {
+        float2 s = select(n.xy >= 0.0, float2(1.0), float2(-1.0));
+        n.xy = (1.0 - abs(n.yx)) * s;
+    }
+    return normalize(n);
+}
+
+// Rank 12 spectral kernels: an octahedral normal in 8 + 8 bits (the OIDN normal guide, guideEmit.y's low half)
+uint wfPackOct16(float3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 o = (n.z >= 0.0) ? n.xy : ((1.0 - abs(n.yx)) * select(n.xy >= 0.0, float2(1.0), float2(-1.0)));
+    uint x = uint(clamp(o.x * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+    uint y = uint(clamp(o.y * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+    return (x & 0xFFu) | ((y & 0xFFu) << 8u);
+}
+
+float3 wfUnpackOct16(uint p) {
+    float2 o = float2(float(p & 0xFFu), float((p >> 8u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
     float3 n = float3(o.x, o.y, 1.0 - abs(o.x) - abs(o.y));
     if (n.z < 0.0) {
         float2 s = select(n.xy >= 0.0, float2(1.0), float2(-1.0));
@@ -335,6 +490,10 @@ static const float WF_FOG_IND_PDF = 1e-30;
 bool wfIsFogIndPdf(float absPdf) {
     return absPdf < 1e-20;
 }
+// Rank 10: a fog scatter's mark is its real sampling pdf times WF_FOG_PDF_SCALE (phase / guide mixture pdfs lie in
+// ~[8e-4, 30], so the mark stays in [8e-29, 3e-24]: a normal float, still a WF_FOG_IND_PDF-class mark); the next vertex
+// reads the pdf back for the fog vertex's guiding training (wfGuideProp)
+static const float WF_FOG_PDF_SCALE = 1e-25;
 // Wave 12 MNEE / path-tracer partition (Cycles PATH_MNEE_CULL_LIGHT_CONNECTION, made exact): set when the path's
 // bounce-0 vertex sent its analytic NEE through the MNEE queue (wfMneeReceiverActive) and sampled a rough
 // reflection, and kept while every later vertex is a REFRACTION through smooth solid caustic glass (the glass MNEE's
@@ -416,14 +575,23 @@ uint wfMaxVolumeBounces() {
 // below. Set when the path refracts into such a solid, cleared when it refracts out of it.
 static const uint WF_MEDIUM_NONE = 0u;
 
-float3 wfGetTp(WfPathState st) {
+// Rank 12 spectral kernels: the 4th wavelength's throughput is the half in guideEmit.y's high 16 bits (the cold
+// half: csWfIntersect's spectral build loads it before reading the throughput)
+WfTp wfGetTp(WfPathState st) {
     float2 rg = unpackHalf2(st.dirPdfTpFlags.z);
+#if WF_SPECTRAL
+    return float4(rg.x, rg.y, unpackHalf2(asuint(st.diffTpB.w) & 0xFFFFu).x, unpackHalf2(st.guideEmit.y >> 16u).x);
+#else
     return float3(rg.x, rg.y, unpackHalf2(asuint(st.diffTpB.w) & 0xFFFFu).x);
+#endif
 }
 
-void wfSetTp(inout WfPathState st, float3 tp) {
+void wfSetTp(inout WfPathState st, WfTp tp) {
     st.dirPdfTpFlags.z = packHalf2(tp.rg);
     st.diffTpB.w = asfloat((asuint(st.diffTpB.w) & 0xFFFF0000u) | (packHalf2(float2(tp.b, 0.0)) & 0xFFFFu));
+#if WF_SPECTRAL
+    st.guideEmit.y = (st.guideEmit.y & 0xFFFFu) | ((packHalf2(float2(tp.w, 0.0)) & 0xFFFFu) << 16u);
+#endif
 }
 
 static const uint WF_MEDIUM_MAX = 0x7FFFu;
@@ -525,12 +693,33 @@ void wfSetSlotNormalBin(inout WfPathState st, uint bin) {
 // M4 path guiding training: the ray this path just traced left a guided-eligible vertex (normal bin in slotPx.y)
 // and reached light Le (dome, analytic light, emissive surface) with the pdf it was sampled with; recorded as a
 // guide.slang training sample at that vertex (its position is the ray origin). dist: to the light (GUIDE_FAR: none).
+// Rank 10: bin GUIDE_BIN_VOLUME = a grid-volume scatter vertex (pdf: its phase / guide mixture pdf); a fog scatter's
+// continuation (pdf a WF_FOG_IND_PDF mark) gathers no light it reaches directly, so it never trains here.
 void wfGuideTrainHit(WfPathState st, float3 dir, float dist, float3 Le, float pdf) {
     uint bin = (st.slotPx.y >> 21u) & 7u;
-    if (bin >= 6u || !(pdf > 0.0) || isinf(pdf)) return;
-    float l = luma709(max(Le, float3(0.0)));
+    if (bin > GUIDE_BIN_VOLUME || !(pdf > 0.0) || isinf(pdf) || wfIsFogIndPdf(pdf)) return;
+    float l = luma(max(Le, float3(0.0)));
     if (!(l > 0.0) || isinf(l)) return;
-    guideAppendTrainSample(guidePackTrainSample(st.originRng.xyz, guideBinAxis(bin), dir, min(dist, GUIDE_FAR), l, pdf));
+    guideAppendTrainSample(guidePackTrainSampleBin(st.originRng.xyz, bin, dir, min(dist, GUIDE_FAR), l, pdf));
+}
+
+// Rank 10 volume guiding: a scatter direction from the phase function (HG, g) or the medium's guide cell by one-sample
+// MIS (beta: guideVolumeBeta); vq is guideLookupVolume's product of the cell with the phase lobe (follow-up (c)). pMix: the exact mixture pdf (the HG pdf alone when beta = 0); the path weight is
+// phase / pMix (1 when beta = 0, as before). Draws one extra number only when beta > 0.
+float3 wfVolumeScatterDir(float3 rayDir, float g, GuideQuery vq, float vBeta, inout uint vRng, out float phPdf, out float pMix) {
+    float3 nextDir;
+    bool guided = false;
+    if (vBeta > 0.0) {
+        float uSel = rand01(vRng);
+        if (guidePickGuide(vBeta, uSel)) {
+            nextDir = sampleVmfGuide(vq, float3(uSel, rand02(vRng)));
+            guided = true;
+        }
+    }
+    if (!guided) nextDir = sampleHG(rayDir, g, rand02(vRng));
+    phPdf = max(hgPhase(dot(rayDir, nextDir), g), 1e-8);
+    pMix = (vBeta > 0.0) ? max(guideMixPdf(phPdf, pdfVmfGuide(vq, nextDir), vBeta), 1e-8) : phPdf;
+    return nextDir;
 }
 
 bool wfGuideTraining() {
@@ -578,7 +767,12 @@ void wfSetEmit(inout WfPathState st, float3 e) {
 // OIDN albedo / normal guide of this sample (the last write wins, as the per-pixel guide images did before M2).
 void wfSetGuide(inout WfPathState st, float3 albedo, float3 normal) {
     st.guideEmit.x = (st.guideEmit.x & WF_GE_B0_TRANS) | wfPackFrac10(saturate(albedo)) | 0x80000000u;
+#if WF_SPECTRAL
+    // Rank 12: the high half holds the 4th wavelength's throughput; the normal guide takes 8 + 8 bits
+    st.guideEmit.y = (st.guideEmit.y & 0xFFFF0000u) | wfPackOct16(normal);
+#else
     st.guideEmit.y = wfPackOct(normal);
+#endif
 }
 
 // The path ends: its slot goes to this step's exit queue (csWfExit adds its radiance to the pixel, csWfRefill of
@@ -987,6 +1181,8 @@ void wfRefillOne(uint i) {
                                   | (WF_SPX_DEEP_NONE << WF_SPX_DEEP_SHIFT) | ((fw < 0.0) ? WF_SPX_FILTER_NEG : 0u),
                       packRayCone(wfPrimaryCone()), 0u);
     st.guideEmit = uint4(0u, 0u, 0u, 0u);
+    // Rank 12: a spectral render's 4th wavelength starts at the same filter weight (guideEmit.y's high half)
+    if ((gCam.sceneParams.z & WF_SCENE_SPECTRAL) != 0u) st.guideEmit.y = packHalf2(float2(0.0, aw)) & 0xFFFF0000u;
     wfStoreState(slot, st);
 
     uint inQ = gPush.p2 & 1u;
@@ -1199,8 +1395,10 @@ void csWfResolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float lumDiff = 0.5 * abs(evenMean - oddMean);
         pxErr = (statCount >= 2.0) ? (lumDiff / (sqrt(lumAvg + 0.0025) * (1.0 + 0.4 * lumAvg))) : 1.0;
         if (!isfinite(pxErr)) pxErr = 1.0;
-        float lumDS = luma709(diff) + luma709(spec);
-        diffShare = (lumDS > 1e-6) ? (luma709(diff) / lumDS) : 1.0;
+        float diffL = max(luma(select(isfinite(diffW), diffW, float3(0.0))), 0.0);
+        float specL = max(luma(select(isfinite(specW), specW, float3(0.0))), 0.0);
+        float lumDS = diffL + specL;
+        diffShare = (lumDS > 1e-6) ? (diffL / lumDS) : 1.0;
     }
 
     // Unconditional threadgroup barrier for 4x4 region coherence (prevents salt-and-pepper false early-out)
@@ -1306,46 +1504,7 @@ uint wfBounce0MaxSplit(uint firstLocal) {
 }
 
 float wfLightTreeImportance(float3 P, uint nodeIdx) {
-    uint b = 8u + nodeIdx * 16u;
-    float3 bmin = float3(asfloat(gLightGrid[b + 0u]), asfloat(gLightGrid[b + 1u]), asfloat(gLightGrid[b + 2u]));
-    float energy = asfloat(gLightGrid[b + 3u]);
-    float3 bmax = float3(asfloat(gLightGrid[b + 4u]), asfloat(gLightGrid[b + 5u]), asfloat(gLightGrid[b + 6u]));
-    if (energy <= 0.0) return 1e-10;
-
-    float3 center = 0.5 * (bmin + bmax);
-    float3 halfExt = 0.5 * (bmax - bmin);
-    float r2 = dot(halfExt, halfExt);
-    float3 closest = clamp(P, bmin, bmax);
-    float dClose2 = dot(P - closest, P - closest);
-    float dCenter2 = dot(P - center, P - center);
-    float d2 = max(dClose2, max(0.25 * r2, 0.04));
-
-    float3 axis = float3(asfloat(gLightGrid[b + 8u]), asfloat(gLightGrid[b + 9u]), asfloat(gLightGrid[b + 10u]));
-    float cosThetaO = asfloat(gLightGrid[b + 11u]);
-    float cosThetaE = asfloat(gLightGrid[b + 12u]);
-
-    float coneFactor = 1.0;
-    if (cosThetaO > -0.999 || cosThetaE > -0.999) {
-        // theta' = max(0, theta - theta_o - theta_u) without acos / asin / cos (Cycles light_tree.h): with
-        // a = theta_o + theta_u, cos / sin of a and of theta - a come from the angle-sum identities.
-        float sinThetaO = asfloat(gLightGrid[b + 15u]);
-        float dLen = sqrt(max(dCenter2, 1e-8));
-        float3 dirFromLight = (P - center) / dLen;
-        float cosTheta = clamp(dot(axis, dirFromLight), -1.0, 1.0);
-        float sinTheta = sqrt(max(1.0 - cosTheta * cosTheta, 0.0));
-        float sinThetaU = min(sqrt(r2) / max(dLen, 1e-4), 1.0);
-        float cosThetaU = sqrt(max(1.0 - sinThetaU * sinThetaU, 0.0));
-        float cosA = cosThetaO * cosThetaU - sinThetaO * sinThetaU;
-        float sinA = sinThetaO * cosThetaU + cosThetaO * sinThetaU;
-        float cosPrime;
-        if (sinA < 0.0 || cosTheta >= cosA) {
-            cosPrime = 1.0; // a >= pi, or theta <= a: theta' = 0
-        } else {
-            cosPrime = cosTheta * cosA + sinTheta * sinA; // cos(theta - a), theta - a in (0, pi]
-        }
-        coneFactor = (cosPrime <= cosThetaE) ? 0.01 : max(cosPrime, 0.01);
-    }
-    return max(energy * coneFactor / d2, 1e-10);
+    return lightTreeImportance(P, nodeIdx);
 }
 
 float wfLightTreeSplitScore(float3 P, uint nodeIdx) {
@@ -1444,34 +1603,7 @@ bool wfPickFromSubtree(
     out uint outLi,
     out float outPSelect
 ) {
-    uint node = startNode;
-    float pdf = 1.0;
-    float u = clamp(uTree, 0.0, 0.99999994);
-    for (uint depth = 0u; depth < 32u; ++depth) {
-        uint b = 8u + node * 16u;
-        uint child0 = gLightGrid[b + 7u];
-        uint child1 = gLightGrid[b + 13u];
-        if (child1 == 0xFFFFFFFFu) {
-            outLi = child0;
-            outPSelect = max(pdf, 1e-10);
-            return true;
-        }
-        float wL = wfLightTreeImportance(pos, child0);
-        float wR = wfLightTreeImportance(pos, child1);
-        float pL = wL / max(wL + wR, 1e-12);
-        if (u < pL) {
-            u = clamp(u / max(pL, 1e-10), 0.0, 0.99999994);
-            pdf *= pL;
-            node = child0;
-        } else {
-            u = clamp((u - pL) / max(1.0 - pL, 1e-10), 0.0, 0.99999994);
-            pdf *= (1.0 - pL);
-            node = child1;
-        }
-    }
-    outLi = 0u;
-    outPSelect = 0.0;
-    return false;
+    return lightTreePick(pos, startNode, uTree, outLi, outPSelect);
 }
 #endif
 
@@ -1616,7 +1748,8 @@ float wfEquiangularSample(float u, float delta, float D, float4 th, float dTh, f
 float wfFogLightWeight(GpuLight gl, float3 ro, float3 rd, float segT) {
     uint lflags = uint(gl.extra.z + 0.5);
     float intensity = max(gl.dirIntensity.w, 0.0);
-    float pwr = luma709(gl.colorArea.rgb) * ((lflags & 1u) != 0u ? intensity : intensity * max(gl.colorArea.w, 1e-4));
+    float pwr = luma(toWorkingSpace(gl.colorArea.rgb)) *
+                ((lflags & 1u) != 0u ? intensity : intensity * max(gl.colorArea.w, 1e-4));
     if (pwr <= 0.0) return 0.0;
     float2 i0, i1;
     wfFogLightClip(gl, ro, rd, segT, i0, i1);
@@ -1720,8 +1853,16 @@ bool wfPickFromSubtreeSeg(float3 ro, float3 rd, float tLen, float segT, uint sta
 // frames, read as 1) take one equiangular fog light sample per camera ray instead of 2-3.
 static const uint WF_FOG_ONE_SAMPLE_SPP = 32u;
 
+// wfSanitize at the path's wavelengths
+WfTp wfSpSanitize(WfTp v) {
+    return select(isfinite(v) & (v > 0.0), v, WfTp(0.0));
+}
+
 // Kulla & Fajardo (2012) Equiangular Single-Scattering for World Fog (headlight beams, lantern halos, night mist)
-float3 wfEvalEquiangularFog(
+// Luna (e): the in-scattered light comes back at the path's wavelengths (WfTp): the fog's albedo upsampled, each
+// light's own spectrum (Planck's law where it has a colour temperature) and the glass a fog light sample's shadow ray
+// crosses at each wavelength (traceVisibilitySpectral4). The RGB kernels: exactly the working-space sum it was.
+WfTp wfEvalEquiangularFog(
     uint2 px,
     uint qmcSample,
     uint bounce,
@@ -1735,10 +1876,10 @@ float3 wfEvalEquiangularFog(
     inout uint rng
 ) {
     float fogD = gCam.fogParams0.w;
-    if (fogD <= 1e-6 || segT <= 1e-3) return float3(0.0);
-    float3 fogCol = max(toWorkingSpace(max(gCam.fogParams0.rgb, float3(0.0))), float3(0.0));
+    if (fogD <= 1e-6 || segT <= 1e-3) return WfTp(0.0);
+    WfTp fogCol = wfSpR(max(toWorkingSpace(max(gCam.fogParams0.rgb, float3(0.0))), float3(0.0)));
     float anisoG = clamp(gCam.fogParams1.y, -0.92, 0.92);
-    float3 inScat = float3(0.0);
+    WfTp inScat = WfTp(0.0);
     uint vDim = 150u + bounce * 8u;
 
     // 1. Local lights (spotlights/headlights/streetlamps/bulbs/neon) via Ray-Segment Equiangular Importance Sampling,
@@ -1833,7 +1974,15 @@ float3 wfEvalEquiangularFog(
                 float tMax = ls.isDistant ? 1e20 : max(ls.dist - 1e-3, 1e-4);
                 // spectral: a lamp behind a shop window still lights the air outside it (tinted, dimmed)
                 uint fogVisCode = 0u;
+#if WF_SPECTRAL
+                WfTp fogVis = WfTp(1.0);
+                if (ls.castShadow) {
+                    float3 fogVisRgb;
+                    fogVis = traceVisibilitySpectral4(Pv, ls.dir, 1e-3, tMax, rand01(rng), 0u, fogVisCode, fogVisRgb);
+                }
+#else
                 float3 fogVis = ls.castShadow ? traceVisibilitySpectral(Pv, ls.dir, 1e-3, tMax, rand01(rng), 0u, fogVisCode) : float3(1.0);
+#endif
                 if (any(fogVis > 0.0)) {
                     float trCam = exp(-evalFogOpticalDepth(ro, rd, tEq));
                     // Wave 22 (stage god-rays FAULT-LOG #3): Cycles' homogeneous volume is one Henyey-Greenstein lobe
@@ -1843,7 +1992,7 @@ float3 wfEvalEquiangularFog(
                     // the trL^0.55 "multi-scatter lift" faked what volume_bounces now traces (csWfIntersect).
                     float trL = exp(-evalFogOpticalDepth(Pv, ls.dir, min(tMax, 200.0)));
                     float ph = hgPhase(dot(rd, ls.dir), anisoG);
-                    inScat += fogCol * (sigmaS * trCam * trL * ph) * fogVis * ls.radiance / max(pdfEq * ls.pdf * pL, 1e-8);
+                    inScat += fogCol * (sigmaS * trCam * trL * ph) * fogVis * wfSpLight(li, ls.radiance) / max(pdfEq * ls.pdf * pL, 1e-8);
                 }
             }
         }
@@ -1865,7 +2014,7 @@ float3 wfEvalEquiangularFog(
                     if (!ls.castShadow || traceVisibility(Pv, ls.dir, 1e-3, 1e20, rand01(rng))) {
                         float trL = exp(-evalFogOpticalDepth(Pv, ls.dir, 200.0));
                         float ph = hgPhase(dot(rd, ls.dir), anisoG);
-                        inScat += fogCol * (sigmaS * trCam * trL * ph * float(firstLocal)) * ls.radiance / max(pdfT * ls.pdf, 1e-8);
+                        inScat += fogCol * (sigmaS * trCam * trL * ph * float(firstLocal)) * wfSpLight(di, ls.radiance) / max(pdfT * ls.pdf, 1e-8);
                     }
                 }
             }
@@ -1877,12 +2026,12 @@ float3 wfEvalEquiangularFog(
                 if (dPdf > 1e-8 && any(dRad > 0.0) && traceVisibility(Pv, dDir, 1e-3, 1e20, rand01(rng))) {
                     float trL = exp(-evalFogOpticalDepth(Pv, dDir, 200.0));
                     float ph = hgPhase(dot(rd, dDir), anisoG);
-                    inScat += fogCol * (sigmaS * trCam * trL * ph) * dRad / max(pdfT * dPdf, 1e-8);
+                    inScat += fogCol * (sigmaS * trCam * trL * ph) * wfSpE(dRad) / max(pdfT * dPdf, 1e-8);
                 }
             }
         }
     }
-    return wfSanitize(inScat);
+    return wfSpSanitize(inScat);
 }
 
 // M4: 3D grid volumes (OpenVDB / dense grids, gVolumes) on the wavefront, ported from the megakernel's
@@ -1922,6 +2071,23 @@ float wfOtherVolumesTau(float3 ro, float3 rd, float3 invDir, float ta, float tb,
 
 static const uint WF_WOODCOCK_MAX_STEPS = 1024u;  // dense-grid delta tracking cap (tau > 50 clouds)
 
+// A grid volume's emission at the path's wavelengths (common.slang evalVolumeEmission): Planck's law per wavelength
+// in blackbody mode (heat = kK), else the emission colour as an illuminant
+WfTp wfSpVolumeEmission(GpuVolume vol, float heatOrFlame) {
+#if WF_SPECTRAL
+    if (heatOrFlame <= 1e-4 || abs(vol.emitColorStr.w) <= 1e-5) return float4(0.0);
+    if (vol.emitColorStr.w < 0.0) {
+        float T = max(heatOrFlame * 1000.0, 0.0);
+        float T2 = T * T;
+        float power = 1.8049358e-14 * T2 * T2;  // as planckBlackbodyRadiance: luminance sigma T^4 (scene units)
+        return specPlanckNormalised(T) * (power * (-vol.emitColorStr.w)) * specReflect(toWorkingSpace(vol.emitColorStr.rgb));
+    }
+    return specIlluminant(toWorkingSpace(vol.emitColorStr.rgb * vol.emitColorStr.w) * heatOrFlame);
+#else
+    return evalVolumeEmission(vol, heatOrFlame);
+#endif
+}
+
 bool wfSampleGridVolumes(
     float3 ro,
     float3 rd,
@@ -1931,12 +2097,12 @@ bool wfSampleGridVolumes(
     out float scatterT,
     out float3 scatterColor,
     out float anisoG,
-    out float3 volumeEmit
+    out WfTp volumeEmit
 ) {
     scatterT = segT;
     scatterColor = float3(1.0);
     anisoG = 0.0;
-    volumeEmit = float3(0.0);
+    volumeEmit = WfTp(0.0);
     float3 invDir = 1.0 / select(abs(rd) > 1e-6, rd, float3(1e-6));
     for (uint vi = 0u; vi < numVol; ++vi) {
         GpuVolume vol = gVolumes[vi];
@@ -1973,7 +2139,7 @@ bool wfSampleGridVolumes(
                     float d = nanovdbSampleWorld(nd, p, true);
                     float heat = hasFlame ? nanovdbSampleWorld(nf, p, true) : d;
                     float segTau = d * dScale * dt;
-                    float3 em = evalVolumeEmission(vol, heat);
+                    WfTp em = wfSpVolumeEmission(vol, heat);
                     if (any(em > 0.0)) {
                         volumeEmit += exp(-(tau + 0.5 * segTau + otherTau)) * em * dt;
                     }
@@ -2010,7 +2176,7 @@ bool wfSampleGridVolumes(
                 }
                 float2 df = sampleVolumeGrid(vol, ro + rd * tm);
                 float segTau = df.x * dScale * dt;
-                float3 em = evalVolumeEmission(vol, df.y);
+                WfTp em = wfSpVolumeEmission(vol, df.y);
                 if (any(em > 0.0)) {
                     volumeEmit += exp(-(tau + 0.5 * segTau + otherTau)) * em * dt;
                 }
@@ -2058,13 +2224,15 @@ void wfVolumeNee(
     float3 pos,
     float3 inDir,
     float anisoG,
-    float3 throughput,
+    WfTp throughput,
     float cl,
     uint firstLocal,
     uint numLocal,
     bool hasDome,
     uint shadowMeta,
     float3 b0Frac,
+    GuideQuery vq,
+    float vBeta,
     inout uint rng
 ) {
     uint selLi[2];
@@ -2122,9 +2290,14 @@ void wfVolumeNee(
         }
         if (!(lPdf > 1e-8) || !any(lRad > 0.0)) continue;
         float ph = hgPhase(dot(inDir, lDir), anisoG);
-        float mis = isDelta ? 1.0 : powerHeuristic(lPdf, ph);
-        float3 c = wfSanitize(throughput * lRad * ph * mis / lPdf);
-        c = clampLightSum(c, cl);
+        // Rank 10: the scatter direction's technique is the phase / guide mixture (wfVolumeScatterDir)
+        float pScat = (vBeta > 0.0) ? guideMixPdf(ph, pdfVmfGuide(vq, lDir), vBeta) : ph;
+        float mis = isDelta ? 1.0 : powerHeuristic(lPdf, pScat);
+        WfTp lRadS;
+        if (li == 0xFFFFFFFFu) lRadS = wfSpE(lRad); else lRadS = wfSpLight(li, lRad);
+        WfTp cSp = throughput * lRadS * ph * mis / lPdf;
+        float3 c0 = wfSanitize(wfSpRgb(cSp));
+        float3 c = clampLightSum(c0, cl);
         float3 df = (bounce == 0u) ? float3(1.0) : b0Frac;
         uint lgIdx = 0u;
 #if WF_ENABLE_AOVS
@@ -2141,8 +2314,17 @@ void wfVolumeNee(
 #endif
             continue;
         }
-        wfEnqueueShadow(false, fullPx, pos, tMax, lDir, asuint(rand01(rng)), c * df, c * (1.0 - df),
-                        shadowMeta | WF_SM_VOLUME, (li == 0xFFFFFFFFu) ? 0u : lightShadowLinkTag(li), lgIdx);
+        uint meta = shadowMeta | WF_SM_VOLUME;
+        if (((shadowMeta >> WF_SM_NBIN_SHIFT) & 7u) == GUIDE_BIN_VOLUME && !isDelta) {
+            // Rank 10: an unoccluded volume NEE ray trains the medium's guide cell (Le luma / light pdf, f16)
+            float tw = luma709(max(lRad, float3(0.0))) / lPdf;
+            if (!(tw > 0.0 && tw < 65000.0)) meta = (meta & ~(7u << WF_SM_NBIN_SHIFT)) | (WF_SPX_NBIN_NONE << WF_SM_NBIN_SHIFT);
+            else meta = (meta & 0xFFFFu) | (f32tof16(tw) << 16u);
+        } else {
+            meta = (meta & ~(7u << WF_SM_NBIN_SHIFT)) | (WF_SPX_NBIN_NONE << WF_SM_NBIN_SHIFT);
+        }
+        wfEnqueueShadow(false, fullPx, pos, tMax, lDir, asuint(rand01(rng)), c * df, c * (1.0 - df), wfSpClampLike(cSp, c0, c),
+                        meta, (li == 0xFFFFFFFFu) ? 0u : lightShadowLinkTag(li), lgIdx);
     }
 }
 
@@ -2175,7 +2357,7 @@ void wfFogSegmentNee(
     float3 ro,
     float3 rd,
     float segT,
-    float3 throughput,
+    WfTp throughput,
     uint firstLocal,
     uint numLocal,
     bool hasDome,
@@ -2184,7 +2366,8 @@ void wfFogSegmentNee(
     if (!wfFogNeeOn(bounce, lastWasSpecular)) return;
     uint vQmc = wfQmcSample(sampleIdx);
     uint vRng = asuint(st.originRng.w);
-    float3 volRad = throughput * wfEvalEquiangularFog(px, vQmc, bounce, ro, rd, segT, firstLocal, numLocal, hasDome, max(gPush.p0, 1u), vRng);
+    // Luna (e): the fog's in-scattered light at the path's wavelengths (wfEvalEquiangularFog)
+    float3 volRad = wfSpRgb(throughput * wfEvalEquiangularFog(px, vQmc, bounce, ro, rd, segT, firstLocal, numLocal, hasDome, max(gPush.p0, 1u), vRng));
     // Primary rays keep the fog's full HDR range (lamp aureoles feed glare / bloom); the clamp only tames the fog
     // seen by deeper rays (Cycles sample_clamp_indirect)
     float vClamp = (bounce == 0u) ? 0.0 : clampIndirect;
@@ -2247,9 +2430,14 @@ void wfIntersectOne(uint i) {
     uint bounce = wfSlotStep(st);
     uint2 px = wfPxOf(st.slotPx.x);
     uint sampleIdx = wfSlotSample(st);
+#if WF_SPECTRAL
+    // Rank 12: the 4th wavelength's throughput lives in the cold half; the path's wavelengths from (pixel, sample)
+    wfIsectCold(slot, st, coldLoaded);
+    specBegin(px, wfQmcSample(sampleIdx));
+#endif
     float3 rayOrigin = st.originRng.xyz;
     float3 rayDir = wfUnpackOct(st.dirPdfTpFlags.x);
-    float3 throughput = wfGetTp(st);
+    WfTp throughput = wfGetTp(st);
     float lastBsdfPdf = asfloat(st.dirPdfTpFlags.y);
     bool lastWasVolume = lastBsdfPdf < 0.0;  // M4: the ray left a volume scatter vertex (phase pdf)
     lastBsdfPdf = abs(lastBsdfPdf);
@@ -2274,16 +2462,23 @@ void wfIntersectOne(uint i) {
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(gScene, RAY_FLAG_NONE, rayMask, ray);
     q.Proceed();
+    float2 cvUh = float2(0.0, 0.5);
 #else
     bool allOpaque = (gCam.aovFlags.x & 4u) != 0u;
     uint rflags = allOpaque ? RAY_FLAG_FORCE_OPAQUE : RAY_FLAG_NONE;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(gScene, rflags, rayMask, ray);
+    float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (!allOpaque && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceIndex();
             uint primIdx = q.CandidatePrimitiveIndex();
             GpuInstance inst = gInstances[instIdx];
+            if (instIsCurves(inst)) {
+                // LUNA-NEXT rank 5: a hardware swept sphere of a non-opaque hair instance (no cut-out)
+                q.CommitNonOpaqueTriangleHit();
+                continue;
+            }
             GpuMaterial mat = gMaterials[inst.materialIndex];
             float thresh = mat.sheenParams.z;
             float alpha = mat.baseColorAlpha.a;
@@ -2297,18 +2492,22 @@ void wfIntersectOne(uint i) {
                 float2 bary = q.CandidateTriangleBarycentrics();
                 float w0 = 1.0 - bary.x - bary.y;
                 float2 uv = v0.uv0 * w0 + v1.uv0 * bary.x + v2.uv0 * bary.y;
-                float4 tex = sampleSparseTex(mat.texIds1.y, uv, 0.0);
+                float2 ouv;
+                uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);  // a UDIM opacity: its own tile
+                float4 tex = sampleSparseTex(otex, ouv, 0.0);
                 bool fromGrey = (mat.texIds1.z & 2u) != 0u;
                 alpha *= fromGrey ? tex.r : tex.a;
             }
             if (thresh <= 0.0 || alpha >= thresh) {
                 q.CommitNonOpaqueTriangleHit();
             }
-        }
+        } else CV_PROCEDURAL(q, ray.TMax, cvUh)
     }
 #endif
 
-    bool gotHit = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
+    // LUNA-NEXT rank 5: a curve segment (procedural AABB) is a hit too; its (u, h) ride in the barycentrics
+    bool procHit = (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT);
+    bool gotHit = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) || procHit;
     float tHit = gotHit ? q.CommittedRayT() : 1e20;
 
     uint numLights = gCam.sceneParams.x;
@@ -2326,10 +2525,11 @@ void wfIntersectOne(uint i) {
         wfIsectCold(slot, st, coldLoaded);
         uint vRng = asuint(st.originRng.w);
         float scatT, anisoG;
-        float3 scatCol, volEmit;
+        float3 scatCol;
+        WfTp volEmit;
         bool scattered = wfSampleGridVolumes(rayOrigin, rayDir, tHit, numVol, vRng, scatT, scatCol, anisoG, volEmit);
         if (any(volEmit > 0.0)) {
-            float3 emC = wfSanitize(throughput * volEmit);
+            float3 emC = wfSanitize(wfSpRgb(throughput * volEmit));
             if (bounce == 0u) {
                 wfSetEmit(st, wfGetEmit(st) + emC);
             } else {
@@ -2341,7 +2541,7 @@ void wfIntersectOne(uint i) {
         }
         if (scattered) {
             float3 mPos = rayOrigin + rayDir * scatT;
-            throughput *= scatCol;
+            throughput *= wfSpR(scatCol);
             bool dlssV = (gCam.aovFlags.x & 16u) != 0u;
             if (bounce == 0u) {
                 // the medium is the pixel's first "surface": guides as the megakernel (grey albedo by coverage)
@@ -2365,11 +2565,16 @@ void wfIntersectOne(uint i) {
                 return;
             }
             float clV = (bounce == 0u) ? gCam.orthoParams.w : clampIndirect;
+            // Rank 10: the medium's guide cell (bin GUIDE_BIN_VOLUME) for the scatter direction and its NEE's MIS;
+            // follow-up (c): times the phase lobe (guideLookupVolume), one query for the direction, weight and MIS
+            GuideQuery vq = guideLookupVolume(mPos, rayDir, anisoG);
+            float vBeta = guideVolumeBeta(vq, anisoG);
+            uint vBin = wfGuideTraining() ? GUIDE_BIN_VOLUME : WF_SPX_NBIN_NONE;
             uint vMeta = ((bounce == 0u) ? WF_SM_BOUNCE0 : 0u) | (((sampleIdx & 1u) != 0u) ? WF_SM_ODD : 0u)
                 | (wfB0Trans(st) ? WF_SM_B0_TRANS : 0u) | (((st.slotPx.y & WF_SPX_FILTER_NEG) != 0u) ? WF_SM_FILTER_NEG : 0u)
-                | (WF_SPX_NBIN_NONE << WF_SM_NBIN_SHIFT) | wfMetaDeep(st);
+                | (vBin << WF_SM_NBIN_SHIFT) | wfMetaDeep(st);
             wfVolumeNee(st.slotPx.x, bounce, mPos, rayDir, anisoG, throughput, clV, firstLocal, numLocal, hasDome, vMeta,
-                        wfB0Frac(st), vRng);
+                        wfB0Frac(st), vq, vBeta, vRng);
             // Wave 6: volume scatters have their own budget (maxVolumeBounces), not the surfaces' maxBounces alone:
             // past it the vertex keeps its NEE above and the path ends
             uint volB = wfVolBounces(st);
@@ -2381,18 +2586,19 @@ void wfIntersectOne(uint i) {
                 return;
             }
             wfSetVolBounces(st, volB + 1u);
-            float3 nextDir = sampleHG(rayDir, anisoG, rand02(vRng));
-            float phPdf = max(hgPhase(dot(rayDir, nextDir), anisoG), 1e-8);
+            float phPdf, pMix;
+            float3 nextDir = wfVolumeScatterDir(rayDir, anisoG, vq, vBeta, vRng, phPdf, pMix);
+            if (vBeta > 0.0) throughput *= phPdf / pMix;
             // flags: not specular, not delta, no thin-sheet chain, no guide following; rough from here on
             flags = (flags & ~(2u | 0x1000u | 0x2000u | 0x4000u)) | 0x8000u;
             wfSetMneeCull(st, false);  // a medium scatter is no vertex of MNEE's glass chain
             wfSetNeeOne(st, false);    // Wave 23: nor a one-pick NEE vertex
             st.originRng = float4(mPos, asfloat(vRng));
             // lastBsdfPdf < 0 marks a volume vertex: the next step's light MIS takes |pdf| and the tree pdf unsplit
-            st.dirPdfTpFlags = uint4(wfPackOct(nextDir), wfPackPdfBlur(-phPdf, wfPathBlurAlpha(st), phPdf),
+            st.dirPdfTpFlags = uint4(wfPackOct(nextDir), wfPackPdfBlur(-pMix, wfPathBlurAlpha(st), phPdf),
                                      packHalf2(throughput.rg), flags);
             wfSetTp(st, throughput);
-            wfSetSlotNormalBin(st, WF_SPX_NBIN_NONE);
+            wfSetSlotNormalBin(st, vBin);  // Rank 10: what the continuation reaches trains the medium's cell
             st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), scatT, 0.0));
             uint maxB = max(gCam.sceneParams.y & 0xFFu, 1u);
             wfContinuePath(slot, st, maxB);
@@ -2443,7 +2649,7 @@ void wfIntersectOne(uint i) {
             float pSelect = b0Split ? pLocal : (pLocal * max(1.0 - wfSunPickProb(firstLocal, numLocal), 1e-6));
             pSelect *= wfNeeOneSel(st, lastWasVolume, false);  // Wave 23 WF_P2_NEE_ONE
             float mis = lastWasDelta ? 1.0 : powerHeuristic(lastBsdfPdf, lightPdf * pSelect);
-            float3 contrib = throughput * lightRad * (mis * fogTrL);
+            float3 contrib = wfSpRgb(throughput * wfSpLight(hitLightIdx, lightRad)) * (mis * fogTrL);
             // Cycles film_clamp_light: the channel sum against the limit (common.slang clampLightSum)
             float lClamp = hitIsDirect ? gCam.orthoParams.w : clampIndirect;
             contrib = clampLightSum(contrib, lClamp);
@@ -2479,7 +2685,7 @@ void wfIntersectOne(uint i) {
             float fT;
             if (wfFogFreeFlight(rayOrigin, rayDir, segT, vRng, fT)) {
                 float3 mPos = rayOrigin + rayDir * fT;
-                throughput *= fogAlb;
+                throughput *= wfSpR(fogAlb);
                 if (bounce == 0u) {
                     // the fog is this sample's first vertex: the denoiser guide greys by coverage as a grid volume
                     // scatter's (above), but depth and the deep slot stay the surface behind the haze (an even world
@@ -2498,17 +2704,22 @@ void wfIntersectOne(uint i) {
                 }
                 wfSetVolBounces(st, fogVolB + 1u);
                 float fogG = clamp(gCam.fogParams1.y, -0.92, 0.92);
-                float3 nextDir = sampleHG(rayDir, fogG, rand02(vRng));
-                float phPdf = max(hgPhase(dot(rayDir, nextDir), fogG), 1e-8);
+                // Rank 10: guided by the medium's cell as a grid volume's scatter (its direct light stays the fog NEE's)
+                GuideQuery fq = guideLookupVolume(mPos, rayDir, fogG);
+                float fBeta = guideVolumeBeta(fq, fogG);
+                float phPdf, pMix;
+                float3 nextDir = wfVolumeScatterDir(rayDir, fogG, fq, fBeta, vRng, phPdf, pMix);
+                if (fBeta > 0.0) throughput *= phPdf / pMix;
                 // flags: not specular, not delta, no thin-sheet chain, no guide following; rough from here on
                 flags = (flags & ~(2u | 0x1000u | 0x2000u | 0x4000u)) | 0x8000u;
                 wfSetMneeCull(st, false);  // a fog scatter is no vertex of MNEE's glass chain
                 st.originRng = float4(mPos, asfloat(vRng));
-                // the indirect-only mark as the pdf (its blur from the real phase pdf, Cycles filter_glossy)
-                st.dirPdfTpFlags = uint4(wfPackOct(nextDir), wfPackPdfBlur(-WF_FOG_IND_PDF, wfPathBlurAlpha(st), phPdf),
+                // the indirect-only mark as the pdf (its blur from the real phase pdf, Cycles filter_glossy); Rank 10:
+                // the mark is the real pdf x WF_FOG_PDF_SCALE, so the next vertex's NEE can train this fog vertex
+                st.dirPdfTpFlags = uint4(wfPackOct(nextDir), wfPackPdfBlur(-pMix * WF_FOG_PDF_SCALE, wfPathBlurAlpha(st), phPdf),
                                          packHalf2(throughput.rg), flags);
                 wfSetTp(st, throughput);
-                wfSetSlotNormalBin(st, WF_SPX_NBIN_NONE);
+                wfSetSlotNormalBin(st, wfGuideTraining() ? GUIDE_BIN_VOLUME : WF_SPX_NBIN_NONE);
                 st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), fT, 0.0));
                 uint maxB = max(gCam.sceneParams.y & 0xFFu, 1u);
                 wfContinuePath(slot, st, maxB);
@@ -2525,6 +2736,62 @@ void wfIntersectOne(uint i) {
     }
 
 #endif  // WF_ENABLE_MEDIA
+
+    // OpenPBR 1.1 transmission_scatter: the solid dielectric the path travels inside (wfGetMedium) scatters as well as
+    // absorbs (GpuMaterial.sigmaS, Henyey-Greenstein g in .w; material.cpp: mu_s = S / depth, mu_a = mu_t - mu_s
+    // shifted >= 0). Homogeneous free flight with the channel average sBar: a scatter at tS < tHit weighs
+    // sS exp(-sS tS) / (sBar exp(-sBar tS)) and the absorption exp(-sA tS) of the distance it went (the shade step's
+    // Beer-Lambert covers only segments that reach a surface); passing weighs exp(-(sS - sBar) tHit). The scatter takes
+    // no NEE (shadow rays from inside a solid end on its own wall): it continues like a delta bounce, so a light it
+    // reaches counts whole. Past the volume bounce budget the scattering is plain extinction (no more vertices).
+    {
+        uint smed = wfGetMedium(st);
+        if (smed != WF_MEDIUM_NONE && (gCam.sceneParams.z & 1u) == 0u) {
+            float4 sScat = gMaterials[smed - 1u].sigmaS;
+            float3 sS = max(sScat.rgb, float3(0.0));
+            if (any(sS > 0.0)) {
+                wfIsectCold(slot, st, coldLoaded);
+                float segT = gotHit ? tHit : 1e20;
+                uint sVolB = wfVolBounces(st);
+                if (sVolB >= wfMaxVolumeBounces()) {
+                    throughput *= wfSpTransmit(sS, min(segT, 1e6));
+                    wfSetTp(st, throughput);
+                    wfStoreState(slot, st);
+                } else {
+                    uint sRng = asuint(st.originRng.w);
+                    float sBar = max((sS.r + sS.g + sS.b) * (1.0 / 3.0), 1e-8);
+                    float tS = -log(max(1.0 - rand01(sRng), 1e-12)) / sBar;
+                    if (tS < segT) {
+                        float3 sA = max(gMaterials[smed - 1u].sigmaA.rgb, float3(0.0));
+                        throughput *= wfSpR(sS * exp(-(sS - sBar) * tS) * (1.0 / sBar) * exp(-sA * tS));  // a positive multiplier, at the path's wavelengths
+                        float3 sPos = rayOrigin + rayDir * tS;
+                        float sG = clamp(sScat.w, -0.95, 0.95);
+                        float3 nextDir = sampleHG(rayDir, sG, rand02(sRng));
+                        float phPdf = max(hgPhase(dot(rayDir, nextDir), sG), 1e-8);
+                        wfSetVolBounces(st, sVolB + 1u);
+                        // flags: delta (no NEE was taken here: a light reached next counts whole), not specular, no
+                        // thin-sheet chain, no guide following; rough from here on
+                        flags = (flags & ~(2u | 0x2000u | 0x4000u)) | 0x1000u | 0x8000u;
+                        wfSetMneeCull(st, false);
+                        wfSetNeeOne(st, false);
+                        st.originRng = float4(sPos, asfloat(sRng));
+                        st.dirPdfTpFlags = uint4(wfPackOct(nextDir), wfPackPdfBlur(phPdf, wfPathBlurAlpha(st), phPdf),
+                                                 packHalf2(throughput.rg), flags);
+                        wfSetTp(st, throughput);
+                        wfSetSlotNormalBin(st, WF_SPX_NBIN_NONE);
+                        st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), tS, 0.0));
+                        uint maxB = max(gCam.sceneParams.y & 0xFFu, 1u);
+                        wfContinuePath(slot, st, maxB);
+                        return;
+                    }
+                    throughput *= wfSpR(exp(-(sS - sBar) * min(segT, 1e6)));
+                    st.originRng.w = asfloat(sRng);
+                    wfSetTp(st, throughput);
+                    wfStoreState(slot, st);
+                }
+            }
+        }
+    }
 
     // DLSS-RR specular hit distance: written by the pixel's sample 0 only (one writer per pixel in the pool)
     if (dlssRr && bounce == 1u && lastWasSpecular && sampleIdx == 0u) {
@@ -2560,7 +2827,7 @@ void wfIntersectOne(uint i) {
                 if (!evalDistantLightHit(di, rayDir, sunHide, sunRad, sunPdf)) continue;
                 if ((!lastWasVolume && !lightReachesInstance(gLights[di], prevInst)) || lightShadowLinkTag(di) != 0u) continue;
                 float mis = lastWasDelta ? 1.0 : powerHeuristic(lastBsdfPdf, sunPdf * sunSel);
-                float3 contrib = throughput * sunRad * mis;
+                float3 contrib = wfSpRgb(throughput * wfSpLight(di, sunRad)) * mis;
                 float sClamp = hitIsDirect ? gCam.orthoParams.w : clampIndirect;
                 contrib = clampLightSum(contrib, sClamp);
                 wfAddInd(st, wfSanitize(contrib));
@@ -2574,12 +2841,12 @@ void wfIntersectOne(uint i) {
             bool transparentBg = (gCam.aovFlags.x & 2u) != 0u;
             bool domeVisible = (gCam.domeParams.y > 0.5) && !transparentBg;
             if (domeVisible) {
-                wfSetEmit(st, wfSanitize(throughput * evalDome(rayDir)));
+                wfSetEmit(st, wfSanitize(wfSpRgb(throughput * wfSpE(evalDome(rayDir)))));
             }
 #if WF_ENABLE_AOVS
             {
                 // "background": the dome the camera sees (also behind a transparent film); its light group
-                float3 bgC = wfSanitize(throughput * evalDome(rayDir)) * wfFilterSign(st);
+                float3 bgC = wfSanitize(wfSpRgb(throughput * wfSpE(evalDome(rayDir)))) * wfFilterSign(st);
                 wfAovAddColor(WF_AOV_BG, st.slotPx.x, bgC);
                 if (domeVisible) wfAovAddLight(wfLgIdx(gCam.aovSlots5.y), false, st.slotPx.x, bgC);
             }
@@ -2607,7 +2874,7 @@ void wfIntersectOne(uint i) {
             float dPdf = (bounce <= 2u) ? domePortalMixPdf(rayOrigin, rayDir) : domePdf(rayDir);
             dPdf *= wfNeeOneSel(st, lastWasVolume, true);  // Wave 23 WF_P2_NEE_ONE
             float mis = lastWasDelta ? 1.0 : powerHeuristic(lastBsdfPdf, dPdf);
-            float3 contrib = throughput * domeRad * mis;
+            float3 contrib = wfSpRgb(throughput * wfSpE(domeRad)) * mis;
             float dClamp = hitIsDirect ? gCam.orthoParams.w : clampIndirect;
             if (bounce > 0u && dClamp > 0.0) contrib = clampLightSum(contrib, dClamp);
             wfAddInd(st, wfSanitize(contrib));
@@ -2622,7 +2889,9 @@ void wfIntersectOne(uint i) {
 
     uint instIdx = q.CommittedInstanceIndex();
     uint primIdx = q.CommittedPrimitiveIndex();
-    float2 bary = q.CommittedTriangleBarycentrics();
+    float2 bary = procHit ? cvUh
+        : (instIsCurves(gInstances[instIdx]) ? cvHitParams(instIdx, primIdx, rayOrigin, rayDir, tHit)
+                                             : q.CommittedTriangleBarycentrics());
     // Shade-queue routing bits the host packs per instance into normalRow2.w (bit0 = SVM surface graph,
     // bit1 = SVM bump graph, bit2 = subsurface): no 200-byte GpuMaterial fetch per hit.
     uint route = instanceShadeRoute(gInstances[instIdx]);
@@ -2676,6 +2945,20 @@ void wfIntersectOne(uint i) {
     }
 }
 
+// One shade queue's launch args for `n` hits (`on`: the queue is shaded this render): a SER queue's raygen launch is
+// n threads wide, a compute queue's dispatch ceil(n / 64) groups. Returns the threads its epilogue counts (a compute
+// group counts 64, `wfLastUnits`).
+uint wfShadeLaunch(uint argsIdx, uint n, bool on, uint serBit) {
+    uint c = on ? n : 0u;
+    if ((gPush.p2 & serBit) != 0u) {
+        wfWriteArgs(argsIdx, c);
+        return c;
+    }
+    uint g = (c + 63u) >> 6u;
+    wfWriteArgs(argsIdx, g);
+    return g * 64u;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csWfIntersect(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
@@ -2686,15 +2969,13 @@ void csWfIntersect(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadI
         uint vc = wfReadCounter(WFC_SVM);
         uint ec = wfReadCounter(WFC_EXT);
         uint hc = wfReadCounter(WFC_SVM_HAIR);
-        uint gs = max((sc + 63u) >> 6u, 1u);             // >= 1 group: the shade epilogue always runs
-        uint gv = ((gPush.p2 & WF_P2_SVM_ON) != 0u) ? ((vc + 63u) >> 6u) : 0u;
-        uint ge = ((gPush.p2 & WF_P2_EXT_SPLIT) != 0u) ? ((ec + 63u) >> 6u) : 0u;
-        uint gh = ((gPush.p2 & WF_P2_SVM_SPLIT) != 0u) ? ((hc + 63u) >> 6u) : 0u;
-        wfWriteArgs(WFC_ARGS_SIMPLE, gs);
-        wfWriteArgs(WFC_ARGS_SVM, gv);
-        wfWriteArgs(WFC_ARGS_EXT, ge);
-        wfWriteArgs(WFC_ARGS_SVM_HAIR, gh);
-        wfSetCounter(WFC_SHADE_GROUPS, gs + gv + ge + gh);
+        // each queue's launch (>= 1 thread / group on the simple queue: the shade epilogue always runs): a compute
+        // dispatch's workgroups, or a SER raygen launch's threads (WF_P2_SER_*); the epilogue counts threads
+        uint us = wfShadeLaunch(WFC_ARGS_SIMPLE, max(sc, 1u), true, WF_P2_SER_SIMPLE);
+        uint uv = wfShadeLaunch(WFC_ARGS_SVM, vc, (gPush.p2 & WF_P2_SVM_ON) != 0u, WF_P2_SER_SVM);
+        uint ue = wfShadeLaunch(WFC_ARGS_EXT, ec, (gPush.p2 & WF_P2_EXT_SPLIT) != 0u, WF_P2_SER_EXT);
+        uint uh = wfShadeLaunch(WFC_ARGS_SVM_HAIR, hc, (gPush.p2 & WF_P2_SVM_SPLIT) != 0u, WF_P2_SER_HAIR);
+        wfSetCounter(WFC_SHADE_GROUPS, us + uv + ue + uh);
     }
 }
 #endif
@@ -2731,7 +3012,8 @@ float wfScoreLocalLight(GpuLight gl, float3 pos, float3 geomN, float3 shadeN) {
     }
     uint lflags = uint(gl.extra.z + 0.5);
     float area = max(gl.colorArea.w, 1e-4);
-    float pwr = max(luma709(gl.colorArea.rgb) * gl.dirIntensity.w * (((lflags & 1u) != 0u) ? 1.0 : area), 1e-4);
+    float pwr = max(luma(toWorkingSpace(gl.colorArea.rgb)) * gl.dirIntensity.w *
+                        (((lflags & 1u) != 0u) ? 1.0 : area), 1e-4);
     float NoL_approx = max(dot(shadeN, dirApprox), 0.06);
     return pwr * coneW * NoL_approx / d2;
 }
@@ -2769,7 +3051,8 @@ bool wfPickLocalLight(
 
 #if (WF_STAGE == 2) || (WF_STAGE == 3)
 // One fused shadow queue for every light and bounce (+ the MNEE queue for bounce-0 analytic rays when caustic glass
-// exists). radDiff / radSpec: the unoccluded contribution's diffuse / specular parts (working space). A full queue
+// exists). radDiff / radSpec: the unoccluded contribution's diffuse / specular parts (working space); radSp: the whole
+// of it at the path's wavelengths (Luna (e): a spectral kernel's side record; the RGB kernels ignore it). A full queue
 // (never expected: the host sizes it for the most rays one path emits in one step) drops the ray.
 void wfEnqueueShadow(
     bool toMnee,
@@ -2780,6 +3063,7 @@ void wfEnqueueShadow(
     uint glassBits,          // asuint(glass rng in [0, 1)), or the pending training sample index (WF_SM_GUIDE_PROP)
     float3 radDiff,
     float3 radSpec,
+    WfTp radSp,
     uint shadowMeta,
     uint linkTag,
     uint lgIdx
@@ -2794,6 +3078,9 @@ void wfEnqueueShadow(
     uint cap = toMnee ? gPush.shadowCapM : gPush.shadowCapU;
     if (sl >= cap) return;
     gWfShadows[(toMnee ? gPush.shadowCapU : 0u) + sl] = sr;
+#if WF_SPECTRAL
+    gWfShadowSpec[(toMnee ? gPush.shadowCapU : 0u) + sl] = uint4(packHalf2(radSp.xy), packHalf2(radSp.zw), asuint(gSpecU), 0u);
+#endif
 }
 #endif
 
@@ -2943,14 +3230,13 @@ WfGuideProp wfGuidePropNone() {
 }
 
 // Appends a training sample at vertex k carrying luma `lo` NEGATED (guideRecord drops luma <= 0): csWfShadow flips it
-// positive only if the NEE ray turns out unoccluded. 0xFFFFFFFF: nothing reserved (no light, or the buffer is full).
+// positive if unoccluded, or pushes the slot to gGuideSampleCount[2] for reuse if shadowed/zero. 0xFFFFFFFF: full.
 uint wfGuideReservePending(WfGuideProp gp, float lo) {
-    if (gp.bin >= 6u || !(lo > 0.0) || isinf(lo) || !(gp.pdf > 0.0) || isinf(gp.pdf)) return 0xFFFFFFFFu;
+    if (gp.bin > GUIDE_BIN_VOLUME || !(lo > 0.0) || isinf(lo) || !(gp.pdf > 0.0) || isinf(gp.pdf)) return 0xFFFFFFFFu;
     if ((gGuide.table.w & (GUIDE_FLAG_ENABLED | GUIDE_FLAG_TRAIN)) != (GUIDE_FLAG_ENABLED | GUIDE_FLAG_TRAIN)) return 0xFFFFFFFFu;
-    uint i;
-    InterlockedAdd(gGuideSampleCount[0], 1u, i);
-    if (i >= gGuide.misc.x) return 0xFFFFFFFFu;
-    gGuideSamples[i] = guidePackTrainSample(gp.pos, guideBinAxis(gp.bin), gp.dir, min(gp.dist, GUIDE_FAR), -lo, gp.pdf);
+    uint i = guideAllocSampleSlot(true);
+    if (i == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+    gGuideSamples[i] = guidePackTrainSampleBin(gp.pos, gp.bin, gp.dir, min(gp.dist, GUIDE_FAR), -lo, gp.pdf);
     return i;
 }
 
@@ -2969,8 +3255,8 @@ bool wfIsMneeCausticGlass(uint instIdx) {
     GpuInstance inst = gInstances[instIdx];
     if (inst.normalRow0.w <= 0.5) return false;
     GpuMaterial gm = gMaterials[inst.materialIndex];
-    return (saturate(gm.coatParams.w) >= 0.95) && ((gm.texIds1.z & 0x40u) == 0u) && (gm.roughMetalIorSpec.x < 0.08)
-        && (gm.roughMetalIorSpec.y <= 0.5);
+    return (saturate(gm.coatParams.w) >= 0.95) && ((gm.texIds1.z & 0x40u) == 0u)
+        && (gm.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && (gm.roughMetalIorSpec.y <= 0.5);
 }
 
 void wfEmitNeeShadow(
@@ -2990,7 +3276,7 @@ void wfEmitNeeShadow(
     uint numLocal,
     bool hasDome,
     bool useRestirDi,
-    float3 throughput,
+    WfTp throughput,
     float cl,
     bool isShadowCatcher,
     GuideQuery gq,
@@ -3165,8 +3451,13 @@ void wfEmitNeeShadow(
         // the MIS pair never happens): its power-heuristic share used to be dropped there, 1.5-1.8 % darker than Cycles
         // (whose last ray still finds the light, PATH_RAY_TERMINATE_ON_NEXT_SURFACE) at every bounce / diffuse limit.
         float mis = (isDelta || noBsdfRay) ? 1.0 : powerHeuristic(effPdf, bouncePdf);
-        float3 contrib = wfSanitize(throughput * f * lRad * absNoL * mis / effPdf);
-        contrib = clampLightSum(contrib, cl);
+        // Rank 12: the BSDF and the light at the path's wavelengths (the RGB kernels: f and lRad themselves)
+        WfTp fS = wfSpBsdf(mat, ev, dot(mat.normal, wo));
+        WfTp lS;
+        if (li == 0xFFFFFFFFu) lS = wfSpE(lRad); else lS = wfSpLight(li, lRad);
+        WfTp contribSp = throughput * fS * lS * absNoL * mis / effPdf;
+        float3 contrib0 = wfSanitize(wfSpRgb(contribSp));
+        float3 contrib = clampLightSum(contrib0, cl);
         // bounce 0: this BSDF's own diffuse / specular split; deeper: the first surface's (as wfAddInd)
         float3 df = (bounce == 0u) ? (ev.diffuse / max(f, float3(1e-7))) : b0Frac;
         uint lgIdx = 0u;
@@ -3185,9 +3476,15 @@ void wfEmitNeeShadow(
             bool toMnee = mneeQ && (bounce == 0u) && (li != 0xFFFFFFFFu);
             uint linkTag = (li == 0xFFFFFFFFu) ? 0u : lightShadowLinkTag(li);
             uint meta = shadowMeta;
+            if (toMnee) {
+                uint pty = asuint(gLights[li].posType.w);
+                if (pty == LIGHT_DISTANT || ((pty == LIGHT_SPOT || pty == LIGHT_SPHERE) && gLights[li].tangentWidth.w <= 1e-3)) {
+                    meta |= WF_SM_PHOTON_LIGHT;
+                }
+            }
             if (trainBin < 6u && !isDelta) {
                 // M4 guiding training sample if the ray is unoccluded: Le luma / light pdf (f16) at this vertex
-                float tw = luma709(max(lRad, float3(0.0))) / effPdf;
+                float tw = luma(max(lRad, float3(0.0))) / effPdf;
                 if (tw > 0.0 && tw < 65000.0) {
                     meta = (meta & 0xFFFFu & ~(7u << WF_SM_NBIN_SHIFT)) | (trainBin << WF_SM_NBIN_SHIFT) | (f32tof16(tw) << 16u);
                 }
@@ -3200,17 +3497,18 @@ void wfEmitNeeShadow(
             }
 #endif
             uint glassBits = asuint(rand01(rng));
-            if (gp.bin < 6u) {
+            if (gp.bin <= GUIDE_BIN_VOLUME) {
                 // Wave 6: this vertex's NEE is light the previous guided vertex receives along its bounce ray:
                 // L_in(k) = L_out(k+1) = f * Le * |cos| / lightPdf (no MIS: NEE alone estimates the direct part)
-                float lo = luma709(max(f * lRad * (absNoL / effPdf), float3(0.0)));
+                float lo = luma(max(f * lRad * (absNoL / effPdf), float3(0.0)));
                 uint pIdx = wfGuideReservePending(gp, lo);
                 if (pIdx != 0xFFFFFFFFu) {
                     meta |= WF_SM_GUIDE_PROP;
                     glassBits = pIdx;
                 }
             }
-            wfEnqueueShadow(toMnee && linkTag == 0u, fullPx, sOrig, tMax, lDir, glassBits, contrib * df, contrib * (1.0 - df), meta, linkTag, lgIdx);
+            wfEnqueueShadow(toMnee && linkTag == 0u, fullPx, sOrig, tMax, lDir, glassBits, contrib * df, contrib * (1.0 - df),
+                            wfSpClampLike(contribSp, contrib0, contrib), meta, linkTag, lgIdx);
         }
     }
 }
@@ -3240,7 +3538,11 @@ bool wfTraceInternalMesh(
     ray.TMax = maxT;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x01, ray);
-    q.Proceed();
+    float2 cvUhq = float2(0.0, 0.5);
+    // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
+    while (q.Proceed()) {
+        CV_PROCEDURAL(q, ray.TMax, cvUhq)
+    }
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceIndex() == instIdx) {
         outT = q.CommittedRayT();
         GpuInstance inst = gInstances[instIdx];
@@ -3481,7 +3783,7 @@ BsdfSample wfGuidedBsdfSample(EvalMaterial mat, BsdfViewData bview, float3 wo, f
     s.weight = f * NoL / pMix;
     s.pdf = pMix;
     s.diffFrac = ev.diffuse / max(f, float3(1e-7));
-    s.isSpecular = luma709(ev.specular) > luma709(ev.diffuse);
+    s.isSpecular = luma(ev.specular) > luma(ev.diffuse);
     return s;
 }
 
@@ -3541,26 +3843,41 @@ void wfShadeFirstSurfaceAovs(uint fullPx, uint sampleIdx, HitSurface hit, EvalMa
 }
 #endif
 
-void wfShadeOne(uint i) {
-    // M3 material sort (stages 11..13): when on, both queues sit sorted by material in the free rayQ[ia] region
-    // (simple first, then SVM)
-    bool mSorted = gWfCounters[WFC_MSORT_ON] != 0u;
+// Resolves shade queue index `i` and queue length `qCnt`, reading from `rayQ[ia]` when this queue was sorted
+// (WFC_MSORT_ON bitmask), else from its own upward (`2P`, `3P`) or top-down (`3P-1`, `4P-1`) queue region.
+uint wfShadeSlot(uint i, out uint qCnt) {
+    uint mMask = gWfCounters[WFC_MSORT_ON];
     uint sortBase = (gPush.p2 & 1u) * gPush.poolSize;
-    // Wave 23: p0 = 1 -> the kernel's split-off queue (simple kernels: extended, WF_P2_EXT_SPLIT; SVM kernels: hair,
-    // WF_P2_SVM_SPLIT), stored top-down in its queue's region and never material-sorted
     bool splitQ = gPush.p0 == 1u;
 #if RT_ENABLE_SVM
-    uint qCnt = splitQ ? gWfCounters[WFC_SVM_HAIR] : gWfCounters[WFC_SVM];
-    uint qBase = mSorted ? (sortBase + gWfCounters[WFC_SIMPLE]) : (3u * gPush.poolSize);
-    uint qTop = 4u * gPush.poolSize - 1u;
+    uint qBit = splitQ ? 8u : 4u;
+    uint vc = gWfCounters[WFC_SVM];
+    qCnt = splitQ ? gWfCounters[WFC_SVM_HAIR] : vc;
+    if (i >= qCnt) return 0u;
+    if ((mMask & qBit) != 0u) {
+        uint off = ((mMask & 1u) != 0u ? gWfCounters[WFC_SIMPLE] : 0u)
+                 + ((mMask & 2u) != 0u ? gWfCounters[WFC_EXT] : 0u)
+                 + ((splitQ && (mMask & 4u) != 0u) ? vc : 0u);
+        return gWfQueues[sortBase + off + i];
+    }
+    return splitQ ? gWfQueues[4u * gPush.poolSize - 1u - i] : gWfQueues[3u * gPush.poolSize + i];
 #else
-    uint qCnt = splitQ ? gWfCounters[WFC_EXT] : gWfCounters[WFC_SIMPLE];
-    uint qBase = mSorted ? sortBase : (2u * gPush.poolSize);
-    uint qTop = 3u * gPush.poolSize - 1u;
+    uint qBit = splitQ ? 2u : 1u;
+    uint sc = gWfCounters[WFC_SIMPLE];
+    qCnt = splitQ ? gWfCounters[WFC_EXT] : sc;
+    if (i >= qCnt) return 0u;
+    if ((mMask & qBit) != 0u) {
+        uint off = (splitQ && (mMask & 1u) != 0u) ? sc : 0u;
+        return gWfQueues[sortBase + off + i];
+    }
+    return splitQ ? gWfQueues[3u * gPush.poolSize - 1u - i] : gWfQueues[2u * gPush.poolSize + i];
 #endif
-    if (i >= qCnt) return;
+}
 
-    uint slot = splitQ ? gWfQueues[qTop - i] : gWfQueues[qBase + i];
+void wfShadeOne(uint i) {
+    uint qCnt;
+    uint slot = wfShadeSlot(i, qCnt);
+    if (i >= qCnt) return;
     WfPathState st = wfLoadRay(slot);
     uint flags = st.dirPdfTpFlags.w;
     if ((flags & 1u) == 0u) return;
@@ -3584,7 +3901,10 @@ void wfShadeOne(uint i) {
     bool lastWasVolume = lastBsdfPdf < 0.0;  // M4: the ray left a volume scatter vertex
     lastBsdfPdf = abs(lastBsdfPdf);
     bool lastWasFogInd = lastWasVolume && wfIsFogIndPdf(lastBsdfPdf);  // Wave 22: indirect light only (WF_FOG_IND_PDF)
-    float3 throughput = wfGetTp(st);
+#if WF_SPECTRAL
+    specBegin(px, qmcSample);  // Rank 12: the path's four wavelengths (the same at every vertex)
+#endif
+    WfTp throughput = wfGetTp(st);
     float3 wo = -rayDir;
 
     bool lastWasSpec = (flags & 2u) != 0u;
@@ -3606,7 +3926,12 @@ void wfShadeOne(uint i) {
         ? (triUvAreaLog2 + log2(coneW) - log2(max(abs(dot(rayDir, hit.geomNormal)), RC_MIN_COS)))
         : 0.0;
     bool fullDetailMat = ((gCam.sceneParams.z & 32u) != 0u) || ((gMaterials[hit.materialIdx].texIds2.z & 1u) != 0u);
-    EvalMaterial mat = evaluateMaterial(hit, (bounce == 0u) || (bounce == 1u && lastWasSpec) || fullDetailMat, rng);
+    bool fullDetailHit = (bounce == 0u) || (bounce == 1u && lastWasSpec) || fullDetailMat;
+    // rank 11: the UV map's gradients, for the footprint's anisotropic SampleGrad (sampleHitTex), on the hits the
+    // camera sees (the same full-detail hits evaluateMaterial details); indirect hits keep the cone's isotropic mip,
+    // whose blur no pixel shows, so a bounce costs what it did
+    if (coneW > 0.0 && fullDetailHit) hitUvJacobian(hr.instIdx, hr.primIdx, hit.dUdP, hit.dVdP);
+    EvalMaterial mat = evaluateMaterial(hit, fullDetailHit, rng);
 
     // Wave 12 MNEE partition (WF_MNEE_CULL): an emissive-mesh light reached after >= 1 glass interface of the chain
     // is MNEE's (cullLightHit); a vertex stays in the chain only on smooth caustic glass within MNEE's interface
@@ -3631,7 +3956,7 @@ void wfShadeOne(uint i) {
             segSigma = mat.sigmaA;
         }
         if (any(segSigma > 0.0)) {
-            throughput *= exp(-segSigma * hr.t);
+            throughput *= wfSpTransmit(segSigma, hr.t);
             wfSetTp(st, throughput);
         }
     }
@@ -3755,7 +4080,7 @@ void wfShadeOne(uint i) {
             uint emLiC = wfLookupEmissiveLight(hr.instIdx, hr.primIdx);
             if (emLiC != 0xFFFFFFFFu && lightShadowLinkTag(emLiC) == 0u) mis = 0.0;  // MNEE counted it at bounce 0
         }
-        float3 contrib = throughput * mat.emission * mis;
+        float3 contrib = wfSpRgb(throughput * wfSpE(mat.emission)) * mis;
         // Cycles bounce 0/1 emissive hits (opacity passes are no bounce: wfCyclesBounce) and glass-enclosed filaments use clampDirect
         float emClamp = (wfCyclesBounce(bounce, flags) <= 1u || lastWasDelta) ? clampDirect : clampIndirect;
         if (bounce > 0u && emClamp > 0.0) contrib = clampLightSum(contrib, emClamp);
@@ -3764,7 +4089,8 @@ void wfShadeOne(uint i) {
         } else {
             wfAddInd(st, wfSanitize(contrib));
         }
-        if (bounce > 0u && !lastWasDelta && !lastWasVolume) {
+        // Rank 10: a grid-volume vertex (bin GUIDE_BIN_VOLUME) learns emitters too; fog marks are skipped inside
+        if (bounce > 0u && !lastWasDelta && (!lastWasVolume || wfSlotNormalBin(stIn) == GUIDE_BIN_VOLUME)) {
             wfGuideTrainHit(stIn, rayDir, hr.t, mat.emission, lastBsdfPdf);
         }
 #if WF_ENABLE_AOVS
@@ -3784,7 +4110,14 @@ void wfShadeOne(uint i) {
         float3 diffAlb = mat.baseColor * (1.0 - mat.metallic) * (1.0 - mat.transmission);
         if (any(diffAlb > 0.0)) {
             float3 nFront = (dot(mat.normal, wo) >= 0.0) ? mat.normal : -mat.normal;
+#if WF_SPECTRAL
+            // follow-up (d): the map stores working-RGB flux, so its irradiance is an illuminant at the path's
+            // wavelengths (wfSpE) and the receiver's albedo a reflectance (wfSpR), as every other RGB input here;
+            // the film (wfSpRgb) turns the product back into working RGB. evalCausticPhotonGather = albedo / pi * E.
+            float3 cc = wfSanitize(wfSpRgb(throughput * wfSpR(diffAlb) * wfSpE(evalCausticPhotonIrradiance(hit.pos, nFront) * INV_PI)));
+#else
             float3 cc = wfSanitize(throughput * evalCausticPhotonGather(hit.pos, nFront, diffAlb));
+#endif
             // Wave 15: caustic light reached the receiver through >= 1 specular bounce: indirect light, so the
             // shot's indirect clamp applies (Cycles' channel sum, as every other contribution here: clampLightSum)
             cc = clampLightSum(cc, clampIndirect);
@@ -3821,7 +4154,7 @@ void wfShadeOne(uint i) {
             float coatAtt = 1.0 - mat.coatWeight * fresnelDielectric(NoV, 1.0, mat.coatIor);
             float3 coatCol = lerp(float3(1.0), mat.coatTint, mat.coatWeight);
             float sssScale = (mat.subsurfWeight * (1.0 - mat.metallic) * (1.0 - mat.transmission) * (1.0 - rSpec)) / max(pSss, 1e-5);
-            throughput *= coatCol * coatAtt * sssScale * sssW;
+            throughput *= wfSpR(coatCol * sssW) * (coatAtt * sssScale);
 
             hit.pos = exP;
             hit.geomNormal = exNg;
@@ -3852,6 +4185,9 @@ void wfShadeOne(uint i) {
     float gBeta = 0.0;
     if (gEligible) {
         gq = guideLookup(hit.pos, hit.geomNormal);
+        // Rank 10 product guiding: diffuse-dominated lobes sample the guide times the cosine (exact mixture pdf,
+        // used by the bounce and by NEE's MIS alike)
+        if (mat.metallic < 0.5 || mat.roughness >= 0.5) guideProductCosine(gq, mat.normal);
         gBeta = guideBeta(gq, mat.roughness, false);
     }
     uint trainBin = (gEligible && wfGuideTraining()) ? guideNormalBin(hit.geomNormal) : WF_SPX_NBIN_NONE;
@@ -3860,11 +4196,15 @@ void wfShadeOne(uint i) {
     WfGuideProp gProp = wfGuidePropNone();
     {
         uint prevBin = wfSlotNormalBin(stIn);
-        if (prevBin < 6u && bounce > 0u && !lastWasDelta && !lastWasVolume && wfGuideTraining() && all(hit.pos == hitPosIn)) {
+        // Rank 10: a volume scatter vertex (bin GUIDE_BIN_VOLUME) learns this vertex's direct light the same way; a fog
+        // vertex's pdf comes back from its mark (WF_FOG_PDF_SCALE)
+        bool propSurf = prevBin < 6u && !lastWasVolume;
+        bool propVol = prevBin == GUIDE_BIN_VOLUME && lastWasVolume;
+        if ((propSurf || propVol) && bounce > 0u && !lastWasDelta && wfGuideTraining() && all(hit.pos == hitPosIn)) {
             gProp.pos = stIn.originRng.xyz;
             gProp.dir = rayDir;
             gProp.dist = hr.t;
-            gProp.pdf = lastBsdfPdf;
+            gProp.pdf = lastWasFogInd ? lastBsdfPdf / WF_FOG_PDF_SCALE : lastBsdfPdf;
             gProp.bin = prevBin;
         }
     }
@@ -3912,12 +4252,23 @@ void wfShadeOne(uint i) {
     if (isSolidDielectric) {
         float effIor = mat.ior;
         if (mat.dispersionScale > 0.005) {
+#if WF_SPECTRAL
+            // Rank 12: the path's hero wavelength refracts; the other three cannot follow its direction, so they end
+            // here and the hero carries their share (pbrt-v4 TerminateSecondary: pdf 1/4 of before, weight x 4).
+            // heroWlCode != 0 marks the path as terminated (flags bits 16..21, unused for anything else here).
+            if (heroWlCode == 0u) {
+                throughput = float4(throughput.x * 4.0, 0.0, 0.0, 0.0);
+                heroWlCode = 1u;
+            }
+            effIor = dispersiveIor(mat.ior, mat.dispersionScale, mat.dispersionAbbe, gSpecLambda.x);
+#else
             if (heroWlCode == 0u) {
                 float uWl = sobolBurley1D(qmcSample, qmcDimSeed(px, dimBase + 15u, 0x51a7u));
                 heroWlCode = 1u + min(uint(uWl * 63.0), 62u);
                 throughput *= spectralRgbWeight(heroCodeToWlNm(heroWlCode));
             }
             effIor = dispersiveIor(mat.ior, mat.dispersionScale, mat.dispersionAbbe, heroCodeToWlNm(heroWlCode));
+#endif
             mat.ior = effIor;
             bview = prepareBsdfView(mat, wo); // the hero wavelength's IOR changes the Fresnel terms
         }
@@ -3926,7 +4277,7 @@ void wfShadeOne(uint i) {
         if (skipInterface) {
             // False overlap interface (lower-priority liquid inside higher-priority glass):
             // pass straight through without bogus Fresnel/refraction while preserving baseColor^0.5 tint!
-            if (!any(mat.sigmaA > 0.0)) throughput *= sqrt(max(mat.baseColor, float3(1e-4)));  // absorbing: Beer-Lambert
+            if (!any(mat.sigmaA > 0.0)) throughput *= wfSpR(sqrt(max(mat.baseColor, float3(1e-4))));  // absorbing: Beer-Lambert
             wfSetMneeCull(st, false);
             uint nextFlags = (flags & 0x0000FFFFu) | ((heroWlCode & 0x3Fu) << 16u) | ((nextActiveIor & 0x1Fu) << 22u) | ((nextBgIor & 0x1Fu) << 27u);
             st.originRng = float4(offsetRay(hit.pos, -hit.geomNormal), asfloat(rng));
@@ -3991,7 +4342,7 @@ void wfShadeOne(uint i) {
         dgBounces = min(nextDg, 7u);
     }
 
-    throughput *= bs.weight;
+    throughput *= wfSpWeight(mat, bs.weight, bs.diffFrac, dot(mat.normal, wo));
     // Wave 24 (WF_P2_RR_LATE): diffuse / glossy bounces from bounce 2; transmission and near-mirror bounces (fluted
     // crystal, an eye's cornea: throughput ~1, so p ~1 anyway) from bounce 4
     bool rrLate = (gPush.p2 & WF_P2_RR_LATE) != 0u;
@@ -4002,7 +4353,7 @@ void wfShadeOne(uint i) {
         // path_state_continuation_probability). The old clamp(max, 0.05, 0.95) killed ~80 % of a Cornell box's
         // 4+-bounce paths (throughput ~0.2 there) and weighted the survivors x5, and cut 5 % of even full-strength
         // paths: most of the indirect noise per sample on diffuse interiors.
-        float pSurvive = clamp(sqrt(max(throughput.r, max(throughput.g, throughput.b))), 0.05, 1.0);
+        float pSurvive = clamp(sqrt(wfSpMax(throughput)), 0.05, 1.0);
         float uRr = sobolBurley1D(qmcSample, qmcDimSeed(px, dimBase + 13u, 0x9999u));
         if (uRr > pSurvive) {
             st.originRng.w = asfloat(rng);
@@ -4055,7 +4406,9 @@ void wfShadeOne(uint i) {
         uint curMedium = wfGetMedium(st);
         uint thisMedium = hit.materialIdx + 1u;
         if (hit.frontFace) {
-            if (any(mat.sigmaA > 0.0) && thisMedium <= WF_MEDIUM_MAX) wfSetMedium(st, thisMedium);
+            // an absorbing or (OpenPBR transmission_scatter) scattering solid
+            bool tracked = any(mat.sigmaA > 0.0) || any(gMaterials[hit.materialIdx].sigmaS.rgb > 0.0);
+            if (tracked && thisMedium <= WF_MEDIUM_MAX) wfSetMedium(st, thisMedium);
         } else if (curMedium == thisMedium) {
             wfSetMedium(st, WF_MEDIUM_NONE);
         }
@@ -4092,12 +4445,71 @@ void wfTriConeData(uint instIdx, uint primIdx, out float triUvAreaLog2, out floa
     curvature = triCurvatureEstimate(p0, p1, p2, n0, n1, n2);
 }
 
+#if !WF_SER
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csWfShade(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     wfShadeOne(tid.x);
-    if (wfLastGroup(gtid.x, WFC_DONE_SHADE, gWfCounters[WFC_SHADE_GROUPS])) {
-        // the step's last shade group: the shade queues are consumed; launch shadow, exit and the next refill
+    if (wfLastUnits(gtid.x, WFC_DONE_SHADE, gWfCounters[WFC_SHADE_GROUPS], 64u)) {
+        wfShadeEpilogue();
+    }
+}
+#endif
+#endif
+
+#if (WF_STAGE == 3) && WF_SER
+// LUNA-NEXT rank 3: the shade kernel as a raygen launch with hardware Shader Execution Reordering
+// (VK_EXT_ray_tracing_invocation_reorder; Karma XPU / Cycles' OptiX SER). The queues reach shade in ray-sort order
+// (Morton, for traversal coherence), so neighbouring threads hit different materials; ReorderThread regroups the
+// launch's threads by a hint (the hit's material, then its lobe class) before the shading body runs, so a warp runs
+// one material's code and texture set instead of diverging over many. Nothing else changes: the same wfShadeOne, the
+// same queues, the same epilogue (counted per thread). The hint only moves threads between warps: every thread
+// shades its own hit as before, so the picture is the same.
+// SPV_EXT_shader_invocation_reorder's OpReorderThreadWithHintEXT, written out (the EXT opcode, not the NV one).
+void wfSerReorder(uint hint, uint bits) {
+    spirv_asm {
+        OpExtension "SPV_EXT_shader_invocation_reorder";
+        OpCapability ShaderInvocationReorderEXT;
+        OpReorderThreadWithHintEXT $hint $bits;
+    };
+}
+
+// The reorder hint of queue entry i: material index (low 12 bits) over a lobe class (bits 12..13: transmissive,
+// smooth metal, glossy, rough), 14 bits used. Entries past the queue's count (the simple queue's launch is
+// >= 1 wide) hint 0x3FFF: they group apart and exit at once.
+static const uint WF_SER_HINT_BITS = 14u;
+uint wfSerHint(uint i) {
+    uint qCnt;
+    uint slot = wfShadeSlot(i, qCnt);
+    if (i >= qCnt) return (1u << WF_SER_HINT_BITS) - 1u;
+    uint matIdx = gInstances[gWfHits[slot].instIdx].materialIndex;
+    GpuMaterial m = gMaterials[matIdx];
+    float rough = m.roughMetalIorSpec.x;
+    uint lobe = (m.coatParams.w > 0.5) ? 3u : ((m.roughMetalIorSpec.y > 0.5 && rough < 0.2) ? 2u : ((rough < 0.35) ? 1u : 0u));
+    return (lobe << 12u) | (matIdx & 0xFFFu);
+}
+
+[shader("raygeneration")]
+void rgWfShade() {
+    uint i = DispatchRaysIndex().x;
+    wfSerReorder(wfSerHint(i), WF_SER_HINT_BITS);
+    wfShadeOne(i);
+    // the per-thread form of the last-group epilogue: every invocation counts itself done; the last one runs it
+    DeviceMemoryBarrier();
+    uint prev = 0u;
+    InterlockedAdd(gWfCounters[WFC_DONE_SHADE], 1u, prev);
+    if (prev + 1u >= max(gWfCounters[WFC_SHADE_GROUPS], 1u)) {
+        DeviceMemoryBarrier();
+        wfSetCounter(WFC_DONE_SHADE, 0u);
+        wfShadeEpilogue();
+    }
+}
+#endif
+
+#if WF_STAGE == 3
+// The step's last shade thread: the shade queues are consumed; launch shadow, exit and the next refill.
+void wfShadeEpilogue() {
+    {
         wfSetCounter(WFC_SIMPLE, 0u);
         wfSetCounter(WFC_SVM, 0u);
         wfSetCounter(WFC_EXT, 0u);
@@ -4121,6 +4533,18 @@ void csWfShade(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
         wfSetCounter(WFC_STATUS + 0u, ((live > 0u) || (left > 0u)) ? 1u : 0u);
         wfSetCounter(WFC_STATUS + 1u, work);
         wfSetCounter(WFC_STATUS + 2u, min(cursor, work));
+        // Promote shadowed pending guiding slots from the previous step's csWfShadow [2] to the barrier-safe
+        // pop list [1] when [1] is empty so csWfShadow can reuse them too.
+        uint guideReady = 0u;
+        InterlockedOr(gGuideSampleCount[1], 0u, guideReady);
+        if (guideReady == 0u) {
+            uint guideFreed = 0u;
+            InterlockedExchange(gGuideSampleCount[2], 0u, guideFreed);
+            if (guideFreed != 0u) {
+                uint prevReady = 0u;
+                InterlockedExchange(gGuideSampleCount[1], guideFreed, prevReady);
+            }
+        }
     }
 }
 #endif
@@ -4132,6 +4556,18 @@ void csWfShade(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
 //   p1: 0 = the fused queue (gWfShadows[0, shadowCapU)), 1 = the MNEE queue (after it)
 // =====================================================================
 #if WF_STAGE == 4
+// One shadow segment's transmittance through the fog and grid volumes (as csWfShadow's own below: ratio tracking up to
+// 200 m with the media kernels, the fog's optical depth without).
+float wfShadowSegTr(float3 o, float3 d, float t, inout uint mRng) {
+#if WF_SHADOW_MEDIA
+    if (gCam.fogParams0.w > 1e-6 || gCam.fogParams1.z > 0.5) return evalMediaTransmittanceRatio(o, d, min(t, 200.0), mRng);
+    return 1.0;
+#else
+    if (gCam.fogParams0.w > 1e-6) return exp(-evalFogOpticalDepth(o, d, min(t, 200.0)));
+    return 1.0;
+#endif
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void csWfShadow(uint3 tid : SV_DispatchThreadID) {
@@ -4163,7 +4599,53 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
     float mneeFirstDist = 0.0;
     // Spectral visibility: transparent / thin-walled glass panes attenuate (and tint) the light, not block it
     uint visCode = 0u;
+#if WF_SPECTRAL
+    // Luna (e): the ray's light at its path's wavelengths (its side record) times what the glass on the way lets
+    // through at each of them; spTot is the light the film gets (RGB, diffuse + specular), visWeight the RGB
+    // visibility the MNEE / SMS, guiding and block logic below keep reading
+    uint4 spRec = gWfShadowSpec[(mneeQ ? gPush.shadowCapU : 0u) + tid.x];
+    specBeginU(asfloat(spRec.z));
+    float4 radSp = float4(unpackHalf2(spRec.x), unpackHalf2(spRec.y));
+    float4 visSp = traceVisibilitySpectral4(sr.originTmax.xyz, sDir, 1e-4, sr.originTmax.w, glassRng, linkTag, visCode, visWeight);
+    float3 spTot = wfSpRgb(radSp * visSp);
+#else
     visWeight = traceVisibilitySpectral(sr.originTmax.xyz, sDir, 1e-4, sr.originTmax.w, glassRng, linkTag, visCode);
+#endif
+    // LUNA-NEXT rank 8: with SMS the light sample's weight already carries each part's fog (direct and chains differ)
+    bool smsFogged = false;
+#if WF_MNEE_CHAIN
+    if (mneeQ && isBounce0 && (gCam.aovFlags.x & 4u) == 0u && any(radDiff + radSpec > 0.0) && cvSmsOn()) {
+        // Specular manifold sampling (caustics_vcm.slang A2): the light as the straight ray sees it plus every
+        // receiver -> caustic glass -> light chain to the same light point, on the line or off it (the path tracer
+        // culls them all: WF_MNEE_CULL). A straight ray blocked by the glass adds no direct light: its chain is SMS's.
+        float3 direct = (visCode == 0u) ? visWeight : float3(0.0);
+        CvMneeResult smsRes;
+        float3 smsW = evalSmsCaustic(sr.originTmax.xyz, sDir, sr.originTmax.w, glassRng, (meta & WF_SM_PHOTON_LIGHT) != 0u, smsRes);
+        uint mRng = asuint(glassRng) ^ (fullPx * 0x9E3779B9u);
+        float directTr = 0.0;
+        if (any(direct > 0.0)) {
+            directTr = wfShadowSegTr(sr.originTmax.xyz, sDir, sr.originTmax.w, mRng);
+            direct *= directTr;
+        }
+        if (smsRes.valid) {
+            bool distantL = sr.originTmax.w > 1e10;
+            float3 xL = sr.originTmax.xyz + sDir * sr.originTmax.w;
+            float3 lD = distantL ? sDir : normalize(xL - smsRes.lastPos);
+            float lT = distantL ? sr.originTmax.w : length(xL - smsRes.lastPos);
+            smsW *= wfShadowSegTr(smsRes.lastPos, lD, lT, mRng)
+                * wfShadowSegTr(sr.originTmax.xyz, smsRes.dirToFirst, smsRes.firstDist, mRng);
+        } else {
+            smsW = float3(0.0);
+        }
+        visWeight = direct + smsW;
+#if WF_SPECTRAL
+        // the straight part spectral, the caustic chains' (solved at their own hero wavelength) as RGB weights
+        spTot = spTot * directTr + (radDiff + radSpec) * smsW;
+#endif
+        smsFogged = true;
+        blocked = !any(visWeight > 0.0);
+    } else
+#endif
 #if WF_ENABLE_MNEE
     if (visCode != 0u) {
         // MNEE (Hanika 2015): ONLY fire when the shadow ray actually hit smooth solid glass (visCode == 2u),
@@ -4182,6 +4664,9 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
 #else
             visWeight = evalMneeCaustic(sr.originTmax.xyz, sDir, sr.originTmax.w, glassRng);
 #endif
+#if WF_SPECTRAL
+            spTot = (radDiff + radSpec) * visWeight;   // MNEE's chain weight is RGB (its own hero wavelength)
+#endif
             blocked = !any(visWeight > 0.0);
         } else {
             blocked = true;
@@ -4191,6 +4676,7 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
     blocked = (visCode != 0u);
 #endif
     if (blocked) {
+        if (guideProp) guidePushFreeSlot(2u, sr.dirRngPxMeta.y);
 #if WF_ENABLE_AOVS
         // the sample's shadow-catcher probe is in shadow: its catcher value drops from 1 (exit adds it) to 0.25
         uint pdsSlot = wfAovSlot(WF_AOV_PDS);
@@ -4202,6 +4688,7 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
     }
 
     float fogTr = 1.0;
+    if (!smsFogged) {
     // the light segment of a solved MNEE chain: from its last glass vertex toward the light (none inside the glass)
     float3 lightSegO = sr.originTmax.xyz;
     float3 lightSegD = sDir;
@@ -4227,29 +4714,41 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
         fogTr = exp(-od);
     }
 #endif
-    if (fogTr <= 0.0) return;
+    }
+    if (fogTr <= 0.0) {
+        if (guideProp) guidePushFreeSlot(2u, sr.dirRngPxMeta.y);
+        return;
+    }
 
     // Wave 6: the previous guided vertex's pending sample becomes real, scaled by what reaches this vertex
     if (guideProp && sr.dirRngPxMeta.y < gGuide.misc.x) {
         uint pIdx = sr.dirRngPxMeta.y;
         float pend = -asfloat(gGuideSamples[pIdx].data.z);
-        float vis = luma709(max(visWeight, float3(0.0))) * fogTr;
+        float vis = luma(max(visWeight, float3(0.0))) * fogTr;
         float lo = pend * vis;
         if (lo > 0.0 && !isinf(lo)) gGuideSamples[pIdx].data.z = asuint(lo);
+        else guidePushFreeSlot(2u, pIdx);
     }
 
     // M4 guiding: an unoccluded NEE ray from a guided-eligible vertex is a training sample (Le / light pdf)
     uint trainBin = (meta >> WF_SM_NBIN_SHIFT) & 7u;
-    if (trainBin < 6u && (meta >> 16u) != 0u) {
+    if (trainBin <= GUIDE_BIN_VOLUME && (meta >> 16u) != 0u) {
         float tw = f16tof32(meta >> 16u) * fogTr;
-        guideAppendTrainSample(guidePackTrainSample(sr.originTmax.xyz, guideBinAxis(trainBin), sDir,
-                                                    min(sr.originTmax.w, GUIDE_FAR), tw, 1.0));
+        guideAppendTrainSample(guidePackTrainSampleBin(sr.originTmax.xyz, trainBin, sDir,
+                                                       min(sr.originTmax.w, GUIDE_FAR), tw, 1.0));
     }
 
     // M4: a sample whose pixel-filter weight is negative (Mitchell) subtracts
     float fsign = ((meta & WF_SM_FILTER_NEG) != 0u) ? -1.0 : 1.0;
+#if WF_SPECTRAL
+    // Luna (e): the film's light split into the diffuse / specular sums by the RGB contribution's own parts
+    float3 dFrac = radDiff / max(radDiff + radSpec, float3(1e-20));
+    float3 d = wfSanitize(spTot * dFrac * fogTr) * fsign;
+    float3 s = wfSanitize(spTot * (1.0 - dFrac) * fogTr) * fsign;
+#else
     float3 d = wfSanitize(radDiff * visWeight * fogTr) * fsign;
     float3 s = wfSanitize(radSpec * visWeight * fogTr) * fsign;
+#endif
     uint sb = fullPx * WF_SUM_STRIDE;
     wfAddDiffSpec(sb, d, s);
     float lum = ((gPush.p2 & WF_P2_NO_LUM) != 0u) ? 0.0 : (wfOutLum((d + s) * fsign) * fsign);
@@ -4339,7 +4838,8 @@ void csWfExit(uint3 tid : SV_DispatchThreadID) {
     // DLSS-RR reads its sample-0 guide images instead (resolve)
     if ((st.guideEmit.x & 0x80000000u) != 0u && (gCam.aovFlags.x & 16u) == 0u && (gPush.p2 & WF_P2_NO_GUIDES) == 0u) {
         wfAtomicAddF3(sb + WF_SUM_ALB, wfUnpackFrac10(st.guideEmit.x & 0x3FFFFFFFu));
-        wfAtomicAddF3(sb + WF_SUM_NRM, wfUnpackOct(st.guideEmit.y));
+        bool specNrm = (gCam.sceneParams.z & WF_SCENE_SPECTRAL) != 0u;  // Rank 12: 8 + 8 bits there
+        wfAtomicAddF3(sb + WF_SUM_NRM, specNrm ? wfUnpackOct16(st.guideEmit.y & 0xFFFFu) : wfUnpackOct(st.guideEmit.y));
     }
 }
 #endif
@@ -4469,19 +4969,76 @@ void csWfSortScatter(uint3 tid : SV_DispatchThreadID) {
 #endif
 
 // =====================================================================
-// STAGES 11..13 (Luna v3 M3): material-ID counting sort of the shade queues
-//   key = queue * 256 + (materialIndex & 255) (queue 0 = simpleQ, 1 = svmQ); runs after intersect when the step
-//   has at least WF_MSORT_MIN_HITS hits (below that the sort costs more than the divergence it saves) and writes
-//   both queues, sorted, into the rayQ[ia] region intersect just consumed: simple keys first, then SVM. Shade reads
-//   them there when WFC_MSORT_ON = 1. Dispatched with intersect's args (>= hits).
+// STAGES 11..13 (Luna v3 M3): material-ID counting sort of all active non-SER shade queues
+//   Sorts WFC_SIMPLE, WFC_EXT, WFC_SVM and WFC_SVM_HAIR (skipping any queue whose WF_P2_SER_* bit is set) into
+//   rayQ[ia] in queue order. The 512 bins are partitioned power-of-two across eligible active queues (512 / 256 / 128
+//   bins per queue); materials < binsPerQ map 1:1, and >= binsPerQ mix with pcgHash(mat / binsPerQ) so IDs never
+//   modulo-256 alias. Shade reads them via WFC_MSORT_ON's bitmask when >= WF_MSORT_MIN_HITS hits ran.
 // =====================================================================
+#if (WF_STAGE == 11) || (WF_STAGE == 12) || (WF_STAGE == 13)
+void wfMsortSetup(
+    out uint cnt[4],
+    out uint activeIdx[4],
+    out uint activeMask,
+    out uint nActive,
+    out uint total,
+    out uint binsPerQ
+) {
+    uint p2 = gPush.p2;
+    bool extOn = (p2 & WF_P2_EXT_SPLIT) != 0u;
+    bool svmOn = (p2 & WF_P2_SVM_ON) != 0u;
+    bool hairOn = svmOn && ((p2 & WF_P2_SVM_SPLIT) != 0u);
+    bool useQ[4] = {
+        (p2 & WF_P2_SER_SIMPLE) == 0u,
+        extOn && ((p2 & WF_P2_SER_EXT) == 0u),
+        svmOn && ((p2 & WF_P2_SER_SVM) == 0u),
+        hairOn && ((p2 & WF_P2_SER_HAIR) == 0u)
+    };
+    uint rawCnt[4] = {
+        gWfCounters[WFC_SIMPLE],
+        gWfCounters[WFC_EXT],
+        gWfCounters[WFC_SVM],
+        gWfCounters[WFC_SVM_HAIR]
+    };
+    nActive = 0u;
+    activeMask = 0u;
+    total = 0u;
+    [unroll]
+    for (uint q = 0u; q < 4u; ++q) {
+        cnt[q] = useQ[q] ? rawCnt[q] : 0u;
+        activeIdx[q] = nActive;
+        if (useQ[q]) {
+            nActive += 1u;
+            activeMask |= (1u << q);
+            total += rawCnt[q];
+        }
+    }
+    binsPerQ = (nActive <= 1u) ? 512u : ((nActive == 2u) ? 256u : 128u);
+}
+#endif
+
 #if (WF_STAGE == 11) || (WF_STAGE == 13)
-uint wfMsortKey(uint i, uint sc, out uint slot) {
+uint wfMsortKey(uint i, uint cnt[4], uint activeIdx[4], uint binsPerQ, out uint slot) {
     uint P = gPush.poolSize;
-    bool isSvm = i >= sc;
-    slot = isSvm ? gWfQueues[3u * P + (i - sc)] : gWfQueues[2u * P + i];
+    uint c0 = cnt[0], c01 = c0 + cnt[1], c012 = c01 + cnt[2];
+    uint q;
+    if (i < c0) {
+        q = 0u;
+        slot = gWfQueues[2u * P + i];
+    } else if (i < c01) {
+        q = 1u;
+        slot = gWfQueues[3u * P - 1u - (i - c0)];
+    } else if (i < c012) {
+        q = 2u;
+        slot = gWfQueues[3u * P + (i - c01)];
+    } else {
+        q = 3u;
+        slot = gWfQueues[4u * P - 1u - (i - c012)];
+    }
     uint mat = gInstances[gWfHits[slot].instIdx].materialIndex;
-    return (isSvm ? 256u : 0u) + (mat & 255u);
+    uint hi = mat / binsPerQ;
+    uint sub = (hi == 0u) ? mat : ((mat ^ pcgHash(hi)) & (binsPerQ - 1u));
+    return activeIdx[q] * binsPerQ + sub;
 }
 #endif
 
@@ -4493,12 +5050,12 @@ groupshared uint gsMsortCnt[512];
 void csWfMatSortCount(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
     for (uint b = gtid.x; b < 512u; b += 64u) gsMsortCnt[b] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    uint sc = gWfCounters[WFC_SIMPLE];
-    uint total = sc + gWfCounters[WFC_SVM];
-    bool on = total >= WF_MSORT_MIN_HITS;
+    uint cnt[4], activeIdx[4], activeMask, nActive, total, binsPerQ;
+    wfMsortSetup(cnt, activeIdx, activeMask, nActive, total, binsPerQ);
+    bool on = (activeMask != 0u) && (total >= WF_MSORT_MIN_HITS);
     if (on && tid.x < total) {
         uint slot;
-        uint key = wfMsortKey(tid.x, sc, slot);
+        uint key = wfMsortKey(tid.x, cnt, activeIdx, binsPerQ, slot);
         InterlockedAdd(gsMsortCnt[key], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -4530,8 +5087,9 @@ void csWfMatSortPrefix(uint3 gtid : SV_GroupThreadID) {
     }
     gWfCounters[WFC_MSORT_OFF + b] = gsMsortScan[b] - c;
     if (b == 511u) {
-        uint total = gWfCounters[WFC_SIMPLE] + gWfCounters[WFC_SVM];
-        gWfCounters[WFC_MSORT_ON] = (total >= WF_MSORT_MIN_HITS && gsMsortScan[511u] == total) ? 1u : 0u;
+        uint cnt[4], activeIdx[4], activeMask, nActive, total, binsPerQ;
+        wfMsortSetup(cnt, activeIdx, activeMask, nActive, total, binsPerQ);
+        gWfCounters[WFC_MSORT_ON] = (activeMask != 0u && total >= WF_MSORT_MIN_HITS && gsMsortScan[511u] == total) ? activeMask : 0u;
     }
 }
 #endif
@@ -4546,12 +5104,12 @@ void csWfMatSortScatter(uint3 tid : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     for (uint b = gtid.x; b < 512u; b += 64u) gsMsortScatCnt[b] = 0u;
     GroupMemoryBarrierWithGroupSync();
     bool on = gWfCounters[WFC_MSORT_ON] != 0u;
-    uint sc = gWfCounters[WFC_SIMPLE];
-    uint total = sc + gWfCounters[WFC_SVM];
+    uint cnt[4], activeIdx[4], activeMask, nActive, total, binsPerQ;
+    wfMsortSetup(cnt, activeIdx, activeMask, nActive, total, binsPerQ);
     bool valid = on && tid.x < total;
     uint slot = 0u, key = 0u, localOff = 0u;
     if (valid) {
-        key = wfMsortKey(tid.x, sc, slot);
+        key = wfMsortKey(tid.x, cnt, activeIdx, binsPerQ, slot);
         InterlockedAdd(gsMsortScatCnt[key], 1u, localOff);
     }
     GroupMemoryBarrierWithGroupSync();

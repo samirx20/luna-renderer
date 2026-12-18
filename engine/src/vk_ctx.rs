@@ -30,8 +30,9 @@ pub const GPU_WAIT_TIMEOUT_SECS: u64 = 10;
 /// The error every call returns once a context is lost (a wait timed out, or the driver said VK_ERROR_DEVICE_LOST).
 pub const GPU_LOST_ERROR: &str = "the graphics card stopped answering (Luna's GPU device is lost)";
 
-/// Set once any context of this process is lost (`any_device_lost`): the host shows the view as stopped.
-static ANY_DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The contexts of this process that are lost and not let go yet (`any_device_lost`): the host lets go of their engine
+/// and makes a new one.
+static LOST_CONTEXTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `ROSTRUM_RT_SHARE_TRACE=1`: one stderr line per step of the shared picture's handover, here each async submit with
 /// its semaphore operations (the host prints the picture's serial right after the frame that signals).
@@ -54,9 +55,10 @@ fn exported_range() -> vk::ImageSubresourceRange {
 /// Async submits so far (every context), numbered in the share trace.
 static ASYNC_SUBMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Whether any Luna context in this process has been lost (a GPU wait timed out or the device was lost).
+/// Whether a Luna context of this process is lost (a GPU wait timed out or the device was lost). False again once every
+/// lost one was dropped: a context made after that is a new device.
 pub fn any_device_lost() -> bool {
-    ANY_DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire)
+    LOST_CONTEXTS.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 /// `file:line` of a call site, the file without its folders (no machine paths in the log).
@@ -189,6 +191,9 @@ pub struct VkContext {
     /// `VK_NV_ray_tracing_motion_blur` (+ its `VK_KHR_ray_tracing_pipeline` dependency) enabled with the
     /// `rayTracingMotionBlur` feature: `accel::Tlas::build_motion` may run on this device.
     pub supports_motion_blur: bool,
+    /// LUNA-NEXT rank 5: `VK_NV_ray_tracing_linear_swept_spheres` enabled with `linearSweptSpheres` (hardware hair
+    /// BLASes, curves.rs CurvePath::Lss).
+    pub supports_lss: bool,
     pub supports_memory_budget: bool,
     /// VK_KHR_ray_query + VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations enabled (hardware RT).
     pub supports_rt: bool,
@@ -205,20 +210,36 @@ pub struct VkContext {
     /// accumulation kernels bind their `_af` variants (native OpAtomicFAddEXT on storage buffers). Without it the
     /// plain variants add floats with a compare-exchange loop (common.slang `wfAtomicAddF`).
     pub supports_atomic_float_add: bool,
-    /// Luna v3 M4: `VK_NV_ray_tracing_invocation_reorder` (Shader Execution Reordering) is advertised with its
-    /// `rayTracingInvocationReorder` feature and `VK_KHR_ray_tracing_pipeline` (SER reorders RT-pipeline
-    /// invocations; inline ray queries in compute cannot use it).
+    /// LUNA-NEXT rank 3: `VK_EXT_ray_tracing_invocation_reorder` (Shader Execution Reordering, the cross-vendor
+    /// extension the wavefront's SER shade kernels are built for: wavefront.slang `rgWfShade`) is advertised with its
+    /// `rayTracingInvocationReorder` feature and `VK_KHR_ray_tracing_pipeline` with `rayTracingPipeline` (SER
+    /// reorders RT-pipeline invocations; inline ray queries in compute cannot use it).
     pub supports_hw_ser: bool,
-    /// `ROSTRUM_RT_HW_SER` resolved against the device (resolve_hw_ser): true = the wavefront may reorder with
-    /// hardware SER. No kernel consumes it yet (the hit-object RT-pipeline intersect is not built), so the
-    /// wavefront keeps its software Morton sort either way; the flag is reported in the GPU log line.
+    /// Only the older `VK_NV_ray_tracing_invocation_reorder` is advertised (a driver before the EXT): reported in the
+    /// GPU log line; the wavefront keeps its software sorts there.
+    pub ser_nv_only: bool,
+    /// `ROSTRUM_RT_HW_SER` resolved against the device (resolve_hw_ser): true = the EXT extension, its feature and
+    /// `rayTracingPipeline` are enabled and the wavefront's shade queues run as SER raygen launches (renderer.rs
+    /// `SerShadePipeline`); false = the compute shade kernels with the software Morton + material sorts.
     pub hw_ser: bool,
+    /// `VK_KHR_ray_tracing_pipeline` entry points (Some only when `hw_ser`).
+    pub rt_pipeline: Option<khr::ray_tracing_pipeline::Device>,
+    /// LUNA-NEXT rank 14: VK_EXT_opacity_micromap enabled with `micromap` (alpha cut-out BLASes, omm.rs); its entry
+    /// points (Some exactly then).
+    pub supports_omm: bool,
+    pub omm: Option<ash::ext::opacity_micromap::Device>,
+    /// The ray-tracing pipeline's shader group handle size and alignments (shader binding tables), 0 without `hw_ser`.
+    pub rt_handle_size: u32,
+    pub rt_handle_align: u32,
+    pub rt_base_align: u32,
     /// Streaming multiprocessors / compute units (VK_NV_shader_sm_builtins `shaderSMCount`, or
     /// VK_AMD_shader_core_properties engines x arrays x CUs); 0 = unknown (vram_budget skips its SM cap).
     pub sm_count: u32,
     /// `limits.maxStorageBufferRange` in bytes: the largest storage buffer one descriptor may cover (the wavefront
     /// path pool is capped so each of its buffers fits).
     pub max_storage_buffer_range: u64,
+    /// `limits.maxImageDimension2D`: the longest side of a picture this device takes (textures.rs `fitted`).
+    pub max_image_side: u32,
     /// Slots of the path tracer's bindless texture array (binding 9, update-after-bind): `types::
     /// bindless_texture_capacity` of the device's `maxDescriptorSetUpdateAfterBind{SampledImages,Samplers}` and
     /// `maxPerStageDescriptorUpdateAfterBind{SampledImages,Samplers}`.
@@ -525,24 +546,42 @@ impl VkContext {
         if supports_atomic_float_add {
             dev_exts.push(ext::shader_atomic_float::NAME.as_ptr());
         }
-        // Luna v3 M4: hardware Shader Execution Reordering probe (properties / features of an advertised extension
-        // may be queried without enabling it; it is not enabled while no kernel uses it)
-        let supports_hw_ser = {
-            let mut ser = vk::PhysicalDeviceRayTracingInvocationReorderFeaturesNV::default();
-            let advertised = supports_rt
-                && has_dev_ext(ash::nv::ray_tracing_invocation_reorder::NAME)
-                && has_dev_ext(khr::ray_tracing_pipeline::NAME);
-            if advertised {
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut ser);
+        // LUNA-NEXT rank 3: hardware Shader Execution Reordering. The EXT extension (the one the SER kernels are built
+        // for) with its feature and the ray-tracing pipeline feature; the NV one alone is only reported.
+        let pipeline_advertised = supports_rt && has_dev_ext(khr::ray_tracing_pipeline::NAME);
+        let (supports_hw_ser, ser_nv_only) = {
+            let mut ser = SerFeaturesExt::default();
+            let mut pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
+            let ext_advertised = pipeline_advertised && has_dev_ext(SER_EXT_NAME);
+            if ext_advertised {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut pipe);
+                ser.p_next = f2.p_next;
+                f2.p_next = (&mut ser as *mut SerFeaturesExt).cast();
                 unsafe { instance.get_physical_device_features2(physical_device, &mut f2) };
             }
-            advertised && ser.ray_tracing_invocation_reorder != 0
+            let ext_ok = ext_advertised && ser.ray_tracing_invocation_reorder != 0 && pipe.ray_tracing_pipeline != 0;
+            let nv = pipeline_advertised && has_dev_ext(ash::nv::ray_tracing_invocation_reorder::NAME);
+            (ext_ok, !ext_ok && nv)
         };
         let hw_ser = resolve_hw_ser(
             HwSerPolicy::from_env(std::env::var("ROSTRUM_RT_HW_SER").ok().as_deref()),
             supports_hw_ser,
             HW_SER_KERNEL_BUILT,
         );
+        if hw_ser {
+            if !dev_exts.iter().any(|&p| unsafe { CStr::from_ptr(p) } == khr::ray_tracing_pipeline::NAME) {
+                dev_exts.push(khr::ray_tracing_pipeline::NAME.as_ptr());
+            }
+            dev_exts.push(SER_EXT_NAME.as_ptr());
+        }
+        let (rt_handle_size, rt_handle_align, rt_base_align) = if hw_ser {
+            let mut rtp = vk::PhysicalDeviceRayTracingPipelinePropertiesKHR::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut rtp);
+            unsafe { instance.get_physical_device_properties2(physical_device, &mut p2) };
+            (rtp.shader_group_handle_size, rtp.shader_group_handle_alignment.max(1), rtp.shader_group_base_alignment.max(1))
+        } else {
+            (0, 0, 0)
+        };
         // SM / CU count for the VRAM budget's path-pool cap (properties of a supported extension may be queried
         // without enabling it).
         let sm_count = {
@@ -609,6 +648,40 @@ impl VkContext {
             dev_exts.push(ash::nv::ray_tracing_motion_blur::NAME.as_ptr());
         }
 
+        // LUNA-NEXT rank 5: hardware linear swept spheres for hair (ash 0.38 predates the extension: curves.rs raw
+        // structs). `ROSTRUM_RT_CURVES=analytic|tubes` keeps it off the device.
+        let supports_lss = {
+            let advertised = supports_rt && has_dev_ext(crate::curves::LSS_EXT_NAME);
+            let mut lss = crate::curves::LssFeaturesNv::default();
+            if advertised {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default();
+                f2.p_next = (&mut lss as *mut crate::curves::LssFeaturesNv).cast();
+                unsafe { instance.get_physical_device_features2(physical_device, &mut f2) };
+            }
+            let wanted = !matches!(
+                crate::curves::curve_path_from_env(std::env::var("ROSTRUM_RT_CURVES").ok().as_deref()),
+                Some(crate::curves::CurvePath::Analytic) | Some(crate::curves::CurvePath::Tubes)
+            );
+            advertised && lss.linear_swept_spheres != 0 && wanted
+        };
+        if supports_lss {
+            dev_exts.push(crate::curves::LSS_EXT_NAME.as_ptr());
+        }
+        // LUNA-NEXT rank 14: opacity micromaps for alpha cut-outs (ROSTRUM_RT_OMM=0 keeps them off the device)
+        let supports_omm = {
+            let advertised = supports_rt && has_dev_ext(ash::ext::opacity_micromap::NAME);
+            let mut omm = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default();
+            if advertised {
+                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut omm);
+                unsafe { instance.get_physical_device_features2(physical_device, &mut f2) };
+            }
+            let wanted = crate::omm::omm_mode_from_env(std::env::var("ROSTRUM_RT_OMM").ok().as_deref()).is_some();
+            advertised && omm.micromap != 0 && wanted
+        };
+        if supports_omm {
+            dev_exts.push(ash::ext::opacity_micromap::NAME.as_ptr());
+        }
+
         let mut feat_as = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
             .acceleration_structure(true);
         let mut feat_rq = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -653,6 +726,22 @@ impl VkContext {
         if supports_motion_blur {
             feat2 = feat2.push_next(&mut feat_mb);
         }
+        let mut feat_pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
+        let mut feat_ser = SerFeaturesExt { ray_tracing_invocation_reorder: vk::TRUE, ..Default::default() };
+        if hw_ser {
+            feat2 = feat2.push_next(&mut feat_pipe);
+            feat_ser.p_next = feat2.p_next;
+            feat2.p_next = (&mut feat_ser as *mut SerFeaturesExt).cast();
+        }
+        let mut feat_omm = vk::PhysicalDeviceOpacityMicromapFeaturesEXT::default().micromap(true);
+        if supports_omm {
+            feat2 = feat2.push_next(&mut feat_omm);
+        }
+        let mut feat_lss = crate::curves::LssFeaturesNv { linear_swept_spheres: vk::TRUE, ..Default::default() };
+        if supports_lss {
+            feat_lss.p_next = feat2.p_next;
+            feat2.p_next = (&mut feat_lss as *mut crate::curves::LssFeaturesNv).cast();
+        }
 
         let priorities = [1.0f32];
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
@@ -693,6 +782,8 @@ impl VkContext {
         .map_err(|e| format!("create async_fence: {e}"))?;
 
         let accel_struct = khr::acceleration_structure::Device::new(&instance, &device);
+        let rt_pipeline = hw_ser.then(|| khr::ray_tracing_pipeline::Device::new(&instance, &device));
+        let omm = supports_omm.then(|| ash::ext::opacity_micromap::Device::new(&instance, &device));
         let ext_mem_win32 = if supports_win32_interop {
             Some(khr::external_memory_win32::Device::new(&instance, &device))
         } else {
@@ -745,6 +836,7 @@ impl VkContext {
             supports_fd_interop,
             supports_sparse_residency,
             supports_motion_blur,
+            supports_lss,
             supports_memory_budget,
             supports_rt,
             supports_graphics,
@@ -754,9 +846,17 @@ impl VkContext {
             max_sampler_anisotropy,
             supports_atomic_float_add,
             supports_hw_ser,
+            ser_nv_only,
             hw_ser,
+            rt_pipeline,
+            supports_omm,
+            omm,
+            rt_handle_size,
+            rt_handle_align,
+            rt_base_align,
             sm_count,
             max_storage_buffer_range,
+            max_image_side: dev_props.limits.max_image_dimension2_d,
             max_bindless_textures,
             max_raster_textures,
             timestamp_period_ns,
@@ -773,7 +873,7 @@ impl VkContext {
         };
         let (tot_b, usage_b, budget_b) = ctx.query_vram_budget();
         eprintln!(
-            "[rostrum-rt] GPU #{}: {} | VRAM total={} MB budget={} MB free={} MB (ext_memory_budget={}) rt={} graphics={} bc={} aniso={} atomic_f32_add={} hw_ser={}/{} sm={} sparse={} motion_blur={} fd_interop={}",
+            "[rostrum-rt] GPU #{}: {} | VRAM total={} MB budget={} MB free={} MB (ext_memory_budget={}) rt={} graphics={} bc={} aniso={} atomic_f32_add={} hw_ser={}/{}{} sm={} sparse={} motion_blur={} fd_interop={}",
             ctx.device_index,
             ctx.device_name,
             tot_b / (1024 * 1024),
@@ -787,6 +887,7 @@ impl VkContext {
             ctx.supports_atomic_float_add,
             ctx.supports_hw_ser,
             ctx.hw_ser,
+            if ctx.ser_nv_only { " (NV only: software sort)" } else { "" },
             ctx.sm_count,
             ctx.supports_sparse_residency,
             ctx.supports_motion_blur,
@@ -918,6 +1019,40 @@ impl VkContext {
         budget.saturating_sub(usage)
     }
 
+    /// LUNA-NEXT rank 4 (out-of-core geometry): bytes the driver's memory budget still allows in the heaps that are
+    /// not device-local (the system RAM the GPU maps); 0 when unknown (no VK_EXT_memory_budget).
+    pub fn host_heap_free(&self) -> u64 {
+        if !self.supports_memory_budget {
+            return 0;
+        }
+        let mut budget_props = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget_props);
+        unsafe {
+            self.instance.get_physical_device_memory_properties2(self.physical_device, &mut props2);
+        }
+        let mp = props2.memory_properties;
+        (0..mp.memory_heap_count as usize)
+            .filter(|&i| !mp.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|i| budget_props.heap_budget[i].saturating_sub(budget_props.heap_usage[i]))
+            .sum()
+    }
+
+    /// A memory type of `type_bits` with every flag of `want` and none of `avoid` (system RAM the GPU reads: want
+    /// HOST_VISIBLE, avoid DEVICE_LOCAL, so a resizable-BAR type, which is VRAM, is never taken for it).
+    pub fn find_memory_type_without(
+        &self,
+        type_bits: u32,
+        want: vk::MemoryPropertyFlags,
+        avoid: vk::MemoryPropertyFlags,
+    ) -> Result<u32, String> {
+        (0..self.mem_props.memory_type_count)
+            .find(|&i| {
+                let f = self.mem_props.memory_types[i as usize].property_flags;
+                (type_bits & (1 << i)) != 0 && f.contains(want) && !f.intersects(avoid)
+            })
+            .ok_or_else(|| format!("No Vulkan memory type with {want:?} and without {avoid:?} (bits={type_bits:#x})"))
+    }
+
     pub fn vram_safety_reserve(&self) -> u64 {
         (self.total_vram_bytes / 8).clamp(384 * 1024 * 1024, 1024 * 1024 * 1024)
     }
@@ -952,9 +1087,9 @@ impl VkContext {
     /// Marks the context lost (and the process: `any_device_lost`); `why` is printed the first time only.
     pub fn mark_lost(&self, why: &str) {
         if !self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
-            eprintln!("[rostrum-rt] {why}; Luna's GPU work stops here (every later call fails at once)");
+            LOST_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            eprintln!("[rostrum-rt] {why}; this device's work stops here (every later call fails at once)");
         }
-        ANY_DEVICE_LOST.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// The bounded form of `vkWaitForFences(all)`: at most `GPU_WAIT_TIMEOUT_SECS`. A timeout or a lost device marks
@@ -1132,6 +1267,17 @@ impl VkContext {
                  {out} handed out to EXTERNAL (GENERAL) last"
             );
         }
+    }
+
+    /// What a buffer, image or descriptor about to be freed, rebound or rewritten may still be in use by: the last
+    /// async frame. Every other submission is waited for before its call returns (`submit_one_shot`, sparse binds,
+    /// the wavefront `CmdRing` at render end), and a deferred texture upload writes only its own new image
+    /// (`GpuTexture::destroy` waits for those). So unlike `wait_idle` this never waits behind queued texture uploads:
+    /// a resize, an edit or a streaming tick costs at most the frame in flight. `wait_idle` stays for teardown.
+    #[track_caller]
+    pub fn wait_in_flight(&self) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.wait_async_at(&site)
     }
 
     /// The last `submit_async` done. Only a submission that was queued is waited for (`async_pending`): a fence reset
@@ -1769,8 +1915,11 @@ impl Drop for VkContext {
             crate::accel::set_motion_blur_device_enabled(false);
         }
         // a context that stopped answering is left as it is: destroying a device with work still on its queue may
-        // block in the driver for ever (the window closing would hang); the process ends soon anyway
+        // block in the driver for ever (the window, making its picture again or closing, would hang)
         if self.is_lost() || self.wait_idle().is_err() {
+            if self.is_lost() {
+                LOST_CONTEXTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
             eprintln!("[rostrum-rt] the GPU device was lost: its Vulkan objects are left to the driver");
             return;
         }
@@ -1835,9 +1984,30 @@ impl HwSerPolicy {
     }
 }
 
-/// Whether the wavefront ships a hit-object (RT-pipeline) intersect kernel that can reorder with hardware SER.
-/// false: Luna's intersect is an inline ray-query compute kernel; SER applies to RT-pipeline invocations only.
-pub const HW_SER_KERNEL_BUILT: bool = false;
+/// Whether the wavefront ships SER kernels: raygen variants of its shade kernels (wavefront.slang `rgWfShade`,
+/// built with WF_SER=1) that reorder their invocations by the hit's material before shading.
+pub const HW_SER_KERNEL_BUILT: bool = true;
+
+/// `VK_EXT_ray_tracing_invocation_reorder` (ash 0.38 predates it: its name and feature struct are written here).
+pub const SER_EXT_NAME: &CStr = c"VK_EXT_ray_tracing_invocation_reorder";
+
+/// `VkPhysicalDeviceRayTracingInvocationReorderFeaturesEXT`
+/// (`VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_EXT` = 1000581000).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SerFeaturesExt {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut std::ffi::c_void,
+    pub ray_tracing_invocation_reorder: vk::Bool32,
+}
+
+pub const SER_FEATURES_EXT_STYPE: vk::StructureType = vk::StructureType::from_raw(1_000_581_000);
+
+impl Default for SerFeaturesExt {
+    fn default() -> Self {
+        SerFeaturesExt { s_type: SER_FEATURES_EXT_STYPE, p_next: std::ptr::null_mut(), ray_tracing_invocation_reorder: vk::FALSE }
+    }
+}
 
 /// Hardware SER is used when the policy allows it, the device supports it and a kernel exists to use it; every
 /// other case keeps the software Morton ray sort.
@@ -1880,6 +2050,16 @@ mod tests {
         assert_eq!(HwSerPolicy::from_env(Some("Off")), HwSerPolicy::Off);
         assert_eq!(HwSerPolicy::from_env(Some("0")), HwSerPolicy::Off);
         assert_eq!(HwSerPolicy::from_env(Some("maybe")), HwSerPolicy::Auto);
+    }
+
+    #[test]
+    fn the_ser_feature_struct_is_laid_out_as_vulkans() {
+        // sType (4) + pad (4) + pNext (8) + VkBool32 (4) + pad (4) on 64-bit
+        assert_eq!(std::mem::offset_of!(SerFeaturesExt, p_next), std::mem::size_of::<usize>());
+        assert_eq!(std::mem::offset_of!(SerFeaturesExt, ray_tracing_invocation_reorder), 2 * std::mem::size_of::<usize>());
+        assert_eq!(SerFeaturesExt::default().s_type.as_raw(), 1_000_581_000);
+        assert_eq!(SER_EXT_NAME.to_str().unwrap(), "VK_EXT_ray_tracing_invocation_reorder");
+        assert!(HW_SER_KERNEL_BUILT);
     }
 
     #[test]

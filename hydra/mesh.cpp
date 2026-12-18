@@ -1,4 +1,5 @@
 #include "instancer.h"
+#include "mesh_parts.h"
 #include "prims.h"
 #include "subdiv_adaptive.h"
 
@@ -69,17 +70,22 @@ Primvar FindSecondaryUv(HdSceneDelegate *sd, SdfPath const &id)
 
 // Hydra interpolation -> element: Constant 0, Uniform the face, FaceVarying the face-vertex (corner), Vertex /
 // Varying the point.
-template <class T> bool Fetch(Primvar const &pv, int face, int vertex, int corner, T *out)
+template <class T>
+bool FetchArray(VtArray<T> const &a, HdInterpolation interp, int face, int vertex, int corner, T *out)
 {
-    if (!pv.value.IsHolding<VtArray<T>>()) return false;
-    VtArray<T> const &a = pv.value.UncheckedGet<VtArray<T>>();
-    size_t i = pv.interp == HdInterpolationConstant ? 0
-             : pv.interp == HdInterpolationUniform  ? size_t(face)
-             : pv.interp == HdInterpolationFaceVarying ? size_t(corner)
-                                                     : size_t(vertex);
+    size_t i = interp == HdInterpolationConstant   ? 0
+             : interp == HdInterpolationUniform    ? size_t(face)
+             : interp == HdInterpolationFaceVarying ? size_t(corner)
+                                                   : size_t(vertex);
     if (i >= a.size()) return false;
     *out = a[i];
     return true;
+}
+
+template <class T> bool Fetch(Primvar const &pv, int face, int vertex, int corner, T *out)
+{
+    return pv.value.IsHolding<VtArray<T>>() &&
+           FetchArray(pv.value.UncheckedGet<VtArray<T>>(), pv.interp, face, vertex, corner, out);
 }
 
 template <class T> T Constant(HdSceneDelegate *sd, SdfPath const &id, char const *name, T fallback)
@@ -114,6 +120,25 @@ static void SampleShutterXforms(HdSceneDelegate *sd, SdfPath const &id, RtMeshDa
         d.xformT1 = vals[n - 1];
         d.hasMotion = true;
     }
+}
+
+// LUNA-NEXT rank 6: the prim's points at the first and last of their samples over the shutter (deformation blur),
+// when those span time and differ; else none.
+static void SampleShutterPoints(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &d)
+{
+    constexpr size_t kMax = 16;
+    float times[kMax];
+    VtValue vals[kMax];
+    size_t n = std::min(sd->SamplePrimvar(id, HdTokens->points, kMax, times, vals), kMax);
+    d.pointsT0.clear();
+    d.pointsT1.clear();
+    if (n < 2 || !(times[n - 1] > times[0])) return;
+    if (!vals[0].IsHolding<VtVec3fArray>() || !vals[n - 1].IsHolding<VtVec3fArray>()) return;
+    VtVec3fArray const &a = vals[0].UncheckedGet<VtVec3fArray>();
+    VtVec3fArray const &b = vals[n - 1].UncheckedGet<VtVec3fArray>();
+    if (a.empty() || a.size() != b.size() || a == b) return;
+    d.pointsT0.assign(a.begin(), a.end());
+    d.pointsT1.assign(b.begin(), b.end());
 }
 
 // Float bits for exact welding keys (-0 folds into +0).
@@ -156,8 +181,88 @@ GfVec3f AnyPerpendicular(GfVec3f const &n)
 struct Corner {
     RtHostVertex v;
     float mask = 1.0f;
-    uint32_t point = 0;  // the Hydra point it came from (RtMeshData::vertexPoint)
+    uint32_t point = 0;   // the Hydra point it came from (RtMeshData::vertexPoint)
+    uint32_t face = 0;    // the Hydra face / corner indices (for shutter-sampled normals)
+    uint32_t corner = 0;
 };
+
+std::vector<GfVec3f> ComputeSmoothNormals(GfVec3f const *pts, size_t np, VtIntArray const &counts,
+                                          VtIntArray const &idx, bool flip)
+{
+    std::vector<GfVec3f> smooth(np, GfVec3f(0));
+    size_t const idxCount = idx.size();
+    for (size_t f = 0, k = 0; f < counts.size(); k += size_t(std::max(counts[f], 0)), ++f) {
+        if (k + size_t(std::max(counts[f], 0)) > idxCount) break;
+        for (int j = 1; j + 1 < counts[f]; ++j) {
+            int a = idx[k], b = idx[k + j], c = idx[k + j + 1];
+            if (a < 0 || b < 0 || c < 0 || size_t(a) >= np || size_t(b) >= np || size_t(c) >= np) continue;
+            GfVec3f n = GfCross(pts[b] - pts[a], pts[c] - pts[a]) * (flip ? -1.f : 1.f);
+            smooth[a] += n;
+            smooth[b] += n;
+            smooth[c] += n;
+        }
+    }
+    for (GfVec3f &n : smooth) {
+        if (n.GetLength() > 1e-8f) n.Normalize();
+        else n = GfVec3f(0, 1, 0);
+    }
+    return smooth;
+}
+
+void PopulateShutterNormals(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &d, Primvar const &normals,
+                            VtIntArray const &counts, VtIntArray const &idx, bool flip, size_t pointCount,
+                            std::vector<Corner const *> const &kept)
+{
+    if (d.pointsT0.empty() || d.pointsT0.size() != pointCount || d.pointsT1.size() != pointCount) return;
+    size_t const nv = d.vertices.size();
+    if (kept.size() != nv || nv == 0) return;
+    float const orientSign = d.normalsFlipped ? -1.0f : 1.0f;
+    auto normWithSign = [&](GfVec3f n) -> GfVec3f {
+        if (n.GetLength() > 1e-12f) n.Normalize();
+        else n = GfVec3f(0, 1, 0);
+        return n * orientSign;
+    };
+    if (normals.value.IsEmpty()) {
+        std::vector<GfVec3f> s0 = ComputeSmoothNormals(d.pointsT0.data(), pointCount, counts, idx, flip);
+        std::vector<GfVec3f> s1 = ComputeSmoothNormals(d.pointsT1.data(), pointCount, counts, idx, flip);
+        d.normalsT0.reserve(nv);
+        d.normalsT1.reserve(nv);
+        for (size_t i = 0; i < nv; ++i) {
+            uint32_t const p = kept[i]->point;
+            if (p >= pointCount) {
+                d.normalsT0.clear();
+                d.normalsT1.clear();
+                return;
+            }
+            d.normalsT0.push_back(s0[p] * orientSign);
+            d.normalsT1.push_back(s1[p] * orientSign);
+        }
+        return;
+    }
+    constexpr size_t kMax = 16;
+    float times[kMax];
+    VtValue vals[kMax];
+    size_t n = std::min(sd->SamplePrimvar(id, HdTokens->normals, kMax, times, vals), kMax);
+    if (n < 2 || !(times[n - 1] > times[0])) return;
+    if (!vals[0].IsHolding<VtVec3fArray>() || !vals[n - 1].IsHolding<VtVec3fArray>()) return;
+    VtVec3fArray const &na = vals[0].UncheckedGet<VtVec3fArray>();
+    VtVec3fArray const &nb = vals[n - 1].UncheckedGet<VtVec3fArray>();
+    if (na.empty() || na.size() != nb.size()) return;
+    d.normalsT0.reserve(nv);
+    d.normalsT1.reserve(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        Corner const &c = *kept[i];
+        GfVec3f n0, n1;
+        if (!FetchArray(na, normals.interp, int(c.face), int(c.point), int(c.corner), &n0) ||
+            !FetchArray(nb, normals.interp, int(c.face), int(c.point), int(c.corner), &n1)) {
+            d.normalsT0.clear();
+            d.normalsT1.clear();
+            return;
+        }
+        d.normalsT0.push_back(normWithSign(n0));
+        d.normalsT1.push_back(normWithSign(n1));
+    }
+}
 
 // MikkTSpace tangents (Morten Mikkelsen's method, as Blender / glTF / Unreal bake normal maps against): per triangle,
 // the UV-derived tangent and the handedness of its UV mapping; each corner takes the tangent projected into its
@@ -338,12 +443,72 @@ void ReadRayFlags(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &d, bool re
     d.rayMask = RtRayMaskFromAuthored(rays, holdout);
 }
 
+// A Luna mesh's geometry (what a Sync with clean geometry keeps), moved from `from` into `to`; the rest (transform,
+// visibility, flags, material) is the prim's own.
+void MoveGeom(RtMeshData &from, RtMeshData &to)
+{
+    to.vertices = std::move(from.vertices);
+    to.indices = std::move(from.indices);
+    to.vertexPoint = std::move(from.vertexPoint);
+    to.normalsT0 = std::move(from.normalsT0);
+    to.normalsT1 = std::move(from.normalsT1);
+    to.pointCount = from.pointCount;
+    to.normalsAuthored = from.normalsAuthored;
+    to.normalsFlipped = from.normalsFlipped;
+    to.rowStart = std::move(from.rowStart);
+    to.rowVerts = std::move(from.rowVerts);
+    to.rowsDirty = std::move(from.rowsDirty);  // same geomVersion: renderPass's patch list stays valid
+    to.rowsBase = from.rowsBase;
+    to.rowsAll = from.rowsAll;
+    to.maskShade = std::move(from.maskShade);
+    to.faceOfTri = std::move(from.faceOfTri);
+    to.hasUv1 = from.hasUv1;
+    to.hasVertexColor = from.hasVertexColor;
+    to.displayColor = from.displayColor;
+    to.geomVersion = from.geomVersion;
+    to.subdivCage = std::move(from.subdivCage);
+    to.subdivDiced = std::move(from.subdivDiced);  // same geomVersion: the camera cache stays valid
+    from.vertices.clear();
+    from.indices.clear();
+}
+
+// One part (mesh_parts.h) of the whole mesh's welded geometry: its own vertices and triangles. Live sculpt rows are
+// off for a mesh drawn in parts (normalsAuthored false: RtWriteMeshRows declines, so a stroke syncs it whole), and so is
+// the camera dicing (the cage is the whole mesh's: each part keeps its plain triangulation).
+RtMeshData PartGeom(RtMeshData const &whole, rostrum_parts::Part const &p)
+{
+    RtMeshData g;
+    g.vertices.reserve(p.verts.size());
+    for (uint32_t v : p.verts) {
+        g.vertices.push_back(whole.vertices[v]);
+        if (v < whole.vertexPoint.size()) g.vertexPoint.push_back(whole.vertexPoint[v]);
+        if (v < whole.maskShade.size()) g.maskShade.push_back(whole.maskShade[v]);
+        if (v < whole.normalsT0.size()) g.normalsT0.push_back(whole.normalsT0[v]);
+        if (v < whole.normalsT1.size()) g.normalsT1.push_back(whole.normalsT1[v]);
+    }
+    if (g.vertexPoint.size() != g.vertices.size()) g.vertexPoint.clear();
+    if (g.maskShade.size() != g.vertices.size()) g.maskShade.clear();
+    if (g.normalsT0.size() != g.vertices.size()) g.normalsT0.clear();
+    if (g.normalsT1.size() != g.vertices.size()) g.normalsT1.clear();
+    g.indices = p.indices;
+    g.faceOfTri.reserve(p.tris.size());
+    for (uint32_t t : p.tris) g.faceOfTri.push_back(t < whole.faceOfTri.size() ? whole.faceOfTri[t] : 0u);
+    g.pointCount = whole.pointCount;
+    g.normalsAuthored = false;
+    g.normalsFlipped = whole.normalsFlipped;
+    g.hasUv1 = whole.hasUv1;
+    g.hasVertexColor = whole.hasVertexColor;
+    g.displayColor = whole.displayColor;
+    return g;
+}
+
 }  // namespace
 
 HdRostrumRTMesh::~HdRostrumRTMesh()
 {
     std::lock_guard<std::mutex> g(_scene->lock);
     _scene->meshes.erase(GetId());
+    for (MaterialPart const &p : _parts) _scene->meshes.erase(p.path);
 }
 
 TfTokenVector const &HdRostrumRTMesh::GetBuiltinPrimvarNames() const
@@ -367,33 +532,33 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
                                      HdChangeTracker::DirtyRenderTag)) != 0;
 
     RtMeshData d;
+    // the face subsets in materials of their own, drawn apart (mesh_parts.h): each one's key, material, geometry
+    struct PartData {
+        MaterialPart part;
+        RtMeshData geom;
+    };
+    std::vector<PartData> parts;
+    SdfPath mainMaterial = _mainMaterial;
     bool reuseGeom = false;
     if (!geomDirty) {
         std::lock_guard<std::mutex> g(_scene->lock);
         auto it = _scene->meshes.find(id);
-        if (it != _scene->meshes.end() && !it->second.vertices.empty()) {
-            d.vertices = std::move(it->second.vertices);
-            d.indices = std::move(it->second.indices);
-            d.vertexPoint = std::move(it->second.vertexPoint);
-            d.pointCount = it->second.pointCount;
-            d.normalsAuthored = it->second.normalsAuthored;
-            d.normalsFlipped = it->second.normalsFlipped;
-            d.rowStart = std::move(it->second.rowStart);
-            d.rowVerts = std::move(it->second.rowVerts);
-            d.rowsDirty = std::move(it->second.rowsDirty);  // same geomVersion: renderPass's patch list stays valid
-            d.rowsBase = it->second.rowsBase;
-            d.rowsAll = it->second.rowsAll;
-            d.maskShade = std::move(it->second.maskShade);
-            d.faceOfTri = std::move(it->second.faceOfTri);
-            d.hasUv1 = it->second.hasUv1;
-            d.hasVertexColor = it->second.hasVertexColor;
-            d.displayColor = it->second.displayColor;
-            d.geomVersion = it->second.geomVersion;
-            d.subdivCage = std::move(it->second.subdivCage);
-            d.subdivDiced = std::move(it->second.subdivDiced);  // same geomVersion: the camera cache stays valid
+        bool kept = it != _scene->meshes.end() && !it->second.vertices.empty();
+        for (MaterialPart const &p : _parts) {
+            auto const pit = _scene->meshes.find(p.path);
+            kept = kept && pit != _scene->meshes.end() && !pit->second.vertices.empty();
+        }
+        if (kept) {
+            MoveGeom(it->second, d);
+            for (MaterialPart const &p : _parts) {
+                parts.push_back({p, {}});
+                MoveGeom(_scene->meshes.find(p.path)->second, parts.back().geom);
+            }
             reuseGeom = true;
         }
     }
+
+    SampleShutterPoints(sd, id, d);
 
     if (!reuseGeom) {
         HdMeshTopology topo = GetMeshTopology(sd);
@@ -418,25 +583,7 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         bool flip = topo.GetOrientation() == HdTokens->leftHanded;
 
         std::vector<GfVec3f> smooth;
-        if (normals.value.IsEmpty()) {
-            smooth.assign(points.size(), GfVec3f(0));
-            for (size_t f = 0, k = 0; f < counts.size(); k += counts[f++]) {
-                for (int j = 1; j + 1 < counts[f]; ++j) {
-                    int a = idx[k], b = idx[k + j], c = idx[k + j + 1];
-                    if (a < 0 || b < 0 || c < 0 || size_t(a) >= points.size() || size_t(b) >= points.size() ||
-                        size_t(c) >= points.size())
-                        continue;
-                    GfVec3f n = GfCross(points[b] - points[a], points[c] - points[a]) * (flip ? -1.f : 1.f);
-                    smooth[a] += n;
-                    smooth[b] += n;
-                    smooth[c] += n;
-                }
-            }
-            for (GfVec3f &n : smooth) {
-                if (n.GetLength() > 1e-8f) n.Normalize();
-                else n = GfVec3f(0, 1, 0);
-            }
-        }
+        if (normals.value.IsEmpty()) smooth = ComputeSmoothNormals(points.cdata(), points.size(), counts, idx, flip);
 
         size_t estTris = 0;
         for (int c : counts) if (c >= 3) estTris += size_t(c - 2);
@@ -458,6 +605,8 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
                     if (v < 0 || size_t(v) >= points.size()) { ok = false; break; }
                     RtHostVertex &hv = tri[ci].v;
                     tri[ci].point = uint32_t(v);
+                    tri[ci].face = uint32_t(f);
+                    tri[ci].corner = uint32_t(corner);
                     GfVec3f const &P = points[v];
                     hv.pos[0] = P[0]; hv.pos[1] = P[1]; hv.pos[2] = P[2];
                     GfVec3f N(0, 1, 0);
@@ -502,6 +651,8 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         if (hasMask) d.maskShade.reserve(corners.size() / 3 + 16);
         std::unordered_map<Key12, uint32_t, Key12Hash> weld;
         weld.reserve(corners.size() / 2 + 16);
+        std::vector<Corner const *> keptCorners;
+        keptCorners.reserve(corners.size() / 3 + 16);
         for (Corner const &c : corners) {
             RtHostVertex const &v = c.v;
             RtGpuVertex const g = RtPackGpuVertex(v);
@@ -522,6 +673,7 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
                 d.vertices.push_back(v);
                 d.vertexPoint.push_back(c.point);
                 if (hasMask) d.maskShade.push_back(c.mask);
+                keptCorners.push_back(&c);
             }
             d.indices.push_back(it->second);
         }
@@ -539,6 +691,7 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
             rowNormals = normals.interp == HdInterpolationVertex || normals.interp == HdInterpolationVarying;
         }
         d.normalsAuthored = rowNormals;
+        PopulateShutterNormals(sd, id, d, normals, counts, idx, flip, points.size(), keptCorners);
 
         // M5-B §3: a Catmull-Clark mesh also keeps its control cage (+ creases / corners + face-varying `st`), which
         // RtDiceMeshForCamera dices for the render camera. The triangulation above stays the fallback (no camera).
@@ -586,13 +739,50 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
                 cage.refineLevel = sd->GetDisplayStyle(id).refineLevel;
             }
         }
+
+        // Faces in materials of their own (GeomSubsets with a material: faceMaterials, a tree's leaves, an import's
+        // per-face materials): one Luna mesh per material, as Storm and Cycles draw each subset in its own. Part 0
+        // (the prim's own material) keeps the prim's key; the others are keyed under it.
+        mainMaterial = SdfPath();
+        std::vector<SdfPath> mats{GetMaterialId()};
+        std::vector<std::pair<uint32_t, std::vector<int>>> sets;
+        for (HdGeomSubset const &s : topo.GetGeomSubsets()) {
+            if (s.type != HdGeomSubset::TypeFaceSet || s.materialId.IsEmpty()) continue;
+            auto const at = std::find(mats.begin(), mats.end(), s.materialId);
+            uint32_t const k = uint32_t(at - mats.begin());
+            if (at == mats.end()) mats.push_back(s.materialId);
+            sets.emplace_back(k, std::vector<int>(s.indices.cbegin(), s.indices.cend()));
+        }
+        if (!sets.empty()) {
+            std::vector<rostrum_parts::Part> const split =
+                rostrum_parts::Split(d.faceOfTri, d.indices, rostrum_parts::FacePart(counts.size(), sets));
+            if (rostrum_parts::Splits(split)) {
+                RtMeshData whole;
+                MoveGeom(d, whole);
+                for (size_t i = 0; i < split.size(); ++i) {
+                    RtMeshData g = PartGeom(whole, split[i]);
+                    SdfPath const &mat = mats[split[i].key];
+                    if (i == 0) {  // the prim's own key: its own material's faces, else the first subset's
+                        MoveGeom(g, d);
+                        if (split[i].key != 0) mainMaterial = mat;
+                    } else {
+                        // a child of a prim path; beside the name of a property path (a legacy prototype rprim)
+                        std::string const name = "rostrumRtPart" + std::to_string(split[i].key);
+                        SdfPath const key = id.IsPrimPath() ? id.AppendChild(TfToken(name))
+                                                            : id.ReplaceName(TfToken(id.GetName() + "_" + name));
+                        parts.push_back({{key, mat}, {}});
+                        MoveGeom(g, parts.back().geom);
+                    }
+                }
+            }
+        }
     }
 
     d.xform = sd->GetTransform(id);
     SampleShutterXforms(sd, id, d);
     d.visible = sd->GetVisible(id);
     d.isGuide = sd->GetRenderTag(id) == HdRenderTagTokens->guide;  // T-21: the render pass draws it only with guides on
-    d.material = GetMaterialId();
+    d.material = mainMaterial.IsEmpty() ? GetMaterialId() : mainMaterial;
     d.hydraPrimId = GetPrimId();
     // A colour that varies over the mesh lives in its vertices (multiplied in the shaders): the constant is white.
     d.displayColor = d.hasVertexColor ? GfVec3f(1.0f, 1.0f, 1.0f)
@@ -615,12 +805,39 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
             if (d.instances.empty()) d.visible = false;
         }
     }
+
     if (!reuseGeom) {
         d.geomVersion = ++gMeshCounter;
     }
     d.xformVersion = ++gMeshCounter;
 
+    // each part: the prim's own fields (transform, instances, visibility, flags, picks as the prim), its own geometry
+    // and material
+    std::vector<std::pair<SdfPath, RtMeshData>> drawn;
+    std::vector<MaterialPart> now;
+    if (!parts.empty()) {
+        RtMeshData own;
+        MoveGeom(d, own);
+        for (PartData &p : parts) {
+            RtMeshData m = d;  // d holds no geometry here: a copy of the prim's fields only
+            MoveGeom(p.geom, m);
+            m.displayColor = d.displayColor;
+            m.material = p.part.material;
+            if (!reuseGeom) m.geomVersion = ++gMeshCounter;
+            m.xformVersion = ++gMeshCounter;
+            now.push_back(p.part);
+            drawn.emplace_back(p.part.path, std::move(m));
+        }
+        MoveGeom(own, d);
+    }
+
     std::lock_guard<std::mutex> g(_scene->lock);
+    for (MaterialPart const &p : _parts)
+        if (std::none_of(now.begin(), now.end(), [&](MaterialPart const &q) { return q.path == p.path; }))
+            _scene->meshes.erase(p.path);
+    for (auto &[path, m] : drawn) _scene->meshes[path] = std::move(m);
+    _parts = std::move(now);
+    _mainMaterial = mainMaterial;
     _scene->meshes[id] = std::move(d);
     *bits = HdChangeTracker::Clean;
 }
@@ -947,9 +1164,11 @@ void CurveRadii(Primvar const &widthsPv, int c, size_t first, int n, size_t vary
     }
 }
 
-// Appends the analytic segments of every curve in `topo` to `out` (object space, radius in w).
+// Appends the analytic segments of every curve in `topo` to `out` (object space, radius in w), each with the strand
+// parameter at its ends and, with `pointColours` (one per point of `points`, as the prisms' vertex colours), the
+// strand's colour there.
 void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const &points, Primvar const &widthsPv,
-                          bool ribbon, std::vector<RtCurveSegment> &out)
+                          bool ribbon, std::vector<GfVec3f> const *pointColours, std::vector<RtCurveSegment> &out)
 {
     VtIntArray const &counts = topo.GetCurveVertexCounts();
     TfToken const type = topo.GetCurveType();
@@ -971,6 +1190,14 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
 
     std::vector<float> radii;
     std::vector<GfVec4f> cv;  // this curve's control points, radius in w (pinned phantoms included)
+    std::vector<uint32_t> cc; // their colours (RtPackVertexColor; the phantoms take their end's)
+    bool const coloured = pointColours && pointColours->size() == points.size();
+    auto packed = [&](size_t i) -> uint32_t {
+        if (!coloured) return 0xFFFFFFFFu;
+        GfVec3f const &c = (*pointColours)[i];
+        float const rgba[4] = {c[0], c[1], c[2], 1.0f};
+        return RtPackVertexColor(rgba);
+    };
     size_t pIdx = 0, vIdx = 0;
     for (size_t c = 0; c < counts.size(); ++c) {
         int const n = counts[c];
@@ -989,21 +1216,30 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
         }
         CurveRadii(widthsPv, int(c), pIdx, n, vIdx, nVarying, bezier, window, periodic, radii);
         cv.clear();
-        auto push = [&](GfVec3f const &p, float r) { cv.emplace_back(p[0], p[1], p[2], r); };
-        if (window && pinned) push(points[pIdx] * 2.0f - points[pIdx + 1], radii[0]);
-        for (int j = 0; j < n; ++j) push(points[pIdx + size_t(j)], radii[size_t(j)]);
+        cc.clear();
+        auto push = [&](GfVec3f const &p, float r, uint32_t col) {
+            cv.emplace_back(p[0], p[1], p[2], r);
+            cc.push_back(col);
+        };
+        if (window && pinned) push(points[pIdx] * 2.0f - points[pIdx + 1], radii[0], packed(pIdx));
+        for (int j = 0; j < n; ++j) push(points[pIdx + size_t(j)], radii[size_t(j)], packed(pIdx + size_t(j)));
         if (window && pinned) {
             size_t const last = pIdx + size_t(n) - 1;
-            push(points[last] * 2.0f - points[last - 1], radii[size_t(n) - 1]);
+            push(points[last] * 2.0f - points[last - 1], radii[size_t(n) - 1], packed(last));
         }
         int const m = int(cv.size());
 
         for (int s = 0; s < segs; ++s) {
             RtCurveSegment g;
             g.basisType = basisType;
-            g.flags = flags;
-            g.strandId = uint32_t(c);
+            g.flags = RtPackCurveFlags(flags, float(s) / float(segs), float(s + 1) / float(segs));
             int const start = bezier ? s * 3 : s;
+            // the segment's ends among the control points: a Bezier span's first and last, a B-spline / Catmull-Rom
+            // window's middle two, a linear span's two
+            int const e0 = window ? start + 1 : start;
+            int const e1 = bezier ? start + 3 : start + 1 + (window ? 1 : 0);
+            g.color0 = cc[size_t(e0 % m)];
+            g.color1 = cc[size_t(e1 % m)];
             int const nCtl = basisType == RT_CURVE_BASIS_LINEAR ? 2 : 4;
             bool degenerate = true;
             for (int k = 0; k < 4; ++k) {
@@ -1147,7 +1383,28 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
 
     // M5-B §4: the same strands as analytic segments (the prisms above stay for Luna Raster and the legacy path).
     bool const ribbon = !FindPrimvar(sd, id, HdTokens->normals).value.IsEmpty();
-    ExtractCurveSegments(topo, points, widthsPv, ribbon, d.curveSegments);
+    // the strands' colours per point, as the prisms' vertices read them (colourAt)
+    std::vector<GfVec3f> pointColours;
+    if (strandColors) {
+        pointColours.assign(points.size(), constColor);
+        size_t cIdx = 0, cvIdx = 0;
+        for (size_t c = 0; c < counts.size(); ++c) {
+            int const n = counts[c];
+            int segs = 0;
+            if (n >= 2) {
+                if (!cubicCurves) segs = periodicCurves ? n : n - 1;
+                else if (bezierCurves) segs = periodicCurves ? n / 3 : (n >= 4 ? (n - 4) / 3 + 1 : 0);
+                else segs = periodicCurves ? n : (pinnedCurves ? n - 1 : std::max(n - 3, 0));
+            }
+            int const nVarying = periodicCurves ? segs : (segs > 0 ? segs + 1 : 0);
+            for (int j = 0; j < n && cIdx + size_t(j) < points.size(); ++j) {
+                pointColours[cIdx + size_t(j)] = colourAt(c, cIdx, n, j, cvIdx, nVarying);
+            }
+            cIdx += size_t(std::max(n, 0));
+            cvIdx += size_t(std::max(nVarying, 0));
+        }
+    }
+    ExtractCurveSegments(topo, points, widthsPv, ribbon, strandColors ? &pointColours : nullptr, d.curveSegments);
 
     d.xform = sd->GetTransform(id);
     SampleShutterXforms(sd, id, d);

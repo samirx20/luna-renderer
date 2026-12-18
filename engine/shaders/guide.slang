@@ -38,6 +38,26 @@
 //   the material (never on the sampled direction) and (1 - beta) >= 0.5 keeps the BSDF's full support, so the
 //   estimator converges to exactly the brute-force image; the guide only lowers variance.
 
+// Rank 10: hierarchy, product and volumes
+//   Hashed octree: a cell's key also carries its level (0 = the grid above, level L = cells 2^L times finer). A fit
+//   marks a cell split once its effective sample count passes a parallax-aware threshold (GuideParams.misc.z = the
+//   deepest level, 0 = the flat hash; misc.w = the claimed-slot cap that stops splitting): N0 x GUIDE_SPLIT_NEAR when
+//   the cell's size is a large share of the distance to its radiance sources (cellSize / dist > GUIDE_PARALLAX_TAU:
+//   parallax re-projection is least accurate there, Ruppert et al. 2020), else N0 x GUIDE_SPLIT_FAR. Training samples
+//   then land in the deepest claimed child; lookups descend while a child is fitted with >= half the confidence count,
+//   so a fresh child never replaces its parent's model before it has learned its own. The claimed-slot count is
+//   gGuideSampleCount[1] (the host clears only word 0 per interval).
+//   Product guiding (guideProductCosine): for diffuse-dominated lobes the mixture is multiplied by a vMF fit of the
+//   clamped cosine around the shading normal (kappa 2.18853), each product again a vMF (closed form), weights
+//   renormalised; sampling and pdf use that same product mixture, so the one-sample MIS stays exact.
+//   Volumes: normal bin GUIDE_BIN_VOLUME (6) is the medium's own cell (training samples carry GUIDE_VOLUME_CODE as
+//   their normal, which guideOctEncode never produces); a volume scatter picks the guide with probability
+//   guideVolumeBeta (<= 0.5, less for strongly anisotropic phase functions) and weighs phase / mixture pdf.
+//   Volume product (guideLookupVolume -> guideProductPhase): the medium's mixture is multiplied by a vMF fit of the
+//   Henyey-Greenstein lobe (axis = the ray's direction, flipped for g < 0; kappa from the mean cosine |g|), the same
+//   closed-form product as the cosine's. The phase function itself keeps its 1 - beta share of the samples, and the
+//   scatter, its path weight and the volume NEE's MIS all read the one product mixture, so the estimate is unbiased.
+
 #ifndef LUNA_GUIDE_SLANG
 #define LUNA_GUIDE_SLANG
 
@@ -83,6 +103,19 @@ static const float GUIDE_FIXED_SCALE = 256.0;      // accumulator fixed point
 static const uint  GUIDE_MAX_RECORDS = 65536u;     // per cell per fit interval: 65536 * 16 * 256 < 2^31, no overflow
 static const float GUIDE_FAR = 60000.0;            // "at infinity" (dome / miss): no parallax
 
+// Rank 10
+static const uint  GUIDE_BIN_VOLUME = 6u;          // normal bin of a volume (medium) cell; 7 = none
+static const uint  GUIDE_VOLUME_CODE = 0u;         // GuideTrainSample.data.y of a volume sample (no oct16 code is 0)
+static const uint  GUIDE_META_FITTED = 8u;
+static const uint  GUIDE_META_SPLIT = 16u;         // children (level + 1) take this cell's training samples
+static const uint  GUIDE_META_LEVEL_SHIFT = 5u;    // bits 5..6: octree level
+static const uint  GUIDE_MAX_DEPTH = 3u;
+static const float GUIDE_SPLIT_NEAR = 4.0;         // split at N0 x this when parallax matters (sources close)
+static const float GUIDE_SPLIT_FAR = 16.0;         // else at N0 x this
+static const float GUIDE_PARALLAX_TAU = 0.25;      // cellSize / source distance above which parallax matters
+static const float GUIDE_CHILD_CONF = 0.5;         // a child replaces its parent once nEff >= N0 x this
+static const float GUIDE_COSINE_KAPPA = 2.18853;   // vMF fit of the clamped cosine lobe (Herholz et al. 2016)
+
 static const uint GUIDE_FLAG_ENABLED = 1u;         // table.w bits
 static const uint GUIDE_FLAG_SAMPLE = 2u;          // sampling allowed (off while the first interval trains)
 static const uint GUIDE_FLAG_TRAIN = 4u;           // recording allowed
@@ -95,12 +128,14 @@ struct GuideParams {
     uint4  table;     // x: slot count (power of two), y: cells along the AABB's longest axis, z: fit index, w: flags
     float4 fit;       // x: EMA decay of old statistics per fit (0.5..0.95), y: kappa max, z: N0 (effective samples
                       //    for full confidence), w: max normalised weight of one sample (<= 16)
-    uint4  misc;      // x: training sample capacity, y: frame index, zw: reserved
+    uint4  misc;      // x: training sample capacity, y: frame index, z: deepest octree level (0..3, 0 = flat hash),
+                      //    w: claimed-slot cap past which no cell splits
 };
 
 struct GuideCell {
     uint  checksum;   // 0: empty slot
-    uint  meta;       // bits 0..2: normal bin (0..5), bit 3: fitted, bits 8..31: last fit index
+    uint  meta;       // bits 0..2: normal bin (0..5, 6 = volume), bit 3: fitted, bit 4: split, bits 5..6: octree level,
+                      // bits 8..31: last fit index
     float nEff;       // decayed effective training sample count (0 until the first fit)
     uint  distPack;   // lo f16: mean (harmonic) distance to the radiance sources, hi f16: reserved
     uint2 lobe[GUIDE_MAX_LOBES];   // x: oct16 mu (2 x unorm16), y: f16 kappa | f16 weight << 16
@@ -115,7 +150,8 @@ struct GuideStats {
 // One training sample (32 B): written by the integrator, consumed by csWfGuideRecord.
 struct GuideTrainSample {
     float4 posDist;   // xyz: shading point, w: distance to the next vertex (>= GUIDE_FAR: dome / miss)
-    uint4  data;      // x: oct16 incident dir (toward the light), y: oct16 geometric normal, z: asuint(luma), w: asuint(pdf)
+    uint4  data;      // x: oct16 incident dir (toward the light), y: oct16 geometric normal (GUIDE_VOLUME_CODE: a
+                      // volume vertex), z: asuint(luma), w: asuint(pdf)
 };
 
 [[vk::binding(GUIDE_BIND_PARAMS, GUIDE_SET)]] ConstantBuffer<GuideParams> gGuide;
@@ -145,7 +181,7 @@ uint guideOctEncode(float3 n) {
     n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
     float2 e = n.z >= 0.0 ? n.xy : guideOctWrap(n.xy);
     uint2 q = uint2(round(saturate(e * 0.5 + 0.5) * 65535.0));
-    return q.x | (q.y << 16u);
+    return max(q.x | (q.y << 16u), 1u);   // never 0: GUIDE_VOLUME_CODE
 }
 
 float3 guideOctDecode(uint p) {
@@ -184,15 +220,36 @@ float guideCellSize() {
     return max(max(e.x, e.y), e.z) / float(max(gGuide.table.y, 1u));
 }
 
-uint3 guideCellCoord(float3 p) {
-    float cs = guideCellSize();
-    uint3 dims = uint3(max(ceil(guideExtent() / cs), float3(1.0)));
-    int3 c = int3(floor((p - gGuide.aabbMin.xyz) / cs));
+// Rank 10: octree level L cells are 2^L times finer than level 0's
+float guideCellSizeL(uint level) {
+    return guideCellSize() / float(1u << level);
+}
+
+uint3 guideCellCoordL(float3 p, uint level) {
+    float cs0 = guideCellSize();
+    uint3 dims = uint3(max(ceil(guideExtent() / cs0), float3(1.0))) << level;
+    int3 c = int3(floor((p - gGuide.aabbMin.xyz) / guideCellSizeL(level)));
     return uint3(clamp(c, int3(0), int3(dims) - 1));
 }
 
+float3 guideCellCentreL(uint3 c, uint level) {
+    return gGuide.aabbMin.xyz + (float3(c) + 0.5) * guideCellSizeL(level);
+}
+
+uint3 guideCellCoord(float3 p) {
+    return guideCellCoordL(p, 0u);
+}
+
 float3 guideCellCentre(uint3 c) {
-    return gGuide.aabbMin.xyz + (float3(c) + 0.5) * guideCellSize();
+    return guideCellCentreL(c, 0u);
+}
+
+uint guideMaxDepth() {
+    return min(gGuide.misc.z, GUIDE_MAX_DEPTH);
+}
+
+uint guideCellLevel(uint meta) {
+    return (meta >> GUIDE_META_LEVEL_SHIFT) & 3u;
 }
 
 // dominant axis of the normal with its sign: 0..5 (+x -x +y -y +z -z)
@@ -223,18 +280,19 @@ uint guideHashKey(uint3 c, uint bin, uint seed) {
     return guideMix32(h ^ (bin * 0x27D4EB2Fu));
 }
 
-uint guideSlotBase(uint3 c, uint bin) {
-    return guideHashKey(c, bin, 0x1234567u) & (gGuide.table.x - 1u);
+// binLevel: normal bin | octree level << 3 (level 0 keys hash exactly as the flat grid's)
+uint guideSlotBase(uint3 c, uint binLevel) {
+    return guideHashKey(c, binLevel, 0x1234567u) & (gGuide.table.x - 1u);
 }
 
-uint guideChecksum(uint3 c, uint bin) {
-    return guideHashKey(c, bin, 0x89ABCDEu) | 1u;   // never 0 (0 = empty)
+uint guideChecksum(uint3 c, uint binLevel) {
+    return guideHashKey(c, binLevel, 0x89ABCDEu) | 1u;   // never 0 (0 = empty)
 }
 
 // read-only lookup: the slot, or 0xFFFFFFFF
-uint guideFindSlot(uint3 c, uint bin) {
-    uint base = guideSlotBase(c, bin);
-    uint chk = guideChecksum(c, bin);
+uint guideFindSlot(uint3 c, uint bin, uint level = 0u) {
+    uint base = guideSlotBase(c, bin | (level << 3u));
+    uint chk = guideChecksum(c, bin | (level << 3u));
     uint mask = gGuide.table.x - 1u;
     [unroll]
     for (uint i = 0u; i < GUIDE_PROBES; ++i) {
@@ -247,16 +305,18 @@ uint guideFindSlot(uint3 c, uint bin) {
 }
 
 // find or claim: the slot, or 0xFFFFFFFF when the probe run is full of other cells
-uint guideClaimSlot(uint3 c, uint bin) {
-    uint base = guideSlotBase(c, bin);
-    uint chk = guideChecksum(c, bin);
+uint guideClaimSlot(uint3 c, uint bin, uint level = 0u) {
+    uint base = guideSlotBase(c, bin | (level << 3u));
+    uint chk = guideChecksum(c, bin | (level << 3u));
     uint mask = gGuide.table.x - 1u;
     for (uint i = 0u; i < GUIDE_PROBES; ++i) {
         uint s = (base + i) & mask;
         uint prev;
         InterlockedCompareExchange(gGuideCells[s].checksum, 0u, chk, prev);
         if (prev == 0u) {
-            gGuideCells[s].meta = bin;      // only the claiming thread writes it; nEff stays 0 until the first fit
+            // only the claiming thread writes it; nEff stays 0 until the first fit
+            gGuideCells[s].meta = bin | (level << GUIDE_META_LEVEL_SHIFT);
+            InterlockedAdd(gGuideSampleCount[1], 1u);   // Rank 10: claimed slots (the split cap)
             return s;
         }
         if (prev == chk) return s;
@@ -365,25 +425,40 @@ float guideConfidence(float nEff) {
     return smoothstep(0.0, n0, nEff);
 }
 
-// The guide at a shading point; geoN: the geometric normal (picks the side of the surface).
-GuideQuery guideLookup(float3 pos, float3 geoN) {
+// The guide at a point for normal bin `bin` (0..5 surfaces, GUIDE_BIN_VOLUME media). Rank 10: from the level-0 cell
+// down the octree while the child is fitted and confident enough (GUIDE_CHILD_CONF).
+GuideQuery guideLookupBin(float3 pos, uint bin) {
     GuideQuery q;
     q.mix = guideInitMixture(0u);
     q.beta = 0.0;
     q.valid = false;
     uint fl = gGuide.table.w;
     if ((fl & (GUIDE_FLAG_ENABLED | GUIDE_FLAG_SAMPLE)) != (GUIDE_FLAG_ENABLED | GUIDE_FLAG_SAMPLE)) return q;
-    uint bin = guideNormalBin(geoN);
     uint3 c = guideCellCoord(pos);
     uint s = guideFindSlot(c, bin);
     if (s == 0xFFFFFFFFu) return q;
     GuideCell cell = gGuideCells[s];
+    uint level = 0u;
+    uint maxD = guideMaxDepth();
+    float childMin = GUIDE_CHILD_CONF * max(gGuide.fit.z, 1.0);
+    for (uint l = 1u; l <= maxD; ++l) {
+        if ((cell.meta & GUIDE_META_SPLIT) == 0u) break;
+        uint3 cc = guideCellCoordL(pos, l);
+        uint sc = guideFindSlot(cc, bin, l);
+        if (sc == 0xFFFFFFFFu) break;
+        GuideCell child = gGuideCells[sc];
+        // an unfitted child that splits never happens (splits follow fits), so stopping here loses nothing
+        if ((child.meta & GUIDE_META_FITTED) == 0u || child.nEff < childMin) break;
+        cell = child;
+        c = cc;
+        level = l;
+    }
     if ((cell.meta & 8u) == 0u || cell.nEff <= 0.0) return q;
     q.mix = guideLoadMixture(cell);
     // parallax: each axis points at sources ~dist away from the cell centre; aim them from the actual point
     float dist = guideUnpackHalf2(cell.distPack).x;
     if (dist > 0.0 && dist < GUIDE_FAR) {
-        float3 centre = guideCellCentre(c);
+        float3 centre = guideCellCentreL(c, level);
         [unroll]
         for (uint k = 0u; k < GUIDE_MAX_LOBES; ++k) {
             float3 to = centre + q.mix.mu[k] * dist - pos;
@@ -394,6 +469,80 @@ GuideQuery guideLookup(float3 pos, float3 geoN) {
     q.beta = 0.5 * guideConfidence(cell.nEff);
     q.valid = q.beta > 0.0;
     return q;
+}
+
+// The guide at a shading point; geoN: the geometric normal (picks the side of the surface).
+GuideQuery guideLookup(float3 pos, float3 geoN) {
+    return guideLookupBin(pos, guideNormalBin(geoN));
+}
+
+// Rank 10: vMF normalisation kappa / (4 pi sinh kappa) without the e^kappa (pairs with e^(kappa (cos - 1)))
+float guideVmfNorm(float kappa) {
+    if (kappa < 1e-4) return GUIDE_INV_4PI;
+    float denom = kappa < 1e-3 ? 2.0 * kappa * (1.0 - kappa) : 1.0 - exp(-2.0 * kappa);
+    return kappa / (2.0 * GUIDE_PI * denom);
+}
+
+// The closed-form product of the mixture with one vMF (axis, kappa2) (guideProductCosine's maths, any lobe).
+void guideProductVmf(inout GuideQuery q, float3 axis, float kappa2) {
+    if (!q.valid) return;
+    GuideMixture m = q.mix;
+    float cc = guideVmfNorm(kappa2);
+    float sum = 0.0;
+    [unroll]
+    for (uint k = 0u; k < GUIDE_MAX_LOBES; ++k) {
+        float3 v = q.mix.kappa[k] * q.mix.mu[k] + kappa2 * axis;
+        float k3 = length(v);
+        m.mu[k] = k3 > 1e-5 ? v / k3 : axis;
+        m.kappa[k] = k3;
+        float scale = guideVmfNorm(q.mix.kappa[k]) * cc / guideVmfNorm(k3)
+                      * exp(min(k3 - q.mix.kappa[k] - kappa2, 0.0));
+        m.weight[k] = q.mix.weight[k] * scale;
+        sum += m.weight[k];
+    }
+    if (!(sum > 1e-30) || isinf(sum)) return;
+    float inv = 1.0 / sum;
+    [unroll]
+    for (uint k = 0u; k < GUIDE_MAX_LOBES; ++k) m.weight[k] *= inv;
+    q.mix = m;
+}
+
+// Rank 10 product guiding: the mixture times a vMF fit of the clamped cosine around n. Each product of two vMFs is a
+// vMF (mu' = normalize(k1 mu1 + k2 mu2), k' = |k1 mu1 + k2 mu2|) scaled by c(k1) c(k2) / c(k') e^(k' - k1 - k2)
+// (<= 1: no overflow); the weights are renormalised. A degenerate product keeps the mixture as it was. Whatever the
+// fit's accuracy, sampleVmfGuide / pdfVmfGuide both use this mixture, so the pdf stays exact.
+void guideProductCosine(inout GuideQuery q, float3 n) {
+    guideProductVmf(q, n, GUIDE_COSINE_KAPPA);
+}
+
+// Smallest |g| whose phase lobe is multiplied in: below it HG is (nearly) isotropic, a vMF of kappa ~ 3|g| ~ 0, and
+// the product would leave the mixture as it is.
+static const float GUIDE_PHASE_MIN_G = 0.02;
+
+// LUNA-NEXT follow-up (c): product with the phase function. A vMF fit of the Henyey-Greenstein lobe of a scatter
+// travelling along rayDir: axis rayDir (forward, g > 0) or -rayDir (g < 0), kappa from HG's mean cosine |g| (the
+// vMF whose mean resultant length is |g|: guideKappaFromRbar, Banerjee et al. 2005). Whatever the fit's accuracy, the
+// sample and its pdf both come from this product mixture (pdfVmfGuide), so the one-sample MIS stays exact.
+void guideProductPhase(inout GuideQuery q, float3 rayDir, float g) {
+    if (!q.valid || abs(g) < GUIDE_PHASE_MIN_G) return;
+    float3 axis = (g > 0.0) ? rayDir : -rayDir;
+    guideProductVmf(q, axis, guideKappaFromRbar(abs(g)));
+}
+
+// The medium's guide cell (GUIDE_BIN_VOLUME) at a volume scatter along rayDir with HG g, as the product of the
+// learned incident light and the phase lobe (guideProductPhase). Every consumer of one scatter (its direction,
+// path weight and the volume NEE's MIS) must read this same query.
+GuideQuery guideLookupVolume(float3 pos, float3 rayDir, float g) {
+    GuideQuery q = guideLookupBin(pos, GUIDE_BIN_VOLUME);
+    guideProductPhase(q, rayDir, g);
+    return q;
+}
+
+// Rank 10: beta for a volume scatter with Henyey-Greenstein g: the cell's beta, less as the phase function narrows
+// (a strongly forward medium is sampled best by its own phase function). Never depends on the sampled direction.
+float guideVolumeBeta(GuideQuery q, float g) {
+    if (!q.valid) return 0.0;
+    return q.beta * saturate(1.0 - abs(g));
 }
 
 // beta for this BSDF lobe: 0 for delta / near-specular lobes (the BSDF alone)
@@ -449,12 +598,90 @@ GuideTrainSample guidePackTrainSample(float3 pos, float3 geoN, float3 dirIn, flo
     return s;
 }
 
+// Rank 10: a sample at a vertex of normal bin `bin` (0..5: its axis stands for the normal; GUIDE_BIN_VOLUME: a medium)
+GuideTrainSample guidePackTrainSampleBin(float3 pos, uint bin, float3 dirIn, float dist, float luma, float pdf) {
+    GuideTrainSample s;
+    s.posDist = float4(pos, dist);
+    uint nCode = bin >= GUIDE_BIN_VOLUME ? GUIDE_VOLUME_CODE : guideOctEncode(guideBinAxis(bin));
+    s.data = uint4(guideOctEncode(dirIn), nCode, asuint(luma), asuint(pdf));
+    return s;
+}
+
+// Rank 10: the cell a training sample lands in: the level-0 cell, then down the octree while the cell is split
+// (children claimed as samples reach them). A child the table has no room for leaves the sample in its parent.
+uint guideRecordLeaf(float3 pos, uint bin, out uint3 c, out uint level) {
+    level = 0u;
+    c = guideCellCoord(pos);
+    uint s = guideClaimSlot(c, bin);
+    if (s == 0xFFFFFFFFu) return s;
+    uint maxD = guideMaxDepth();
+    for (uint l = 1u; l <= maxD; ++l) {
+        if ((gGuideCells[s].meta & GUIDE_META_SPLIT) == 0u) break;
+        uint3 cc = guideCellCoordL(pos, l);
+        uint sc = guideClaimSlot(cc, bin, l);
+        if (sc == 0xFFFFFFFFu) break;
+        s = sc;
+        c = cc;
+        level = l;
+    }
+    return s;
+}
+
+// Free-list allocator over gGuideSampleCount:
+//   [0] monotonic bump high-water mark (csWfGuideRecord reads [0..min([0], cap)) and drops luma <= 0)
+//   [1] pop-only free list head (1-based idx + 1; links in gGuideSamples[idx].data.w; safe in any stage)
+//   [2] csWfShadow push free list head (zeroed luma, pushed in WF_STAGE == 4, popped in stages != 4 or promoted to [1])
+uint guidePopFreeSlot(uint countIdx) {
+    uint head = 0u;
+    InterlockedOr(gGuideSampleCount[countIdx], 0u, head);
+    for (uint guard = 0u; guard < 1024u; ++guard) {
+        if (head == 0u) return 0xFFFFFFFFu;
+        uint idx = head - 1u;
+        if (idx >= gGuide.misc.x) return 0xFFFFFFFFu;
+        uint next = gGuideSamples[idx].data.w;
+        uint prev = 0u;
+        InterlockedCompareExchange(gGuideSampleCount[countIdx], head, next, prev);
+        if (prev == head) return idx;
+        head = prev;
+    }
+    return 0xFFFFFFFFu;
+}
+
+void guidePushFreeSlot(uint countIdx, uint idx) {
+    if (idx >= gGuide.misc.x) return;
+    gGuideSamples[idx].data.z = 0u;
+    uint head = 0u;
+    InterlockedOr(gGuideSampleCount[countIdx], 0u, head);
+    for (uint guard = 0u; guard < 1024u; ++guard) {
+        gGuideSamples[idx].data.w = head;
+        uint prev = 0u;
+        InterlockedCompareExchange(gGuideSampleCount[countIdx], head, idx + 1u, prev);
+        if (prev == head) return;
+        head = prev;
+    }
+}
+
+uint guideAllocSampleSlot(bool allowShadowHead) {
+    uint idx = guidePopFreeSlot(1u);
+    if (idx != 0xFFFFFFFFu) return idx;
+    if (allowShadowHead) {
+        idx = guidePopFreeSlot(2u);
+        if (idx != 0xFFFFFFFFu) return idx;
+    }
+    InterlockedAdd(gGuideSampleCount[0], 1u, idx);
+    return (idx < gGuide.misc.x) ? idx : 0xFFFFFFFFu;
+}
+
 // append from the integrator (false: the buffer is full this interval)
 bool guideAppendTrainSample(GuideTrainSample s) {
     if ((gGuide.table.w & (GUIDE_FLAG_ENABLED | GUIDE_FLAG_TRAIN)) != (GUIDE_FLAG_ENABLED | GUIDE_FLAG_TRAIN)) return false;
-    uint i;
-    InterlockedAdd(gGuideSampleCount[0], 1u, i);
-    if (i >= gGuide.misc.x) return false;
+    // csWfShadow concurrently pushes to [2], so during stage 4 only pop the barrier-separated list [1].
+#if defined(WF_STAGE) && (WF_STAGE == 4)
+    uint i = guideAllocSampleSlot(false);
+#else
+    uint i = guideAllocSampleSlot(true);
+#endif
+    if (i == 0xFFFFFFFFu) return false;
     gGuideSamples[i] = s;
     return true;
 }
@@ -476,10 +703,10 @@ void guideRecord(GuideTrainSample smp) {
     float3 pos = smp.posDist.xyz;
     float dist = smp.posDist.w;
     float3 dir = guideOctDecode(smp.data.x);
-    float3 geoN = guideOctDecode(smp.data.y);
-    uint bin = guideNormalBin(geoN);
-    uint3 c = guideCellCoord(pos);
-    uint s = guideClaimSlot(c, bin);
+    uint bin = smp.data.y == GUIDE_VOLUME_CODE ? GUIDE_BIN_VOLUME : guideNormalBin(guideOctDecode(smp.data.y));
+    uint3 c;
+    uint level;
+    uint s = guideRecordLeaf(pos, bin, c, level);
     if (s == 0xFFFFFFFFu) return;
 
     uint base = s * GUIDE_ACCUM_STRIDE;
@@ -490,7 +717,7 @@ void guideRecord(GuideTrainSample smp) {
     // parallax: the direction as seen from the cell centre, toward where the radiance came from
     float invDist = 0.0;
     if (dist > 0.0 && dist < GUIDE_FAR) {
-        float3 to = pos + dir * dist - guideCellCentre(c);
+        float3 to = pos + dir * dist - guideCellCentreL(c, level);
         float l = length(to);
         if (l > 1e-5) dir = to / l;
         invDist = 1.0 / dist;
@@ -523,6 +750,15 @@ void guideRecord(GuideTrainSample smp) {
 }
 
 // ------------------------------------------------------------------------------------------------ training (fit)
+
+// Rank 10 (renderer.rs guide_split_wanted mirrors it): split once the effective sample count passes N0 x
+// GUIDE_SPLIT_NEAR where the cell is large against the distance to its sources (parallax re-projection is least
+// accurate there), else N0 x GUIDE_SPLIT_FAR.
+bool guideSplitWanted(float nEff, float cellSize, float dist) {
+    float n0 = max(gGuide.fit.z, 1.0);
+    bool near = dist < GUIDE_FAR && cellSize > GUIDE_PARALLAX_TAU * dist;
+    return nEff >= n0 * (near ? GUIDE_SPLIT_NEAR : GUIDE_SPLIT_FAR);
+}
 
 void guideFitSlot(uint s) {
     GuideCell cell = gGuideCells[s];
@@ -613,7 +849,14 @@ void guideFitSlot(uint s) {
     float dist = newInv > 1e-6 ? min(1.0 / (newInv * invMax), GUIDE_FAR) : GUIDE_FAR;
     outC.distPack = guidePackHalf2(float2(dist, 0.0));
     outC.nEff = (fitted ? decay * cell.nEff : 0.0) + float(n);
-    outC.meta = bin | 8u | ((gGuide.table.z & 0xFFFFFFu) << 8u);
+    // Rank 10: parallax-aware split (guideSplitWanted); the level and an earlier split stay
+    uint level = guideCellLevel(cell.meta);
+    uint split = cell.meta & GUIDE_META_SPLIT;
+    if (split == 0u && level < guideMaxDepth() && gGuideSampleCount[1] + 8u <= gGuide.misc.w
+        && guideSplitWanted(outC.nEff, guideCellSizeL(level), dist)) {
+        split = GUIDE_META_SPLIT;
+    }
+    outC.meta = bin | 8u | split | (level << GUIDE_META_LEVEL_SHIFT) | ((gGuide.table.z & 0xFFFFFFu) << 8u);
     outC.checksum = cell.checksum;
     gGuideStats[s] = outSt;
     gGuideCells[s] = outC;

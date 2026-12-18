@@ -8,6 +8,9 @@
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/base/vt/types.h>
 
+#include <cmath>
+#include <sstream>
+
 PXR_NAMESPACE_OPEN_SCOPE
 
 namespace {
@@ -149,6 +152,31 @@ bool HdRostrumRTDelegate::SettingBool(char const *key, bool fallback) const
     return fallback;
 }
 
+void HdRostrumRTDelegate::SetRenderSetting(TfToken const &key, VtValue const &value)
+{
+    HdRenderDelegate::SetRenderSetting(key, value);
+    if (key == TfToken("rostrum:rt:meters_per_unit")) {
+        double const mpu = value.IsHolding<float>()    ? double(value.UncheckedGet<float>())
+                           : value.IsHolding<double>() ? value.UncheckedGet<double>()
+                                                       : 1.0;
+        if (mpu > 0.0 && std::isfinite(mpu)) _scene.metersPerUnit.store(float(mpu));
+    } else if (key == TfToken("rostrum:rt:mtlx_units")) {
+        std::map<std::string, std::map<std::string, std::string>> next;
+        if (value.IsHolding<VtStringArray>()) {
+            for (std::string const &entry : value.UncheckedGet<VtStringArray>()) {
+                std::istringstream ss(entry);
+                std::string nodePath, inputName, unit;
+                if (ss >> nodePath >> inputName >> unit) next[nodePath][inputName] = unit;
+            }
+        }
+        std::lock_guard<std::mutex> g(_scene.mtlxUnitsLock);
+        if (next != _scene.mtlxUnits) {
+            _scene.mtlxUnits = std::move(next);
+            _scene.mtlxUnitsVersion.fetch_add(1);
+        }
+    }
+}
+
 VtValue const *HdRostrumRTDelegate::SettingValue(char const *key) const
 {
     auto it = _settingsMap.find(TfToken(key));
@@ -161,6 +189,7 @@ VtDictionary HdRostrumRTDelegate::GetRenderStats() const
     d[TfToken("fractionDone")] = VtValue(_progressDone);
     d[TfToken("rostrum:rt:depthConvention")] = VtValue(std::string("window01"));
     d[TfToken("rostrum:rt:supportsRt")] = VtValue(_supportsRt);
+    d[TfToken("rostrum:rt:tracePath")] = VtValue(_tracePath);
     d[TfToken("rostrum:rt:supportsDlssRr")] = VtValue(_supportsDlssRr);
     d[TfToken("rostrum:rt:pick")] = VtValue(_pickResult);
     // the native view's picture (renderPass.cpp _ExecuteRhi), empty when the live pass drew none
@@ -235,6 +264,7 @@ bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs co
         if (!_livePass || it == args.end() || !it->second.IsHolding<int64_t>()) return false;
         return _livePass->RhiCopied(it->second.UncheckedGet<int64_t>());
     }
+    if (command == TfToken("rostrum:rt:rest")) return _livePass && _livePass->Rest();
     if (command == TfToken("rostrum:rt:write_rows")) return _WriteRows(args);
     if (command != TfToken("rostrum:rt:pick")) return false;
     _pickResult.clear();

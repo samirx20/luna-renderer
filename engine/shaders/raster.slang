@@ -313,11 +313,16 @@ float edgeFactor(VsOut i, bool wireMode) {
     return 1.0 - min(a3.x, min(a3.y, a3.z));
 }
 
-// Alpha-cut leaves etc. as the path tracer's traceClosest cuts them.
+// Alpha-cut leaves etc. as the path tracer's traceClosest cuts them: a UDIM opacity by the tile the UV falls in
+// (common.slang matSlotTex reads the material's tile table from gSvmData, binding 31, which the raster layout binds
+// for its SVM material mode), not tile 1001 everywhere.
 bool alphaCut(GpuMaterial mat, float2 uv) {
     float thresh = mat.sheenParams.z;
     if (thresh > 0.0 && mat.texIds1.y != TEX_NONE) {
-        float4 ot = gTextures[NonUniformResourceIndex(mat.texIds1.y)].Sample(uv);
+        float2 ouv;
+        uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);
+        // the derivatives of the continuous UV: a tile's local UV jumps at its seam, which would pick a far mip there
+        float4 ot = gTextures[NonUniformResourceIndex(otex)].SampleGrad(ouv, ddx(uv), ddy(uv));
         float alpha = mat.baseColorAlpha.a * (((mat.texIds1.z & 2u) != 0u) ? ot.r : ot.a);
         return alpha < thresh;
     }
@@ -377,7 +382,10 @@ FsOut fsRaster(VsOut i) {
         // Storm's solid view showed per-vertex displayColor
         base = mat.baseColorAlpha.rgb * i.vcolor.rgb;
         if ((flags & FLAG_TEXTURED) != 0u && mat.texIds0.x != TEX_NONE) {
-            base *= gTextures[NonUniformResourceIndex(mat.texIds0.x)].Sample(i.uv).rgb;
+            float2 buv;
+            uint btex = matSlotTex(mat.texIds0.x, mat.udimTables.w, i.uv, buv);
+            // the derivatives of the continuous UV: a tile's local UV jumps at its seam, which would pick a far mip there
+            base *= gTextures[NonUniformResourceIndex(btex)].SampleGrad(buv, ddx(i.uv), ddy(i.uv)).rgb;
         }
     }
     float3 lit = studioShade(base, mat.roughMetalIorSpec.x, Nv, Vv, gRU.tuning.w);
@@ -588,13 +596,26 @@ void csPrefilterEnv(uint3 tid : SV_DispatchThreadID) {
     float3 sum = float3(0.0);
     float wsum = 0.0;
     if (band == ENV_DIFFUSE_BAND) {
-        for (uint s = 0u; s < SAMPLES; ++s) {
-            float2 u = hammersley(s, SAMPLES);
-            float r = sqrt(u.x);
-            float phi = TWO_PI * u.y;
-            float3 l = T * (r * cos(phi)) + B * (r * sin(phi)) + N * sqrt(max(0.0, 1.0 - u.x));
-            sum += evalDome(normalize(l));
-            wsum += 1.0;
+        // Cosine irradiance / PI over ONE fixed set of world directions (a DIFFUSE_GW x DIFFUSE_GH lat-long grid, each
+        // weighted by cos x its cell's solid angle, sin(theta)): every texel sums the same directions, so its value
+        // changes with N only through the smooth cosine. 192 cosine samples laid in each texel's own frame (T, B, N)
+        // caught a studio sky's small bright softboxes in some texels and missed them in the next, and the 128 x 64
+        // map came out blotchy: light speckles over every surface in the quick look, at any roughness (trials r3
+        // 2026-12-17: a sculpted head, and a plain sphere beside it). Once per dome change: 8192 reads a texel.
+        const uint DIFFUSE_GW = 128u;
+        const uint DIFFUSE_GH = 64u;
+        for (uint gy = 0u; gy < DIFFUSE_GH; ++gy) {
+            float v = (float(gy) + 0.5) / float(DIFFUSE_GH);
+            float cell = sin(v * PI);
+            for (uint gx = 0u; gx < DIFFUSE_GW; ++gx) {
+                float2 g = float2((float(gx) + 0.5) / float(DIFFUSE_GW), v);
+                float c = dot(N, domeUvToDir(g));
+                if (c > 0.0) {
+                    float w = c * cell;
+                    sum += evalDomeUv(g) * w;
+                    wsum += w;
+                }
+            }
         }
     } else {
         float rough = 0.2 * float(band + 1u);

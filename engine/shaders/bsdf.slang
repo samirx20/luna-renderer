@@ -133,6 +133,12 @@ struct EvalMaterial {
     float coatAlpha;
     float coatIor;
     float3 coatTint;
+    // OpenPBR 1.1 (GpuMaterial.coatExtra): coat_darkening delta in [0, 1] (1 = the coat's internal reflection darkens
+    // and saturates the base fully, Cycles' and every Principled material's look; 0 = none), and
+    // coat_roughness_anisotropy in [0, 1] (0 = isotropic, as every Cycles coat)
+    float coatDarkening;
+    float coatAnisotropy;
+    float3 coatTangent;       // the anisotropic coat's tangent: OpenPBR geometry_coat_tangent, else the surface tangent
     float transmission;
     float sheenWeight;
     float sheenRoughness;
@@ -236,14 +242,16 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     EvalMaterial m = (EvalMaterial)0;
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
     GpuMaterial gm = gMaterials[hit.materialIdx];
-    // Luna v3 M2 ray cones: every texture below samples the mip its footprint covers (hitTexLod; mip 0 when the
-    // caller carries no cone) and SVM noise fades octaves finer than the footprint (gRcFootprint).
+    // Luna v3 M2 ray cones: every texture below samples its footprint (sampleHitTex: anisotropic SampleGrad from the
+    // cone, hitTexLod's mip for the height bumps' finite differences; mip 0 when the caller carries no cone) and SVM noise fades octaves finer than the footprint (gRcFootprint).
     gRcFootprint = hit.coneWidth;
 
     float3 base = gm.baseColorAlpha.rgb;
     float alpha = gm.baseColorAlpha.a;
     if (gm.texIds0.x != TEX_NONE) {
-        float4 t = sampleSparseTex(gm.texIds0.x, hit.uv, hitTexLod(hit, gm.texIds0.x));
+        float2 buv;
+        uint btex = matSlotTex(gm.texIds0.x, gm.udimTables.w, hit.uv, buv);
+        float4 t = sampleHitTex(hit, btex, buv);
         base *= t.rgb;
         if (gm.texIds1.y == TEX_NONE) alpha *= t.a;
     }
@@ -276,15 +284,17 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
 
     float rough = gm.roughMetalIorSpec.x;
     if (gm.texIds0.y != TEX_NONE) {
-        rough = sampleSparseTex(gm.texIds0.y, hit.uv, hitTexLod(hit, gm.texIds0.y)).r;
+        rough = sampleHitTex(hit, gm.texIds0.y, hit.uv).r;
     }
     float metal = gm.roughMetalIorSpec.y;
     if (gm.texIds0.z != TEX_NONE) {
-        metal = sampleSparseTex(gm.texIds0.z, hit.uv, hitTexLod(hit, gm.texIds0.z)).r;
+        metal = sampleHitTex(hit, gm.texIds0.z, hit.uv).r;
     }
 
     if (gm.texIds1.y != TEX_NONE) {
-        float4 ot = sampleSparseTex(gm.texIds1.y, hit.uv, hitTexLod(hit, gm.texIds1.y));
+        float2 ouv;
+        uint otex = matSlotTex(gm.texIds1.y, gm.udimTables.x, hit.uv, ouv);
+        float4 ot = sampleHitTex(hit, otex, ouv);
         bool fromGrey = (gm.texIds1.z & 2u) != 0u;
         alpha *= fromGrey ? ot.r : ot.a;
     }
@@ -295,7 +305,7 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     float3 emitColor = gm.emissionStrength.rgb;
     float emitStrength = gm.emissionStrength.w;
     if (gm.texIds1.x != TEX_NONE) {
-        emitColor = sampleSparseTex(gm.texIds1.x, hit.uv, hitTexLod(hit, gm.texIds1.x)).rgb;
+        emitColor = sampleHitTex(hit, gm.texIds1.x, hit.uv).rgb;
     }
     float coatWeight = gm.coatParams.x;
     float coatRough = gm.coatParams.y;
@@ -334,6 +344,7 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     bool tryDual = runSvmBump && ((gm.texIds2.z & 8u) != 0u);
     bool fusedTap0 = runSvmBump && runSurf && !tryDual && (gm.texIds2.w != 0u);
     gSvmExportReg = fusedTap0 ? (gm.texIds2.w - 1u) : 0xFFFFFFFFu;
+    gSvmCoatTangent = float3(0.0, 0.0, 0.0);
     uint tapStart = fusedTap0 ? 1u : 0u;
     uint totalSvmPasses = (runSurf ? 1u : 0u) + (runSvmBump ? (3u - tapStart) : 0u);
     if (totalSvmPasses > 0u) {
@@ -432,7 +443,7 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
             float3 B = normalize(cross(N, T));
             float bumpLod = hitTexLod(hit, gm.texIds0.w);
             if (isNormalMap) {
-                float3 nm = sampleSparseTex(gm.texIds0.w, hit.uv, bumpLod).xyz * 2.0 - 1.0;
+                float3 nm = sampleHitTex(hit, gm.texIds0.w, hit.uv).xyz * 2.0 - 1.0;
                 nm.xy *= gm.sheenParams.w;
                 N = normalize(T * nm.x + B * nm.y + N * max(nm.z, 1e-3));
             } else {
@@ -488,7 +499,9 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     // ---- Luna v3 M3 look-dev: specular tint, independent coat normal, SSS g, absorption, full indirect detail ----
     float3 specTint = gm.specTintSssG.rgb;
     if (gm.texIds2.x != TEX_NONE) {
-        specTint *= sampleSparseTex(gm.texIds2.x, hit.uv, hitTexLod(hit, gm.texIds2.x)).rgb;
+        float2 tuv;
+        uint ttex = matSlotTex(gm.texIds2.x, gm.udimTables.y, hit.uv, tuv);  // a UDIM tint: its own tile
+        specTint *= sampleHitTex(hit, ttex, tuv).rgb;
     }
     // Every shading normal (smooth, texture normal map, texture height bump, procedural bump, SVM bump / normal map)
     // passes Cycles' reflection guard here, the one place all of them meet: its mirror bounce never leaves behind Ng.
@@ -507,17 +520,21 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
         float3 Tc = hit.tangent - Ns * dot(Ns, hit.tangent);
         Tc = (dot(Tc, Tc) > 1e-8) ? normalize(Tc) : float3(1.0, 0.0, 0.0);
         float3 Bc = cross(Ns, Tc);
-        float cLod = hitTexLod(hit, gm.texIds2.y);
+        // a UDIM coat normal / height: the tile the hit's UV falls in, sampled at the UV inside it (the height's
+        // finite differences step inside that tile)
+        float2 cuv;
+        uint ctex = matSlotTex(gm.texIds2.y, gm.udimTables.z, hit.uv, cuv);
+        float cLod = hitTexLod(hit, ctex);
         float cStr = max(gm.coatBump.x, 0.0);
         if (coatKind == 1u) {
-            float3 nm = sampleSparseTex(gm.texIds2.y, hit.uv, cLod).xyz * 2.0 - 1.0;
+            float3 nm = sampleHitTex(hit, ctex, cuv).xyz * 2.0 - 1.0;
             float3 nMap = normalize(Tc * nm.x + Bc * nm.y + Ns * max(nm.z, 1e-3));
             coatN = normalize(lerp(Ns, nMap, saturate(cStr)));
         } else {
-            float h0 = sampleSparseTex(gm.texIds2.y, hit.uv, cLod).r;
+            float h0 = sampleSparseTex(ctex, cuv, cLod).r;
             float eps = (1.0 / 1024.0) * exp2(cLod);
-            float hu = sampleSparseTex(gm.texIds2.y, hit.uv + float2(eps, 0.0), cLod).r;
-            float hv = sampleSparseTex(gm.texIds2.y, hit.uv + float2(0.0, eps), cLod).r;
+            float hu = sampleSparseTex(ctex, cuv + float2(eps, 0.0), cLod).r;
+            float hv = sampleSparseTex(ctex, cuv + float2(0.0, eps), cLod).r;
             // Cycles Bump on the coat normal: world gradient of the height, coat strength / distance / invert
             BumpFrame cf = hitBumpFrame(hit, Ns);
             float cDist = max(gm.coatBump.y, 0.0) * ((gm.coatBump.z > 0.5) ? -1.0 : 1.0);
@@ -565,6 +582,8 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     m.coatAlpha = max(m.coatRoughness * m.coatRoughness, 1e-4);
     m.coatIor = max(coatIor, 1.01);
     m.coatTint = clamp(coatTint, float3(0.0), float3(1.0));
+    m.coatDarkening = saturate(gm.coatExtra.x);
+    m.coatAnisotropy = saturate(gm.coatExtra.y);
     m.transmission = clamp(trans, 0.0, 1.0);
     m.sheenWeight = clamp(sheenWeight, 0.0, 1.0);
     m.sheenRoughness = clamp(sheenRough, 0.05, 1.0);
@@ -594,6 +613,11 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
 #endif
     m.anisotropy = clamp(aniso, 0.0, 0.99);
     m.anisoRotation = anisoRot;
+    // OpenPBR geometry_coat_tangent (the surface program's slot 20) when authored, else the surface's tangent
+    m.coatTangent = m.tangent;
+#if RT_ENABLE_SVM
+    if (dot(gSvmCoatTangent, gSvmCoatTangent) > 1e-8) m.coatTangent = normalize(gSvmCoatTangent);
+#endif
     m.subsurfWeight = furnace ? 0.0 : clamp(subsurfWeight, 0.0, 1.0);
     m.subsurfRadius = max(subsurfRadius, float3(0.01));
     m.subsurfScale = subsurfScale;
@@ -634,6 +658,15 @@ void anisoFrame(float3 N, float3 tangentHint, float rotTurns, out float3 T, out 
         B = cross(N, tRot);
         T = tRot;
     }
+}
+
+// OpenPBR 1.1 roughness anisotropy (the coat's: coat_roughness / coat_roughness_anisotropy):
+//   alpha_t = r^2 sqrt(2 / (1 + (1 - a)^2)),  alpha_b = (1 - a) alpha_t   (alpha_t^2 + alpha_b^2 = 2 r^4)
+// a = 0 gives alpha_t = alpha_b = r^2, the isotropic lobe.
+void openPbrAnisoAlphas(float r, float a, out float at, out float ab) {
+    float s = 1.0 - saturate(a);
+    at = max(r * r * sqrt(2.0 / (1.0 + s * s)), 1e-4);
+    ab = max(s * at, 1e-4);
 }
 
 void anisoAlphas(float alpha, float aniso, out float ax, out float ay) {
@@ -759,25 +792,7 @@ BsdfSample sampleHairBsdf(EvalMaterial m, float3 wo, inout uint rng) {
 
 // --- Microfacet GGX Helpers ---
 
-float3 fresnelSchlick(float cosTheta, float3 F0) {
-    float x = clamp(1.0 - cosTheta, 0.0, 1.0);
-    float x2 = x * x;
-    return F0 + (1.0 - F0) * (x2 * x2 * x);
-}
-
-// Conductor F82-tint Fresnel (Gulbrandsen 2014 edge tint as OpenPBR / Hoffman 2019 'F82-tint' Schlick): Schlick(F0)
-// minus a mu (1 - mu)^6 term that lands exactly on Schlick(F0, mu_b) x tint at mu_b = 1/7 (82 deg). tint 1 = Schlick.
-float3 fresnelF82Tint(float cosTheta, float3 F0, float3 tint) {
-    float3 Fs = fresnelSchlick(cosTheta, F0);
-    if (all(tint == float3(1.0))) return Fs;
-    static const float MU_B = 1.0 / 7.0;
-    static const float DENOM = MU_B * 0.39657341;  // mu_b * (1 - mu_b)^6
-    float3 b = fresnelSchlick(MU_B, F0) * (float3(1.0) - tint) / DENOM;
-    float c = saturate(cosTheta);
-    float omc = 1.0 - c;
-    float omc3 = omc * omc * omc;
-    return saturate(Fs - b * (c * omc3 * omc3));
-}
+// fresnelSchlick / fresnelF82Tint live in common.slang so caustics_vcm.slang shares them too.
 
 float fresnelDielectric(float cosThetaI, float etaI, float etaT) {
     cosThetaI = clamp(cosThetaI, -1.0, 1.0);
@@ -1312,6 +1327,73 @@ float3 evalEonDiffuse(float3 rho, float rough, float NoV, float NoL, float VoL) 
     return f_ss + f_ms;
 }
 
+// EON importance sampling by Clipped Linearly Transformed Cosines plus a uniform lobe (one-sample MIS): Portsmouth,
+// Kutz & Hill, "EON: A Practical Energy-Preserving Rough Diffuse BRDF", JCGT 14(1) 2025, Listings 2-4 (the fitted
+// LTC coefficients and uniform-lobe probability are the paper's). Cosine sampling missed EON's back-scattering peak at
+// high roughness (the paper's Fig. 13-14: several times the variance at r = 1); at r -> 0 this is the cosine lobe.
+// All directions are local (z = the shading normal); wo is the outgoing (view) direction, r the diffuse roughness.
+void eonLtcCoeffs(float mu, float r, out float a, out float b, out float c, out float d) {
+    a = 1.0 + r * (0.303392 + (-0.518982 + 0.111709 * mu) * mu + (-0.276266 + 0.335918 * mu) * r);
+    b = r * (-1.16407 + 1.15859 * mu + (0.150815 - 0.150105 * mu) * r) / (mu * mu * mu - 1.43545);
+    c = 1.0 + r * (0.20013 + (-0.506373 + 0.261777 * mu) * mu);
+    d = r * (0.540852 + (-1.01625 + 0.475392 * mu) * mu) / (-1.0743 + (0.0725628 + mu) * mu);
+}
+
+// the LTC frame: x along wo's azimuth (any for wo on the normal), z the normal
+void eonLtcBasis(float3 wo, out float3 X, out float3 Y) {
+    float l2 = dot(wo.xy, wo.xy);
+    X = (l2 > 0.0) ? float3(wo.x, wo.y, 0.0) * rsqrt(l2) : float3(1.0, 0.0, 0.0);
+    Y = float3(-X.y, X.x, 0.0);
+}
+
+float eonUniformProb(float mu, float r) {
+    return pow(r, 0.1) * (0.162925 + (-0.372058 + (0.538233 - 0.290822 * mu) * mu) * mu);
+}
+
+float eonCltcPdf(float3 wo, float3 wi, float r) {
+    float3 X, Y;
+    eonLtcBasis(wo, X, Y);
+    float3 w = float3(dot(wi, X), dot(wi, Y), wi.z);
+    float a, b, c, d;
+    eonLtcCoeffs(wo.z, r, a, b, c, d);
+    float detM = c * (a - b * d);
+    float3 wh = float3(c * (w.x - b * w.z), (a - b * d) * w.y, -c * (d * w.x - a * w.z));
+    float l2 = dot(wh, wh);
+    float s = 0.5 * (1.0 + 1.0 / sqrt(d * d + 1.0));
+    return (l2 > 0.0) ? detM * detM / (l2 * l2) * max(wh.z, 0.0) / (PI * s) : 0.0;
+}
+
+// The pdf sampleEon draws wi with (solid angle).
+float pdfEon(float3 wo, float3 wi, float r) {
+    if (wi.z <= 0.0) return 0.0;
+    if (r <= 1e-4) return wi.z * INV_PI;
+    float pu = eonUniformProb(wo.z, r);
+    return pu * (0.5 * INV_PI) + (1.0 - pu) * eonCltcPdf(wo, wi, r);
+}
+
+// A direction for EON's diffuse lobe from u in [0, 1)^2 (its pdf: pdfEon).
+float3 sampleEon(float3 wo, float r, float2 u) {
+    if (r <= 1e-4) return sampleCosineHemisphere(u);
+    float pu = eonUniformProb(wo.z, r);
+    if (u.x < pu) {
+        float z = u.x / pu;                         // uniform over the hemisphere
+        float st = sqrt(max(1.0 - z * z, 0.0)), ph = TWO_PI * u.y;
+        return float3(st * cos(ph), st * sin(ph), z);
+    }
+    float u1 = (u.x - pu) / max(1.0 - pu, 1e-6);
+    float a, b, c, d;
+    eonLtcCoeffs(wo.z, r, a, b, c, d);
+    float R = sqrt(u1), ph = TWO_PI * u.y;
+    float x = R * cos(ph), y = R * sin(ph);
+    float s = 0.5 * (1.0 + 1.0 / sqrt(d * d + 1.0));
+    x = -lerp(sqrt(max(1.0 - y * y, 0.0)), x, s);  // the clipped lobe: only the part M keeps above the horizon
+    float3 wh = float3(x, y, sqrt(max(1.0 - (x * x + y * y), 0.0)));
+    float3 w = normalize(float3(a * wh.x + b * wh.z, c * wh.y, d * wh.x + wh.z));
+    float3 X, Y;
+    eonLtcBasis(wo, X, Y);
+    return normalize(X * w.x + Y * w.y + float3(0.0, 0.0, w.z));
+}
+
 // DreamWorks MoonRay Shadow Terminator Smoothing (BsdfSlice.cc:65-77,
 // Conty Estevez, Lecocq, Stein - Ray Tracing Gems 2019)
 float moonrayShadowTerminatorFix(float3 Ng, float3 N, float3 wi) {
@@ -1435,6 +1517,11 @@ struct BsdfViewData {
     float3 underAlb;
     float3 Nc;         // M3: the coat's normal (m.coatNormal)
     float NoVc;        // dot(Nc, wo)
+    // the coat's anisotropic frame and alphas (cax > 0 only for an anisotropic coat: OpenPBR coat_roughness_anisotropy)
+    float3 Tc;
+    float3 Bc;
+    float cax;
+    float cay;
     // tangent frame (anisotropic frame when anisotropy > 1e-3, else ONB) and anisotropic roughness
     float3 T;
     float3 B;
@@ -1449,8 +1536,10 @@ BsdfViewData prepareBsdfView(EvalMaterial m, float3 wo) {
     v.valid = v.NoV > 1e-5;
     if (!v.valid) return v;
     float NoV = v.NoV;
+    v.Nc = m.coatNormal;
+    v.NoVc = clamp(dot(v.Nc, wo), 1e-4, 1.0);
     computeLobeWeights(m, NoV, v.pDiff, v.pSpec, v.pCoat, v.pTrans);
-    v.wCoat = m.coatWeight * fresnelDielectric(NoV, 1.0, m.coatIor);
+    v.wCoat = m.coatWeight * fresnelDielectric(v.NoVc, 1.0, m.coatIor);
     v.fTransV = fresnelDielectric(NoV, 1.0, m.ior);
     v.thinReflScale = 1.0;
     if (m.isThinWalled && BSDF_TRANSMISSION(m)) {
@@ -1461,16 +1550,22 @@ BsdfViewData prepareBsdfView(EvalMaterial m, float3 wo) {
         v.thinReflScale = 1.0 + tw * (rL / max(v.fTransV, 1e-4) - 1.0);
         v.fTransV = rL;
     }
-    v.Nc = m.coatNormal;
-    v.NoVc = max(dot(v.Nc, wo), 1e-4);
     if (m.coatWeight > 1e-4) {
-        v.Ec = ggxDirectionalAlbedo(NoV, m.coatRoughness);
+        v.Ec = ggxDirectionalAlbedo(v.NoVc, m.coatRoughness);
         v.msC = ggxMultiScatterComp(v.Ec, fresnelSchlickAvg(float3(fresnelDielectric(1.0, 1.0, m.coatIor)))).r;
         float neta = 1.0 / max(m.coatIor, 1.01);
-        v.cosWoP = sqrt(max(1.0 - neta * neta * max(1.0 - NoV * NoV, 0.0), 1e-4));
-        v.Ti = 1.0 - fresnelDielectric(NoV, 1.0, m.coatIor);
+        v.cosWoP = sqrt(max(1.0 - neta * neta * max(1.0 - v.NoVc * v.NoVc, 0.0), 1e-4));
+        v.Ti = 1.0 - fresnelDielectric(v.NoVc, 1.0, m.coatIor);
         v.FrExit = fresnelDielectric(v.cosWoP, m.coatIor, 1.0);
         v.underAlb = clamp(lerp(m.baseColor, float3(0.95), m.metallic), float3(0.0), float3(0.98));
+#if RT_ENABLE_EXT_BSDF
+        if (m.coatAnisotropy > 1e-3) {
+            // OpenPBR: the coat's tangent is geometry_coat_tangent (m.coatTangent: the surface tangent unless authored),
+            // on the coat normal
+            anisoFrame(v.Nc, m.coatTangent, 0.0, v.Tc, v.Bc);
+            openPbrAnisoAlphas(m.coatRoughness, m.coatAnisotropy, v.cax, v.cay);
+        }
+#endif
     }
     v.F0_diel = dielectricF0(m);
     // M3 dielectric specular tint (energy conserving: the diffuse keeps the untinted coupling rSpec below)
@@ -1528,13 +1623,28 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
         float NoVc = v.NoVc;
         float NoLc = dot(v.Nc, wi);
         float Fc = m.coatWeight * fresnelDielectric(VoH, 1.0, m.coatIor);
-        float Dc = ggxD(NoHc, m.coatAlpha);
-        float Gc = (NoLc > 1e-5) ? ggxG2(NoVc, NoLc, m.coatAlpha) : 0.0;
+        float Dc, Gc, G1c;
+#if RT_ENABLE_EXT_BSDF
+        if (v.cax > 0.0) {
+            float3 hC = float3(dot(H, v.Tc), dot(H, v.Bc), NoHc);
+            float3 vC = float3(dot(wo, v.Tc), dot(wo, v.Bc), NoVc);
+            float3 lC = float3(dot(wi, v.Tc), dot(wi, v.Bc), NoLc);
+            Dc = ggxDAniso(hC, v.cax, v.cay);
+            Gc = (NoLc > 1e-5) ? ggxG2Aniso(vC, lC, v.cax, v.cay) : 0.0;
+            G1c = ggxG1Aniso(vC, v.cax, v.cay);
+        } else
+#endif
+        {
+            Dc = ggxD(NoHc, m.coatAlpha);
+            Gc = (NoLc > 1e-5) ? ggxG2(NoVc, NoLc, m.coatAlpha) : 0.0;
+            G1c = ggxG1(NoVc, m.coatAlpha);
+        }
         res.specular += float3(Fc * Dc * Gc * v.msC / max(4.0 * NoVc * max(NoLc, 1e-5), 1e-6));
 
         float neta = 1.0 / max(m.coatIor, 1.01);
+        float NoLcC = clamp(NoLc, 0.0, 1.0);
         float cosWoP = v.cosWoP;
-        float cosWiP = sqrt(max(1.0 - neta * neta * max(1.0 - NoL * NoL, 0.0), 1e-4));
+        float cosWiP = sqrt(max(1.0 - neta * neta * max(1.0 - NoLcC * NoLcC, 0.0), 1e-4));
         // Snell-refracted optical path length through tinted clearcoat (deepens saturation at grazing angles)
         float pathLen = clamp(0.5 * (1.0 / max(cosWoP, 0.12) + 1.0 / max(cosWiP, 0.12)), 1.0, 4.0);
         float3 ct = pow(max(m.coatTint, float3(1e-3)), float3(pathLen));
@@ -1542,10 +1652,15 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
         float FrExit = v.FrExit;
         float FtExit = 1.0 - FrExit;
         float3 underAlb = v.underAlb;
-        // Exact MoonRay infinite internal bounce series: (Ti * ct * Ft) / (1 - ct * Fr * underAlb)
-        float3 coatSeries = (Ti * ct * FtExit) / max(float3(1.0) - ct * FrExit * underAlb, float3(0.05));
+        // Exact MoonRay infinite internal bounce series: (Ti * ct * Ft) / (1 - ct * Fr * underAlb). Its darkening part,
+        // Ft / (1 - ct Fr underAlb), is OpenPBR 1.1's interfaced-Lambertian Delta = (1 - K) / (1 - E_b K) with the
+        // internal reflection K taken at the exit direction (Fr) and E_b = underAlb; OpenPBR's coat_darkening delta
+        // blends it as the spec's lerp(1, Delta, C delta) (C = coat weight, below). delta = 1 (the default, and every
+        // Cycles material) is the series unchanged; delta = 0 keeps the coat's Fresnel entry and colour only.
+        float3 darken = FtExit / max(float3(1.0) - ct * FrExit * underAlb, float3(0.05));
+        float3 coatSeries = Ti * ct * lerp(float3(1.0), darken, m.coatDarkening);
         coatUnderAtten = lerp(float3(1.0), coatSeries, m.coatWeight);
-        pdfCoat = (ggxG1(NoVc, m.coatAlpha) * Dc) / max(4.0 * NoVc, 1e-6);
+        pdfCoat = (G1c * Dc) / max(4.0 * NoVc, 1e-6);
     }
 
     // Main specular GGX (anisotropic when m.anisotropy > 1e-3, isotropic fast path otherwise) with multi-scatter compensation
@@ -1611,7 +1726,10 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
         res.diffuse *= Gs;
     }
 
-    float pdfDiff = NoL * INV_PI;
+    // the diffuse lobe's pdf as sampleBsdfV draws it: EON's CLTC + uniform mix (cosine at roughness 0)
+    float pdfDiff = (m.diffuseRoughness > 1e-4)
+        ? pdfEon(float3(dot(wo, v.T), dot(wo, v.B), NoV), float3(dot(wi, v.T), dot(wi, v.B), NoL), m.diffuseRoughness)
+        : NoL * INV_PI;
     float pdfSpec = (G1_v * D) / max(4.0 * NoV, 1e-6);
     res.pdf = pDiff * pdfDiff + (pSpec + pTrans * v.fTransV) * pdfSpec + pCoat * pdfCoat;
     return res;
@@ -1883,7 +2001,20 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
             buildOnb(Nc, Tc, Bc);
             woC = float3(dot(wo, Tc), dot(wo, Bc), v.NoVc);
         }
-        float3 hLocal = sampleGgxVndf(woC, m.coatAlpha, u);
+        float3 hLocal;
+#if RT_ENABLE_EXT_BSDF
+        if (v.cax > 0.0) {
+            // the anisotropic coat in its own tangent frame (OpenPBR coat_roughness_anisotropy)
+            Nc = v.Nc;
+            Tc = v.Tc;
+            Bc = v.Bc;
+            woC = float3(dot(wo, Tc), dot(wo, Bc), v.NoVc);
+            hLocal = sampleGgxVndfAniso(woC, v.cax, v.cay, u);
+        } else
+#endif
+        {
+            hLocal = sampleGgxVndf(woC, m.coatAlpha, u);
+        }
         float3 H = normalize(Tc * hLocal.x + Bc * hLocal.y + Nc * hLocal.z);
         float3 wi = reflect(-wo, H);
         // Below the geometric surface: reject (pdf 0). Bending wi up to the horizon without its pdf biased
@@ -1930,8 +2061,8 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
         return s;
     }
 
-    // 4. Diffuse cosine-weighted hemisphere lobe
-    float3 wiLocal = sampleCosineHemisphere(u);
+    // 4. Diffuse lobe: EON's CLTC + uniform sampling (sampleEon; the cosine lobe at diffuse roughness 0)
+    float3 wiLocal = sampleEon(woLocal, m.diffuseRoughness, u);
     float3 wi = normalize(T * wiLocal.x + B * wiLocal.y + N * wiLocal.z);
     // Below the geometric surface: reject (pdf 0), as the specular and coat lobes do. A bumped N's cosine
     // hemisphere dips under Ng; those samples would leave through a single-sided wall into the sky behind it.

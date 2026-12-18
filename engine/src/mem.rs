@@ -69,6 +69,11 @@ pub struct GpuBuffer {
     pub ext_fd: i32,
 }
 
+/// Whether an error of this engine's (its text, as every call here gives it) is the card or the machine out of memory.
+pub fn out_of_memory(e: &str) -> bool {
+    [vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_OUT_OF_HOST_MEMORY].iter().any(|r| e.contains(&r.to_string()))
+}
+
 impl GpuBuffer {
     pub fn new(
         ctx: &VkContext,
@@ -92,7 +97,13 @@ impl GpuBuffer {
                 .create_buffer(&ci, None)
                 .map_err(|e| format!("create_buffer: {e}"))?;
             let req = ctx.device.get_buffer_memory_requirements(buffer);
-            let mem_type = ctx.find_memory_type(req.memory_type_bits, mem_flags)?;
+            let mem_type = match ctx.find_memory_type(req.memory_type_bits, mem_flags) {
+                Ok(t) => t,
+                Err(e) => {
+                    ctx.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
 
             let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
                 .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -102,13 +113,21 @@ impl GpuBuffer {
             if need_bda {
                 alloc_ci = alloc_ci.push_next(&mut alloc_flags);
             }
-            let memory = ctx
-                .device
-                .allocate_memory(&alloc_ci, None)
-                .map_err(|e| format!("allocate_memory ({} bytes): {e}", req.size))?;
+            let memory = match ctx.device.allocate_memory(&alloc_ci, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    ctx.device.destroy_buffer(buffer, None);
+                    return Err(format!("allocate_memory ({} bytes): {e}", req.size));
+                }
+            };
+            let undo = |why: String| {
+                ctx.device.destroy_buffer(buffer, None);
+                ctx.device.free_memory(memory, None);
+                why
+            };
             ctx.device
                 .bind_buffer_memory(buffer, memory, 0)
-                .map_err(|e| format!("bind_buffer_memory: {e}"))?;
+                .map_err(|e| undo(format!("bind_buffer_memory: {e}")))?;
 
             let device_address = if need_bda {
                 ctx.device
@@ -120,7 +139,7 @@ impl GpuBuffer {
             let mapped = if mem_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
                 ctx.device
                     .map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())
-                    .map_err(|e| format!("map_memory: {e}"))? as *mut u8
+                    .map_err(|e| undo(format!("map_memory: {e}")))? as *mut u8
             } else {
                 std::ptr::null_mut()
             };
@@ -291,19 +310,120 @@ impl GpuBuffer {
                 std::ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped, data.len());
             }
         }
-        let dst = Self::new(
+        let dst = match Self::new(
             ctx,
             size,
             usage | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             need_bda,
-        )?;
-        ctx.submit_one_shot(|cmd| unsafe {
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                staging.destroy(ctx);
+                return Err(e);
+            }
+        };
+        let copied = ctx.submit_one_shot(|cmd| unsafe {
             let region = [vk::BufferCopy::default().size(size)];
             ctx.device.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &region);
-        })?;
+        });
         staging.destroy(ctx);
-        Ok(dst)
+        match copied {
+            Ok(()) => Ok(dst),
+            Err(e) => {
+                dst.destroy(ctx);
+                Err(e)
+            }
+        }
+    }
+
+    /// LUNA-NEXT rank 4 (out-of-core geometry): a buffer in system RAM the GPU reads in place (host-visible, coherent,
+    /// never a device-local type: `VkContext::find_memory_type_without`), `data` written straight into it; with
+    /// TRANSFER_DST so it can be patched like a device buffer (flush_vert_patches' copies), and a device address when
+    /// `need_bda` (BLAS build inputs). Err when the device has no such memory type or the RAM isn't there.
+    pub fn new_host_from_bytes(
+        ctx: &VkContext,
+        data: &[u8],
+        usage: vk::BufferUsageFlags,
+        need_bda: bool,
+    ) -> Result<Self, String> {
+        let alloc_size = (data.len() as vk::DeviceSize).max(16);
+        let mut usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
+        if need_bda {
+            usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        }
+        unsafe {
+            let ci = vk::BufferCreateInfo::default().size(alloc_size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = ctx.device.create_buffer(&ci, None).map_err(|e| format!("create_buffer: {e}"))?;
+            let req = ctx.device.get_buffer_memory_requirements(buffer);
+            let mem_type = match ctx.find_memory_type_without(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    ctx.device.destroy_buffer(buffer, None);
+                    return Err(e);
+                }
+            };
+            let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut alloc_ci = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
+            if need_bda {
+                alloc_ci = alloc_ci.push_next(&mut alloc_flags);
+            }
+            let memory = match ctx.device.allocate_memory(&alloc_ci, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    ctx.device.destroy_buffer(buffer, None);
+                    return Err(format!("allocate_memory ({} bytes, system RAM): {e}", req.size));
+                }
+            };
+            let undo = |why: String| {
+                ctx.device.destroy_buffer(buffer, None);
+                ctx.device.free_memory(memory, None);
+                why
+            };
+            ctx.device.bind_buffer_memory(buffer, memory, 0).map_err(|e| undo(format!("bind_buffer_memory: {e}")))?;
+            let device_address = if need_bda {
+                ctx.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+            } else {
+                0
+            };
+            let mapped = ctx
+                .device
+                .map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())
+                .map_err(|e| undo(format!("map_memory: {e}")))? as *mut u8;
+            if !data.is_empty() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped, data.len());
+            }
+            Ok(Self { buffer, memory, size: alloc_size, device_address, mapped, win32_handle: 0, ext_fd: -1 })
+        }
+    }
+
+    /// Overwrites the start of a device-local buffer made with TRANSFER_DST (new_device_from_bytes) through a
+    /// staging copy, waiting for it: the buffer, its address and every descriptor naming it stay as they are.
+    pub fn write_device(&self, ctx: &VkContext, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if data.len() as vk::DeviceSize > self.size {
+            return Err(format!("write_device: {} bytes into a buffer of {}", data.len(), self.size));
+        }
+        let staging = Self::new(
+            ctx,
+            data.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
+        )?;
+        staging.write_mapped(data);
+        let copied = ctx.submit_one_shot(|cmd| unsafe {
+            let region = [vk::BufferCopy::default().size(data.len() as vk::DeviceSize)];
+            ctx.device.cmd_copy_buffer(cmd, staging.buffer, self.buffer, &region);
+        });
+        staging.destroy(ctx);
+        copied
     }
 
     pub fn write_mapped(&self, data: &[u8]) {
@@ -562,6 +682,13 @@ impl GpuImage {
 #[cfg(test)]
 mod handle_tests {
     use super::*;
+
+    #[test]
+    fn out_of_memory_is_told_from_other_errors() {
+        assert!(out_of_memory(&format!("allocate_memory (9 bytes): {}", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
+        assert!(out_of_memory(&format!("create_image: {}", vk::Result::ERROR_OUT_OF_HOST_MEMORY)));
+        assert!(!out_of_memory(&format!("create_image: {}", vk::Result::ERROR_DEVICE_LOST)));
+    }
 
     #[test]
     fn close_zeroes_and_skips_invalid() {

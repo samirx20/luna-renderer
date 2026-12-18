@@ -20,6 +20,31 @@
 #include "ray_cones.slang"
 #include "pixel_filter.slang"
 
+// LUNA-NEXT rank 5: analytic hair / fur curves for every ray, not only the hair BSDF. curves.slang's segments are bound
+// at 81 (renderer.rs CURVE_SEG_BIND; 70 is spectral.slang's table, 71 the spectral shadow records, and curves.slang's
+// own 72.. defaults belong to caustics_vcm.slang in these kernels), without its
+// validation kernels; the raster profile has no acceleration structure, so no tracing either.
+#ifndef CV_BIND_SEGMENTS
+#define CV_BIND_SEGMENTS 81
+#endif
+#ifndef CV_ENABLE_KERNELS
+#define CV_ENABLE_KERNELS 0
+#endif
+#ifdef LUNA_RASTER
+#ifndef CV_ENABLE_TRACE
+#define CV_ENABLE_TRACE 0
+#endif
+#endif
+#ifndef CV_BIND_PARAMS
+#define LUNA_CV_DROP_BIND_PARAMS 1
+#endif
+#include "curves.slang"
+#ifdef LUNA_CV_DROP_BIND_PARAMS
+// caustics_vcm.slang (included later by the wavefront) sets its own CV_BIND_PARAMS
+#undef CV_BIND_PARAMS
+#undef LUNA_CV_DROP_BIND_PARAMS
+#endif
+
 static const float PI = 3.14159265358979323846;
 static const float INV_PI = 0.31830988618379067154;
 static const float TWO_PI = 6.28318530717958647692;
@@ -111,6 +136,13 @@ struct GpuMaterial {
                                    //     2 bump height; bit3 bump program is analytic (one dual-number pass)),
                                    // w = fused bump height register + 1 (0 = none; the surface program's register that
                                    //     holds the bump program's tap-0 height)
+    uint4 udimTables;              // UDIM tile tables of the slots (gSvmData float4 offset + 1; 0 = a plain texture):
+                                   // x = opacity, y = specular tint, z = coat normal / height, w = base colour. The
+                                   // slot itself holds the first tile, so a reader without the table still draws it.
+    float4 coatExtra;              // OpenPBR 1.1: x = coat_darkening [0, 1] (1 = full, the default and every Cycles
+                                   // material), y = coat_roughness_anisotropy [0, 1], zw = 0
+    float4 sigmaS;                 // rgb = scattering coefficient inside a solid dielectric (1 / scene unit; OpenPBR
+                                   // transmission_scatter / transmission_depth; 0 = clear), w = its Henyey-Greenstein g
 };
 
 struct GpuVolume {
@@ -143,7 +175,8 @@ struct GpuLight {
                                    // none; 181 x 72, rows theta 0..180 deg, columns phi 0..355 deg), w = flags
                                    // (bit0 = the texture is a gobo projected through a spot's cone)
     float4 iesParams;              // x = IES multiplier (1 / profile mean when shaping:ies:normalize, else 1),
-                                   // y = shaping:ies:angleScale, zw = 0
+                                   // y = shaping:ies:angleScale, z = the colour temperature (K) the colour carries
+                                   // (0 = none; Rank 12's spectral kernels emit Planck's law), w = 0
 };
 
 struct CameraUniforms {
@@ -200,15 +233,18 @@ struct GiReservoir {
     uint pad;
 };
 
+// One cell of the world-space radiance cache (indirect_gi.slang). Two phases, no locks: during a frame inserts only
+// atomically add to acc* (this frame's samples, fixed point); csHashCacheResolve (one thread per cell, its own
+// dispatch) folds them into the resolved mean that queries read, and clears acc*.
 struct HashCacheCell {
-    uint checksum;
-    uint radR; // fixed-point scaled by HASH_RAD_SCALE
-    uint radG;
-    uint radB;
-    uint count;
-    uint lastFrame;
-    uint pad0;
-    uint pad1;
+    uint checksum;  // 0 = empty
+    uint accR;      // this frame's sums, fixed-point scaled by HASH_RAD_SCALE
+    uint accG;
+    uint accB;
+    uint accN;      // this frame's sample count
+    uint age;       // resolves since the last sample (an unused cell is freed after HASH_STALE_FRAMES)
+    uint resRG;     // resolved mean radiance: r, g as half floats
+    uint resBN;     // resolved mean b (half, low 16 bits) | resolved sample count (high 16 bits)
 };
 
 static const float HASH_RAD_SCALE = 1024.0;
@@ -270,7 +306,13 @@ static const uint WF_SUM_STRIDE = 18u;
 
 // Descriptor Set 0 bindings (shared across all compute passes)
 #ifndef LUNA_RASTER
+#ifdef LUNA_SOFT_RT
+// a GPU without hardware ray tracing: binding 0 is the CWBVH scene buffer and RayQuery the shader's own walk of it
+// (soft_rt.slang; build.rs `soft_*.spv`)
+#include "soft_rt.slang"
+#else
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure gScene;
+#endif
 #endif
 [[vk::binding(1, 0)]] StructuredBuffer<GpuInstance> gInstances;
 [[vk::binding(2, 0)]] StructuredBuffer<GpuVertex> gVertices;
@@ -486,13 +528,14 @@ uint qmcDimSeed(uint2 px, uint dimPair, uint frameSalt) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Working colour space. Final wavefront renders carry light in ACEScg (AP1 primaries, D60-ish white, the space
-// Cycles/Arnold/RenderMan call "ACEScg"): colours enter the transport converted from linear Rec.709 (material
-// colours, lights, dome, fog, spectral weights) and leave it in csWfAccumulate converted back, so everything
-// outside the tracer (OIDN, tone mapping, file output) still sees linear Rec.709. Products of saturated
-// colours (multi-bounce interreflection) are closer to spectral there than in Rec.709.
-// sceneParams.z bit4 set = ACEScg (ROSTRUM_RT_WORKING_SPACE=acescg, the default); clear = Rec.709 everywhere
-// (raster, interactive, DLSS-RR).
+// Working colour space. Final wavefront renders can carry light in ACEScg (AP1 primaries, D60-ish white, the space
+// Arnold/RenderMan call "ACEScg"): colours enter the transport converted from linear Rec.709 (material colours,
+// lights, dome, fog, spectral weights) and leave it in csWfAccumulate converted back, so everything outside the
+// tracer (OIDN, tone mapping, OCIO view, file output) still sees linear Rec.709, the 3D colour config's scene_linear.
+// sceneParams.z bit4 set = ACEScg (ROSTRUM_RT_WORKING_SPACE=acescg); clear = linear Rec.709, the default, the space
+// Cycles renders in (renderer.rs working_space_acescg_from: Wave 17 measured AP1's bounce products drifting from
+// Cycles'), and always for raster, interactive and DLSS-RR. Every weight of a working-space colour uses luma(), the
+// working space's luminance, never luma709.
 // Matrices: linear Rec.709 (D65) <-> ACEScg with the Bradford D65 -> D60 adaptation (OCIO / colour-science).
 // ---------------------------------------------------------------------------------------------------------------
 bool wsAcescg() {
@@ -588,6 +631,38 @@ float3 xyzToWorking(float3 xyz) {
 // uniform bins of [425, 660] nm is (1, 1, 1) (Rec.709 values as before; ACEScg from the same 63-bin mean).
 float3 spectralWeightNorm() {
     return wsAcescg() ? float3(1.9734142, 2.1748660, 2.6270109) : float3(1.4053181, 2.0699773, 2.3682660);
+}
+
+float3 fresnelSchlick(float cosTheta, float3 F0) {
+    float x = clamp(1.0 - cosTheta, 0.0, 1.0);
+    float x2 = x * x;
+    return F0 + (1.0 - F0) * (x2 * x2 * x);
+}
+
+// Conductor F82-tint Fresnel (Gulbrandsen 2014 edge tint as OpenPBR / Hoffman 2019 'F82-tint' Schlick): Schlick(F0)
+// minus a mu (1 - mu)^6 term that lands exactly on Schlick(F0, mu_b) x tint at mu_b = 1/7 (82 deg). tint 1 = Schlick.
+float3 fresnelF82Tint(float cosTheta, float3 F0, float3 tint) {
+    float3 Fs = fresnelSchlick(cosTheta, F0);
+    if (all(tint == float3(1.0))) return Fs;
+    static const float MU_B = 1.0 / 7.0;
+    static const float DENOM = MU_B * 0.39657341;  // mu_b * (1 - mu_b)^6
+    float3 b = fresnelSchlick(MU_B, F0) * (float3(1.0) - tint) / DENOM;
+    float c = saturate(cosTheta);
+    float omc = 1.0 - c;
+    float omc3 = omc * omc * omc;
+    return saturate(Fs - b * (c * omc3 * omc3));
+}
+
+// Beer-Lambert absorption coefficient of a solid dielectric (0 when thin-walled or in the white furnace).
+float3 glassSigmaA(GpuMaterial mat) {
+    if ((gCam.sceneParams.z & 1u) != 0u || (mat.texIds1.z & 0x40u) != 0u) return float3(0.0);
+    return max(mat.sigmaA.rgb, float3(0.0));
+}
+
+// Dielectric surface transmission tint when Beer-Lambert absorption is off (working space base colour in [0, 1]).
+float3 glassSurfaceTint(GpuMaterial mat) {
+    if ((gCam.sceneParams.z & 1u) != 0u) return float3(1.0);
+    return clamp(toWorkingSpace(mat.baseColorAlpha.rgb), float3(0.0), float3(1.0));
 }
 
 // Orthonormal basis (Duff et al. 2017)
@@ -701,6 +776,11 @@ struct HitSurface {
     // LOD except the texture's own size: log2(uvArea / worldArea) / 2 + log2(coneWidth) - log2(max(|n.d|, 0.05)).
     float coneWidth;
     float texLodBase;
+    // LUNA-NEXT rank 11: the hit triangle's UV map as world-space gradients (ray_cones.slang rayConeUvJacobian; set
+    // with the cone, zero elsewhere): with coneWidth they give the footprint's anisotropic UV gradients for
+    // SampleGrad (sampleHitTex), so textures stay crisp along a sloped floor instead of blurring to the ray's mip.
+    float3 dUdP;
+    float3 dVdP;
 };
 
 // Mip level for texture texId at this hit (0 when the hit carries no cone). SampleLevel clamps to the last mip.
@@ -721,7 +801,13 @@ float hitTexLod(HitSurface hit, uint texId) {
 //   * never samples a level that is not bound: its LOD is clamped to gTexResidency[1 + texId] (the finest resident
 //     level; 0 = a texture that is not streamed).
 // gTexResidency[0] = the number of bindless slots the two buffers cover; 0 (the zeroed dummy buffer the host binds
-// while no texture streams) turns both off. RT_SPARSE_TEX=0 (raster.slang: its own descriptor layout, it samples the
+// while no texture streams) turns both off.
+// LUNA-NEXT rank 4, tiled textures (renderer.rs sparse_cell_layout / write_cell_residency): a slot word with the top
+// bit set is a texture resident tile by tile. Its low 31 bits are an offset `at` past the slots: gTexResidency[1 + n +
+// at] = (cells across << 16) | cells down, then one word per cell (row-major) = the finest level a lookup in that cell
+// may sample (every tile under it and its neighbours resident from there to the tail). The lookup's cell is taken at
+// both its wrapped and its clamped UV (the sampler's address mode isn't known here) and the coarser of the two kept;
+// the level it wanted goes to gTexFeedback[n + at + 1 + cell] of the wrapped cell (the clamped one too when other). RT_SPARSE_TEX=0 (raster.slang: its own descriptor layout, it samples the
 // ordinary preview copies) compiles sampleSparseTex down to a plain SampleLevel.
 #ifndef RT_SPARSE_TEX
 #define RT_SPARSE_TEX 1
@@ -731,20 +817,115 @@ float hitTexLod(HitSurface hit, uint texId) {
 [[vk::binding(53, 0)]] StructuredBuffer<uint> gTexResidency;
 #endif
 
+#if RT_SPARSE_TEX
+// The cell of a tiled texture's g.x x g.y grid holding uv (in [0, 1) after the caller's wrap or clamp).
+uint sparseCellOf(float2 uv, uint2 g) {
+    uint2 c = min(uint2(max(uv, 0.0) * float2(g)), g - 1u);
+    return c.y * g.x + c.x;
+}
+#endif
+
 float4 sampleSparseTex(uint texId, float2 uv, float lod) {
 #if RT_SPARSE_TEX
     uint slots = gTexResidency[0];
     if (texId < slots) {
-        uint finest = gTexResidency[1u + texId];
+        uint word = gTexResidency[1u + texId];
         uint want = uint(max(floor(lod), 0.0));
-        if (want < finest) {
-            // only a level the texture lacks is news to the host (keeps the atomics off the common path)
-            InterlockedMin(gTexFeedback[texId], want);
+        if ((word & 0x80000000u) != 0u) {
+            uint at = word & 0x7FFFFFFFu;
+            uint head = gTexResidency[1u + slots + at];
+            uint2 g = uint2(max(head >> 16, 1u), max(head & 0xFFFFu, 1u));
+            float2 wrapped = uv - floor(uv);
+            uint cw = sparseCellOf(wrapped, g);
+            uint cc = sparseCellOf(saturate(uv), g);
+            uint fw = gTexResidency[2u + slots + at + cw];
+            uint fc = gTexResidency[2u + slots + at + cc];
+            if (want < fw) {
+                InterlockedMin(gTexFeedback[slots + at + 1u + cw], want);
+            }
+            if (cc != cw && want < fc) {
+                InterlockedMin(gTexFeedback[slots + at + 1u + cc], want);
+            }
+            lod = max(lod, float(max(fw, fc)));
+        } else {
+            uint finest = word;
+            if (want < finest) {
+                // only a level the texture lacks is news to the host (keeps the atomics off the common path)
+                InterlockedMin(gTexFeedback[texId], want);
+            }
+            lod = max(lod, float(finest));
         }
-        lod = max(lod, float(finest));
     }
 #endif
     return gTextures[NonUniformResourceIndex(texId)].SampleLevel(uv, lod);
+}
+
+// sampleSparseTex with UV gradients (SampleGrad: the anisotropic sampler filters along the footprint's major axis at
+// the minor axis's mip). The level reported / checked against residency is the one an 8x anisotropic sampler reads:
+// the minor axis's, or the major's / 8 on a longer ellipse. A streamed texture whose level is not bound samples the
+// finest bound level instead (SampleLevel: a gradient sample could reach unbound pages).
+float4 sampleSparseTexGrad(uint texId, float2 uv, float2 dUVdx, float2 dUVdy) {
+#if RT_SPARSE_TEX
+    uint slots = gTexResidency[0];
+    if (texId < slots) {
+        uint finest = gTexResidency[1u + texId];
+        if (finest > 0u) {
+            uint tw, th, levels;
+            gTextures[NonUniformResourceIndex(texId)].GetDimensions(0u, tw, th, levels);
+            float2 size = float2(float(tw), float(th));
+            float a = length(dUVdx * size);
+            float b = length(dUVdy * size);
+            float lod = log2(max(max(min(a, b), max(a, b) * 0.125), 1e-8));
+            lod = clamp(rcFinite(lod, 0.0), 0.0, max(float(levels) - 1.0, 0.0));
+            uint want = uint(floor(lod));
+            if (want < finest) InterlockedMin(gTexFeedback[texId], want);
+            if (want <= finest) return gTextures[NonUniformResourceIndex(texId)].SampleLevel(uv, max(lod, float(finest)));
+        }
+    }
+#endif
+    return gTextures[NonUniformResourceIndex(texId)].SampleGrad(uv, dUVdx, dUVdy);
+}
+
+// UDIM tile table at gSvmData[off] (engine/src/udim.rs's layout, the one svm.slang's image node and the material
+// slots read): (tile count, fallback texture id as bits, 0, 0), then the texture id of every tile 1001..1100 in
+// order, 4 a float4 (TEX_NONE = no file). Returns the texture a UV samples and the UV inside it: its tile's texture
+// with the UV moved into the tile's square, else the fallback at the UV as given.
+uint udimTableLookup(uint off, float2 uv, out float2 tileUv) {
+    tileUv = uv;
+    uint texId = asuint(gSvmData[off].y);
+    int tx = int(floor(uv.x));
+    int ty = int(floor(uv.y));
+    if (tx >= 0 && tx < 10 && ty >= 0 && ty < 10) {
+        uint tile = uint(ty * 10 + tx);
+        float4 row = gSvmData[off + 1u + tile / 4u];
+        uint t = tile & 3u;
+        uint tileTex = asuint(t == 0u ? row.x : (t == 1u ? row.y : (t == 2u ? row.z : row.w)));
+        if (tileTex != TEX_NONE) {
+            texId = tileTex;
+            tileUv = float2(uv.x - float(tx), uv.y - float(ty));
+        }
+    }
+    return texId;
+}
+
+// A material slot's texture at uv and the UV to sample it at: the slot's own texture, unless the material carries a
+// UDIM table for that slot (GpuMaterial.udimTables: offset + 1, 0 = none), whose tile the UV falls in.
+uint matSlotTex(uint slotTex, uint udimTable, float2 uv, out float2 slotUv) {
+    slotUv = uv;
+    if (udimTable == 0u || slotTex == TEX_NONE) return slotTex;
+    return udimTableLookup(udimTable - 1u, uv, slotUv);
+}
+
+// A material texture at this hit (LUNA-NEXT rank 11): with a ray cone, SampleGrad from the footprint's anisotropic UV
+// gradients (rayConeUvGradientsJ on the hit's UV map); without one (or on a degenerate UV map), the cone's isotropic
+// mip as before (hitTexLod: mip 0 with no cone). The gradients follow the mesh UV map, as hitTexLod's LOD does.
+float4 sampleHitTex(HitSurface hit, uint texId, float2 uv) {
+    if (hit.coneWidth > 0.0 && (any(hit.dUdP != float3(0.0, 0.0, 0.0)) || any(hit.dVdP != float3(0.0, 0.0, 0.0)))) {
+        float2 dx, dy;
+        rayConeUvGradientsJ(hit.coneWidth, -hit.incoming, hit.geomNormal, hit.dUdP, hit.dVdP, 0.0, dx, dy);
+        if (any(dx != float2(0.0, 0.0)) || any(dy != float2(0.0, 0.0))) return sampleSparseTexGrad(texId, uv, dx, dy);
+    }
+    return sampleSparseTex(texId, uv, hitTexLod(hit, texId));
 }
 
 // The procedural footprint every SVM noise node of the current material evaluation fades its octaves against
@@ -788,10 +969,155 @@ float3 ensureValidReflection(float3 Ng, float3 I, float3 N) {
     return Nx * X + Nz * Ng;
 }
 
+// ---- LUNA-NEXT rank 5: curve instances ----
+// A hair / fur mesh whose strands the host sent as analytic segments (rt_set_mesh_curves) has a BLAS of its segments
+// instead of its prism tubes: hardware linear swept spheres (VK_NV_ray_tracing_linear_swept_spheres; the hit is
+// committed like a triangle) or procedural AABBs whose candidates the ray-query loops intersect (CV_PROCEDURAL). Its
+// GpuInstance carries INST_FLAG_CURVES in normalRow1.w (a float of flag bits, raster.slang instanceFlags) and its
+// first segment in gCvSegments as displayColor.w's bits (renderer.rs build_instance_lists). A curve hit's "barycentrics"
+// are (u, h * 0.5 + 0.5): the curve parameter and the signed offset across the strand (curves.slang CurveHit.u / v).
+static const uint INST_FLAG_CURVES = 2u;
+
+bool instIsCurves(GpuInstance inst) {
+    return (uint(inst.normalRow1.w + 0.5) & INST_FLAG_CURVES) != 0u;
+}
+
+uint instCurveBase(GpuInstance inst) {
+    return asuint(inst.displayColor.w);
+}
+
+// Object space of an instance: M^-1 = transpose(the normal rows, M^-T).
+float3 instWorldToObjectDir(GpuInstance inst, float3 d) {
+    return inst.normalRow0.xyz * d.x + inst.normalRow1.xyz * d.y + inst.normalRow2.xyz * d.z;
+}
+
+float3 instWorldToObjectPoint(GpuInstance inst, float3 p) {
+    return instWorldToObjectDir(inst, p - float3(inst.modelRow0.w, inst.modelRow1.w, inst.modelRow2.w));
+}
+
+float2 cvPackHitParams(float u, float h) {
+    return float2(saturate(u), saturate(h * 0.5 + 0.5));
+}
+
+#ifndef LUNA_RASTER
+// The (u, h) of a hit committed like a triangle on a curve instance (a hardware linear swept sphere, the same primitive
+// as intersectLinearCurve): the segment intersected again in object space right around the committed distance; a
+// miss there (round-off at a silhouette) projects the hit point on the segment's axis.
+float2 cvHitParams(uint instIdx, uint primIdx, float3 worldOrigin, float3 worldDir, float t) {
+    GpuInstance inst = gInstances[instIdx];
+    GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+    float3 oro = instWorldToObjectPoint(inst, worldOrigin);
+    float3 ord = instWorldToObjectDir(inst, worldDir);
+    float slack = max(t * 1e-3, 1e-5);
+    CurveHit h = intersectCurveSegment(s, oro, ord, max(t - slack, 0.0), t + slack);
+    if (h.hit) return cvPackHitParams(h.u, h.v);
+    float3 p = oro + ord * t;
+    float3 ab = s.p[1].xyz - s.p[0].xyz;
+    float u = saturate(dot(p - s.p[0].xyz, ab) / max(dot(ab, ab), 1e-20));
+    return cvPackHitParams(u, 0.0);
+}
+
+// A curve segment's position (xyz) and radius (w) and its tangent at u, in object space.
+void cvSegmentAt(GpuCurveSegment s, float u, out float4 P, out float3 T) {
+    float4 c0 = s.p[0], c1 = s.p[1], c2 = s.p[2], c3 = s.p[3];
+    cvToBezier(s.basis, c0, c1, c2, c3);
+    P = cvBezier(c0, c1, c2, c3, u);
+    float3 d = cvBezierD(c0, c1, c2, c3, u).xyz;
+    float dl = length(d);
+    float3 chord = c3.xyz - c0.xyz;
+    T = (dl > 1e-20) ? d / dl : ((length(chord) > 1e-20) ? normalize(chord) : float3(1.0, 0.0, 0.0));
+}
+
+// Strand parameter at the segment's ends (renderer.rs / scene.h curve flags: bits 2..16 and 17..31, 15-bit unorm).
+float2 cvStrandRange(uint flags) {
+    return float2(float((flags >> 2u) & 0x7FFFu), float((flags >> 17u) & 0x7FFFu)) * (1.0 / 32767.0);
+}
+
+// The surface of a curve hit from its (u, h): the round tube's point at offset h across the strand as seen along
+// rayDir (curves.slang hairFrame, the convention hairOffsetH inverts), or the ray-facing ribbon's.
+HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float rayT, float3 rayDir) {
+    HitSurface h;
+    GpuInstance inst = gInstances[instIdx];
+    GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+    float u = saturate(bary.x);
+    float hh = clamp(bary.y * 2.0 - 1.0, -1.0, 1.0);
+    float4 P;
+    float3 T;
+    cvSegmentAt(s, u, P, T);
+    float3 woObj = -instWorldToObjectDir(inst, rayDir);
+    HairFrame f = hairFrame(T, woObj);
+    bool ribbon = (s.flags & CV_FLAG_SHAPE_MASK) == CV_SHAPE_RIBBON;
+    float3 nObj = ribbon ? f.z : (hh * f.y + sqrt(max(1.0 - hh * hh, 0.0)) * f.z);
+    float3 localP = ribbon ? (P.xyz + f.y * (hh * P.w)) : (P.xyz + nObj * P.w);
+
+    float3 gn = transformDir3x3(inst.normalRow0, inst.normalRow1, inst.normalRow2, nObj);
+    float gl = length(gn);
+    gn = (gl > 1e-20) ? gn / gl : -rayDir;
+    if (dot(gn, rayDir) > 0.0) gn = -gn;
+    float3 wt = transformDir3x3(inst.modelRow0, inst.modelRow1, inst.modelRow2, T);
+    wt = wt - gn * dot(wt, gn);
+    float wl = length(wt);
+    if (wl > 1e-12) {
+        h.tangent = wt / wl;
+    } else {
+        float3 b;
+        buildOnb(gn, h.tangent, b);
+    }
+
+    h.frontFace = true;
+    h.pos = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, localP);
+#if WF_NEED_MOTION
+    h.prevPos = transformPoint3x4(inst.prevModelRow0, inst.prevModelRow1, inst.prevModelRow2, localP);
+#else
+    h.prevPos = h.pos;
+#endif
+    h.localPos = localP;
+    h.incoming = -rayDir;
+    h.geomNormal = gn;
+    h.shadeNormal = gn;
+    float2 range = cvStrandRange(s.flags);
+    // as the prism tubes' UVs: x around the strand, y from root (0) to tip (1)
+    h.uv = float2(hh * 0.5 + 0.5, lerp(range.x, range.y, u));
+    h.uv1 = h.uv;
+    float4 vcol = lerp(unpackVertexColor(s.color0), unpackVertexColor(s.color1), u);
+    h.vertexColor = vcol;
+    h.t = rayT;
+    h.instanceIdx = instIdx;
+    h.primIdx = primIdx;
+    h.materialIdx = inst.materialIndex;
+    h.objectId = inst.objectId & OBJ_ID_MASK;
+    h.isHair = (inst.objectId & 0x80000000u) != 0u;
+    h.isShadowCatcher = (inst.objectId & 0x40000000u) != 0u;
+    h.isHoldout = (inst.objectId & OBJ_TAG_HOLDOUT) != 0u;
+    h.displayColor = inst.displayColor.rgb * vcol.rgb;
+    h.coneWidth = 0.0;
+    h.texLodBase = 0.0;
+    return h;
+}
+
+// One procedural candidate of ray query q (a curve segment's AABB): the segment intersected in object space, a hit
+// closer than the committed one committed, its (u, h) left in uhOut. Expands to an `if`, so `else CV_PROCEDURAL(...)`
+// chains after a triangle branch.
+#define CV_PROCEDURAL(q, rayTMax, uhOut) \
+    if ((q).CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { \
+        float cvTop_ = ((q).CommittedStatus() != COMMITTED_NOTHING) ? (q).CommittedRayT() : (rayTMax); \
+        CurveHit cvH_ = intersectCurveSegment( \
+            gCvSegments[instCurveBase(gInstances[(q).CandidateInstanceIndex()]) + (q).CandidatePrimitiveIndex()], \
+            (q).CandidateObjectRayOrigin(), (q).CandidateObjectRayDirection(), (q).RayTMin(), cvTop_); \
+        if (cvH_.hit && cvH_.t < cvTop_) { \
+            uhOut = cvPackHitParams(cvH_.u, cvH_.v); \
+            (q).CommitProceduralPrimitiveHit(cvH_.t); \
+        } \
+    }
+#endif
+
 // Reconstruct full interpolated hit surface from RayQuery committed hit
 HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, float3 rayDir) {
     HitSurface h;
     GpuInstance inst = gInstances[instIdx];
+#ifndef LUNA_RASTER
+    if (instIsCurves(inst)) return reconstructCurveHit(instIdx, primIdx, bary, rayT, rayDir);
+#endif
     uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
     uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
     uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];
@@ -874,7 +1200,25 @@ HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, f
     h.displayColor = inst.displayColor.rgb * vcol.rgb;
     h.coneWidth = 0.0;
     h.texLodBase = 0.0;
+    h.dUdP = float3(0.0, 0.0, 0.0);
+    h.dVdP = float3(0.0, 0.0, 0.0);
     return h;
+}
+
+// The hit triangle's UV map (uv0) as world-space gradients (rayConeUvJacobian); zero for a degenerate triangle.
+// Callers that carry a ray cone set HitSurface.dUdP / dVdP from it (wavefront.slang, with coneWidth).
+void hitUvJacobian(uint instIdx, uint primIdx, out float3 dUdP, out float3 dVdP) {
+    GpuInstance inst = gInstances[instIdx];
+    uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
+    uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
+    uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];
+    GpuVertex v0 = gVertices[inst.vertexOffset + i0];
+    GpuVertex v1 = gVertices[inst.vertexOffset + i1];
+    GpuVertex v2 = gVertices[inst.vertexOffset + i2];
+    float3 e1 = transformDir3x3(inst.modelRow0, inst.modelRow1, inst.modelRow2, v1.pos - v0.pos);
+    float3 e2 = transformDir3x3(inst.modelRow0, inst.modelRow1, inst.modelRow2, v2.pos - v0.pos);
+    float3 n;
+    rayConeUvJacobian(e1, e2, v0.uv0, v1.uv0, v2.uv0, n, dUdP, dVdP);
 }
 
 // The hit's world position one frame ago (motion vectors), from its object-space position.
@@ -1050,11 +1394,17 @@ bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurf
 
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x01, ray);
+    float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceIndex();
             uint primIdx = q.CandidatePrimitiveIndex();
             GpuInstance inst = gInstances[instIdx];
+            if (instIsCurves(inst)) {
+                // a hardware swept sphere of a non-opaque hair instance: strands have no cut-out
+                q.CommitNonOpaqueTriangleHit();
+                continue;
+            }
             GpuMaterial mat = gMaterials[inst.materialIndex];
             float thresh = mat.sheenParams.z;
             float alpha = mat.baseColorAlpha.a;
@@ -1068,23 +1418,27 @@ bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurf
                 float2 bary = q.CandidateTriangleBarycentrics();
                 float w0 = 1.0 - bary.x - bary.y;
                 float2 uv = v0.uv0 * w0 + v1.uv0 * bary.x + v2.uv0 * bary.y;
-                float4 tex = sampleSparseTex(mat.texIds1.y, uv, 0.0);
+                float2 ouv;
+                uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);  // a UDIM opacity: its own tile
+                float4 tex = sampleSparseTex(otex, ouv, 0.0);
                 bool fromGrey = (mat.texIds1.z & 2u) != 0u;
                 alpha *= fromGrey ? tex.r : tex.a;
             }
             if (thresh <= 0.0 || alpha >= thresh) {
                 q.CommitNonOpaqueTriangleHit();
             }
-        }
+        } else CV_PROCEDURAL(q, tMax, cvUh)
     }
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        hit = reconstructHit(
-            q.CommittedInstanceIndex(),
-            q.CommittedPrimitiveIndex(),
-            q.CommittedTriangleBarycentrics(),
-            q.CommittedRayT(),
-            dir
-        );
+        uint ci = q.CommittedInstanceIndex();
+        uint cp = q.CommittedPrimitiveIndex();
+        float2 bary = instIsCurves(gInstances[ci]) ? cvHitParams(ci, cp, origin, dir, q.CommittedRayT())
+                                                   : q.CommittedTriangleBarycentrics();
+        hit = reconstructHit(ci, cp, bary, q.CommittedRayT(), dir);
+        return true;
+    }
+    if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
+        hit = reconstructHit(q.CommittedInstanceIndex(), q.CommittedPrimitiveIndex(), cvUh, q.CommittedRayT(), dir);
         return true;
     }
     hit = (HitSurface)0;
@@ -1127,6 +1481,7 @@ uint traceVisibilityLinked(RayDesc ray, float3 dir, float glassRng, uint linkTag
     uint hitKind = 1u;
     RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
     q.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0x02, ray);
+    float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceIndex();
@@ -1137,6 +1492,9 @@ uint traceVisibilityLinked(RayDesc ray, float3 dir, float glassRng, uint linkTag
                 q.CommitNonOpaqueTriangleHit();
                 q.Abort();
             }
+        } else if (shadowLinkBlocks(q.CandidateInstanceIndex(), linkTag)) {
+            CV_PROCEDURAL(q, ray.TMax, cvUh)
+            if (q.CommittedStatus() != COMMITTED_NOTHING) q.Abort();
         }
     }
     return (q.CommittedStatus() == COMMITTED_NOTHING) ? 0u : hitKind;
@@ -1168,6 +1526,7 @@ uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float 
     uint hitKind = 1u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(gScene, rflags, 0x02, ray);
+    float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (!opaqueFast && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint k = 1u;
@@ -1175,7 +1534,7 @@ uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float 
                 hitKind = k;
                 q.CommitNonOpaqueTriangleHit();
             }
-        }
+        } else CV_PROCEDURAL(q, tMax, cvUh)
     }
     return (q.CommittedStatus() == COMMITTED_NOTHING) ? 0u : hitKind;
 #endif
@@ -1185,11 +1544,19 @@ bool traceVisibility(float3 origin, float3 dir, float tMin, float tMax, float gl
     return traceVisibilityEx(origin, dir, tMin, tMax, glassRng) == 0u;
 }
 
+// Luna (g): the one roughness below which a surface is "smooth" for the caustic estimators: smooth solid caustic glass
+// (shadowCandidateTransmit's hand-off to MNEE / SMS, wavefront.slang wfIsMneeCausticGlass's cull, caustics_vcm.slang
+// cvIsCausticGlassInst), the photon trace's and the SMS walks' smooth dielectric / mirror (cvIsSmoothDielectric,
+// cvIsSmoothMirror) and the host's SMS caster table (sms.rs SPEC_ROUGH_MAX, the same number). One bound, so the
+// glass a shadow ray hands to SMS is always glass SMS walks through.
+static const float LUNA_SPEC_ROUGH_MAX = 0.08;
+
 // One shadow candidate's spectral transmittance (traceVisibilitySpectral). float3(0) = it blocks (hitKind set: 1
 // opaque / alpha cutout / fully covered, 2 smooth solid glass, left to MNEE as in shadowCandidateBlocks).
 //   - alpha cutout (sheenParams.z > 0): binary, as on camera rays;
-//   - smooth solid glass (transmission >= 0.95, not thin-walled, roughness < 0.08) with caustics on: always blocks
-//     with hitKind 2 (its refracted light is MNEE's / the path tracer's caustic, never a straight shadow ray);
+//   - smooth solid glass (transmission >= 0.95, not thin-walled, roughness < LUNA_SPEC_ROUGH_MAX) with caustics on:
+//     always blocks with hitKind 2 (its refracted light is MNEE's / the path tracer's caustic, never a straight shadow
+//     ray);
 //   - every other transmissive surface (transmission > 0.01: rough / frosted solid glass, partly transmissive solid
 //     glass, smooth glass with caustics off, thin-walled panes): the covered part passes straight through with its
 //     exact Fresnel transmittance (Wave 8, ATELIER #3 / #6). Fresnel F is the unpolarised dielectric Fresnel at the
@@ -1199,8 +1566,16 @@ bool traceVisibility(float3 origin, float3 dir, float tMin, float tMax, float gl
 //       solid surface (one interface per candidate; a closed shell is crossed twice): sqrt(transmission x baseColor)
 //         x (1 - F), so entering + leaving = transmission x baseColor x (1 - F_in)(1 - F_out);
 //     (1 - alpha) passes straight through the uncovered part; an opaque covered part blocks.
-float3 shadowCandidateTransmit(uint instIdx, uint primIdx, float2 bary, float3 dir, float glassRng, inout uint hitKind) {
+// parts (Luna (e), spectral.slang specCandidateTransmit): (alpha, transmission, Fresnel F, thin-walled 1 / 0) of a
+// candidate whose covered part passes tinted (the tint is the material's base colour); x < 0 = the answer is grey
+// (0 or 1: a cutout, smooth caustic glass) and w is the whole of it.
+float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, float3 dir, float glassRng, inout uint hitKind,
+                                    out float4 parts) {
+    parts = float4(-1.0, 0.0, 0.0, 0.0);
     GpuInstance inst = gInstances[instIdx];
+    // LUNA-NEXT rank 5: a hardware swept sphere (a non-opaque or force-non-opaque hair instance) has no triangle to
+    // read; strands block (hitKind stays 1)
+    if (instIsCurves(inst)) return float3(0.0);
     GpuMaterial mat = gMaterials[inst.materialIndex];
     float thresh = mat.sheenParams.z;
     float alpha = mat.baseColorAlpha.a;
@@ -1211,7 +1586,9 @@ float3 shadowCandidateTransmit(uint instIdx, uint primIdx, float2 bary, float3 d
         float w0 = 1.0 - bary.x - bary.y;
         float2 uv = gVertices[inst.vertexOffset + i0].uv0 * w0 + gVertices[inst.vertexOffset + i1].uv0 * bary.x
                   + gVertices[inst.vertexOffset + i2].uv0 * bary.y;
-        float4 tex = sampleSparseTex(mat.texIds1.y, uv, 0.0);
+        float2 ouv;
+        uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);  // a UDIM opacity: its own tile
+        float4 tex = sampleSparseTex(otex, ouv, 0.0);
         bool fromGrey = (mat.texIds1.z & 2u) != 0u;
         alpha *= fromGrey ? tex.r : tex.a;
     }
@@ -1220,7 +1597,7 @@ float3 shadowCandidateTransmit(uint instIdx, uint primIdx, float2 bary, float3 d
     bool isThinWall = (mat.texIds1.z & 0x40u) != 0u;
     // camera aov_flags bit 128: the shot's caustics are off (no MNEE): smooth glass transmits as rough glass does
     bool causticsOff = (gCam.aovFlags.x & 128u) != 0u;
-    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < 0.08) && !causticsOff;
+    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff;
     bool glassy = smoothCaustic || (trans > 0.01);
     if (!glassy && thresh > 0.0) {
         if (alpha >= thresh) {
@@ -1268,7 +1645,13 @@ float3 shadowCandidateTransmit(uint instIdx, uint primIdx, float2 bary, float3 d
         hitKind = 1u;
         return float3(0.0);
     }
+    parts = float4(alpha, trans, fAng, isThinWall ? 1.0 : 0.0);
     return w;
+}
+
+float3 shadowCandidateTransmit(uint instIdx, uint primIdx, float2 bary, float3 dir, float glassRng, inout uint hitKind) {
+    float4 parts;
+    return shadowCandidateTransmitParts(instIdx, primIdx, bary, dir, glassRng, hitKind, parts);
 }
 
 // Wave 14: does a shadow ray already carry light through instance `instIdx`'s glass? True for shadow-casting glass
@@ -1286,7 +1669,7 @@ bool shadowRayPassesInstanceGlass(uint instIdx) {
     if (trans <= 0.01) return false;
     bool isThinWall = (mat.texIds1.z & 0x40u) != 0u;
     bool causticsOff = (gCam.aovFlags.x & 128u) != 0u;
-    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < 0.08) && !causticsOff;
+    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff;
     return !smoothCaustic;
 }
 
@@ -1323,8 +1706,13 @@ float3 traceVisibilitySpectral(float3 origin, float3 dir, float tMin, float tMax
     uint hitKind = 1u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
     q.TraceRayInline(gScene, rflags, 0x02, ray);
+    float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+        if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
+            if (!linked || shadowLinkBlocks(q.CandidateInstanceIndex(), linkTag)) {
+                CV_PROCEDURAL(q, tMax, cvUh)
+            }
+        } else if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceIndex();
             if (linked && !shadowLinkBlocks(instIdx, linkTag)) continue;
             uint k = 1u;
@@ -1457,7 +1845,11 @@ bool mneeProjectToInstance(uint targetInst, float3 predPos, float3 nGuide, float
     ray.TMax = 2.0 * projR;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
     q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, ray);
-    q.Proceed();
+    float2 cvUhq = float2(0.0, 0.5);
+    // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
+    while (q.Proceed()) {
+        CV_PROCEDURAL(q, ray.TMax, cvUhq)
+    }
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceIndex() == targetInst) {
         float3 hp = ray.Origin + ray.Direction * q.CommittedRayT();
         outV = mneeReconstructVertex(targetInst, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), hp, nGuide);
@@ -1550,7 +1942,11 @@ float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
     seedRay.TMax = tMax;
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q1;
     q1.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, seedRay);
-    q1.Proceed();
+    float2 cvUhq1 = float2(0.0, 0.5);
+    // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
+    while (q1.Proceed()) {
+        CV_PROCEDURAL(q1, seedRay.TMax, cvUhq1)
+    }
     if (q1.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return float3(0.0);
 
     uint instIdx = q1.CommittedInstanceIndex();
@@ -1573,7 +1969,11 @@ float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
     exitRay.TMax = max(tMax - t1 - 1e-3, 1e-4);
     RayQuery<RAY_FLAG_FORCE_OPAQUE> q2;
     q2.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, exitRay);
-    q2.Proceed();
+    float2 cvUhq2 = float2(0.0, 0.5);
+    // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
+    while (q2.Proceed()) {
+        CV_PROCEDURAL(q2, exitRay.TMax, cvUhq2)
+    }
     if (q2.CommittedStatus() != COMMITTED_TRIANGLE_HIT || q2.CommittedInstanceIndex() != instIdx) {
         return float3(0.0);
     }
@@ -1707,15 +2107,14 @@ float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
     }
     focus = clamp(focus, 0.0, 24.0);
 
-    // 7. Fresnel transmission + glass color tint + hero-wavelength dispersion weight
+    // 7. Fresnel transmission + glass color tint (or Beer-Lambert along v1 -> v2) + hero-wavelength dispersion weight
     float F1 = mneeFresnelDielectric(cosI1, 1.0, eta);
     float F2 = mneeFresnelDielectric(cosT2, 1.0, eta);
     float transF = (1.0 - F1) * (1.0 - F2);
-    float3 glassTint = clamp(toWorkingSpace(mat.baseColorAlpha.rgb), float3(0.0), float3(1.0));
-    // M3 Beer-Lambert: an absorbing solid attenuates along the chord v1 -> v2 instead of the surface tint
-    if (any(mat.sigmaA.rgb > 0.0) && (mat.texIds1.z & 0x40u) == 0u) {
-        glassTint = exp(-max(mat.sigmaA.rgb, float3(0.0)) * length(v2.pos - v1.pos));
-    }
+    float3 sigmaA = glassSigmaA(mat);
+    float3 glassTint = any(sigmaA > 0.0)
+        ? exp(-sigmaA * length(v2.pos - v1.pos))
+        : glassSurfaceTint(mat);
     float3 result = glassTint * spectralW * (transF * focus);
     float mx = max(result.r, max(result.g, result.b));
     if (mx > 32.0) result *= 32.0 / mx;

@@ -251,26 +251,40 @@ float computeRayConeLod(RayCone cone, float3 rayDir, float3 geomNormal, float tr
     return clamp(rcFinite(lod, 0.0), 0.0, maxLod);
 }
 
-// Anisotropic UV gradients for SampleGrad (RTG II ch. 7.2.2, Falcor's computeAnisotropicEllipseAxes): the cone's
-// footprint on the triangle plane is an ellipse whose minor axis (across the ray) is |W| and whose major axis (along
-// the ray's projection on the plane) is |W| / |n . d|; both axes go through the triangle's barycentric map to UV.
-//   cone: footprint AT the hit; rayDir: world, unit; p0..p2: the hit triangle's world positions; uv0..uv2: its UVs;
-//   lodBias: mip levels (scales both gradients by 2^lodBias, as a LOD bias would).
-// Outputs: dUVdx = the along-ray (major) axis in UV, dUVdy = the across-ray (minor) axis in UV. Their LOD for an
-// isotropic footprint equals computeRayConeLod's; on sloped surfaces the 8x anisotropic sampler filters along the
-// major axis at the minor axis's mip. Degenerate triangles / zero width give zero gradients (= mip 0).
-void rayConeUvGradients(RayCone cone, float3 rayDir, float3 p0, float3 p1, float3 p2, float2 uv0, float2 uv1,
-                        float2 uv2, float lodBias, out float2 dUVdx, out float2 dUVdy) {
-    dUVdx = float2(0.0, 0.0);
-    dUVdy = float2(0.0, 0.0);
-    float w = abs(rcFinite(cone.width, 0.0));
-    if (w <= 0.0) return;
-    float3 e1 = p1 - p0;
-    float3 e2 = p2 - p0;
+// The triangle's UV map as world-space gradients (LUNA-NEXT rank 11): for any vector v in the triangle's plane the UV
+// changes by (dot(dUdP, v), dot(dVdP, v)). With barycentrics b1(v) = n.(v x e2) / A2 = v.(e2 x n) / A2 and
+// b2(v) = n.(e1 x v) / A2 = v.(n x e1) / A2 (A2 = |e1 x e2|, n its unit normal):
+//   dUdP = g1 du.x + g2 dv.x,  dVdP = g1 du.y + g2 dv.y,  g1 = (e2 x n) / A2,  g2 = (n x e1) / A2.
+// e1 = p1 - p0, e2 = p2 - p0 (world); false (all zero) for a degenerate triangle.
+bool rayConeUvJacobian(float3 e1, float3 e2, float2 uv0, float2 uv1, float2 uv2, out float3 n, out float3 dUdP,
+                       out float3 dVdP) {
+    n = float3(0.0, 0.0, 1.0);
+    dUdP = float3(0.0, 0.0, 0.0);
+    dVdP = float3(0.0, 0.0, 0.0);
     float3 nx = cross(e1, e2);
     float area2 = length(nx);                   // twice the triangle area
-    if (!(area2 > 1e-20)) return;
-    float3 n = nx / area2;
+    if (!(area2 > 1e-20)) return false;
+    n = nx / area2;
+    float inv = 1.0 / area2;
+    float3 g1 = cross(e2, n) * inv;
+    float3 g2 = cross(n, e1) * inv;
+    float2 du = uv1 - uv0;
+    float2 dv = uv2 - uv0;
+    dUdP = g1 * du.x + g2 * dv.x;
+    dVdP = g1 * du.y + g2 * dv.y;
+    return true;
+}
+
+// rayConeUvGradients from the UV map's gradients (rayConeUvJacobian) and the plane's unit normal n (either side):
+// width = the cone's |width| at the hit (world). The footprint ellipse's major axis is the ray's projection on the
+// plane stretched by 1 / |n . d| (grazing clamped like the LOD), the minor axis across it; each goes through the UV
+// map. dUVdx = major, dUVdy = minor; zero width / map gives zero gradients (= mip 0).
+void rayConeUvGradientsJ(float width, float3 rayDir, float3 n, float3 dUdP, float3 dVdP, float lodBias,
+                         out float2 dUVdx, out float2 dUVdy) {
+    dUVdx = float2(0.0, 0.0);
+    dUVdy = float2(0.0, 0.0);
+    float w = abs(rcFinite(width, 0.0));
+    if (w <= 0.0) return;
     w *= exp2(clamp(rcFinite(lodBias, 0.0), -16.0, 16.0));
 
     // major axis: the ray's projection on the plane, stretched by 1/|n . d| (grazing clamped like the LOD)
@@ -287,19 +301,30 @@ void rayConeUvGradients(RayCone cone, float3 rayDir, float3 p0, float3 p1, float
     a1 *= w / cosT;
     a2 *= w;
 
-    // barycentric derivatives of a plane vector v: b1 = n.(v x e2) / A2, b2 = n.(e1 x v) / A2 (signed with n)
-    float inv = 1.0 / area2;
-    float2 du = uv1 - uv0;
-    float2 dv = uv2 - uv0;
-    float b1x = dot(n, cross(a1, e2)) * inv;
-    float b2x = dot(n, cross(e1, a1)) * inv;
-    float b1y = dot(n, cross(a2, e2)) * inv;
-    float b2y = dot(n, cross(e1, a2)) * inv;
-    float2 gx = b1x * du + b2x * dv;
-    float2 gy = b1y * du + b2y * dv;
+    float2 gx = float2(dot(dUdP, a1), dot(dVdP, a1));
+    float2 gy = float2(dot(dUdP, a2), dot(dVdP, a2));
     // keep the sampler's own maths finite (half-precision gradient paths on some GPUs saturate at 65504)
     dUVdx = clamp(float2(rcFinite(gx.x, 0.0), rcFinite(gx.y, 0.0)), float2(-65504.0), float2(65504.0));
     dUVdy = clamp(float2(rcFinite(gy.x, 0.0), rcFinite(gy.y, 0.0)), float2(-65504.0), float2(65504.0));
+}
+
+// Anisotropic UV gradients for SampleGrad (RTG II ch. 7.2.2, Falcor's computeAnisotropicEllipseAxes): the cone's
+// footprint on the triangle plane is an ellipse whose minor axis (across the ray) is |W| and whose major axis (along
+// the ray's projection on the plane) is |W| / |n . d|; both axes go through the triangle's barycentric map to UV.
+//   cone: footprint AT the hit; rayDir: world, unit; p0..p2: the hit triangle's world positions; uv0..uv2: its UVs;
+//   lodBias: mip levels (scales both gradients by 2^lodBias, as a LOD bias would).
+// Outputs: dUVdx = the along-ray (major) axis in UV, dUVdy = the across-ray (minor) axis in UV. Their LOD for an
+// isotropic footprint equals computeRayConeLod's; on sloped surfaces the 8x anisotropic sampler filters along the
+// major axis at the minor axis's mip. Degenerate triangles / zero width give zero gradients (= mip 0).
+void rayConeUvGradients(RayCone cone, float3 rayDir, float3 p0, float3 p1, float3 p2, float2 uv0, float2 uv1,
+                        float2 uv2, float lodBias, out float2 dUVdx, out float2 dUVdy) {
+    float3 n, dUdP, dVdP;
+    if (!rayConeUvJacobian(p1 - p0, p2 - p0, uv0, uv1, uv2, n, dUdP, dVdP)) {
+        dUVdx = float2(0.0, 0.0);
+        dUVdy = float2(0.0, 0.0);
+        return;
+    }
+    rayConeUvGradientsJ(cone.width, rayDir, n, dUdP, dVdP, lodBias, dUVdx, dUVdy);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

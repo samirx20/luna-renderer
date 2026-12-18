@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 extern "C" {
@@ -61,8 +62,11 @@ struct RtGpuMaterial {
     float sigma_a[4];          // rgb = Beer-Lambert sigma_a per scene unit inside a solid dielectric (0 = off), w = 0
     float coat_bump[4];        // x = coat normal strength, y = coat bump distance, z = 1 inverted, w = diffuse roughness [0, 1]
     uint32_t tex_ids2[4];      // x = specular tint tex, y = coat normal tex, z = RT_MAT2_* flags, w = fused bump reg + 1
+    uint32_t udim_tables[4];   // UDIM tile tables (svm data float4 offset + 1, 0 = none): x opacity, y spec tint, z coat normal, w base colour
+    float coat_extra[4];       // OpenPBR: x = coat_darkening [0, 1] (1 = full, the default), y = coat_roughness_anisotropy
+    float sigma_s[4];          // rgb = scattering coefficient inside a solid dielectric per scene unit (0 = clear), w = HG g
 };
-static_assert(sizeof(RtGpuMaterial) == 320, "RtGpuMaterial must match the engine's GpuMaterial");
+static_assert(sizeof(RtGpuMaterial) == 368, "RtGpuMaterial must match the engine's GpuMaterial");
 static constexpr uint32_t RT_MAT2_FULL_INDIRECT_DETAIL = 1u;
 static constexpr uint32_t RT_MAT2_COAT_NORMAL_MAP = 2u;   // coat normal kind (bits 1..2): tangent-space normal map
 static constexpr uint32_t RT_MAT2_COAT_BUMP_HEIGHT = 4u;  // coat normal kind: height bump
@@ -91,7 +95,8 @@ struct RtGpuLight {
     // --- Luna v3 M3 (engine types.rs GpuLight) ---
     uint32_t link[4];       // [0..1] light-link mask lo / hi (0 = lights every item), [2..3] shadow-link mask (0 = all block)
     uint32_t tex_ies[4];    // [0] texture (RT_TEX_NONE), [1] engine-owned (0), [2] IES profile texture, [3] RT_LIGHTF_*
-    float ies_params[4];    // [0] IES multiplier (1 / mean when normalised, else 1), [1] IES angle scale, [2..3] 0
+    float ies_params[4];    // [0] IES multiplier (1 / mean when normalised, else 1), [1] IES angle scale, [2] colour
+                            // temperature in K (0 = none; the spectral kernels emit Planck's law), [3] 0
 };
 static_assert(sizeof(RtGpuLight) == 144, "RtGpuLight must match the engine's GpuLight");
 static constexpr uint32_t RT_LIGHTF_GOBO = 1u;  // tex_ies[0] is a gobo projected through a spot's cone
@@ -120,8 +125,8 @@ void rt_engine_destroy(RtRenderer* ptr);
 void rt_engine_park(RtRenderer* ptr);
 RtRenderer* rt_engine_take();
 int32_t rt_engine_device_uuids(const RtRenderer* ptr, uint8_t* out_dev_uuid, uint8_t* out_drv_uuid);
-// 1 once any Luna GPU device of this process stopped answering (a GPU wait passed its 10 s limit, or the driver said
-// device lost): every later Luna call fails at once, and the live view shows itself as stopped. 0 otherwise.
+// 1 while a Luna GPU device of this process that stopped answering is held (a GPU wait passed its 10 s limit, or the driver said
+// device lost): every later call on it fails at once, and the live view lets its engine go and makes a new one. 0 otherwise.
 int32_t rt_device_lost();
 
 void rt_set_mesh(
@@ -172,6 +177,18 @@ int32_t rt_set_mesh_motion_transforms(
 // Luna M5 Slice E: time slices per final render, 1..64 (1 = off, the default): samples split over that many
 // shutter times when a mesh's motion pair moves.
 void rt_set_motion_slices(RtRenderer* ptr, uint32_t slices);
+// LUNA-NEXT rank 6: deformation blur. A mesh's vertex positions (and optional normals when non-null) (xyz, object
+// space, rt_set_mesh order, `count` = its vertex count) at shutter open and close; each motion slice lerps them (and
+// normalises normals when given, else keeps current normals) and refits its BLAS. null / 0 clears.
+int32_t rt_set_mesh_deform_motion(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const float* p0,
+    const float* p1,
+    const float* n0,
+    const float* n1,
+    uint32_t count
+);
 // rt_set_mesh `opaque` flags (bit 0 = opaque; 0x200 hair, 0x400 shadow catcher, 0x800 pencil below)
 static constexpr int32_t RT_MESH_RAYMASK8 = 0x1000;  // bits 16..23 hold the 8-bit ray mask (RT_RAY_*)
 static constexpr int32_t RT_MESH_HOLDOUT = 0x2000;   // rostrumMatte = 1: object id tagged RT_PICK_TAG_HOLDOUT
@@ -179,6 +196,9 @@ static constexpr int32_t RT_MESH_HOLDOUT = 0x2000;   // rostrumMatte = 1: object
 // count (rt_set_mesh order); null / 0 clears (a mesh without one costs no memory). Call after each rt_set_mesh.
 // 1 = taken.
 int32_t rt_set_mesh_uv1(RtRenderer* ptr, uint64_t mesh_id, const float* uv1, uint32_t count);
+// LUNA-NEXT rank 5: a hair mesh's strands as analytic segments (scene.h RtCurveSegment, 80 bytes each), after its
+// rt_set_mesh (which clears them); the path tracer traces them instead of the prism tubes. null / 0 clears.
+int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count);
 void rt_remove_mesh(RtRenderer* ptr, uint64_t mesh_id);
 // Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; ~0 = unlinked).
 // rt_set_mesh resets both to ~0; call after each rt_set_mesh. 1 = taken.
@@ -328,6 +348,9 @@ int32_t rt_render_frame(
     float* out_depth_f32
 );
 
+// 1 = the last frame that failed needed more graphics memory than is free; 0 = another reason (on stderr)
+int32_t rt_failed_for_memory(void);
+
 // Interactive 5-pass mode (G-Buffer -> ReSTIR DI -> Indirect GI + Spatial Hash Cache -> SVGF -> Composite)
 int32_t rt_render_interactive(
     RtRenderer* ptr,
@@ -359,6 +382,8 @@ int32_t rt_notify_gl_done(RtRenderer* ptr);
 // The shared picture last given out was never taken by a view (its semReady signal still pending): Luna waits on it
 // itself, so the next shared picture may signal it again (a binary semaphore signalled twice is invalid). 1 = done.
 int32_t rt_drop_shared_picture(RtRenderer* ptr);
+// Nobody looks at the view: what is only there to draw its next picture goes; the scene stays (RtRenderer::rest)
+int32_t rt_rest(RtRenderer* ptr);
 void rt_wait_idle(RtRenderer* ptr);
 void rt_set_idle_refine(RtRenderer* ptr, int32_t enable);
 void rt_set_render_flags(RtRenderer* ptr, int32_t cast_shadows, int32_t transparent_bg);
@@ -367,6 +392,10 @@ void rt_set_dome_light_group(RtRenderer* ptr, uint32_t lg_one_based);
 // rostrum:rt:path_guiding (default 1): 0 keeps final renders unguided. Guiding runs only for final renders of
 // >= 32 spp (the table is sized from free VRAM); ROSTRUM_RT_PATH_GUIDING=0 turns it off whatever this says.
 void rt_set_path_guiding(RtRenderer* ptr, int32_t enable);
+// rostrum:rt:spectral (default 0): 1 runs final renders with four wavelengths per path (hero-wavelength spectral
+// transport: RGB colours upsampled to spectra, lights with a colour temperature emit Planck's law). The interactive
+// viewport stays RGB; ROSTRUM_RT_SPECTRAL=0 / 1 overrides the setting.
+void rt_set_spectral(RtRenderer* ptr, int32_t enable);
 // rostrum:rt:noise_threshold (Cycles' adaptive_threshold, default 0.01; 0 = adaptive sampling off: every pixel takes
 // every sample) and rostrum:rt:min_samples (0 = automatic: max(ceil(16 / threshold^0.3), 16, spp / 4)).
 void rt_set_adaptive_sampling(RtRenderer* ptr, float noise_threshold, uint32_t min_samples);
@@ -452,7 +481,15 @@ static constexpr uint32_t RT_PICK_TAG_HOLDOUT = 0x20000000u;
 static constexpr uint32_t RT_PICK_ID_MASK = 0x1FFFFFFFu;
 
 int32_t rt_is_vulkan_supported();
-int32_t rt_engine_supports_rt(const RtRenderer* ptr);
+int32_t rt_engine_supports_rt(const RtRenderer* ptr);  // 1: traces rays (hardware RT or the soft path)
+int32_t rt_engine_trace_path(const RtRenderer* ptr);   // 1 hardware ray tracing, 2 soft (no RT cores), 0 none
+// UDIM table (engine/src/udim.rs; the layout svm.slang reads) for count (tile, texture id) pairs: out holds
+// RT_UDIM_TABLE_FLOATS floats (header + 25 float4s: tiles 1001..1100, RT_TEX_NONE where missing)
+static constexpr uint32_t RT_UDIM_TABLE_FLOATS = 104;
+void rt_udim_table(const uint32_t* tiles, uint32_t count, float* out);
+// MaterialX network (engine/src/mtlx.rs lines) -> the Cycles nodes the SVM compiler takes, as lines; returns the
+// length (no NUL), writing into out when cap > it: call with cap 0 to size, then again
+size_t rt_mtlx_lower(const char* text, char* out, size_t cap);
 int32_t rt_view_mode_from_str(const char* text);  // -1 = not a view mode
 void rt_set_view_mode(RtRenderer* ptr, int32_t mode);
 int32_t rt_get_view_mode(const RtRenderer* ptr);

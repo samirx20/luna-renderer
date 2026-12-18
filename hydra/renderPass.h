@@ -53,6 +53,9 @@ public:
     // core's rostrum:rt:rhi_copied, sent by the view once the copy of the picture it took (`serial`) has run (its fence
     // waited): that picture's semReady signal is consumed, and Luna may signal it again. False for any other serial.
     bool RhiCopied(int64_t serial);
+    // core's rostrum:rt:rest: nobody looks at the view, so Luna's working pictures go (rt_rest) with the shared one no
+    // view took. False: no engine yet, or Luna couldn't.
+    bool Rest();
 
 protected:
     void _Execute(HdRenderPassStateSharedPtr const &state, TfTokenVector const &tags) override;
@@ -62,6 +65,7 @@ private:
     // rostrum:rt:direct_rhi (core hydra.cpp, the window's native Vulkan / Metal view): the live picture rendered into
     // Luna's exported images, no OpenGL, no read back, and published for the window (delegate SetRhiFrame); a copy
     // through the processor where the images can't be shared. With the selection / hover mask (rhi_mask.h).
+    void _DropShared();  // the shared picture out, if any, that no view will take: Luna waits on its semReady itself
     void _ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const &viewF, GfMatrix4f const &projF, bool gi, bool svgf,
                      bool reset);
     // subCam: the render camera Catmull-Clark meshes are diced for (RtDiceMeshForCamera), or null (live viewport /
@@ -148,6 +152,8 @@ private:
     RtTexPrefetch *_texPrefetch = nullptr;      // pictures being decoded ahead during a material sync (renderPass.cpp)
     std::chrono::steady_clock::time_point _texStampCheck{};
     RtFileStamp _syncedDomeStamp;
+    float _syncedMetersPerUnit = -1.0f;  // the stage unit the materials were last synced with (-1 = none yet)
+    uint64_t _syncedMtlxUnitsVersion = 0;  // the per-input MaterialX units version last synced with
     struct ObjMeta {
         SdfPath meshPath;
         SdfPath materialPath;

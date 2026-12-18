@@ -624,7 +624,7 @@ impl PresentPass {
         if self.depth_tmp.as_ref().map_or(false, |d| d.width == w && d.height == h) {
             return Ok(());
         }
-        unsafe { let _ = ctx.wait_idle(); }
+        let _ = ctx.wait_in_flight();
         if let Some(old) = self.depth_tmp.take() {
             old.destroy(ctx);
         }
@@ -640,7 +640,7 @@ impl PresentPass {
     /// Frees the depth copy (Native frames don't need it; the 4 GB budget).
     fn free_depth_tmp(&mut self, ctx: &VkContext) {
         if let Some(old) = self.depth_tmp.take() {
-            unsafe { let _ = ctx.wait_idle(); }
+            let _ = ctx.wait_in_flight();
             old.destroy(ctx);
         }
     }
@@ -834,7 +834,7 @@ impl DlssRrState {
                 t.in_w != in_w || t.in_h != in_h || t.out_w != out_w || t.out_h != out_h
             });
             if need_realloc {
-                unsafe { let _ = ctx.wait_idle(); }
+                let _ = ctx.wait_in_flight();
                 if let Some(old) = self.targets.take() {
                     old.destroy(ctx);
                 }
@@ -1013,7 +1013,7 @@ impl DlssRrState {
     /// it again, or Off). The NGX feature and the small pipelines stay; the next DLSS frame makes the images again.
     pub fn release_targets(&mut self, ctx: &VkContext) {
         if let Some(t) = self.targets.take() {
-            unsafe { let _ = ctx.wait_idle(); }
+            let _ = ctx.wait_in_flight();
             t.destroy(ctx);
         }
         if let Some(p) = self.present.as_mut() {
@@ -1043,7 +1043,7 @@ impl DlssRrState {
                 t.in_w != cfg_w || t.in_h != cfg_h || t.out_w != out_w || t.out_h != out_h
             });
             if need_realloc {
-                unsafe { let _ = ctx.wait_idle(); }
+                let _ = ctx.wait_in_flight();
                 if let Some(old) = self.targets.take() {
                     old.destroy(ctx);
                 }

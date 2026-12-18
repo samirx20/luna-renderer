@@ -252,13 +252,14 @@ pub enum AccelPolicy {
     Build,
     /// Leave them stale: geometry and instances are uploaded for raster, the BLAS build waits for `rendered`.
     Defer,
-    /// No hardware RT on this GPU: never built.
+    /// No path tracer on this GPU (its set could not be made): never built.
     Unavailable,
 }
 
-/// The one rule: BLAS / TLAS only for the path tracer (`rendered` or a final render), never for raster modes.
-pub fn accel_policy(supports_rt: bool, mode: ViewMode, final_render: bool) -> AccelPolicy {
-    if !supports_rt {
+/// The one rule: BLAS / TLAS (or the soft path's CWBVH) only for the path tracer (`rendered` or a final render), never
+/// for raster modes. `can_trace`: hardware ray tracing, or the soft kernels (LUNA-NEXT rank 9).
+pub fn accel_policy(can_trace: bool, mode: ViewMode, final_render: bool) -> AccelPolicy {
+    if !can_trace {
         AccelPolicy::Unavailable
     } else if final_render || mode == ViewMode::Rendered {
         AccelPolicy::Build
@@ -1225,6 +1226,14 @@ impl RasterState {
     }
 
     /// Whether `record` with this dome will run the prefilter first (the atlas is stale or never made).
+    /// The attachments let go (RtRenderer::rest; the caller has the device idle): `ensure_targets` makes them again.
+    pub fn free_targets(&mut self, ctx: &VkContext) {
+        if let Some(t) = self.targets.take() {
+            t.destroy(ctx);
+        }
+        self.frame_valid = false;
+    }
+
     pub fn env_stale(&self, key: &EnvKey) -> bool {
         self.env_key.as_ref() != Some(key)
     }
@@ -2418,7 +2427,7 @@ mod tests {
         assert_eq!(raster_mode_for(ViewMode::Solid), ViewMode::Solid);
         assert_eq!(raster_mode_for(ViewMode::Wireframe), ViewMode::Wireframe);
         assert_eq!(raster_mode_for(ViewMode::Material), ViewMode::Material);
-        // and nothing on a GPU without RT ever builds acceleration structures
+        // and nothing on a GPU that cannot trace at all ever builds acceleration structures
         assert_eq!(
             accel_policy(false, ViewMode::Rendered, true),
             AccelPolicy::Unavailable

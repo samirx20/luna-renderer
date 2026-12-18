@@ -229,8 +229,31 @@ pub struct FrameUpdate {
     pub evictions: Vec<LevelEvict>,
     /// Requested textures still coarser than requested (no room or upload limit); they retry next frame.
     pub deferred: Vec<TextureId>,
-    /// `sum(binds pages) * PAGE_BYTES`.
+    /// `sum(binds pages) * PAGE_BYTES` (tiles included).
     pub uploaded_bytes: u64,
+    /// Tiles of tiled textures made resident ([`SparseTextureManager::update_tiled`]): upload, then bind.
+    pub tile_binds: Vec<TileBind>,
+    /// Tiles evicted (their pages already free): unbind them before the binds.
+    pub tile_evictions: Vec<TileEvict>,
+}
+
+/// One tile of a tiled texture made resident: tile `tile` (row-major, `ty * tiles_x + tx` of level `level`) in page
+/// `page`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileBind {
+    pub texture: TextureId,
+    pub level: u8,
+    pub tile: u32,
+    pub page: u32,
+}
+
+/// One tile evicted from page `page` (back in the free list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileEvict {
+    pub texture: TextureId,
+    pub level: u8,
+    pub tile: u32,
+    pub page: u32,
 }
 
 /// Result of [`SparseTextureManager::register`].
@@ -241,6 +264,8 @@ pub struct Registration {
     pub tail_pages: Vec<u32>,
     /// Streamed levels evicted to make room (unbind them).
     pub evictions: Vec<LevelEvict>,
+    /// Tiles evicted to make room (unbind them).
+    pub tile_evictions: Vec<TileEvict>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -301,7 +326,18 @@ struct TexState {
     /// Last frame each streamed level was requested (0 = never).
     last_used: Vec<u64>,
     lru_key: Option<LruKey>,
+    /// Per-tile residency (`register_tiled`): its fine levels are resident tile by tile, never as whole levels.
+    tiles: Option<TileSet>,
 }
+
+/// A tiled texture's resident tiles: (level, tile) -> (page, last frame requested).
+struct TileSet {
+    grid: (u32, u32),
+    resident: BTreeMap<(u8, u32), (u32, u64)>,
+}
+
+/// LRU order of resident tiles: (last used frame, level, slot, tile): oldest first, the finer of two first.
+type TileKey = (u64, u8, u32, u32);
 
 struct Slot {
     generation: u32,
@@ -319,6 +355,7 @@ pub struct SparseTextureManager {
     lru: BTreeSet<LruKey>,
     frame: u64,
     pinned_pages: u64,
+    tile_lru: BTreeSet<TileKey>,
 }
 
 impl SparseTextureManager {
@@ -333,6 +370,7 @@ impl SparseTextureManager {
             lru: BTreeSet::new(),
             frame: 0,
             pinned_pages: 0,
+            tile_lru: BTreeSet::new(),
         }
     }
 
@@ -486,10 +524,14 @@ impl SparseTextureManager {
             return Err(SparseTexError::PoolFull { needed_pages: need as u64, available_pages: can_free });
         }
         let mut evictions = Vec::new();
+        let mut tile_evictions = Vec::new();
         while self.free_pages.len() < need {
             match self.evict_lru(u64::MAX) {
                 Some(e) => evictions.push(e),
-                None => break,
+                None => match self.evict_tile_lru(u64::MAX) {
+                    Some(t) => tile_evictions.push(t),
+                    None => break,
+                },
             }
         }
         let tail = match self.alloc(need) {
@@ -510,6 +552,7 @@ impl SparseTextureManager {
             last_used: vec![0; ft],
             tail: tail.clone(),
             lru_key: None,
+            tiles: None,
             layout,
         };
         let slot = match self.free_slots.pop() {
@@ -522,7 +565,7 @@ impl SparseTextureManager {
                 (self.slots.len() - 1) as u32
             }
         };
-        Ok(Registration { id: self.id_of(slot), tail_pages: tail, evictions })
+        Ok(Registration { id: self.id_of(slot), tail_pages: tail, evictions, tile_evictions })
     }
 
     /// Remove a texture; returns every page it held (all back in the free list; unbind them).
@@ -534,7 +577,14 @@ impl SparseTextureManager {
         if let Some(k) = st.lru_key {
             self.lru.remove(&k);
         }
-        let mut freed: Vec<u32> = st.level_pages.into_iter().flatten().collect();
+        let mut freed: Vec<u32> = vec![];
+        if let Some(ts) = &st.tiles {
+            for (&(l, t), &(page, last)) in &ts.resident {
+                self.tile_lru.remove(&(last, l, id.slot, t));
+                freed.push(page);
+            }
+        }
+        freed.extend(st.level_pages.into_iter().flatten());
         freed.extend_from_slice(&st.tail);
         self.pinned_pages -= st.tail.len() as u64;
         self.release(&freed);
@@ -575,6 +625,10 @@ impl SparseTextureManager {
         let mut pending: Vec<(u8, u32)> = Vec::new();
         for (&slot, &mip) in &req {
             let st = self.slots[slot as usize].tex.as_mut().expect("live slot");
+            // a tiled texture is asked per cell (update_tiled), never by whole levels
+            if st.tiles.is_some() {
+                continue;
+            }
             let target = mip.min(st.layout.first_tail);
             for l in target..st.layout.first_tail {
                 st.last_used[l as usize] = f;
@@ -656,6 +710,143 @@ impl SparseTextureManager {
         upd
     }
 
+    // ---- per-tile residency (LUNA-NEXT rank 4) ----
+
+    /// Adds a texture whose fine levels are made resident tile by tile ([`Self::update_tiled`]): its mip tail is
+    /// pinned as [`Self::register`] pins it; the GPU asks per cell of its request grid ([`cell_grid`]).
+    pub fn register_tiled(&mut self, desc: TextureDesc) -> Result<Registration, SparseTexError> {
+        let reg = self.register(desc)?;
+        let st = self.slots[reg.id.slot as usize].tex.as_mut().expect("just registered");
+        if st.layout.first_tail > 0 {
+            st.tiles = Some(TileSet { grid: cell_grid(&st.layout), resident: BTreeMap::new() });
+        }
+        Ok(reg)
+    }
+
+    /// The request grid (cells across, down) of a tiled texture; None for one streamed by whole levels.
+    pub fn tile_grid(&self, id: TextureId) -> Result<Option<(u32, u32)>, SparseTexError> {
+        self.state(id).map(|s| s.tiles.as_ref().map(|t| t.grid))
+    }
+
+    /// Tile `tile` of level `level` is resident (a tail level always is).
+    pub fn is_tile_resident(&self, id: TextureId, level: u8, tile: u32) -> Result<bool, SparseTexError> {
+        let s = self.state(id)?;
+        Ok(level >= s.layout.first_tail || s.tiles.as_ref().is_some_and(|t| t.resident.contains_key(&(level, tile))))
+    }
+
+    /// Per cell of a tiled texture's grid (row-major), the finest level a lookup there may sample: every level from
+    /// it to the tail has each tile under the cell and its neighbours resident ([`cell_tiles`]); `first_tail` when
+    /// only the tail is. Empty for a texture streamed by whole levels.
+    pub fn cell_residency(&self, id: TextureId) -> Result<Vec<u32>, SparseTexError> {
+        let s = self.state(id)?;
+        let Some(ts) = &s.tiles else { return Ok(vec![]) };
+        let (gx, gy) = ts.grid;
+        let ft = s.layout.first_tail;
+        let mut out = Vec::with_capacity((gx * gy) as usize);
+        for cy in 0..gy {
+            for cx in 0..gx {
+                let mut finest = ft;
+                for l in (0..ft).rev() {
+                    if cell_tiles(&s.layout, ts.grid, cx, cy, l).iter().all(|t| ts.resident.contains_key(&(l, *t))) {
+                        finest = l;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(finest as u32);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One frame: `whole[slot]` the finest mip asked of each texture streamed by whole levels (as
+    /// [`Self::update_from_gpu_buffer`]), `cells` the finest mip asked per cell of tiled textures (row-major,
+    /// [`FEEDBACK_NONE`] = none). A tiled texture's asked tiles (each level from the asked one to the tail, under the
+    /// cell and its neighbours) are stamped; missing ones made resident coarse to fine across textures, the least
+    /// recently used tile not asked this frame evicted for room (the finer first), then whole levels not asked this
+    /// frame. The upload limit counts tiles too.
+    pub fn update_tiled(&mut self, whole: &[u32], cells: &[(TextureId, Vec<u32>)]) -> FrameUpdate {
+        let mut upd = self.update_from_gpu_buffer(whole);
+        let f = self.frame;
+        let mut want: BTreeSet<(u8, u32, u32)> = BTreeSet::new();
+        for (id, asked) in cells {
+            let Ok(st) = self.state(*id) else { continue };
+            let Some(ts) = &st.tiles else { continue };
+            let (gx, gy) = ts.grid;
+            for (i, &v) in asked.iter().enumerate().take((gx * gy) as usize) {
+                if v == FEEDBACK_NONE {
+                    continue;
+                }
+                let w = v.min(st.layout.first_tail as u32) as u8;
+                let (cx, cy) = (i as u32 % gx, i as u32 / gx);
+                for l in w..st.layout.first_tail {
+                    for t in cell_tiles(&st.layout, ts.grid, cx, cy, l) {
+                        want.insert((l, id.slot, t));
+                    }
+                }
+            }
+        }
+        // stamp the asked tiles that are resident
+        let mut missing: Vec<(u8, u32, u32)> = vec![];
+        for &(l, slot, t) in &want {
+            let ts = self.slots[slot as usize].tex.as_mut().and_then(|s| s.tiles.as_mut()).expect("tiled slot");
+            match ts.resident.get_mut(&(l, t)) {
+                Some(e) => {
+                    self.tile_lru.remove(&(e.1, l, slot, t));
+                    e.1 = f;
+                    self.tile_lru.insert((f, l, slot, t));
+                }
+                None => missing.push((l, slot, t)),
+            }
+        }
+        // coarse to fine across textures
+        missing.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let limit = self.cfg.max_upload_bytes_per_frame;
+        let mut short: BTreeSet<u32> = BTreeSet::new();
+        for (l, slot, t) in missing {
+            if limit > 0 && upd.uploaded_bytes > 0 && upd.uploaded_bytes + PAGE_BYTES > limit {
+                short.insert(slot);
+                continue;
+            }
+            if self.free_pages.is_empty() {
+                if let Some(e) = self.evict_tile_lru(f) {
+                    upd.tile_evictions.push(e);
+                } else if let Some(e) = self.evict_lru(f) {
+                    upd.evictions.push(e);
+                }
+            }
+            let Some(page) = self.alloc(1).map(|p| p[0]) else {
+                short.insert(slot);
+                continue;
+            };
+            let ts = self.slots[slot as usize].tex.as_mut().and_then(|s| s.tiles.as_mut()).expect("tiled slot");
+            ts.resident.insert((l, t), (page, f));
+            self.tile_lru.insert((f, l, slot, t));
+            upd.uploaded_bytes += PAGE_BYTES;
+            upd.tile_binds.push(TileBind { texture: self.id_of(slot), level: l, tile: t, page });
+        }
+        for slot in short {
+            let id = self.id_of(slot);
+            if !upd.deferred.contains(&id) {
+                upd.deferred.push(id);
+            }
+        }
+        upd
+    }
+
+    /// Evicts the least recently used tile if it was last used before frame `before`.
+    fn evict_tile_lru(&mut self, before: u64) -> Option<TileEvict> {
+        let &(last, level, slot, tile) = self.tile_lru.iter().next()?;
+        if last >= before {
+            return None;
+        }
+        self.tile_lru.remove(&(last, level, slot, tile));
+        let ts = self.slots[slot as usize].tex.as_mut().and_then(|s| s.tiles.as_mut()).expect("tiled slot");
+        let (page, _) = ts.resident.remove(&(level, tile)).expect("resident tile");
+        self.release(&[page]);
+        Some(TileEvict { texture: self.id_of(slot), level, tile, page })
+    }
+
     /// Verify the whole page accounting. `Ok(())` or the first broken rule.
     pub fn check_invariants(&self) -> Result<(), String> {
         let n = self.total_pages as usize;
@@ -676,8 +867,28 @@ impl SparseTextureManager {
         }
         let mut pinned = 0u64;
         let mut lru_count = 0usize;
+        let mut tile_count = 0usize;
         for (slot, s) in self.slots.iter().enumerate() {
             let Some(st) = &s.tex else { continue };
+            if let Some(ts) = &st.tiles {
+                if st.finest != st.layout.first_tail {
+                    return Err(format!("slot {slot}: a tiled texture holds whole level {}", st.finest));
+                }
+                for (&(l, t), &(page, last)) in &ts.resident {
+                    claim(page, "tile")?;
+                    if l >= st.layout.first_tail {
+                        return Err(format!("slot {slot}: tile of tail level {l}"));
+                    }
+                    let (tx, ty) = st.layout.tiles(l);
+                    if t >= tx * ty {
+                        return Err(format!("slot {slot} level {l}: tile {t} past {tx}x{ty}"));
+                    }
+                    if !self.tile_lru.contains(&(last, l, slot as u32, t)) {
+                        return Err(format!("slot {slot} level {l} tile {t}: LRU key missing"));
+                    }
+                    tile_count += 1;
+                }
+            }
             let ft = st.layout.first_tail;
             if st.finest > ft {
                 return Err(format!("slot {slot}: finest {} past tail {ft}", st.finest));
@@ -722,11 +933,73 @@ impl SparseTextureManager {
         if lru_count != self.lru.len() {
             return Err(format!("LRU set has {} keys, {lru_count} live candidates", self.lru.len()));
         }
+        if tile_count != self.tile_lru.len() {
+            return Err(format!("tile LRU has {} keys, {tile_count} resident tiles", self.tile_lru.len()));
+        }
         if self.used_pages() as u64 * PAGE_BYTES > self.cfg.pool_bytes {
             return Err("overcommit: used bytes exceed the pool".into());
         }
         Ok(())
     }
+}
+
+/// Most request cells a tiled texture has per side (the GPU's feedback and residency map per texture).
+pub const MAX_CELLS_PER_SIDE: u32 = 64;
+
+/// A tiled texture's request grid: its level-0 tiles across and down, at most [`MAX_CELLS_PER_SIDE`] each (a cell
+/// then covers several level-0 tiles); 1 x 1 when every level is in the tail.
+pub fn cell_grid(layout: &TextureLayout) -> (u32, u32) {
+    if layout.first_tail == 0 {
+        return (1, 1);
+    }
+    let (tx, ty) = layout.tiles(0);
+    (tx.clamp(1, MAX_CELLS_PER_SIDE), ty.clamp(1, MAX_CELLS_PER_SIDE))
+}
+
+/// The tiles (row-major indices) of streamed level `l` under cell `(cx, cy)` of `grid` and its eight neighbours,
+/// wrapping at the edges: a bilinear footprint across a cell's edge, a repeating lookup's wrap and a clamped one's
+/// edge texels all stay inside resident tiles.
+pub fn cell_tiles(layout: &TextureLayout, grid: (u32, u32), cx: u32, cy: u32, l: u8) -> Vec<u32> {
+    let (tx, ty) = layout.tiles(l);
+    let span = |c: u32, g: u32, t: u32| -> BTreeSet<u32> {
+        let mut out = BTreeSet::new();
+        for k in [(c + g - 1) % g, c % g, (c + 1) % g] {
+            let t0 = (k as u64 * t as u64 / g as u64) as u32;
+            let t1 = (((k as u64 + 1) * t as u64).div_ceil(g as u64) as u32).clamp(t0 + 1, t.max(1));
+            out.extend(t0.min(t.saturating_sub(1))..t1);
+        }
+        out
+    };
+    let xs = span(cx, grid.0.max(1), tx);
+    let ys = span(cy, grid.1.max(1), ty);
+    ys.iter().flat_map(|y| xs.iter().map(move |x| y * tx + x)).collect()
+}
+
+/// Texel rectangle `(x, y, w, h)` of tile `tile` of level `l` (edge tiles clipped to the level).
+pub fn tile_rect(layout: &TextureLayout, l: u8, tile: u32) -> (u32, u32, u32, u32) {
+    let (tx, _) = layout.tiles(l);
+    let (lw, lh) = layout.level_extent(l);
+    let (x, y) = ((tile % tx) * layout.tile_w, (tile / tx) * layout.tile_h);
+    (x, y, layout.tile_w.min(lw - x), layout.tile_h.min(lh - y))
+}
+
+/// The bytes of texel rectangle `(x, y, w, h)` of a `lw x lh` level packed tightly (block rows for BC formats),
+/// out of the whole level `level` (as [`TexFormat::level_bytes`] packs it). None when the level is short.
+pub fn pack_rect(format: TexFormat, lw: u32, lh: u32, level: &[u8], rect: (u32, u32, u32, u32)) -> Option<Vec<u8>> {
+    let (bw, bh) = format.block_extent();
+    let bb = format.block_bytes() as usize;
+    let (x, y, w, h) = rect;
+    let pitch = lw.div_ceil(bw) as usize * bb;
+    if level.len() < pitch * lh.div_ceil(bh) as usize {
+        return None;
+    }
+    let (bx, by, nbx, nby) = ((x / bw) as usize, (y / bh) as usize, w.div_ceil(bw) as usize, h.div_ceil(bh) as usize);
+    let mut out = Vec::with_capacity(nbx * nby * bb);
+    for row in by..by + nby {
+        let at = row * pitch + bx * bb;
+        out.extend_from_slice(level.get(at..at + nbx * bb)?);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1102,5 +1375,181 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- per-tile residency (LUNA-NEXT rank 4) ----
+
+    fn cells_asking(grid: (u32, u32), at: &[(u32, u32, u32)]) -> Vec<u32> {
+        let mut v = vec![FEEDBACK_NONE; (grid.0 * grid.1) as usize];
+        for &(cx, cy, mip) in at {
+            v[(cy * grid.0 + cx) as usize] = mip;
+        }
+        v
+    }
+
+    #[test]
+    fn a_cell_asked_at_level_0_streams_only_its_tiles_coarse_first() {
+        let mut m = mgr(512 * MIB);
+        let id = m.register_tiled(udim8k()).unwrap().id;
+        let grid = m.tile_grid(id).unwrap().expect("tiled");
+        assert_eq!(grid, (32, 32));
+        let l = m.layout(id).unwrap().clone();
+        assert_eq!(l.first_tail, 6);
+        let u = m.update_tiled(&[], &[(id, cells_asking(grid, &[(10, 10, 0)]))]);
+        ok(&m);
+        assert!(u.binds.is_empty(), "no whole level");
+        // coarse to fine
+        assert!(u.tile_binds.windows(2).all(|w| w[0].level >= w[1].level));
+        // level 0: the 3x3 cells round (10, 10), one tile each
+        assert_eq!(u.tile_binds.iter().filter(|b| b.level == 0).count(), 9);
+        let streamed: u64 = u.tile_binds.len() as u64 * PAGE_BYTES;
+        assert!(streamed < l.streamed_pages() * PAGE_BYTES / 20, "{streamed} bytes of a whole chain's {}", l.streamed_pages() * PAGE_BYTES);
+        let res = m.cell_residency(id).unwrap();
+        assert_eq!(res[(10 * 32 + 10) as usize], 0);
+        assert!(res[0] >= 5, "a far cell keeps a coarse level: {}", res[0]);
+        // a neighbour cell isn't level 0 (its own neighbours aren't)
+        assert!(res[(10 * 32 + 11) as usize] > 0);
+        // asked again: nothing new
+        let again = m.update_tiled(&[], &[(id, cells_asking(grid, &[(10, 10, 0)]))]);
+        assert!(again.tile_binds.is_empty() && again.tile_evictions.is_empty());
+        ok(&m);
+    }
+
+    #[test]
+    fn hundreds_of_8k_udims_seen_in_a_few_cells_fit_a_4gb_card_pool() {
+        let mut m = mgr(512 * MIB);
+        let ids: Vec<TextureId> = (0..300).map(|_| m.register_tiled(udim8k()).unwrap().id).collect();
+        let cells: Vec<(TextureId, Vec<u32>)> =
+            ids.iter().enumerate().map(|(i, &id)| (id, cells_asking((32, 32), &[((i * 7 % 30) as u32 + 1, 3, 0)]))).collect();
+        let u = m.update_tiled(&[], &cells);
+        ok(&m);
+        assert!(u.deferred.is_empty(), "{} textures short", u.deferred.len());
+        for (i, &id) in ids.iter().enumerate() {
+            let res = m.cell_residency(id).unwrap();
+            assert_eq!(res[(3 * 32 + (i * 7 % 30) as u32 + 1) as usize], 0, "texture {i}");
+        }
+        assert!(m.used_bytes() <= m.budget_bytes());
+    }
+
+    #[test]
+    fn tiles_not_asked_this_frame_go_first_and_finer_first() {
+        let tail = TextureLayout::new(udim8k()).unwrap().tail_pages as u64;
+        // room for two textures' tails and one cell's tiles
+        let one_cell = {
+            let mut m = mgr(512 * MIB);
+            let id = m.register_tiled(udim8k()).unwrap().id;
+            m.update_tiled(&[], &[(id, cells_asking((32, 32), &[(5, 5, 0)]))]).tile_binds.len() as u64
+        };
+        let mut m = mgr((2 * tail + one_cell + 2) * PAGE_BYTES);
+        let a = m.register_tiled(udim8k()).unwrap().id;
+        let b = m.register_tiled(udim8k()).unwrap().id;
+        m.update_tiled(&[], &[(a, cells_asking((32, 32), &[(5, 5, 0)]))]);
+        ok(&m);
+        let u = m.update_tiled(&[], &[(b, cells_asking((32, 32), &[(20, 20, 0)]))]);
+        ok(&m);
+        assert!(!u.tile_evictions.is_empty());
+        assert!(u.tile_evictions.iter().all(|e| e.texture == a), "only the texture not asked");
+        // the finer of a's tiles went first
+        assert!(u.tile_evictions.windows(2).all(|w| w[0].level <= w[1].level));
+        assert_eq!(m.cell_residency(b).unwrap()[20 * 32 + 20], 0);
+        // both asked in one frame with no room for both: neither's asked tiles are evicted for the other
+        let u = m.update_tiled(&[], &[(a, cells_asking((32, 32), &[(5, 5, 0)])), (b, cells_asking((32, 32), &[(20, 20, 0)]))]);
+        ok(&m);
+        assert!(u.tile_evictions.is_empty());
+        assert!(u.deferred.contains(&a));
+    }
+
+    #[test]
+    fn tiled_and_whole_textures_share_the_pool_without_overcommit() {
+        let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let sizes = [1024u32, 2048, 4096, 8192];
+        for pool in [4 * MIB, 64 * MIB] {
+            let mut m = mgr(pool);
+            let mut live: Vec<(TextureId, bool)> = vec![];
+            for _ in 0..200 {
+                if rnd(3) == 0 || live.len() < 3 {
+                    let d = TextureDesc { width: sizes[rnd(4) as usize], height: sizes[rnd(4) as usize], format: TexFormat::Bc7 };
+                    let tiled = rnd(2) == 0;
+                    match if tiled { m.register_tiled(d) } else { m.register(d) } {
+                        Ok(r) => live.push((r.id, tiled)),
+                        Err(SparseTexError::PoolFull { .. }) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+                if !live.is_empty() && rnd(8) == 0 {
+                    let i = rnd(live.len() as u64) as usize;
+                    m.unregister(live.swap_remove(i).0).unwrap();
+                }
+                ok(&m);
+                let mut whole = vec![FEEDBACK_NONE; m.slot_count() as usize];
+                let mut cells = vec![];
+                for &(id, tiled) in &live {
+                    if rnd(2) == 0 {
+                        continue;
+                    }
+                    if tiled {
+                        if let Some(g) = m.tile_grid(id).unwrap() {
+                            let at: Vec<(u32, u32, u32)> =
+                                (0..3).map(|_| (rnd(g.0 as u64) as u32, rnd(g.1 as u64) as u32, rnd(6) as u32)).collect();
+                            cells.push((id, cells_asking(g, &at)));
+                        }
+                    } else {
+                        whole[id.slot as usize] = rnd(6) as u32;
+                    }
+                }
+                let before = m.free_page_count() as i64;
+                let u = m.update_tiled(&whole, &cells);
+                ok(&m);
+                let bound = u.binds.iter().map(|b| b.pages.len() as i64).sum::<i64>() + u.tile_binds.len() as i64;
+                let freed = u.evictions.iter().map(|e| e.pages.len() as i64).sum::<i64>() + u.tile_evictions.len() as i64;
+                assert_eq!(m.free_page_count() as i64, before - bound + freed);
+                // a tile asked this frame is never evicted in it
+                for e in &u.tile_evictions {
+                    assert!(!u.tile_binds.iter().any(|b| b.texture == e.texture && b.level == e.level && b.tile == e.tile));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cell_tiles_wrap_and_cover_coarse_levels() {
+        let l = TextureLayout::new(udim8k()).unwrap();
+        let g = cell_grid(&l);
+        // level 0: 3x3 tiles round the cell, wrapping at the corner
+        let t = cell_tiles(&l, g, 0, 0, 0);
+        assert_eq!(t.len(), 9);
+        assert!(t.contains(&(31 * 32 + 31)) && t.contains(&0) && t.contains(&(32 + 1)));
+        // level 5: one tile covers everything
+        assert_eq!(cell_tiles(&l, g, 17, 3, 5), vec![0]);
+        // level 4 (2x2 tiles): a cell on the middle line needs both columns
+        assert_eq!(cell_tiles(&l, g, 16, 8, 4), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_tile_is_packed_out_of_its_level() {
+        // a 512x512 BC7 level: 128x128 blocks, block (bx, by) holds bytes (bx, by, ..)
+        let (lw, lh) = (512u32, 512u32);
+        let mut level = vec![0u8; TexFormat::Bc7.level_bytes(lw, lh) as usize];
+        for by in 0..128usize {
+            for bx in 0..128usize {
+                level[(by * 128 + bx) * 16] = bx as u8;
+                level[(by * 128 + bx) * 16 + 1] = by as u8;
+            }
+        }
+        let l = TextureLayout::new(TextureDesc { width: lw, height: lh, format: TexFormat::Bc7 }).unwrap();
+        let rect = tile_rect(&l, 0, 3);
+        assert_eq!(rect, (256, 256, 256, 256));
+        let got = pack_rect(TexFormat::Bc7, lw, lh, &level, rect).unwrap();
+        assert_eq!(got.len(), 64 * 64 * 16);
+        assert_eq!((got[0], got[1]), (64, 64));
+        assert_eq!((got[63 * 16], got[63 * 16 + 1]), (127, 64));
+        assert_eq!((got[(64 * 63) * 16], got[(64 * 63) * 16 + 1]), (64, 127));
+        assert!(pack_rect(TexFormat::Bc7, lw, lh, &level[..100], rect).is_none());
     }
 }

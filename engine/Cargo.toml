@@ -4,6 +4,7 @@
 name = "rostrum-rt"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
 publish = false
 description = "Hardware Ray-Query (Vulkan 1.3 + Slang) fast GPU renderer for Rostrum3D"
 

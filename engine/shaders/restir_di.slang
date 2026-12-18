@@ -3,9 +3,42 @@
 #include "common.slang"
 #include "bsdf.slang"
 #include "lights.slang"
+#include "gbuf_material.slang"
 
 static const uint RES_DOME = 0xFFFFFFFFu;
 static const uint RES_INVALID = 0xFFFFFFFEu;
+
+// DiReservoir.flags: bit0 dome, bit1 distant, bit2 no shadow, bit3 two-sided light, bit4 has a light normal;
+// bits 8..31 the light's normal at samplePos (octahedral, 12 + 12 bits). A local light's sample is kept in area
+// measure (a point on the light), so reusing it at another pixel scores it with that pixel's own cosL / d^2.
+static const uint DI_TWO_SIDED = 8u;
+static const uint DI_HAS_NORMAL = 16u;
+
+// The flags a local light sample is kept with (its normal and sidedness).
+uint diLocalFlags(LightSample ls) {
+    uint f = (ls.isDistant ? 2u : 0u) | (ls.castShadow ? 0u : 4u);
+    if (!ls.isDistant && dot(ls.lightNormal, ls.lightNormal) > 0.5) {
+        f |= DI_HAS_NORMAL | (ls.twoSided ? DI_TWO_SIDED : 0u) | (octPack12(ls.lightNormal) << 8u);
+    }
+    return f;
+}
+
+// cosL / d^2 of a local light sample seen from pos (1 for dome / distant samples, which are directions).
+float diGeom(DiReservoir s, float3 pos, out float3 dir, out float dist) {
+    if ((s.flags & 3u) != 0u) {
+        dir = normalize(s.samplePos);
+        dist = 1e20;
+        return 1.0;
+    }
+    float3 toL = s.samplePos - pos;
+    float d2 = max(dot(toL, toL), 1e-6);
+    dist = sqrt(d2);
+    dir = toL / dist;
+    if ((s.flags & DI_HAS_NORMAL) == 0u) return 1.0;
+    float c = dot(octUnpack12(s.flags >> 8u), -dir);
+    float cosL = ((s.flags & DI_TWO_SIDED) != 0u) ? abs(c) : max(c, 0.0);
+    return cosL / d2;
+}
 
 DiReservoir emptyDiRes() {
     DiReservoir r;
@@ -35,84 +68,29 @@ bool updateDiRes(inout DiReservoir r, uint lightIdx, float3 samplePos, float3 ra
     return false;
 }
 
-// Reconstruct lightweight EvalMaterial from G-Buffer + material table
-EvalMaterial gbufMaterial(uint2 px, out float3 pos, out float3 wo, out float linearDepth) {
-    float4 posObj = gGbufPosObj[px];
-    float4 albMet = gOutAlbedo[px];
-    float4 normRough = gOutNormal[px];
-    float4 mot = gGbufMotion[px];
-    float4 emTrans = gAccum[px];
-
-    pos = posObj.xyz;
-    linearDepth = mot.z;
-    wo = normalize(gCam.camPosNear.xyz - pos);
-
-    uint matIdx = uint(max(mot.w, 0.0));
-    GpuMaterial gm = gMaterials[matIdx];
-
-    EvalMaterial m = (EvalMaterial)0;
-    m.baseColor = albMet.rgb;
-    m.metallic = albMet.a;
-    m.normal = normalize(normRough.xyz);
-    m.roughness = clamp(normRough.w, 0.005, 1.0);
-    m.alpha = max(m.roughness * m.roughness, 1e-4);
-    m.ior = max(gm.roughMetalIorSpec.z, 1.01);
-    m.specularLevel = max(gm.roughMetalIorSpec.w, 0.0);
-    m.emission = emTrans.rgb;
-    m.coatWeight = clamp(gm.coatParams.x, 0.0, 1.0);
-    m.coatRoughness = clamp(gm.coatParams.y, 0.005, 1.0);
-    m.coatAlpha = max(m.coatRoughness * m.coatRoughness, 1e-4);
-    m.coatIor = max(gm.coatParams.z, 1.01);
-    m.coatTint = clamp(gm.coatTintSubsurf.rgb, float3(0.0), float3(1.0));
-    m.transmission = clamp(emTrans.a, 0.0, 1.0);
-    m.sheenWeight = clamp(gm.sheenParams.x, 0.0, 1.0);
-    m.sheenRoughness = clamp(gm.sheenParams.y, 0.05, 1.0);
-    m.sheenTint = clamp(gm.sheenTintAniso.rgb, float3(0.0), float3(1.0));
-    m.opacity = 1.0;
-    m.alphaThreshold = 0.0;
-    m.tangent = float3(1.0, 0.0, 0.0);
-    m.anisotropy = clamp(gm.sheenTintAniso.w, 0.0, 0.99);
-    m.anisoRotation = gm.sssAnisoHair.y;
-    m.specTint = clamp(gm.specTintSssG.rgb, float3(0.0), float3(4.0));  // M3 (spec tint texture not read here)
-    m.coatNormal = m.normal;
-    m.sssG = clamp(gm.specTintSssG.w, -0.9, 0.9);
-    m.subsurfWeight = 0.0;
-    m.subsurfRadius = float3(0.01);
-    m.subsurfScale = 0.05;
-    m.hairRadialRoughness = 0.3;
-    m.hairShiftRad = 0.034906585;
-    m.isHair = false;
-    return m;
-}
-
-// Evaluate target PDF p_hat for a reservoir sample at shading point (pos, mat, wo)
-float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, out float3 dir, out float dist) {
+// Target p_hat of a reservoir sample at shading point (pos, mat, wo): luma(f * Le * NoL * G), G = cosL / d^2 for a
+// local light (area measure), 1 for dome / distant. geom returns G, so shading is f * Le * NoL * G * W.
+float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, out float3 dir, out float dist, out float geom) {
     dir = float3(0, 1, 0);
     dist = 1e20;
+    geom = 0.0;
     if (s.lightIdx == RES_INVALID) return 0.0;
-
-    bool isDome = (s.flags & 1u) != 0u;
-    bool isDistant = (s.flags & 2u) != 0u;
-    float geom = 1.0;
-    if (isDome || isDistant) {
-        dir = normalize(s.samplePos);
-        dist = 1e20;
-    } else {
-        float3 toL = s.samplePos - pos;
-        float d2 = dot(toL, toL);
-        dist = sqrt(max(d2, 1e-6));
-        dir = toL / dist;
-        // Include inverse-square falloff for local lights? Note: sample weight already carried area/d^2 via source PDF,
-        // so p_hat is in solid-angle measure at the current point (Jacobian handled on reuse).
-        geom = 1.0;
-    }
-
+    geom = diGeom(s, pos, dir, dist);
     float NoL = dot(mat.normal, dir);
-    if (NoL <= 1e-5) return 0.0;
-
+    if (NoL <= 1e-5 || geom <= 0.0) return 0.0;
     BsdfEval ev = evalBsdf(mat, wo, dir);
-    float3 contrib = (ev.diffuse + ev.specular) * s.radiance * NoL * geom;
-    return max(luma(contrib), 0.0);
+    return max(luma((ev.diffuse + ev.specular) * s.radiance * NoL * geom), 0.0);
+}
+
+float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo) {
+    float3 dir;
+    float dist, geom;
+    return evalDiTarget(s, pos, mat, wo, dir, dist, geom);
+}
+
+// W caps at 50 in solid-angle terms (W * G), as before the area measure.
+float diCapW(float W, float geom) {
+    return min(W, 50.0 / max(geom, 1e-8));
 }
 
 // --- Stage 2A: Initial RIS candidate sampling + visibility shadow ray ---
@@ -193,7 +171,18 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
                 res.M += 1u;
             }
         } else {
-            uint li = firstLocal + min(uint(rand01(rng) * float(numLocal)), numLocal - 1u);
+            // Light-tree candidates (as the path tracer's NEE): a light is picked by its importance seen from here
+            // (energy, distance, orientation cone), so a scene of many lights gives each pixel its relevant ones.
+            uint li = firstLocal;
+            float pSel = 1.0 / float(numLocal);
+            if (lightTreeBuilt()) {
+                if (!lightTreePick(pos, gLightGrid[1], rand01(rng), li, pSel) || pSel <= 0.0) {
+                    res.M += 1u;
+                    continue;
+                }
+            } else {
+                li = firstLocal + min(uint(rand01(rng) * float(numLocal)), numLocal - 1u);
+            }
             GpuLight gl = gLights[li];
             uint lt = asuint(gl.posType.w);
             float maxR = (lt == LIGHT_RECT) ? 0.6 * (gl.tangentWidth.w + gl.bitangentHeight.w) : gl.tangentWidth.w;
@@ -207,8 +196,18 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
                 if (NoL > 1e-5 && any(ls.radiance > 0.0)) {
                     BsdfEval ev = evalBsdf(mat, wo, ls.dir);
                     float pHat = luma((ev.diffuse + ev.specular) * ls.radiance * NoL);
-                    float srcPdf = max(ls.pdf * (pLocal / float(numLocal)), 1e-8);
-                    uint flags = (ls.isDistant ? 2u : 0u) | (ls.castShadow ? 0u : 4u);
+                    float srcPdf = ls.pdf * pLocal * pSel;
+                    uint flags = diLocalFlags(ls);
+                    // area measure: both the target and the source pdf take G = cosL / d^2 (the RIS weight is unchanged)
+                    DiReservoir t = emptyDiRes();
+                    t.lightIdx = li;
+                    t.samplePos = ls.lightPos;
+                    t.flags = flags;
+                    float3 gd;
+                    float gdist;
+                    float g = diGeom(t, pos, gd, gdist);
+                    pHat *= g;
+                    srcPdf = max(srcPdf * g, 1e-20);
                     updateDiRes(res, li, ls.lightPos, ls.radiance, flags, pHat, pHat / srcPdf, rng);
                 } else {
                     res.M += 1u;
@@ -219,13 +218,13 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    if (res.targetPdf > 1e-8 && res.M > 0u) {
+    if (res.targetPdf > 1e-20 && res.M > 0u) {
         res.W = res.weightSum / (float(res.M) * res.targetPdf);
         // Trace 1 visibility shadow ray for the selected candidate (skip if light has shadows disabled)
         if ((res.flags & 4u) == 0u) {
             float3 dir;
             float dist;
-            evalDiTarget(res, pos, mat, wo, dir, dist);
+            diGeom(res, pos, dir, dist);
             float3 orig = offsetRay(pos, mat.normal);
             float tMax = (dist > 1e10) ? 1e20 : max(dist - 2e-3, 1e-4);
             if (!traceVisibility(orig, dir, 1e-4, tMax)) {
@@ -266,22 +265,12 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
     float2 prevUv = (float2(px) + 0.5) / float2(W, H) + motion;
     int2 prevPx = int2(floor(prevUv * float2(W, H)));
 
-    DiReservoir combined = emptyDiRes();
-    // Add current sample
-    if (curr.lightIdx != RES_INVALID && curr.W > 0.0) {
-        float w = curr.targetPdf * curr.W * float(curr.M);
-        combined.lightIdx = curr.lightIdx;
-        combined.samplePos = curr.samplePos;
-        combined.radiance = curr.radiance;
-        combined.flags = curr.flags;
-        combined.targetPdf = curr.targetPdf;
-        combined.weightSum = w;
-        combined.M = curr.M;
-    } else {
-        combined.M = curr.M;
-    }
-
-    // Reproject temporal neighbor
+    // Generalized RIS with balance-heuristic MIS weights (Lin et al. 2022): each input's weight is
+    // m_i * p_c(y_i) * W_i and the result's W = sum / p_c(selected); no 1/M normalisation.
+    // m_prev(y) = M_p p_p(y) / (M_p p_p(y) + M_c p_c(y)), with p_p(y_prev) the target the previous pixel stored;
+    // the current sample's m_c = M_c / (M_c + M_p) (the previous frame's surface is not kept, so p_p(y_c) ~ p_c(y_c)).
+    DiReservoir prev = emptyDiRes();
+    uint clampedM = 0u;
     if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(W) && prevPx.y < int(H)) {
         float4 prevND = gGbufPrevNormDepth[uint2(prevPx)];
         float prevDepth = prevND.w;
@@ -289,26 +278,33 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
         bool valid = (prevDepth > 0.0)
             && (abs(linDepth - prevDepth) / max(linDepth, 1e-3) < 0.08)
             && (dot(mat.normal, prevNorm) > 0.85);
-
         if (valid) {
-            uint prevIdx = uint(prevPx.y) * W + uint(prevPx.x);
-            DiReservoir prev = gDiResB[prevIdx];
+            prev = gDiResB[uint(prevPx.y) * W + uint(prevPx.x)];
             // Short history while anything moves (a moving object's shadow): 4 frames instead of 20.
-            uint clampedM = min(prev.M, sceneInMotion() ? 4u : 20u);
-            if (prev.lightIdx != RES_INVALID && prev.W > 0.0 && clampedM > 0u) {
-                float3 dir;
-                float dist;
-                float pHat = evalDiTarget(prev, pos, mat, wo, dir, dist);
-                float w = pHat * prev.W * float(clampedM);
-                uint oldM = combined.M;
-                updateDiRes(combined, prev.lightIdx, prev.samplePos, prev.radiance, prev.flags, pHat, w, rng);
-                combined.M = oldM + clampedM;
-            }
+            clampedM = min(prev.M, sceneInMotion() ? 4u : 20u);
         }
     }
 
-    if (combined.targetPdf > 1e-8 && combined.M > 0u) {
-        combined.W = min(combined.weightSum / (float(combined.M) * combined.targetPdf), 50.0);
+    float Mc = float(curr.M);
+    float Mp = float(clampedM);
+    DiReservoir combined = emptyDiRes();
+    if (curr.lightIdx != RES_INVALID && curr.W > 0.0) {
+        float mc = Mc / max(Mc + Mp, 1.0);
+        updateDiRes(combined, curr.lightIdx, curr.samplePos, curr.radiance, curr.flags, curr.targetPdf,
+                    mc * curr.targetPdf * curr.W, rng);
+    }
+    if (clampedM > 0u && prev.lightIdx != RES_INVALID && prev.W > 0.0) {
+        float pHat = evalDiTarget(prev, pos, mat, wo);
+        float denom = Mp * prev.targetPdf + Mc * pHat;
+        float mp = denom > 0.0 ? Mp * prev.targetPdf / denom : 0.0;
+        updateDiRes(combined, prev.lightIdx, prev.samplePos, prev.radiance, prev.flags, pHat, mp * pHat * prev.W, rng);
+    }
+    combined.M = curr.M + clampedM;
+
+    if (combined.targetPdf > 1e-20) {
+        float3 dir;
+        float dist;
+        combined.W = diCapW(combined.weightSum / combined.targetPdf, diGeom(combined, pos, dir, dist));
     } else {
         combined.W = 0.0;
     }
@@ -335,57 +331,79 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
     EvalMaterial mat = gbufMaterial(px, pos, wo, linDepth);
 
     DiReservoir center = gDiResB[idx];
-    DiReservoir combined = emptyDiRes();
-    bool fromNeighbor = false;
+    bool centerValid = center.lightIdx != RES_INVALID && center.W > 0.0;
 
-    if (center.lightIdx != RES_INVALID && center.W > 0.0) {
-        combined.lightIdx = center.lightIdx;
-        combined.samplePos = center.samplePos;
-        combined.radiance = center.radiance;
-        combined.flags = center.flags;
-        combined.targetPdf = center.targetPdf;
-        combined.weightSum = center.targetPdf * center.W * float(center.M);
-        combined.M = center.M;
-    } else {
-        combined.M = center.M;
-    }
-
+    // Neighbours that pass the geometry test
     static const uint SPATIAL_TAPS = 4u;
     static const float RADIUS = 14.0;
+    uint2 nbPx[SPATIAL_TAPS];
+    uint k = 0u;
+    float T = float(center.M);
     for (uint s = 0u; s < SPATIAL_TAPS; ++s) {
         float2 u = rand02(rng);
         float ang = TWO_PI * u.x;
         float rad = RADIUS * sqrt(u.y);
         int2 nPx = int2(px) + int2(round(cos(ang) * rad), round(sin(ang) * rad));
-        if (nPx.x < 0 || nPx.y < 0 || nPx.x >= int(W) || nPx.y >= int(H)) continue;
+        if (nPx.x < 0 || nPx.y < 0 || nPx.x >= int(W) || nPx.y >= int(H) || all(nPx == int2(px))) continue;
 
         float nDepth = gGbufMotion[uint2(nPx)].z;
         float3 nNorm = normalize(gOutNormal[uint2(nPx)].xyz);
         if (abs(linDepth - nDepth) / max(linDepth, 1e-3) > 0.06 || dot(mat.normal, nNorm) < 0.90) continue;
+        uint nM = min(gDiResB[uint(nPx.y) * W + uint(nPx.x)].M, 20u);
+        if (nM == 0u) continue;
+        nbPx[k] = uint2(nPx);
+        T += float(nM);
+        k++;
+    }
 
-        DiReservoir nb = gDiResB[uint(nPx.y) * W + uint(nPx.x)];
-        uint clampedM = min(nb.M, 20u);
-        if (nb.lightIdx != RES_INVALID && nb.W > 0.0 && clampedM > 0u) {
-            float3 dir;
-            float dist;
-            float pHat = evalDiTarget(nb, pos, mat, wo, dir, dist);
-            float w = pHat * nb.W * float(clampedM);
-            uint oldM = combined.M;
-            if (updateDiRes(combined, nb.lightIdx, nb.samplePos, nb.radiance, nb.flags, pHat, w, rng)) {
+    // Pairwise MIS (Bitterli 2022, with confidence weights): the canonical (this pixel's) sample and each
+    // neighbour i form a pair with weights a = M_c / k and b = M_i, and the pair's share is (a + b) / T:
+    //   m_i(y_i) = (a+b)/T * b p_i(y_i) / (a p_c(y_i) + b p_i(y_i))
+    //   m_c(x_c) = sum_i (a+b)/T * a p_c(x_c) / (a p_c(x_c) + b p_i(x_c))   (1 with no neighbour)
+    // p_i is neighbour i's own target (its surface, its material), so the weights sum to 1 for every sample.
+    DiReservoir combined = emptyDiRes();
+    bool fromNeighbor = false;
+    float pcXc = centerValid ? center.targetPdf : 0.0;
+    float mc = (k == 0u) ? 1.0 : 0.0;
+    float a = float(center.M) / float(max(k, 1u));
+    for (uint i = 0u; i < k; ++i) {
+        DiReservoir nb = gDiResB[nbPx[i].y * W + nbPx[i].x];
+        float b = float(min(nb.M, 20u));
+        float share = (a + b) / max(T, 1.0);
+        float3 nPos, nWo;
+        float nDepth;
+        EvalMaterial nMat = gbufMaterial(nbPx[i], nPos, nWo, nDepth);
+        if (centerValid) {
+            float piXc = evalDiTarget(center, nPos, nMat, nWo);
+            float d = a * pcXc + b * piXc;
+            mc += d > 0.0 ? share * a * pcXc / d : 0.0;
+        }
+        if (nb.lightIdx != RES_INVALID && nb.W > 0.0) {
+            float pcYi = evalDiTarget(nb, pos, mat, wo);
+            float piYi = nb.targetPdf;
+            float d = a * pcYi + b * piYi;
+            float mi = d > 0.0 ? share * b * piYi / d : 0.0;
+            if (updateDiRes(combined, nb.lightIdx, nb.samplePos, nb.radiance, nb.flags, pcYi, mi * pcYi * nb.W, rng)) {
                 fromNeighbor = true;
             }
-            combined.M = oldM + clampedM;
+        }
+    }
+    if (centerValid) {
+        // the canonical sample streams last; it keeps the reservoir unless a neighbour wins the draw
+        if (updateDiRes(combined, center.lightIdx, center.samplePos, center.radiance, center.flags, pcXc,
+                        mc * pcXc * center.W, rng)) {
+            fromNeighbor = false;
         }
     }
 
     float3 diffIrrad = float3(0.0);
     float3 specRad = float3(0.0);
 
-    if (combined.targetPdf > 1e-8 && combined.M > 0u) {
-        float Wfinal = min(combined.weightSum / (float(combined.M) * combined.targetPdf), 50.0);
+    if (combined.targetPdf > 1e-20) {
         float3 dir;
         float dist;
-        evalDiTarget(combined, pos, mat, wo, dir, dist);
+        float geom = diGeom(combined, pos, dir, dist);
+        float Wfinal = diCapW(combined.weightSum / combined.targetPdf, geom) * geom;
 
         bool vis = true;
         if (fromNeighbor && (combined.flags & 4u) == 0u) {

@@ -397,27 +397,14 @@ float4 svmSampleImage(float2 uv, uint subOp, uint dataOff, HitSurface hit) {
     uint texId = dataOff;
     float2 sampUv = uv;
     if ((subOp & 1u) != 0u) {
-        // UDIM tile table at gSvmData[dataOff]: (tileCount, fallbackTexId, 0, 0) followed by 25 float4s holding the
-        // texture id of every tile 1001..1100 in order, 4 per float4 (TEX_NONE = no file: the fallback samples)
-        texId = asuint(gSvmData[dataOff].y);
-        int tx = int(floor(uv.x));
-        int ty = int(floor(uv.y));
-        if (tx >= 0 && tx < 10 && ty >= 0 && ty < 10) {
-            uint tile = uint(ty * 10 + tx);
-            float4 row = gSvmData[dataOff + 1u + tile / 4u];
-            uint t = tile & 3u;
-            uint tileTex = asuint(t == 0u ? row.x : (t == 1u ? row.y : (t == 2u ? row.z : row.w)));
-            if (tileTex != TEX_NONE) {
-                texId = tileTex;
-                sampUv = float2(uv.x - float(tx), uv.y - float(ty));
-            }
-        }
+        // UDIM tile table at gSvmData[dataOff] (common.slang udimTableLookup: engine/src/udim.rs's layout)
+        texId = udimTableLookup(dataOff, uv, sampUv);
     }
     if (texId == TEX_NONE) return float4(0.8, 0.0, 0.8, 1.0);
-    // Luna v3 M2: the hit's ray-cone mip (mip 0 without a cone). The LOD follows the mesh UV map; a mapping node
-    // that rescales the UVs shifts the ideal mip by log2(scale), which this keeps (a sharper or blurrier mip, never
-    // aliasing worse than mip 0 did).
-    return sampleSparseTex(texId, sampUv, hitTexLod(hit, texId));
+    // Luna v3 M2 / rank 11: the hit's ray-cone footprint (sampleHitTex: anisotropic SampleGrad; mip 0 without a
+    // cone). The gradients follow the mesh UV map; a mapping node that rescales the UVs would scale them by its
+    // scale, which this keeps (a sharper or blurrier footprint, never aliasing worse than mip 0 did).
+    return sampleHitTex(hit, texId, sampUv);
 }
 
 // Luna v3 M3 §3 Step A (fused bump tap 0): when gSvmExportReg names a register (< SVM_REG_COUNT), svmRunGraph leaves
@@ -425,6 +412,10 @@ float4 svmSampleImage(float2 uv, uint subOp, uint dataOff, HitSurface hit) {
 // point, renderPass / material.cpp fusedBumpHeightReg). 0xFFFFFFFF = off.
 static uint gSvmExportReg = 0xFFFFFFFFu;
 static float gSvmExportVal = 0.0;
+// OpenPBR geometry_coat_tangent (SET_BSDF slot 20, material.cpp kSlots "coat_tangent"): the coat's tangent the
+// surface program computed (world space), (0, 0, 0) = none authored (the coat follows the surface tangent). Reset by
+// evaluateMaterial before the surface program runs.
+static float3 gSvmCoatTangent = float3(0.0, 0.0, 0.0);
 
 // Compute tangent-space/world-space hit normal & run SVM bytecode cleanly
 float4 svmRunGraph(
@@ -993,6 +984,7 @@ float4 svmRunGraph(
                     } else if (subOp == 17u) subsurfWeight = clamp(val.x, 0.0, 1.0);
                     else if (subOp == 18u) subsurfColor = clamp(val.rgb, float3(0.0), float3(1.0));
                     else if (subOp == 19u) aniso = clamp(val.x, -1.0, 1.0);
+                    else if (subOp == 20u) gSvmCoatTangent = val.xyz;
                 }
                 res0 = (r0 < SVM_REG_COUNT) ? reg[r0] : ins.p0;
                 break;
@@ -1076,7 +1068,11 @@ float4 svmRunGraph(
 
                         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
                         q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x01, probe);
-                        q.Proceed();
+                        float2 cvUhq = float2(0.0, 0.5);
+                        // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
+                        while (q.Proceed()) {
+                            CV_PROCEDURAL(q, probe.TMax, cvUhq)
+                        }
                         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceIndex() == hit.instanceIdx) {
                             float3 qPos = probe.Origin + probe.Direction * q.CommittedRayT();
                             float d = length(qPos - hit.pos);

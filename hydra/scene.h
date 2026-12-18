@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -211,8 +212,8 @@ static constexpr uint32_t RT_CURVE_BASIS_LINEAR = 3u;  // p[0], p[1] only; p[2] 
 static constexpr uint32_t RT_CURVE_SHAPE_ROUND = 0u;   // a tube (no authored `normals`)
 static constexpr uint32_t RT_CURVE_SHAPE_RIBBON = 1u;  // a flat ribbon (`normals` authored, USD's rule)
 
-// One curve segment, byte-for-byte the engine's GpuCurveSegment (curves.slang, std430 / scalar, 80 bytes):
-//   float4 p[4]; uint basis; uint flags; uint materialId; uint strandId;
+// One curve segment, byte-for-byte the engine's GpuCurveSegment (curves.slang / curves.rs, 80 bytes):
+//   float4 p[4]; uint basis; uint flags; uint color0; uint color1;
 // p[k] = control point k in the curve prim's OBJECT space (metres; RtMeshData::xform / instances place it), with
 // p[k][3] = the radius there (half the authored `widths`, >= 1e-4 m). The control points are in the segment's own
 // basis (`basisType`): Bezier = the 4 Bezier points of one span; B-spline / Catmull-Rom = the 4-point window whose
@@ -220,16 +221,28 @@ static constexpr uint32_t RT_CURVE_SHAPE_RIBBON = 1u;  // a flat ribbon (`normal
 struct RtCurveSegment {
     float p[4][4] = {};                         // xyz = control point (object space, m), w = radius (m)
     uint32_t basisType = RT_CURVE_BASIS_LINEAR;  // RT_CURVE_BASIS_* (GpuCurveSegment.basis)
-    uint32_t flags = RT_CURVE_SHAPE_ROUND;       // RT_CURVE_SHAPE_* in bit 0 (GpuCurveSegment.flags)
-    // Engine material index (GpuCurveSegment.materialId). mesh.cpp does not know the engine's material table, so it
-    // writes 0; the uploader (renderPass) overwrites it with the index of RtMeshData::material before upload.
-    uint32_t materialId = 0;
-    uint32_t strandId = 0;                       // the authored curve index inside its prim (0-based)
+    // RT_CURVE_SHAPE_* in bit 0; bits 2..16 / 17..31 = the strand parameter (0 root .. 1 tip) at the segment's start /
+    // end as 15-bit unorms (RtPackCurveFlags, curves.rs pack_flags): the hit's UV along the strand, as the prisms'
+    uint32_t flags = RT_CURVE_SHAPE_ROUND;
+    // The strand colour at the segment's start / end in RtPackVertexColor's encoding (RT_VERTEX_COLOR_NONE = white),
+    // what the prisms' vertex colours carry (hit.vertexColor: Attribute / Hair info > Colour)
+    uint32_t color0 = 0xFFFFFFFFu;
+    uint32_t color1 = 0xFFFFFFFFu;
 };
 static_assert(sizeof(RtCurveSegment) == 80, "RtCurveSegment must match curves.slang GpuCurveSegment (80 bytes)");
 static_assert(offsetof(RtCurveSegment, basisType) == 64 && offsetof(RtCurveSegment, flags) == 68 &&
-                  offsetof(RtCurveSegment, materialId) == 72 && offsetof(RtCurveSegment, strandId) == 76,
+                  offsetof(RtCurveSegment, color0) == 72 && offsetof(RtCurveSegment, color1) == 76,
               "RtCurveSegment field offsets must match curves.slang GpuCurveSegment");
+
+// RtCurveSegment::flags of a segment of shape `shape` running strand parameter v0 -> v1 (curves.rs pack_flags).
+inline uint32_t RtPackCurveFlags(uint32_t shape, float v0, float v1)
+{
+    auto q = [](float v) -> uint32_t {
+        v = std::min(1.0f, std::max(0.0f, v));
+        return uint32_t(v * 32767.0f + 0.5f) & 0x7FFFu;
+    };
+    return (shape & 1u) | (q(v0) << 2) | (q(v1) << 17);
+}
 
 struct RtMeshData;
 
@@ -302,6 +315,14 @@ struct RtMeshData {
     bool hasMotion = false;
     GfMatrix4d xformT0{1.0};
     GfMatrix4d xformT1{1.0};
+    // LUNA-NEXT rank 6: the prim's points at shutter open / close (the delegate's first / last `points` sample) when
+    // they differ, else empty: deformation blur (renderPass SyncMeshDeform -> rt_set_mesh_deform_motion, per uploaded
+    // vertex through vertexPoint), alongside per-uploaded-vertex normals at shutter open / close (authored or computed
+    // smooth normals when available at both shutter samples, else empty).
+    std::vector<GfVec3f> pointsT0;
+    std::vector<GfVec3f> pointsT1;
+    std::vector<GfVec3f> normalsT0;
+    std::vector<GfVec3f> normalsT1;
     SdfPath material;
     GfVec3f displayColor{0.6f, 0.6f, 0.6f};
     bool visible = true;
@@ -469,6 +490,9 @@ struct RtLightData {
     float coneAngleDeg = 180.0f;
     float coneSoftness = 0.0f;
     float spreadDeg = 90.0f;
+    // enableColorTemperature's colorTemperature in K (0 = none): color already carries its blackbody RGB; the spectral
+    // kernels emit Planck's law at this temperature instead
+    float colorTemperature = 0.0f;
     bool enabled = true;
     bool shadow = true;
     bool seenByCamera = true;
@@ -486,6 +510,13 @@ struct RtScene {
     std::map<SdfPath, RtLightData> lights;
     uint32_t materialsVersion = 1;
     uint32_t lightsVersion = 1;
+    // the stage's metersPerUnit (renderer setting rostrum:rt:meters_per_unit, core hydra.cpp sync_rt_media): a
+    // MaterialX material's centimetre lengths become scene units with it (material.cpp LowerMaterialX)
+    std::atomic<float> metersPerUnit{1.0f};
+    // per-input MaterialX unit metadata (rostrum:rt:mtlx_units, core hydra.cpp sync_rt_media): nodePath -> (input -> unit)
+    std::mutex mtlxUnitsLock;
+    std::map<std::string, std::map<std::string, std::string>> mtlxUnits;
+    std::atomic<uint64_t> mtlxUnitsVersion{0};
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

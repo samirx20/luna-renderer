@@ -901,9 +901,9 @@ HairChiangSample sampleHairChiangWorld(HairChiangParams hp, float3 tangent, floa
 struct GpuCurveSegment {
     float4 p[4];     // control points, w = radius (Bezier / B-spline / Catmull-Rom / linear per `basis`)
     uint basis;      // CV_BASIS_*
-    uint flags;      // CV_SHAPE_* in bit 0
-    uint materialId;
-    uint strandId;
+    uint flags;      // CV_SHAPE_* in bit 0; bits 2..16 / 17..31 the strand parameter at the ends (common.slang cvStrandRange)
+    uint color0;     // the strand colour at u = 0 / 1 (GpuVertex colorRgba8 encoding)
+    uint color1;
 };
 
 CurveHit intersectCurveSegment(GpuCurveSegment sgm, float3 ro, float3 rd, float tMin, float tMax) {

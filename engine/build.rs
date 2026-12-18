@@ -18,28 +18,83 @@ fn find_slangc() -> PathBuf {
     PathBuf::from("slangc")
 }
 
-fn compile_shader(slangc: &Path, shader_dir: &Path, out_dir: &Path, file: &str, entry: &str, out_name: &str, defines: &[&str]) {
+/// One slangc run: a kernel's file, entry, stage, output name and defines. `ray_query`: the hardware RayQuery
+/// capability (off for the soft kernels, LUNA_SOFT_RT: soft_rt.slang walks the CWBVH buffer instead).
+struct Job {
+    file: String,
+    entry: String,
+    stage: String,
+    out_name: String,
+    defines: Vec<String>,
+    ray_query: bool,
+}
+
+fn job(file: &str, entry: &str, stage: &str, out_name: &str, defines: &[&str], ray_query: bool) -> Job {
+    Job {
+        file: file.to_string(),
+        entry: entry.to_string(),
+        stage: stage.to_string(),
+        out_name: out_name.to_string(),
+        defines: defines.iter().map(|d| d.to_string()).collect(),
+        ray_query,
+    }
+}
+
+/// Every job, several slangc runs side by side (the soft kernels doubled the count): the cores, at most 6 (a wavefront
+/// kernel's compile is large; a 16 GB machine builds other crates beside it), or LUNA_SLANG_JOBS.
+fn run_jobs(slangc: &Path, shader_dir: &Path, out_dir: &Path, jobs: Vec<Job>) {
+    println!("cargo:rerun-if-env-changed=LUNA_SLANG_JOBS");
+    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let width = env::var("LUNA_SLANG_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(cores.min(6)).max(1);
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..width)
+            .map(|_| {
+                s.spawn(|| loop {
+                    let next = queue.lock().unwrap().next();
+                    let Some(j) = next else { break };
+                    let d: Vec<&str> = j.defines.iter().map(String::as_str).collect();
+                    compile_shader_stage(slangc, shader_dir, out_dir, &j.file, &j.entry, &j.stage, &j.out_name, &d, j.ray_query);
+                })
+            })
+            .collect();
+        for w in workers {
+            if let Err(e) = w.join() {
+                std::panic::resume_unwind(e);
+            }
+        }
+    });
+}
+
+/// A compute or raygen kernel (the SER shade kernels are `raygeneration`).
+#[allow(clippy::too_many_arguments)]
+fn compile_shader_stage(
+    slangc: &Path,
+    shader_dir: &Path,
+    out_dir: &Path,
+    file: &str,
+    entry: &str,
+    stage: &str,
+    out_name: &str,
+    defines: &[&str],
+    ray_query: bool,
+) {
     let src = shader_dir.join(file);
     let dst = out_dir.join(out_name);
     println!("cargo:rerun-if-changed={}", src.display());
     let mut cmd = Command::new(slangc);
-    cmd.arg(&src)
-        .arg("-I")
-        .arg(shader_dir)
-        .arg("-target")
-        .arg("spirv")
-        .arg("-profile")
-        .arg("spirv_1_6")
-        .arg("-capability")
-        .arg("spvRayQueryKHR")
-        .arg("-capability")
+    cmd.arg(&src).arg("-I").arg(shader_dir).arg("-target").arg("spirv").arg("-profile").arg("spirv_1_6");
+    if ray_query {
+        cmd.arg("-capability").arg("spvRayQueryKHR");
+    }
+    cmd.arg("-capability")
         .arg("spvShaderNonUniformEXT")
         .arg("-capability")
         .arg("spvGroupNonUniformBallot")
         .arg("-entry")
         .arg(entry)
         .arg("-stage")
-        .arg("compute")
+        .arg(stage)
         .arg("-fvk-use-entrypoint-name")
         .arg("-matrix-layout-column-major")
         .arg("-O3");
@@ -91,6 +146,24 @@ fn compile_graphics_shader(slangc: &Path, shader_dir: &Path, out_dir: &Path, fil
     assert!(status.success(), "slangc failed compiling {} ({entry}, {stage})", src.display());
 }
 
+/// The shade kernels built a second time as SER raygen kernels (ser.rs SER_SHADE_SPV lists the same).
+const SER_SHADE_KERNELS: [&str; 13] = [
+    "wf_shade_ext.spv",
+    "wf_shade_simple.spv",
+    "wf_shade_svm_fast8.spv",
+    "wf_shade_svm_sss8.spv",
+    "wf_shade_svm_fast16.spv",
+    "wf_shade_svm_sss16.spv",
+    "wf_shade_svm_fast.spv",
+    "wf_shade_svm_sss.spv",
+    "wf_shade_svm.spv",
+    // Luna (f): a spectral final reorders as well (its shade kernels are one general build each, AOVs included)
+    "wf_shade_simple_spectral.spv",
+    "wf_shade_simple_aov_spectral.spv",
+    "wf_shade_svm_spectral.spv",
+    "wf_shade_svm_aov_spectral.spv",
+];
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest.join("shaders");
@@ -99,7 +172,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
-    for shared in ["common.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang"] {
+    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang"] {
         let p = shader_dir.join(shared);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
@@ -115,13 +188,15 @@ fn main() {
         "GUIDE_BIND_SAMPLES=47",
         "GUIDE_BIND_SAMPLE_COUNT=48",
     ];
-    let shaders: [(&str, &str, &str, &[&str]); 72] = [
+    let shaders: [(&str, &str, &str, &[&str]); 82] = [
         ("gbuffer.slang", "csGBuffer", "gbuffer.spv", &["RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiInitial", "restir_di_initial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiTemporal", "restir_di_temporal.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiSpatial", "restir_di_spatial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("indirect_gi.slang", "csIndirectGi", "indirect_gi.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
-        ("indirect_gi.slang", "csRestirGiReuse", "restir_gi_reuse.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
+        ("indirect_gi.slang", "csHashCacheResolve", "hash_cache_resolve.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
+        ("indirect_gi.slang", "csRestirGiTemporal", "restir_gi_temporal.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
+        ("indirect_gi.slang", "csRestirGiSpatial", "restir_gi_spatial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("svgf.slang", "csSvgfTemporal", "svgf_temporal.spv", &[]),
         ("svgf.slang", "csSvgfAtrous", "svgf_atrous.spv", &[]),
         ("composite.slang", "csComposite", "composite.spv", &[]),
@@ -276,6 +351,51 @@ fn main() {
             "wf_shade_svm_aov.spv",
             &["WF_STAGE=3", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=1", "WF_ENABLE_SSS=1", "RT_ENABLE_HAIR=1", "RT_ENABLE_BEVEL=1", "WF_ENABLE_AOVS=1"],
         ),
+        // Luna Rank 12 `rostrum:rt:spectral`: four wavelengths per path (spectral.slang). Final renders only, one general
+        // kernel per stage (media in intersect; hair, SSS and the extended BSDF in shade; the full SVM), each also as an
+        // AOV build. The shade kernels gather the caustic photon map too (its RGB flux upsampled at the path's
+        // wavelengths, wavefront.slang); refill and exit are the RGB ones (the path's sums carry working RGB).
+        ("wavefront.slang", "csWfIntersect", "wf_intersect_spectral.spv", &["WF_STAGE=2", "WF_ENABLE_MEDIA=1", "WF_SPECTRAL=1"]),
+        ("wavefront.slang", "csWfIntersect", "wf_intersect_aov_spectral.spv", &["WF_STAGE=2", "WF_ENABLE_MEDIA=1", "WF_ENABLE_AOVS=1", "WF_SPECTRAL=1"]),
+        (
+            "wavefront.slang",
+            "csWfShade",
+            "wf_shade_simple_spectral.spv",
+            &["WF_STAGE=3", "RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=1", "WF_ENABLE_SSS=1", "RT_ENABLE_HAIR=1", "WF_ENABLE_CAUSTIC_PHOTONS=1", "WF_SPECTRAL=1"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShade",
+            "wf_shade_simple_aov_spectral.spv",
+            &["WF_STAGE=3", "RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=1", "WF_ENABLE_SSS=1", "RT_ENABLE_HAIR=1", "WF_ENABLE_AOVS=1", "WF_ENABLE_CAUSTIC_PHOTONS=1", "WF_SPECTRAL=1"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShade",
+            "wf_shade_svm_spectral.spv",
+            &["WF_STAGE=3", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=1", "WF_ENABLE_SSS=1", "RT_ENABLE_HAIR=1", "RT_ENABLE_BEVEL=1", "WF_ENABLE_CAUSTIC_PHOTONS=1", "WF_SPECTRAL=1"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShade",
+            "wf_shade_svm_aov_spectral.spv",
+            &["WF_STAGE=3", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=1", "WF_ENABLE_SSS=1", "RT_ENABLE_HAIR=1", "RT_ENABLE_BEVEL=1", "WF_ENABLE_AOVS=1", "WF_ENABLE_CAUSTIC_PHOTONS=1", "WF_SPECTRAL=1"],
+        ),
+        // Luna (e): the spectral shadow kernel (both queues: MNEE / SMS, fog and grid volumes at run time, as
+        // wf_shadow_aov): each ray's light at its path's wavelengths (the side record) times the glass it crosses at
+        // each of them
+        (
+            "wavefront.slang",
+            "csWfShadow",
+            "wf_shadow_spectral.spv",
+            &["WF_STAGE=4", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "WF_SPECTRAL=1"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShadow",
+            "wf_shadow_aov_spectral.spv",
+            &["WF_STAGE=4", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "WF_ENABLE_AOVS=1", "WF_SPECTRAL=1"],
+        ),
         ("wavefront.slang", "csWfShadow", "wf_shadow.spv", &["WF_STAGE=4", "WF_ENABLE_MNEE=0", "WF_ENABLE_MEDIA=0"]),
         // Wave 24: the fused shadow queue of an AOV render without 3D volumes (MNEE stays on wf_shadow_aov's own queue)
         ("wavefront.slang", "csWfShadow", "wf_shadow_aov_lean.spv", &["WF_STAGE=4", "WF_ENABLE_MNEE=0", "WF_ENABLE_MEDIA=0", "WF_ENABLE_AOVS=1"]),
@@ -352,11 +472,28 @@ fn main() {
         ("caustics_vcm.slang", "csCausticPhotonTrace", "caustic_photon_trace.spv", &["CV_ENABLE_GATHER_PASS=0"]),
     ];
 
+    let mut jobs: Vec<Job> = Vec::new();
     for (file, entry, out_name, defines) in shaders {
         if shader_dir.join(file).exists() {
-            compile_shader(&slangc, &shader_dir, &out_dir, file, entry, out_name, defines);
+            jobs.push(job(file, entry, "compute", out_name, defines, true));
+            // LUNA-NEXT rank 9: the same kernel for a GPU without hardware ray tracing, `soft_<name>.spv`: RayQuery is
+            // soft_rt.slang's walk of the CWBVH buffer at binding 0 (renderer.rs picks these when the device has no RT)
+            let mut d: Vec<&str> = defines.to_vec();
+            d.push("LUNA_SOFT_RT=1");
+            jobs.push(job(file, entry, "compute", &format!("soft_{out_name}"), &d, false));
         }
     }
+
+    // LUNA-NEXT rank 3: the SER variants of the shade kernels whose hits diverge most (SVM graphs, the extended and
+    // hair BSDFs): the same defines + WF_SER=1, entry rgWfShade as a raygen shader (VK_EXT_ray_tracing_invocation_reorder).
+    // renderer.rs binds them only on a device with the extension (vk_ctx hw_ser); `<name>_ser.spv`.
+    for (file, _, out_name, defines) in shaders.iter().filter(|s| SER_SHADE_KERNELS.contains(&s.2)) {
+        let mut d: Vec<&str> = defines.to_vec();
+        d.push("WF_SER=1");
+        let ser_name = out_name.replace(".spv", "_ser.spv");
+        jobs.push(job(file, "rgWfShade", "raygeneration", &ser_name, &d, true));
+    }
+    run_jobs(&slangc, &shader_dir, &out_dir, jobs);
 
     // Luna Raster (raster.rs): the viewport's solid / wireframe / material / pick pass, hair ribbons, and the
     // deferred subpass (dome behind, depth decals, VDB proxies). All made into pipelines once at startup.

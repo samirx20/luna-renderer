@@ -70,12 +70,60 @@ impl Blas {
             .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
             .flags(geom_flags)
             .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri_data })];
+        Self::build_geometry(ctx, &geoms, triangle_count, updatable)
+    }
 
+    /// LUNA-NEXT rank 5: a curves mesh's BLAS (curves.rs build_inputs at `input_bda`, `count` primitives):
+    /// one procedural AABB per segment (`VkAabbPositionsKHR`, 24 bytes; the shaders intersect the exact curve), or one
+    /// hardware linear swept sphere per piece (two (xyz, radius) vertices, VK_NV_ray_tracing_linear_swept_spheres).
+    /// Opaque: strands have no cut-out.
+    pub fn build_curves(
+        ctx: &VkContext,
+        path: crate::curves::CurvePath,
+        input_bda: vk::DeviceAddress,
+        count: u32,
+    ) -> Result<Self, String> {
+        match path {
+            crate::curves::CurvePath::Analytic => {
+                let aabbs = vk::AccelerationStructureGeometryAabbsDataKHR::default()
+                    .data(vk::DeviceOrHostAddressConstKHR { device_address: input_bda })
+                    .stride(std::mem::size_of::<vk::AabbPositionsKHR>() as u64);
+                let geoms = [vk::AccelerationStructureGeometryKHR::default()
+                    .geometry_type(vk::GeometryTypeKHR::AABBS)
+                    .flags(vk::GeometryFlagsKHR::OPAQUE)
+                    .geometry(vk::AccelerationStructureGeometryDataKHR { aabbs })];
+                Self::build_geometry(ctx, &geoms, count, false)
+            }
+            crate::curves::CurvePath::Lss => {
+                if !ctx.supports_lss {
+                    return Err("build_curves: swept spheres on a device without them".into());
+                }
+                let lss = crate::curves::lss_geometry_data(input_bda);
+                let mut geom = vk::AccelerationStructureGeometryKHR::default()
+                    .geometry_type(crate::curves::GEOMETRY_TYPE_LSS)
+                    .flags(vk::GeometryFlagsKHR::OPAQUE);
+                // the geometry union is unused for swept spheres: their data rides in pNext
+                geom.geometry = unsafe { std::mem::zeroed() };
+                geom.p_next = (&lss as *const crate::curves::LssGeometryDataNv).cast();
+                Self::build_geometry(ctx, &[geom], count, false)
+            }
+            crate::curves::CurvePath::Tubes => Err("build_curves: the tubes are triangles (Blas::build)".into()),
+        }
+    }
+
+    /// One BLAS over `geoms` (`prim_count` primitives in their one range), built on the GPU and waited for.
+    fn build_geometry(
+        ctx: &VkContext,
+        geoms: &[vk::AccelerationStructureGeometryKHR],
+        prim_count: u32,
+        updatable: bool,
+    ) -> Result<Self, String> {
+        let triangle_count = prim_count;
         let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
             .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
             .flags(blas_build_flags(updatable))
             .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&geoms);
+            .geometries(geoms);
 
         let prim_counts = [triangle_count];
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -95,20 +143,25 @@ impl Blas {
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             true,
         )?;
-        let scratch = GpuBuffer::new(
+        let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(buffer.buffer)
+            .size(sizes.acceleration_structure_size)
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        let (handle, buffer) = structure_in(ctx, buffer, &as_ci, "BLAS")?;
+        let mut made = Self { handle, buffer, device_address: 0, update_scratch: None };
+        let scratch = match GpuBuffer::new(
             ctx,
             sizes.build_scratch_size + 256,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             true,
-        )?;
-
-        let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
-            .buffer(buffer.buffer)
-            .size(sizes.acceleration_structure_size)
-            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
-        let handle = unsafe { ctx.accel_struct.create_acceleration_structure(&as_ci, None) }
-            .map_err(|e| format!("create_acceleration_structure (BLAS): {e}"))?;
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                made.destroy(ctx);
+                return Err(e);
+            }
+        };
 
         let scratch_addr = (scratch.device_address + 255) & !255;
         let build_info_exec = build_info
@@ -117,37 +170,41 @@ impl Blas {
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default()
             .primitive_count(triangle_count)];
 
-        ctx.submit_one_shot(|cmd| unsafe {
+        let built = ctx.submit_one_shot(|cmd| unsafe {
             ctx.accel_struct
                 .cmd_build_acceleration_structures(cmd, &[build_info_exec], &[&range]);
-        })?;
+        });
         scratch.destroy(ctx);
 
         // An updatable BLAS keeps a scratch for its refits (update_scratch_size is usually far below the build's).
-        let update_scratch = if updatable {
-            Some(GpuBuffer::new(
+        let update_scratch = built.and_then(|()| {
+            if !updatable {
+                return Ok(None);
+            }
+            GpuBuffer::new(
                 ctx,
                 sizes.update_scratch_size.max(16) + 256,
                 vk::BufferUsageFlags::STORAGE_BUFFER,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 true,
-            )?)
-        } else {
-            None
+            )
+            .map(Some)
+        });
+        made.update_scratch = match update_scratch {
+            Ok(s) => s,
+            Err(e) => {
+                made.destroy(ctx);
+                return Err(e);
+            }
         };
 
-        let device_address = unsafe {
+        made.device_address = unsafe {
             ctx.accel_struct.get_acceleration_structure_device_address(
                 &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle),
             )
         };
 
-        Ok(Self {
-            handle,
-            buffer,
-            device_address,
-            update_scratch,
-        })
+        Ok(made)
     }
 
     /// True when this BLAS was built with `ALLOW_UPDATE` and can be refit in place (`cmd_refit`).
@@ -215,9 +272,27 @@ impl Blas {
         index_bda: vk::DeviceAddress,
         specs: &[(u32, u32, u32, u32, bool)], // (v_off, v_cnt, i_off, tri_cnt, opaque)
     ) -> Result<Vec<Self>, String> {
-        if specs.is_empty() {
-            return Ok(Vec::new());
+        let mut made: Vec<Self> = Vec::with_capacity(specs.len());
+        match Self::build_chunks(ctx, vertex_bda, index_bda, specs, &mut made) {
+            Ok(()) => Ok(made),
+            // what a scene too big for the card had taken so far goes back: the next frame's try would find less
+            Err(e) => {
+                for b in made {
+                    b.destroy(ctx);
+                }
+                Err(e)
+            }
         }
+    }
+
+    /// [`Self::build_batch`]'s work; `out` holds every BLAS made, also when it fails part way.
+    fn build_chunks(
+        ctx: &VkContext,
+        vertex_bda: vk::DeviceAddress,
+        index_bda: vk::DeviceAddress,
+        specs: &[(u32, u32, u32, u32, bool)],
+        out: &mut Vec<Self>,
+    ) -> Result<(), String> {
         let v_stride = std::mem::size_of::<GpuVertex>() as u64;
         struct PreparedBlas {
             geoms: [vk::AccelerationStructureGeometryKHR<'static>; 1],
@@ -269,7 +344,6 @@ impl Blas {
         }
 
         let chunk_budget: u64 = (ctx.vram_free_headroom() / 3).clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
-        let mut out_blases: Vec<Self> = Vec::with_capacity(specs.len());
         let mut start = 0usize;
 
         while start < prepared.len() {
@@ -285,7 +359,7 @@ impl Blas {
                 end += 1;
             }
             let chunk_len = end - start;
-            let mut chunk_blases: Vec<Self> = Vec::with_capacity(chunk_len);
+            let first = out.len();       // this chunk's BLASes are out[first..]
             let mut range_list: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = Vec::with_capacity(chunk_len);
             let mut scratch_offsets: Vec<u64> = Vec::with_capacity(chunk_len);
             let mut total_scratch: u64 = 256;
@@ -302,8 +376,7 @@ impl Blas {
                     .buffer(buffer.buffer)
                     .size(item.build_size)
                     .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
-                let handle = unsafe { ctx.accel_struct.create_acceleration_structure(&as_ci, None) }
-                    .map_err(|e| format!("create_acceleration_structure (BLAS batch): {e}"))?;
+                let (handle, buffer) = structure_in(ctx, buffer, &as_ci, "BLAS batch")?;
                 let device_address = unsafe {
                     ctx.accel_struct.get_acceleration_structure_device_address(
                         &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle),
@@ -314,7 +387,7 @@ impl Blas {
                 scratch_offsets.push(total_scratch);
                 total_scratch += item.scratch_size;
 
-                chunk_blases.push(Self { handle, buffer, device_address, update_scratch: None });
+                out.push(Self { handle, buffer, device_address, update_scratch: None });
                 range_list.push([vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(item.tri_cnt)]);
             }
 
@@ -338,7 +411,7 @@ impl Blas {
                                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION,
                         )
                         .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-                        .dst_acceleration_structure(chunk_blases[local_i].handle)
+                        .dst_acceleration_structure(out[first + local_i].handle)
                         .geometries(&prepared[start + local_i].geoms)
                         .scratch_data(vk::DeviceOrHostAddressKHR {
                             device_address: base_scratch + scratch_offsets[local_i],
@@ -347,18 +420,19 @@ impl Blas {
                 range_ptrs.push(&range_list[local_i]);
             }
 
-            ctx.submit_one_shot(|cmd| unsafe {
+            let built = ctx.submit_one_shot(|cmd| unsafe {
                 ctx.accel_struct
                     .cmd_build_acceleration_structures(cmd, &build_infos, &range_ptrs);
-            })?;
+            });
             scratch.destroy(ctx);
+            built?;
 
             // Compact this chunk immediately before allocating the next chunk
             let q_ci = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
                 .query_count(chunk_len as u32);
             if let Ok(query_pool) = unsafe { ctx.device.create_query_pool(&q_ci, None) } {
-                let orig_handles: Vec<vk::AccelerationStructureKHR> = chunk_blases.iter().map(|b| b.handle).collect();
+                let orig_handles: Vec<vk::AccelerationStructureKHR> = out[first..].iter().map(|b| b.handle).collect();
                 let q_ok = ctx.submit_one_shot(|cmd| unsafe {
                     ctx.device.cmd_reset_query_pool(cmd, query_pool, 0, chunk_len as u32);
                     ctx.accel_struct.cmd_write_acceleration_structures_properties(
@@ -424,7 +498,7 @@ impl Blas {
                         let c_ok = ctx.submit_one_shot(|cmd| unsafe {
                             for &(local_i, ref comp) in &copy_pairs {
                                 let info = vk::CopyAccelerationStructureInfoKHR::default()
-                                    .src(chunk_blases[local_i].handle)
+                                    .src(out[first + local_i].handle)
                                     .dst(comp.handle)
                                     .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
                                 ctx.accel_struct.cmd_copy_acceleration_structure(cmd, &info);
@@ -432,7 +506,7 @@ impl Blas {
                         });
                         if c_ok.is_ok() {
                             for (local_i, comp) in copy_pairs {
-                                let old = std::mem::replace(&mut chunk_blases[local_i], comp);
+                                let old = std::mem::replace(&mut out[first + local_i], comp);
                                 old.destroy(ctx);
                             }
                         } else {
@@ -444,10 +518,9 @@ impl Blas {
                 }
             }
 
-            out_blases.extend(chunk_blases);
             start = end;
         }
-        Ok(out_blases)
+        Ok(())
     }
 
     pub fn destroy(self, ctx: &VkContext) {
@@ -457,6 +530,224 @@ impl Blas {
         self.buffer.destroy(ctx);
         if let Some(s) = self.update_scratch {
             s.destroy(ctx);
+        }
+    }
+}
+
+/// The acceleration structure `ci` names, in its own `buffer`; refused, the buffer goes with it.
+/// LUNA-NEXT rank 14: an opacity micromap (VK_EXT_opacity_micromap) and its storage; a BLAS built over it keeps
+/// referring to it, so it lives until that BLAS goes (Renderer::omm_maps, destroy_accel).
+pub struct Micromap {
+    pub handle: vk::MicromapEXT,
+    pub buffer: GpuBuffer,
+    /// (count, subdivision level, format) per kind of entry its triangles use: what a BLAS over it must declare
+    pub usage: Vec<vk::MicromapUsageEXT>,
+}
+
+/// The usage counts of a bake's entries (omm.rs Bake::triangles), one per (level, format).
+pub fn micromap_usage(triangles: &[(u32, u16, u16)]) -> Vec<vk::MicromapUsageEXT> {
+    let mut out: Vec<vk::MicromapUsageEXT> = Vec::new();
+    for &(_, level, format) in triangles {
+        match out.iter_mut().find(|u| u.subdivision_level == level as u32 && u.format == format as u32) {
+            Some(u) => u.count += 1,
+            None => out.push(vk::MicromapUsageEXT { count: 1, subdivision_level: level as u32, format: format as u32 }),
+        }
+    }
+    out
+}
+
+impl Micromap {
+    /// Builds a micromap from a bake's entries and data (at least one entry), on the GPU, waited for.
+    pub fn build(ctx: &VkContext, bake: &crate::omm::Bake) -> Result<Self, String> {
+        let omm = ctx.omm.as_ref().ok_or("opacity micromaps are not enabled on this device")?;
+        if bake.triangles.is_empty() {
+            return Err("Micromap::build: no entries".into());
+        }
+        let usage = micromap_usage(&bake.triangles);
+        let tris: Vec<vk::MicromapTriangleEXT> = bake
+            .triangles
+            .iter()
+            .map(|&(off, level, format)| vk::MicromapTriangleEXT { data_offset: off, subdivision_level: level, format })
+            .collect();
+        let tri_bytes = unsafe {
+            std::slice::from_raw_parts(tris.as_ptr() as *const u8, tris.len() * std::mem::size_of::<vk::MicromapTriangleEXT>())
+        };
+        let input = vk::BufferUsageFlags::MICROMAP_BUILD_INPUT_READ_ONLY_EXT;
+        let data_buf = GpuBuffer::new_device_from_bytes(ctx, &bake.data, input, true)?;
+        let tri_buf = match GpuBuffer::new_device_from_bytes(ctx, tri_bytes, input, true) {
+            Ok(b) => b,
+            Err(e) => {
+                data_buf.destroy(ctx);
+                return Err(e);
+            }
+        };
+        let mut info = vk::MicromapBuildInfoEXT::default()
+            .ty(vk::MicromapTypeEXT::OPACITY_MICROMAP)
+            .flags(vk::BuildMicromapFlagsEXT::PREFER_FAST_TRACE)
+            .mode(vk::BuildMicromapModeEXT::BUILD)
+            .usage_counts(&usage)
+            .data(vk::DeviceOrHostAddressConstKHR { device_address: data_buf.device_address })
+            .triangle_array(vk::DeviceOrHostAddressConstKHR { device_address: tri_buf.device_address })
+            .triangle_array_stride(std::mem::size_of::<vk::MicromapTriangleEXT>() as u64);
+        let mut sizes = vk::MicromapBuildSizesInfoEXT::default();
+        unsafe {
+            (omm.fp().get_micromap_build_sizes_ext)(
+                ctx.device.handle(),
+                vk::AccelerationStructureBuildTypeKHR::DEVICE,
+                &info,
+                &mut sizes,
+            );
+        }
+        let cleanup_inputs = |ctx: &VkContext| {
+            data_buf.destroy(ctx);
+            tri_buf.destroy(ctx);
+        };
+        let buffer = match GpuBuffer::new(
+            ctx,
+            sizes.micromap_size.max(16),
+            vk::BufferUsageFlags::MICROMAP_STORAGE_EXT,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                cleanup_inputs(ctx);
+                return Err(e);
+            }
+        };
+        let ci = vk::MicromapCreateInfoEXT::default()
+            .buffer(buffer.buffer)
+            .size(sizes.micromap_size)
+            .ty(vk::MicromapTypeEXT::OPACITY_MICROMAP);
+        let mut handle = vk::MicromapEXT::null();
+        let made = unsafe { (omm.fp().create_micromap_ext)(ctx.device.handle(), &ci, std::ptr::null(), &mut handle) };
+        if made != vk::Result::SUCCESS {
+            buffer.destroy(ctx);
+            cleanup_inputs(ctx);
+            return Err(format!("vkCreateMicromapEXT: {made:?}"));
+        }
+        let made = Self { handle, buffer, usage: usage.clone() };
+        let scratch = match GpuBuffer::new(
+            ctx,
+            sizes.build_scratch_size.max(16) + 256,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            true,
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                made.destroy(ctx);
+                cleanup_inputs(ctx);
+                return Err(e);
+            }
+        };
+        info = info
+            .dst_micromap(handle)
+            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: (scratch.device_address + 255) & !255 });
+        let built = ctx.submit_one_shot(|cmd| unsafe {
+            (omm.fp().cmd_build_micromaps_ext)(cmd, 1, &info);
+            // the BLAS build that follows reads the micromap
+            let post = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::MICROMAP_BUILD_EXT)
+                .src_access_mask(vk::AccessFlags2::MICROMAP_WRITE_EXT)
+                .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+                .dst_access_mask(vk::AccessFlags2::MICROMAP_READ_EXT)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&post));
+        });
+        scratch.destroy(ctx);
+        cleanup_inputs(ctx);
+        match built {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                made.destroy(ctx);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn destroy(self, ctx: &VkContext) {
+        if let Some(omm) = ctx.omm.as_ref() {
+            unsafe { (omm.fp().destroy_micromap_ext)(ctx.device.handle(), self.handle, std::ptr::null()) };
+        }
+        self.buffer.destroy(ctx);
+    }
+}
+
+impl Blas {
+    /// LUNA-NEXT rank 14: a non-opaque triangle BLAS whose triangles carry opacity micromap states: `index_bda` =
+    /// one i32 per triangle (an entry of `map` or a VkOpacityMicromapSpecialIndexEXT), in triangle order. `map` None
+    /// = every index is a special one (no micromap needed, VK_NULL_HANDLE).
+    pub fn build_with_micromap(
+        ctx: &VkContext,
+        vertex_bda: vk::DeviceAddress,
+        index_bda: vk::DeviceAddress,
+        vertex_offset: u32,
+        vertex_count: u32,
+        index_offset: u32,
+        triangle_count: u32,
+        map: Option<&Micromap>,
+        omm_index_bda: vk::DeviceAddress,
+    ) -> Result<Self, String> {
+        let v_stride = std::mem::size_of::<GpuVertex>() as u64;
+        let mut omm_link = vk::AccelerationStructureTrianglesOpacityMicromapEXT::default()
+            .index_type(vk::IndexType::UINT32)
+            .index_buffer(vk::DeviceOrHostAddressConstKHR { device_address: omm_index_bda })
+            .index_stride(4)
+            .base_triangle(0)
+            .usage_counts(map.map_or(&[][..], |m| &m.usage[..]))
+            .micromap(map.map_or(vk::MicromapEXT::null(), |m| m.handle));
+        let tri_data = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vertex_bda + vertex_offset as u64 * v_stride })
+            .vertex_stride(v_stride)
+            .max_vertex(vertex_count.saturating_sub(1))
+            .index_type(vk::IndexType::UINT32)
+            .index_data(vk::DeviceOrHostAddressConstKHR { device_address: index_bda + index_offset as u64 * 4 })
+            .push_next(&mut omm_link);
+        let geoms = [vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+            .flags(blas_geometry_flags(false))
+            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri_data })];
+        Self::build_geometry(ctx, &geoms, triangle_count, false)
+    }
+}
+
+fn structure_in(
+    ctx: &VkContext,
+    buffer: GpuBuffer,
+    ci: &vk::AccelerationStructureCreateInfoKHR,
+    what: &str,
+) -> Result<(vk::AccelerationStructureKHR, GpuBuffer), String> {
+    match unsafe { ctx.accel_struct.create_acceleration_structure(ci, None) } {
+        Ok(h) => Ok((h, buffer)),
+        Err(e) => {
+            buffer.destroy(ctx);
+            Err(format!("create_acceleration_structure ({what}): {e}"))
+        }
+    }
+}
+
+/// A TLAS's own buffer and its scratch (a refit's too), beside the instances `inst` already up; refused, all go.
+fn tlas_buffers(
+    ctx: &VkContext,
+    sizes: &vk::AccelerationStructureBuildSizesInfoKHR,
+    inst: GpuBuffer,
+) -> Result<(GpuBuffer, GpuBuffer, GpuBuffer), String> {
+    let card = |size, usage| GpuBuffer::new(ctx, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, true);
+    let buffer = match card(sizes.acceleration_structure_size, vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR) {
+        Ok(b) => b,
+        Err(e) => {
+            inst.destroy(ctx);
+            return Err(e);
+        }
+    };
+    let scratch = sizes.build_scratch_size.max(sizes.update_scratch_size) + 256;
+    match card(scratch, vk::BufferUsageFlags::STORAGE_BUFFER) {
+        Ok(s) => Ok((buffer, s, inst)),
+        Err(e) => {
+            buffer.destroy(ctx);
+            inst.destroy(ctx);
+            Err(e)
         }
     }
 }
@@ -517,28 +808,20 @@ impl Tlas {
             );
         }
 
-        let buffer = GpuBuffer::new(
-            ctx,
-            sizes.acceleration_structure_size,
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            true,
-        )?;
-        let scratch_size = sizes.build_scratch_size.max(sizes.update_scratch_size) + 256;
-        let scratch_buf = GpuBuffer::new(
-            ctx,
-            scratch_size,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            true,
-        )?;
+        let (buffer, scratch_buf, inst_buf) = tlas_buffers(ctx, &sizes, inst_buf)?;
 
         let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
             .buffer(buffer.buffer)
             .size(sizes.acceleration_structure_size)
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
-        let handle = unsafe { ctx.accel_struct.create_acceleration_structure(&as_ci, None) }
-            .map_err(|e| format!("create_acceleration_structure (TLAS): {e}"))?;
+        let (handle, buffer) = match structure_in(ctx, buffer, &as_ci, "TLAS") {
+            Ok(b) => b,
+            Err(e) => {
+                scratch_buf.destroy(ctx);
+                inst_buf.destroy(ctx);
+                return Err(e);
+            }
+        };
 
         let scratch_addr = (scratch_buf.device_address + 255) & !255;
         let build_info_exec = build_info
@@ -546,19 +829,18 @@ impl Tlas {
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
 
-        ctx.submit_one_shot(|cmd| unsafe {
+        let built = ctx.submit_one_shot(|cmd| unsafe {
             ctx.accel_struct
                 .cmd_build_acceleration_structures(cmd, &[build_info_exec], &[&range]);
-        })?;
-
-        Ok(Self {
-            handle,
-            buffer,
-            inst_buf,
-            scratch_buf,
-            capacity: count,
-            motion: false,
-        })
+        });
+        let made = Self { handle, buffer, inst_buf, scratch_buf, capacity: count, motion: false };
+        match built {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                made.destroy(ctx);
+                Err(e)
+            }
+        }
     }
 
     /// Fast in-place TLAS refit (< 0.2 ms) when instance count is unchanged and only transforms moved.
@@ -1001,6 +1283,8 @@ impl Tlas {
     /// `PREFER_FAST_TRACE`). Returns `Err("VK_NV_ray_tracing_motion_blur not enabled")` when the context cannot use
     /// the extension, so callers fall back to [`build_motion_tlas_instances_at_time`] slices or [`Tlas::refit`].
     /// The returned TLAS has `motion = true`; rebuild it (not [`Tlas::refit`]) when transforms change.
+    /// Not used by the renderer: its kernels trace with ray queries, which take no ray time under this extension
+    /// (only traceRayMotionNV in a ray-tracing pipeline does), so renderer.rs renders motion blur as time slices.
     pub fn build_motion(
         ctx: &VkContext,
         motion_instances: &[MotionInstance],
@@ -1054,21 +1338,7 @@ impl Tlas {
             );
         }
 
-        let buffer = GpuBuffer::new(
-            ctx,
-            sizes.acceleration_structure_size,
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            true,
-        )?;
-        let scratch_size = sizes.build_scratch_size.max(sizes.update_scratch_size) + 256;
-        let scratch_buf = GpuBuffer::new(
-            ctx,
-            scratch_size,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            true,
-        )?;
+        let (buffer, scratch_buf, inst_buf) = tlas_buffers(ctx, &sizes, inst_buf)?;
 
         let mut motion_info = vk::AccelerationStructureMotionInfoNV::default().max_instances(count);
         let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
@@ -1077,8 +1347,14 @@ impl Tlas {
             .size(sizes.acceleration_structure_size)
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
             .push_next(&mut motion_info);
-        let handle = unsafe { ctx.accel_struct.create_acceleration_structure(&as_ci, None) }
-            .map_err(|e| format!("create_acceleration_structure (motion TLAS): {e}"))?;
+        let (handle, buffer) = match structure_in(ctx, buffer, &as_ci, "motion TLAS") {
+            Ok(b) => b,
+            Err(e) => {
+                scratch_buf.destroy(ctx);
+                inst_buf.destroy(ctx);
+                return Err(e);
+            }
+        };
 
         let scratch_addr = (scratch_buf.device_address + 255) & !255;
         let build_info_exec = build_info
@@ -1086,19 +1362,18 @@ impl Tlas {
             .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
         let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
 
-        ctx.submit_one_shot(|cmd| unsafe {
+        let built = ctx.submit_one_shot(|cmd| unsafe {
             ctx.accel_struct
                 .cmd_build_acceleration_structures(cmd, &[build_info_exec], &[&range]);
-        })?;
-
-        Ok(Self {
-            handle,
-            buffer,
-            inst_buf,
-            scratch_buf,
-            capacity: count,
-            motion: true,
-        })
+        });
+        let made = Self { handle, buffer, inst_buf, scratch_buf, capacity: count, motion: true };
+        match built {
+            Ok(()) => Ok(made),
+            Err(e) => {
+                made.destroy(ctx);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1349,5 +1624,19 @@ mod motion_tests {
         // Mid-shutter uses the SRT interpolation (rigid, halfway rotation and translation).
         let mid = build_motion_tlas_instances_at_time(&pairs, 0.5);
         assert_rows_close(&mid[0].transform.matrix, &rot_z_rows(0.8, Vec3::new(-1.5, 1.25, 6.0)), 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod micromap_tests {
+    use super::*;
+
+    #[test]
+    fn usage_counts_group_by_level_and_format() {
+        let u = micromap_usage(&[(0, 1, 2), (1, 1, 2), (2, 0, 2), (3, 1, 2)]);
+        assert_eq!(u.len(), 2);
+        assert_eq!((u[0].count, u[0].subdivision_level, u[0].format), (3, 1, 2));
+        assert_eq!((u[1].count, u[1].subdivision_level, u[1].format), (1, 0, 2));
+        assert!(micromap_usage(&[]).is_empty());
     }
 }

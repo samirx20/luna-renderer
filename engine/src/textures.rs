@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 
 use crate::mem::{full_mip_count, mip_extent, GpuBuffer, GpuImage};
 use crate::sparse_tex::{
-    FrameUpdate, LevelBind, LevelEvict, Registration, SparseTexConfig, SparseTextureManager, TexFormat, TextureDesc,
-    TextureId, TextureLayout, PAGE_BYTES,
+    pack_rect, tile_rect, FrameUpdate, LevelBind, LevelEvict, Registration, SparseTexConfig, SparseTextureManager,
+    TexFormat, TextureDesc, TextureId, TextureLayout, TileBind, TileEvict, PAGE_BYTES,
 };
 use crate::vk_ctx::VkContext;
 
@@ -84,7 +84,23 @@ impl GpuTexture {
         if width == 0 || height == 0 || rgba.len() < need {
             return Err(format!("rgba8 texture {width}x{height}: {} bytes, need {need}", rgba.len()));
         }
-        let rgba = &rgba[..need];
+        fitted(
+            ctx.max_image_side,
+            (width, height, &rgba[..need]),
+            |w, h, px| half_rgba8(w, h, px, kind),
+            |w, h, px, whole| Self::rgba8_whole(ctx, w, h, px, kind, stamp.filter(|_| whole)),
+        )
+    }
+
+    /// An 8-bit picture this device takes as it is.
+    fn rgba8_whole(
+        ctx: &VkContext,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        kind: TexKind,
+        stamp: Option<u128>,
+    ) -> Result<Self, String> {
         let mips = full_mip_count(width, height);
         match route_rgba8(ctx, width, height, kind) {
             Route::Cpu(format) if is_bc(format) => {
@@ -154,7 +170,23 @@ impl GpuTexture {
         if width == 0 || height == 0 || rgba.len() < need {
             return Err(format!("float texture {width}x{height}: {} floats, need {need}", rgba.len()));
         }
-        let rgba = &rgba[..need];
+        fitted(
+            ctx.max_image_side,
+            (width, height, &rgba[..need]),
+            |w, h, px| half_f32(w, h, px, kind),
+            |w, h, px, whole| Self::f32_whole(ctx, w, h, px, kind, stamp.filter(|_| whole)),
+        )
+    }
+
+    /// A float picture this device takes as it is.
+    fn f32_whole(
+        ctx: &VkContext,
+        width: u32,
+        height: u32,
+        rgba: &[f32],
+        kind: TexKind,
+        stamp: Option<u128>,
+    ) -> Result<Self, String> {
         let mips = full_mip_count(width, height);
         let src_bytes: &[u8] = bytemuck::cast_slice(rgba);
         let to_half = |px: &[f32]| -> Vec<u8> {
@@ -202,7 +234,7 @@ impl GpuTexture {
     }
 
     /// Uploads ready-made levels (level 0 first, each tightly packed: texels or 4x4 blocks) into one image.
-    fn upload_levels(
+    pub(crate) fn upload_levels(
         ctx: &VkContext,
         width: u32,
         height: u32,
@@ -640,9 +672,36 @@ pub fn cached_key_fits(ctx: &VkContext, key: &crate::tex_cache::TexKey, flags: i
     route == Route::Cpu(format)
 }
 
-/// The finished mip chain of a picture: from the disk cache (tex_cache.rs) when this exact picture, kind and output
-/// format was built before, else `build()` (mip filter + block encode), stored in the background for next time.
+/// The finished mip chain of a picture: the chain another XPU device of this upload already built (tex_cache.rs
+/// FanoutScope, so N devices filter / encode / read it once), else from the disk cache when this exact picture, kind
+/// and output format was built before, else `build()` (mip filter + block encode), stored in the background for next
+/// time.
 fn cached_chain(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    kind: TexKind,
+    stamp: Option<u128>,
+    build: impl FnOnce() -> Vec<Vec<u8>>,
+) -> Vec<Vec<u8>> {
+    let fan_key = crate::tex_cache::FanoutKey {
+        src_addr: src.as_ptr() as usize,
+        src_len: src.len(),
+        width,
+        height,
+        format: format.as_raw(),
+        kind: kind_bits(kind),
+    };
+    if let Some(levels) = crate::tex_cache::fanout_get(&fan_key) {
+        return levels;
+    }
+    let levels = disk_cached_chain(src, width, height, format, kind, stamp, build);
+    crate::tex_cache::fanout_put(fan_key, &levels);
+    levels
+}
+
+fn disk_cached_chain(
     src: &[u8],
     width: u32,
     height: u32,
@@ -665,7 +724,22 @@ fn cached_chain(
     }
     let levels = build();
     if chain_shape_ok(&levels, width, height, format) {
-        let c = crate::tex_cache::CachedLevels { levels: levels.clone() };
+        let coverage = if !kind.normal_map {
+            let texels = (width as usize).saturating_mul(height as usize);
+            if src.len() == texels * 4 {
+                crate::omm::Coverage::from_rgba8(width, height, src).map(|c| c.encode())
+            } else if src.len() == texels * 16 {
+                bytemuck::try_cast_slice::<u8, f32>(src)
+                    .ok()
+                    .and_then(|px| crate::omm::Coverage::from_rgbaf(width, height, px))
+                    .map(|c| c.encode())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let c = crate::tex_cache::CachedLevels { levels: levels.clone(), coverage };
         cache.store_with_alias_in_background(key, Some(c), stamp);
     }
     levels
@@ -736,6 +810,16 @@ pub const DEVICE_ENABLES_SPARSE_FEATURES: bool = true;
 pub fn sparse_residency_allowed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("ROSTRUM_RT_SPARSE") {
+        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
+        Err(_) => true,
+    })
+}
+
+/// `ROSTRUM_RT_SPARSE_TILES=0|false|off|no`: streamed textures stream whole levels (the pre-rank-4 policy) instead
+/// of tile by tile (A/B checks, and the fallback if a driver mishandles single-tile binds).
+pub fn sparse_tiles_allowed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("ROSTRUM_RT_SPARSE_TILES") {
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
         Err(_) => true,
     })
@@ -933,6 +1017,23 @@ pub fn plan_sparse_frame(
     Ok((unbind, bind))
 }
 
+/// The tile binds of single tiles (LUNA-NEXT rank 4: per-tile residency): each `(texture, level, tile, page)` as its
+/// texel rectangle (`sparse_tex::tile_rect`) bound to its page, or unbound. Textures no longer live are skipped.
+pub fn single_tile_binds(
+    manager: &SparseTextureManager,
+    tiles: &[(TextureId, u8, u32, u32)],
+    bind: bool,
+) -> Vec<(TextureId, SparseTileBind)> {
+    tiles
+        .iter()
+        .filter_map(|&(id, level, tile, page)| {
+            let layout = manager.layout(id).ok()?;
+            let (x, y, width, height) = tile_rect(layout, level, tile);
+            Some((id, SparseTileBind { level: level as u32, x, y, width, height, memory_offset: bind.then_some(page as u64 * PAGE_BYTES) }))
+        })
+        .collect()
+}
+
 fn to_vk_tile_bind(b: &SparseTileBind, memory: vk::DeviceMemory) -> vk::SparseImageMemoryBind {
     vk::SparseImageMemoryBind {
         subresource: vk::ImageSubresource { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: b.level, array_layer: 0 },
@@ -1011,12 +1112,132 @@ impl SparseTexturePool {
         Ok(reg)
     }
 
+    /// [`Self::register`] for a texture made resident tile by tile (`SparseTextureManager::register_tiled`).
+    pub fn register_tiled(&mut self, ctx: &VkContext, desc: TextureDesc, srgb: bool) -> Result<Registration, String> {
+        let reg = self.manager.register_tiled(desc).map_err(|e| e.to_string())?;
+        self.apply_sparse_ops(ctx, &reg.evictions, &[])?;
+        self.apply_tile_ops(ctx, &reg.tile_evictions, &[])?;
+        if let Err(e) = self.create_sparse_image(ctx, reg.id, &reg.tail_pages, srgb) {
+            let _ = self.manager.unregister(reg.id);
+            return Err(e);
+        }
+        Ok(reg)
+    }
+
+    /// One frame of whole-level and tiled textures (`SparseTextureManager::update_tiled`): every unbind (levels,
+    /// then tiles) before every bind. Upload each returned level with [`Self::upload_level`] and the tiles with
+    /// [`Self::upload_tiles`].
+    pub fn update_tiled(&mut self, ctx: &VkContext, whole: &[u32], cells: &[(TextureId, Vec<u32>)]) -> Result<FrameUpdate, String> {
+        let upd = self.manager.update_tiled(whole, cells);
+        self.apply_sparse_ops(ctx, &upd.evictions, &[])?;
+        self.apply_tile_ops(ctx, &upd.tile_evictions, &[])?;
+        self.apply_sparse_ops(ctx, &[], &upd.binds)?;
+        self.apply_tile_ops(ctx, &[], &upd.tile_binds)?;
+        Ok(upd)
+    }
+
+    /// Single tiles unbound (evicted), then bound: one `vkQueueBindSparse` batch each, waited on a fence.
+    pub fn apply_tile_ops(&mut self, ctx: &VkContext, evicts: &[TileEvict], binds: &[TileBind]) -> Result<(), String> {
+        let memory = self.memory;
+        let gone: Vec<(TextureId, u8, u32, u32)> = evicts.iter().map(|e| (e.texture, e.level, e.tile, e.page)).collect();
+        let made: Vec<(TextureId, u8, u32, u32)> = binds.iter().map(|b| (b.texture, b.level, b.tile, b.page)).collect();
+        let group = |tiles: Vec<(TextureId, SparseTileBind)>| -> Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)> {
+            let mut by: Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)> = vec![];
+            for (id, t) in tiles {
+                // (an evicted tile of a texture since unregistered: its image is gone with its binds)
+                let Some(img) = self.images.get(&id.slot) else { continue };
+                match by.iter_mut().find(|(i, _)| *i == img.image) {
+                    Some((_, v)) => v.push(to_vk_tile_bind(&t, memory)),
+                    None => by.push((img.image, vec![to_vk_tile_bind(&t, memory)])),
+                }
+            }
+            by
+        };
+        let unbind = group(single_tile_binds(&self.manager, &gone, false));
+        let bind = group(single_tile_binds(&self.manager, &made, true));
+        let unbind_infos: Vec<vk::SparseImageMemoryBindInfo> =
+            unbind.iter().map(|(img, b)| vk::SparseImageMemoryBindInfo::default().image(*img).binds(b)).collect();
+        let bind_infos: Vec<vk::SparseImageMemoryBindInfo> =
+            bind.iter().map(|(img, b)| vk::SparseImageMemoryBindInfo::default().image(*img).binds(b)).collect();
+        let mut batches = Vec::with_capacity(2);
+        if !unbind_infos.is_empty() {
+            batches.push(vk::BindSparseInfo::default().image_binds(&unbind_infos));
+        }
+        if !bind_infos.is_empty() {
+            batches.push(vk::BindSparseInfo::default().image_binds(&bind_infos));
+        }
+        if batches.is_empty() {
+            return Ok(());
+        }
+        self.submit_bind_sparse(ctx, &batches)
+    }
+
+    /// Uploads resident tiles, all in one staging buffer and one submit: each `(texture, level, tile, the whole
+    /// level's bytes)` packs its tile out of the level (`sparse_tex::pack_rect`) and copies it in place; the rest of
+    /// the level is kept (SHADER_READ_ONLY -> TRANSFER_DST -> SHADER_READ_ONLY on that level). Err when a tile is not
+    /// resident or a level is short.
+    pub fn upload_tiles(&self, ctx: &VkContext, tiles: &[(TextureId, u8, u32, &[u8])]) -> Result<(), String> {
+        if tiles.is_empty() {
+            return Ok(());
+        }
+        let mut data: Vec<u8> = vec![];
+        // per (image, level): its regions
+        let mut groups: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> = vec![];
+        for &(id, level, tile, bytes) in tiles {
+            let layout = self.manager.layout(id).map_err(|e| e.to_string())?;
+            if !self.manager.is_tile_resident(id, level, tile).map_err(|e| e.to_string())? {
+                return Err(format!("upload_tiles: tile {tile} of level {level} of slot {} is not resident", id.slot));
+            }
+            let img = self.images.get(&id.slot).ok_or("upload_tiles: texture has no sparse image")?;
+            let (lw, lh) = layout.level_extent(level);
+            let rect = tile_rect(layout, level, tile);
+            let packed = pack_rect(layout.desc.format, lw, lh, bytes, rect)
+                .ok_or_else(|| format!("upload_tiles: level {level} ({lw}x{lh}) of slot {} is short", id.slot))?;
+            // offsets stay a multiple of the largest block (16 bytes)
+            data.resize(data.len().next_multiple_of(16), 0);
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(data.len() as u64)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: rect.0 as i32, y: rect.1 as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: rect.2, height: rect.3, depth: 1 });
+            data.extend_from_slice(&packed);
+            match groups.iter_mut().find(|(i, l, _)| *i == img.image && *l == level as u32) {
+                Some((_, _, r)) => r.push(region),
+                None => groups.push((img.image, level as u32, vec![region])),
+            }
+        }
+        let staging = GpuBuffer::new(
+            ctx,
+            data.len().max(16) as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
+        )?;
+        staging.write_mapped(&data);
+        let res = ctx.submit_one_shot(|cmd| unsafe {
+            for (image, level, regions) in &groups {
+                let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+                let dst = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                GpuImage::transition_mips(ctx, cmd, *image, ro, dst, *level, 1);
+                ctx.device.cmd_copy_buffer_to_image(cmd, staging.buffer, *image, dst, regions);
+                GpuImage::transition_mips(ctx, cmd, *image, dst, ro, *level, 1);
+            }
+        });
+        staging.destroy(ctx);
+        res
+    }
+
     /// Removes a texture: waits for the queue, destroys its sparse image (which drops its binds), frees its pages.
     pub fn unregister(&mut self, ctx: &VkContext, id: TextureId) -> Result<(), String> {
         self.manager.unregister(id).map_err(|e| e.to_string())?;
         if let Some(img) = self.images.remove(&id.slot) {
             unsafe {
-                let _ = ctx.wait_idle();
+                let _ = ctx.wait_in_flight();
                 ctx.device.destroy_image_view(img.view, None);
                 ctx.device.destroy_image(img.image, None);
             }
@@ -1331,135 +1552,358 @@ fn srgb_lut() -> &'static [f32; 256] {
     })
 }
 
-/// Luna M5 Slice B: an RGBA8 texture as the sparse pool streams it. `levels[l]` is level `l` tightly packed in
-/// `format` (BC7 blocks when the GPU takes BC and compression is on, else RGBA8 texels) for
-/// [`SparseTexturePool::upload_level`]; `rgba_levels` is the plain RGBA8 mip chain it was encoded from (the caller
-/// keeps one small level of it as the raster viewport's preview and drops the rest).
+/// Luna M5 Slice B: a texture as the sparse pool streams it. `levels[l]` is level `l` tightly packed in `format`
+/// (texels or 4x4 blocks) for [`SparseTexturePool::upload_level`], the very chain the ordinary upload of the same
+/// picture builds (and the disk cache keeps). The raster viewport's preview is one small level of it
+/// ([`StreamedTexture::preview`]), so no second 8-bit chain is held.
 pub struct StreamedTexture {
     pub format: TexFormat,
     pub srgb: bool,
+    pub width: u32,
+    pub height: u32,
     pub levels: Vec<Vec<u8>>,
-    pub rgba_levels: Vec<(u32, u32, Vec<u8>)>,
 }
 
-/// Builds a [`StreamedTexture`]: the full mip chain down to 1x1 (same filter as [`GpuTexture::from_rgba8_kind`]).
-pub fn streamed_texture_rgba8(
+/// What a streamed texture is made from: the host's decoded pixels (8-bit or float, as rt_add_texture_rgba8 /
+/// rt_add_texture_rgbaf take them) or a finished chain the disk cache held (rt_add_texture_cached).
+pub enum StreamSource<'a> {
+    Rgba8(&'a [u8]),
+    Rgbaf(&'a [f32]),
+    Chain { format: vk::Format, levels: Vec<Vec<u8>> },
+}
+
+/// The level of a `width` x `height` chain of `count` levels whose larger side is at most `most` (the raster
+/// viewport's preview of a streamed texture), else the last one.
+pub fn preview_level(width: u32, height: u32, count: usize, most: u32) -> usize {
+    (0..count).find(|&l| (width >> l).max(1).max((height >> l).max(1)) <= most).unwrap_or(count.saturating_sub(1))
+}
+
+/// The streamed format of a picture: BC7 / BC6H when this device compresses it (as the ordinary upload does), else
+/// RGBA8 / RGBA16F. `float`: a float picture (BC6H has no normal-map form: those stay RGBA16F, as route_f32).
+pub fn stream_format(bc: bool, float: bool, normal_map: bool) -> TexFormat {
+    match (float, bc) {
+        (false, true) => TexFormat::Bc7,
+        (false, false) => TexFormat::Rgba8,
+        (true, true) if !normal_map => TexFormat::Bc6h,
+        (true, _) => TexFormat::Rgba16f,
+    }
+}
+
+impl StreamedTexture {
+    /// The raster viewport's ordinary copy: the chain from its first level of at most `most` px a side down.
+    pub fn preview(&self, ctx: &VkContext, most: u32) -> Result<GpuTexture, String> {
+        let l = preview_level(self.width, self.height, self.levels.len(), most);
+        let (w, h) = ((self.width >> l).max(1), (self.height >> l).max(1));
+        GpuTexture::upload_levels(ctx, w, h, vk_format_of(self.format, self.srgb), &self.levels[l..])
+    }
+}
+
+/// Builds a [`StreamedTexture`]: the full mip chain down to 1x1, filtered and encoded exactly as the ordinary upload
+/// ([`GpuTexture::from_rgba8_kind_stamped`] / [`GpuTexture::from_rgba32f_kind_stamped`]), through the disk cache
+/// (with the file's `stamp` alias) wherever that upload goes through it, so both share one cached chain.
+pub fn streamed_texture(
     ctx: &VkContext,
     width: u32,
     height: u32,
-    rgba: &[u8],
+    src: StreamSource,
     kind: TexKind,
+    stamp: Option<u128>,
 ) -> Result<StreamedTexture, String> {
-    let need = (width as usize) * (height as usize) * 4;
-    if width == 0 || height == 0 || rgba.len() < need {
-        return Err(format!("rgba8 texture {width}x{height}: {} bytes, need {need}", rgba.len()));
-    }
-    let rgba_levels = mip_chain_rgba8(width, height, &rgba[..need], kind);
-    let bc = use_bc(ctx, width, height);
-    let levels: Vec<Vec<u8>> = if bc {
-        rgba_levels
-            .iter()
-            .map(|(w, h, px)| encode_blocks(*w, *h, |bx, by| bc7_mode6_block(&gather_rgba8(px, *w, *h, bx, by))))
-            .collect()
-    } else {
-        rgba_levels.iter().map(|l| l.2.clone()).collect()
+    let make = |format: TexFormat, srgb: bool, levels: Vec<Vec<u8>>| {
+        if chain_shape_ok(&levels, width, height, vk_format_of(format, srgb)) {
+            Ok(StreamedTexture { format, srgb, width, height, levels })
+        } else {
+            Err(format!("streamed texture {width}x{height}: its chain has the wrong shape"))
+        }
     };
-    Ok(StreamedTexture { format: if bc { TexFormat::Bc7 } else { TexFormat::Rgba8 }, srgb: kind.srgb, levels, rgba_levels })
+    match src {
+        StreamSource::Rgba8(rgba) => {
+            let need = (width as usize) * (height as usize) * 4;
+            if width == 0 || height == 0 || rgba.len() < need {
+                return Err(format!("rgba8 texture {width}x{height}: {} bytes, need {need}", rgba.len()));
+            }
+            let rgba = &rgba[..need];
+            let format = stream_format(use_bc(ctx, width, height), false, kind.normal_map);
+            let vkf = vk_format_of(format, kind.srgb);
+            let build = || -> Vec<Vec<u8>> {
+                let chain = mip_chain_rgba8(width, height, rgba, kind);
+                if format == TexFormat::Bc7 {
+                    chain
+                        .iter()
+                        .map(|(w, h, px)| encode_blocks(*w, *h, |bx, by| bc7_mode6_block(&gather_rgba8(px, *w, *h, bx, by))))
+                        .collect()
+                } else {
+                    chain.into_iter().map(|l| l.2).collect()
+                }
+            };
+            // the disk cache only where the ordinary upload uses it (its key then is the same chain's)
+            let levels = if route_rgba8(ctx, width, height, kind) == Route::Cpu(vkf) {
+                cached_chain(rgba, width, height, vkf, kind, stamp, build)
+            } else {
+                build()
+            };
+            make(format, kind.srgb, levels)
+        }
+        StreamSource::Rgbaf(rgba) => {
+            let need = (width as usize) * (height as usize) * 4;
+            if width == 0 || height == 0 || rgba.len() < need {
+                return Err(format!("float texture {width}x{height}: {} floats, need {need}", rgba.len()));
+            }
+            let rgba = &rgba[..need];
+            let format = stream_format(use_bc(ctx, width, height), true, kind.normal_map);
+            let vkf = vk_format_of(format, false);
+            let build = || -> Vec<Vec<u8>> {
+                let chain = mip_chain_f32(width, height, rgba, kind);
+                if format == TexFormat::Bc6h {
+                    chain
+                        .iter()
+                        .map(|(w, h, px)| encode_blocks(*w, *h, |bx, by| bc6h_mode11_block(&gather_rgbf(px, *w, *h, bx, by))))
+                        .collect()
+                } else {
+                    chain
+                        .iter()
+                        .map(|l| {
+                            let h: Vec<u16> = l.2.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
+                            bytemuck::cast_slice(&h).to_vec()
+                        })
+                        .collect()
+                }
+            };
+            let levels = if route_f32(ctx, width, height, kind) == Route::Cpu(vkf) {
+                cached_chain(bytemuck::cast_slice(rgba), width, height, vkf, kind, stamp, build)
+            } else {
+                build()
+            };
+            make(format, false, levels)
+        }
+        StreamSource::Chain { format, levels } => {
+            let (tf, srgb) = tex_format_of(format).ok_or_else(|| format!("cached chain format {} is not streamed", format.as_raw()))?;
+            make(tf, srgb, levels)
+        }
+    }
 }
 
 /// Every level of an RGBA8 texture, level 0 first: (width, height, texels). sRGB colour is averaged in linear
 /// light (so mips never darken), alpha and data linearly, normal maps as unit vectors (renormalised).
 pub fn mip_chain_rgba8(width: u32, height: u32, rgba: &[u8], kind: TexKind) -> Vec<(u32, u32, Vec<u8>)> {
-    let lut = srgb_lut();
     let mut levels = vec![(width, height, rgba.to_vec())];
-    while let Some((w, h, src)) = levels.last() {
-        let (w, h) = (*w, *h);
-        if w == 1 && h == 1 {
-            break;
-        }
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut dst = vec![0u8; (nw * nh * 4) as usize];
-        par_rows(&mut dst, (nw * 4) as usize, |y, row| {
-            for x in 0..nw {
-                let xs = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
-                let ys = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
-                let mut acc = [0.0f32; 4];
-                for &sy in &ys {
-                    for &sx in &xs {
-                        let i = ((sy * w + sx) * 4) as usize;
-                        for c in 0..4 {
-                            let b = src[i + c];
-                            acc[c] += if kind.srgb && c < 3 {
-                                lut[b as usize]
-                            } else if kind.normal_map && c < 3 {
-                                b as f32 / 127.5 - 1.0
-                            } else {
-                                b as f32 / 255.0
-                            };
-                        }
-                    }
-                }
-                for a in acc.iter_mut() {
-                    *a *= 0.25;
-                }
-                if kind.normal_map {
-                    let l = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
-                    let (nx, ny, nz) = if l > 1e-6 { (acc[0] / l, acc[1] / l, acc[2] / l) } else { (0.0, 0.0, 1.0) };
-                    acc[0] = nx * 0.5 + 0.5;
-                    acc[1] = ny * 0.5 + 0.5;
-                    acc[2] = nz * 0.5 + 0.5;
-                } else if kind.srgb {
-                    for a in acc.iter_mut().take(3) {
-                        *a = linear_to_srgb(*a);
-                    }
-                }
-                let o = (x * 4) as usize;
-                for c in 0..4 {
-                    row[o + c] = (acc[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                }
-            }
-        });
-        levels.push((nw, nh, dst));
+    while let Some((w, h, src)) = levels.last().filter(|l| l.0 > 1 || l.1 > 1) {
+        let next = half_rgba8(*w, *h, src, kind);
+        levels.push(next);
     }
     levels
+}
+
+/// The level below an RGBA8 one, as [`mip_chain_rgba8`] averages it.
+fn half_rgba8(w: u32, h: u32, src: &[u8], kind: TexKind) -> (u32, u32, Vec<u8>) {
+    let lut = srgb_lut();
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut dst = vec![0u8; nw as usize * nh as usize * 4];
+    par_rows(&mut dst, (nw * 4) as usize, |y, row| {
+        for x in 0..nw {
+            let xs = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
+            let ys = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
+            let mut acc = [0.0f32; 4];
+            for &sy in &ys {
+                for &sx in &xs {
+                    let i = (sy as usize * w as usize + sx as usize) * 4;
+                    for c in 0..4 {
+                        let b = src[i + c];
+                        acc[c] += if kind.srgb && c < 3 {
+                            lut[b as usize]
+                        } else if kind.normal_map && c < 3 {
+                            b as f32 / 127.5 - 1.0
+                        } else {
+                            b as f32 / 255.0
+                        };
+                    }
+                }
+            }
+            for a in acc.iter_mut() {
+                *a *= 0.25;
+            }
+            if kind.normal_map {
+                let l = (acc[0] * acc[0] + acc[1] * acc[1] + acc[2] * acc[2]).sqrt();
+                let (nx, ny, nz) = if l > 1e-6 { (acc[0] / l, acc[1] / l, acc[2] / l) } else { (0.0, 0.0, 1.0) };
+                acc[0] = nx * 0.5 + 0.5;
+                acc[1] = ny * 0.5 + 0.5;
+                acc[2] = nz * 0.5 + 0.5;
+            } else if kind.srgb {
+                for a in acc.iter_mut().take(3) {
+                    *a = linear_to_srgb(*a);
+                }
+            }
+            let o = (x * 4) as usize;
+            for c in 0..4 {
+                row[o + c] = (acc[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    });
+    (nw, nh, dst)
 }
 
 /// Every level of a linear float RGBA texture, level 0 first (normal maps renormalised).
 pub fn mip_chain_f32(width: u32, height: u32, rgba: &[f32], kind: TexKind) -> Vec<(u32, u32, Vec<f32>)> {
     let mut levels = vec![(width, height, rgba.to_vec())];
-    while let Some((w, h, src)) = levels.last() {
-        let (w, h) = (*w, *h);
-        if w == 1 && h == 1 {
-            break;
-        }
-        let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-        let mut dst = vec![0.0f32; (nw * nh * 4) as usize];
-        par_rows(&mut dst, (nw * 4) as usize, |y, row| {
-            for x in 0..nw {
-                let xs = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
-                let ys = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
-                let o = (x * 4) as usize;
-                for &sy in &ys {
-                    for &sx in &xs {
-                        let i = ((sy * w + sx) * 4) as usize;
-                        for c in 0..4 {
-                            let v = src[i + c];
-                            row[o + c] += if v.is_finite() { v * 0.25 } else { 0.0 };
-                        }
-                    }
-                }
-                if kind.normal_map {
-                    let n = [row[o] * 2.0 - 1.0, row[o + 1] * 2.0 - 1.0, row[o + 2] * 2.0 - 1.0];
-                    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
-                    for c in 0..3 {
-                        row[o + c] = n[c] / l * 0.5 + 0.5;
+    while let Some((w, h, src)) = levels.last().filter(|l| l.0 > 1 || l.1 > 1) {
+        let next = half_f32(*w, *h, src, kind);
+        levels.push(next);
+    }
+    levels
+}
+
+/// The level below a float one, as [`mip_chain_f32`] averages it.
+pub fn half_f32(w: u32, h: u32, src: &[f32], kind: TexKind) -> (u32, u32, Vec<f32>) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut dst = vec![0.0f32; nw as usize * nh as usize * 4];
+    par_rows(&mut dst, (nw * 4) as usize, |y, row| {
+        for x in 0..nw {
+            let xs = [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)];
+            let ys = [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)];
+            let o = (x * 4) as usize;
+            for &sy in &ys {
+                for &sx in &xs {
+                    let i = (sy as usize * w as usize + sx as usize) * 4;
+                    for c in 0..4 {
+                        let v = src[i + c];
+                        row[o + c] += if v.is_finite() { v * 0.25 } else { 0.0 };
                     }
                 }
             }
-        });
-        levels.push((nw, nh, dst));
+            if kind.normal_map {
+                let n = [row[o] * 2.0 - 1.0, row[o + 1] * 2.0 - 1.0, row[o + 2] * 2.0 - 1.0];
+                let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-6);
+                for c in 0..3 {
+                    row[o + c] = n[c] / l * 0.5 + 0.5;
+                }
+            }
+        }
+    });
+    (nw, nh, dst)
+}
+
+/// A picture is never halved for want of memory below this side: what a card can't hold at this size it can't hold.
+const SMALLEST_FIT: u32 = 1024;
+
+/// `picture` (width, height, pixels) as `make` builds it at the first size that fits: its own, else halved (`half`,
+/// the mips' own filter, so it looks as its next level does) until no side passes `most_side` (the device's largest
+/// texture) and the card's memory holds it. `make` hears whether the size is the one every load of the file ends at:
+/// false once memory ran short, when the disk cache must not keep it for the file.
+fn fitted<T, R>(
+    most_side: u32,
+    picture: (u32, u32, &[T]),
+    half: impl Fn(u32, u32, &[T]) -> (u32, u32, Vec<T>),
+    make: impl Fn(u32, u32, &[T], bool) -> Result<R, String>,
+) -> Result<R, String> {
+    let mut smaller: Option<(u32, u32, Vec<T>)> = None;
+    let mut whole = true;
+    loop {
+        let (w, h, px) = smaller.as_ref().map_or(picture, |(w, h, px)| (*w, *h, px.as_slice()));
+        if w.max(h) <= most_side.max(1) {
+            match make(w, h, px, whole) {
+                Err(e) if crate::mem::out_of_memory(&e) && w.max(h) > SMALLEST_FIT => {
+                    eprintln!("[rostrum-rt] a picture of {w}x{h} doesn't fit in the card's free memory ({e}); shown at half its size");
+                    whole = false;
+                }
+                made => return made,
+            }
+        }
+        let next = half(w, h, px);
+        smaller = Some(next);
     }
-    levels
+}
+
+/// How often the sky's picture is halved before it goes up: it is one level of 16 bytes a pixel, so one a third of a
+/// 4 GB card big would leave no room for the scene. Never over a sixth of the card's memory, nor its largest side.
+pub fn dome_halvings(mut w: u32, mut h: u32, most_side: u32, card_bytes: u64) -> u32 {
+    let mut n = 0;
+    while w.max(h) > most_side.max(1) || (w.max(h) > SMALLEST_FIT && w as u64 * h as u64 * 16 > card_bytes / 6) {
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        n += 1;
+    }
+    n
+}
+
+#[cfg(test)]
+mod stream_route_tests {
+    use super::*;
+    use crate::renderer::{streams_texture, SPARSE_PREVIEW_SIDE, SPARSE_STREAM_MIN_SIDE};
+
+    #[test]
+    fn every_big_texture_streams_and_small_ones_stay_whole() {
+        // § 4 item 1: the FFI entries (8-bit, float, stamped, cached) all ask this one rule
+        assert!(streams_texture(SPARSE_STREAM_MIN_SIDE, 16, 16384));
+        assert!(streams_texture(8192, 8192, 16384));
+        assert!(!streams_texture(SPARSE_STREAM_MIN_SIDE - 1, SPARSE_STREAM_MIN_SIDE - 1, 16384));
+        // larger than the device takes: halved to fit by the ordinary upload, never streamed whole
+        assert!(!streams_texture(32768, 512, 16384));
+    }
+
+    #[test]
+    fn the_streamed_format_is_the_ordinary_uploads() {
+        assert_eq!(stream_format(true, false, false), TexFormat::Bc7);
+        assert_eq!(stream_format(true, false, true), TexFormat::Bc7);
+        assert_eq!(stream_format(false, false, false), TexFormat::Rgba8);
+        assert_eq!(stream_format(true, true, false), TexFormat::Bc6h);
+        // BC6H has no normal-map form (route_f32): RGBA16F
+        assert_eq!(stream_format(true, true, true), TexFormat::Rgba16f);
+        assert_eq!(stream_format(false, true, false), TexFormat::Rgba16f);
+    }
+
+    #[test]
+    fn the_preview_is_the_first_level_within_its_side() {
+        // 8192 x 4096: levels 8192, 4096, 2048, 1024 -> level 3
+        let n = full_mip_count(8192, 4096) as usize;
+        assert_eq!(preview_level(8192, 4096, n, SPARSE_PREVIEW_SIDE), 3);
+        assert_eq!(preview_level(1024, 1024, 11, SPARSE_PREVIEW_SIDE), 0);
+        // a chain cut short ends at its last level
+        assert_eq!(preview_level(8192, 8192, 2, SPARSE_PREVIEW_SIDE), 1);
+    }
+
+    #[test]
+    fn a_cached_chain_streams_as_its_own_format() {
+        // the disk cache's BC7 sRGB chain is streamed as it is (tex_format_of), never re-encoded
+        assert_eq!(tex_format_of(vk::Format::BC7_SRGB_BLOCK), Some((TexFormat::Bc7, true)));
+        assert_eq!(tex_format_of(vk::Format::R16G16B16A16_SFLOAT), Some((TexFormat::Rgba16f, false)));
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    const PLAIN: TexKind = TexKind { srgb: false, normal_map: false };
+
+    #[test]
+    fn a_picture_over_the_devices_largest_side_is_halved_until_it_fits() {
+        let px = vec![200u8; 64 * 8 * 4];
+        let made = fitted(16, (64, 8, &px[..]), |w, h, p| half_rgba8(w, h, p, PLAIN), |w, h, p, whole| Ok((w, h, p[0], p.len(), whole)));
+        assert_eq!(made, Ok((16, 2, 200, 16 * 2 * 4, true)));
+        let made = fitted(64, (64, 8, &px[..]), |_, _, _| unreachable!(), |w, h, _, _| Ok((w, h)));
+        assert_eq!(made, Ok((64, 8)), "one that fits goes up as it is");
+    }
+
+    #[test]
+    fn a_picture_the_card_has_no_room_for_is_halved_and_any_other_error_is_not() {
+        let full = format!("allocate_memory: {}", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
+        let px = vec![0.5f32; 2048 * 2 * 4];
+        let half = |w: u32, h: u32, p: &[f32]| half_f32(w, h, p, PLAIN);
+        let made = fitted(4096, (2048, 2, &px[..]), half, |w, _, _, whole| if w > 1024 { Err(full.clone()) } else { Ok((w, whole)) });
+        assert_eq!(made, Ok((1024, false)));
+        let refused: Result<(), String> = fitted(4096, (2048, 2, &px[..]), half, |_, _, _, _| Err(full.clone()));
+        assert_eq!(refused, Err(full.clone()), "not below the smallest size");
+        let lost: Result<(), String> = fitted(4096, (2048, 2, &px[..]), half, |_, _, _, _| Err("lost".into()));
+        assert_eq!(lost, Err("lost".to_string()));
+    }
+
+    #[test]
+    fn the_sky_leaves_room_for_the_scene() {
+        let gb = 1u64 << 30;
+        assert_eq!(dome_halvings(8192, 4096, 32768, 4 * gb), 0);
+        assert_eq!(dome_halvings(16384, 8192, 32768, 4 * gb), 1);
+        assert_eq!(dome_halvings(16384, 8192, 32768, 16 * gb), 0);
+        assert_eq!(dome_halvings(16384, 8192, 8192, 64 * gb), 1);
+    }
 }
 
 /// Levels (or block rows) smaller than this many elements are filled on the calling thread: spawning costs more.

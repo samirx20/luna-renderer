@@ -60,14 +60,18 @@ public:
     int SettingInt(char const *key, int fallback) const;
     bool SettingBool(char const *key, bool fallback) const;
     VtValue const *SettingValue(char const *key) const;
+    // HdRenderDelegate's, and rostrum:rt:meters_per_unit kept on the scene for the material syncs (RtScene)
+    void SetRenderSetting(TfToken const &key, VtValue const &value) override;
     VtDictionary GetRenderStats() const override;
     void SetProgress(double frac) { _progressDone = frac; }
-    // The interactive pass (the viewport's) and whether its engine has hardware RT: picks go through it, and
-    // GetRenderStats says "rostrum:rt:supportsRt" (core luna_policy.h sends Rendered to Cycles without it).
-    void SetLivePass(HdRostrumRTRenderPass *pass, bool supportsRt)
+    // The interactive pass (the viewport's) and whether its engine traces rays: picks go through it, and
+    // GetRenderStats says "rostrum:rt:supportsRt" (core luna_policy.h sends Rendered to Cycles without it) and
+    // "rostrum:rt:tracePath" (rt_engine_trace_path: 1 hardware, 2 soft, 0 none; the render's status line says it).
+    void SetLivePass(HdRostrumRTRenderPass *pass, bool supportsRt, int tracePath)
     {
         _livePass = pass;
         _supportsRt = supportsRt ? 1 : 0;
+        _tracePath = tracePath;
     }
     // Whether the live viewport's engine can use DLSS-RR (rt_engine_supports_dlss_rr, asked by the pass in Rendered):
     // GetRenderStats says "rostrum:rt:supportsDlssRr" (the window shows its AI denoise control only when it is 1)
@@ -86,6 +90,7 @@ private:
     double _progressDone = 0.0;
     HdRostrumRTRenderPass *_livePass = nullptr;
     int _supportsRt = -1;  // -1 = no live engine yet
+    int _tracePath = -1;   // -1 = no live engine yet
     int _supportsDlssRr = -1;  // -1 = not asked yet (no live Rendered frame yet)
     VtDictionary _pickResult;
     VtDictionary _rhiFrame;

@@ -57,6 +57,17 @@ struct RtMaterialLookDev {
     float absorptionDistance = 0.0f;
     GfVec3f transmissionColor{1.0f, 1.0f, 1.0f};  // OpenPBR transmission_color; Cycles: its base colour
     GfVec3f sigmaA{0.0f, 0.0f, 0.0f};
+    // OpenPBR 1.1 transmission_scatter (S, the medium's scattering over transmission_depth) and its Henyey-Greenstein
+    // anisotropy: with depth d > 0 the medium is mu_t = -ln(transmissionColor) / d, mu_s = S / d, mu_a = mu_t - mu_s
+    // shifted up by -min(mu_a) when negative; sigmaA = mu_a, sigmaS = mu_s (per scene unit, 0 = a clear medium).
+    GfVec3f transmissionScatter{0.0f, 0.0f, 0.0f};
+    float transmissionScatterAnisotropy = 0.0f;
+    GfVec3f sigmaS{0.0f, 0.0f, 0.0f};
+
+    // OpenPBR 1.1 coat_darkening (1 = full: the default, and every Cycles material, whose coat always darkens) and
+    // coat_roughness_anisotropy (0 = isotropic, as every Cycles coat).
+    float coatDarkening = 1.0f;
+    float coatRoughnessAnisotropy = 0.0f;
 
     // rostrum:rt:full_indirect_detail authored on the material (or on any node of its network): indirect-bounce SSS
     // and full secondary-bounce SVM detail for this material. The scene-wide render setting of the same name is the
@@ -154,8 +165,17 @@ public:
     void Sync(HdSceneDelegate *sd, HdRenderParam *rp, HdDirtyBits *bits, TfToken const &repr) override;
     TfTokenVector const &GetBuiltinPrimvarNames() const override;
 
+    // A face subset in a material of its own, drawn as a Luna mesh of its own (mesh_parts.h): its key in
+    // RtScene::meshes (a child of the prim's path, never a stage prim) and its material.
+    struct MaterialPart {
+        SdfPath path;
+        SdfPath material;
+    };
+
 private:
     RtScene *_scene;
+    std::vector<MaterialPart> _parts;  // the subsets drawn apart at the last Sync (none: the mesh is one material)
+    SdfPath _mainMaterial;             // the prim's own key's material when its faces are all in subsets, else empty
 };
 
 class HdRostrumRTCurves final : public HdBasisCurves {

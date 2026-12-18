@@ -1,15 +1,23 @@
 pub mod accel;
 pub mod cinema_post;
+pub mod curves;
+pub mod cwbvh;
 pub mod dlss_rr;
 pub mod mem;
+pub mod mtlx;
 pub mod oidn;
+pub mod omm;
 pub mod pipeline_cache;
 pub mod raster;
 pub mod renderer;
+pub mod ser;
+pub mod sms;
 pub mod sparse_tex;
+pub mod spectral;
 pub mod tex_cache;
 pub mod textures;
 pub mod types;
+pub mod udim;
 pub mod vk_ctx;
 pub mod vram_budget;
 pub mod xpu;
@@ -111,6 +119,8 @@ pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
         if ptr.is_null() {
             return;
         }
+        // the window's first view draws Solid (Luna Raster): its raster state made here, on the parker's worker
+        (*ptr).prepare_raster();
         let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
         if *slot == 0 {
             *slot = ptr as usize;
@@ -126,7 +136,14 @@ pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
 pub extern "C" fn rt_engine_take() -> *mut RtRenderer {
     ffi_guard("rt_engine_take", std::ptr::null_mut(), || {
         let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *slot, 0) as *mut RtRenderer
+        let ptr = std::mem::replace(&mut *slot, 0) as *mut RtRenderer;
+        drop(slot);
+        // its device was lost while it was parked: the caller makes a new one
+        if !ptr.is_null() && unsafe { (*ptr).ctx.is_lost() } {
+            drop(unsafe { Box::from_raw(ptr) });
+            return std::ptr::null_mut();
+        }
+        ptr
     })
 }
 
@@ -168,8 +185,9 @@ pub unsafe extern "C" fn rt_engine_device_uuids(
     })
 }
 
-/// 1 once any Luna GPU device of this process stopped answering (`vk_ctx::any_device_lost`: a GPU wait passed
-/// `GPU_WAIT_TIMEOUT_SECS`, or the driver said VK_ERROR_DEVICE_LOST). Every later call on that device fails at once.
+/// 1 while a Luna GPU device of this process that stopped answering is still held (`vk_ctx::any_device_lost`: a GPU wait passed
+/// `GPU_WAIT_TIMEOUT_SECS`, or the driver said VK_ERROR_DEVICE_LOST). Every later call on that device fails at once; 0
+/// again once its engine was destroyed.
 #[no_mangle]
 pub extern "C" fn rt_device_lost() -> i32 {
     ffi_guard("rt_device_lost", 0, || if crate::vk_ctx::any_device_lost() { 1 } else { 0 })
@@ -177,9 +195,12 @@ pub extern "C" fn rt_device_lost() -> i32 {
 
 /// M5-A XPU: runs `f` on every peer device, then on the primary, and returns the primary's result. Every call that
 /// changes what the path tracer renders goes through here so all devices hold the same scene (texture / light
-/// texture indices stay equal: every device receives the same calls in the same order).
+/// texture indices stay equal: every device receives the same calls in the same order). With peers, the host work of
+/// one upload is shared: a texture's mip chain is filtered / encoded / read from disk once (tex_cache.rs
+/// FanoutScope) and every device uploads that one chain.
 unsafe fn each_device<T>(ptr: *mut RtRenderer, mut f: impl FnMut(&mut RtRenderer) -> T) -> T {
     let r = &mut *ptr;
+    let _shared_host_chains = tex_cache::FanoutScope::new(!r.xpu_peers.is_empty());
     for p in r.xpu_peers.iter_mut() {
         f(p);
     }
@@ -391,6 +412,72 @@ pub unsafe extern "C" fn rt_set_motion_slices(ptr: *mut RtRenderer, slices: u32)
             return;
         }
         each_device(ptr, |x| x.set_motion_slices(slices));
+    })
+}
+
+/// LUNA-NEXT rank 6: deformation blur. A mesh's vertex positions (and optional normals when non-null) (3 floats each,
+/// object space, rt_set_mesh order; `count` = its vertex count) at shutter open (`p0`/`n0`) and close (`p1`/`n1`).
+/// With motion slices on, each slice lerps them (and normalises normals when given, else keeps current normals) into
+/// the vertex buffer and refits the mesh's BLAS (on top of the instance-transform slices). null / 0 clears. 1 = taken;
+/// 0 = no such mesh or a count that is not its vertex count.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_deform_motion(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    p0: *const f32,
+    p1: *const f32,
+    n0: *const f32,
+    n1: *const f32,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_deform_motion", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let read = |p: *const f32| -> Vec<[f32; 3]> {
+            if p.is_null() || count == 0 {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts(p as *const [f32; 3], count as usize).to_vec()
+        };
+        let (p0, p1) = (read(p0), read(p1));
+        let (n0, n1) = (read(n0), read(n1));
+        if p0.len() != p1.len() || n0.len() != n1.len() {
+            return 0;
+        }
+        if each_device(ptr, |x| x.set_mesh_deform_motion(mesh_id, p0.clone(), p1.clone(), n0.clone(), n1.clone())) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// LUNA-NEXT rank 5: a hair / curves mesh's strands as analytic segments (hydra/scene.h `RtCurveSegment`, 80 bytes
+/// each, object space; curves.rs `GpuCurveSegment`), sent after its `rt_set_mesh` (which clears them). The path
+/// tracer then traces them (hardware swept spheres or exact analytic curves, curves.rs `choose_curve_path`) instead
+/// of the mesh's prism tubes; raster keeps drawing the tubes as ribbons. null / 0 clears. 1 = taken, 0 = no such mesh.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_curves(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    segments: *const curves::GpuCurveSegment,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_curves", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let segs: Vec<curves::GpuCurveSegment> = if segments.is_null() || count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(segments, count as usize).to_vec()
+        };
+        if each_device(ptr, |x| x.set_mesh_curves(mesh_id, segs.clone())) {
+            1
+        } else {
+            0
+        }
     })
 }
 
@@ -749,14 +836,17 @@ pub unsafe extern "C" fn rt_add_texture_rgba8(
         let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
         // srgb: bit 0 = colour data (sRGB), bit 1 = tangent-space normal map (linear, renormalised mips)
         let kind = textures::TexKind::from_flags(srgb);
+        let cov = coverage_rgba8(ptr, width, height, slice, kind);
         each_device(ptr, |r| {
-            match textures::GpuTexture::from_rgba8_kind(&r.ctx, width, height, slice, kind) {
-                Ok(tex) => push_texture(r, tex),
-                Err(e) => {
-                    eprintln!("[rostrum-rt] rt_add_texture_rgba8 {width}x{height}: {e}");
-                    types::TEX_NONE
-                }
-            }
+            let idx = add_texture_or_none(
+                r,
+                "rt_add_texture_rgba8",
+                width,
+                height,
+                |ctx| textures::streamed_texture(ctx, width, height, textures::StreamSource::Rgba8(slice), kind, None),
+                |ctx| textures::GpuTexture::from_rgba8_kind(ctx, width, height, slice, kind),
+            );
+            keep_coverage(r, idx, &cov)
         })
     })
 }
@@ -777,14 +867,17 @@ pub unsafe extern "C" fn rt_add_texture_rgbaf(
         }
         let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
         let kind = textures::TexKind::from_flags(flags & !1);
+        let cov = coverage_rgbaf(ptr, width, height, slice, kind);
         each_device(ptr, |r| {
-            match textures::GpuTexture::from_rgba32f_kind(&r.ctx, width, height, slice, kind) {
-                Ok(tex) => push_texture(r, tex),
-                Err(e) => {
-                    eprintln!("[rostrum-rt] rt_add_texture_rgbaf {width}x{height}: {e}");
-                    types::TEX_NONE
-                }
-            }
+            let idx = add_texture_or_none(
+                r,
+                "rt_add_texture_rgbaf",
+                width,
+                height,
+                |ctx| textures::streamed_texture(ctx, width, height, textures::StreamSource::Rgbaf(slice), kind, None),
+                |ctx| textures::GpuTexture::from_rgba32f_kind(ctx, width, height, slice, kind),
+            );
+            keep_coverage(r, idx, &cov)
         })
     })
 }
@@ -852,17 +945,27 @@ pub unsafe extern "C" fn rt_add_texture_cached(
         if !fits(r) || !r.xpu_peers.iter().all(|p| fits(p)) {
             return types::TEX_NONE;
         }
+        let kind = textures::TexKind::from_flags(flags);
+        let cov = if !kind.normal_map && (r.omm_enabled() || r.xpu_peers.iter().any(|p| p.omm_enabled())) {
+            chain.coverage.as_deref().and_then(omm::Coverage::decode)
+        } else {
+            None
+        };
+        let format = ash::vk::Format::from_raw(key.format);
         each_device(ptr, |r| {
-            match textures::GpuTexture::from_cached_chain(&r.ctx, &key, flags, &chain.levels) {
-                Ok(tex) => push_texture(r, tex),
-                Err(e) => {
-                    eprintln!(
-                        "[rostrum-rt] rt_add_texture_cached {}x{}: {e}",
-                        key.width, key.height
-                    );
-                    types::TEX_NONE
-                }
-            }
+            let idx = add_texture_or_none(
+                r,
+                "rt_add_texture_cached",
+                key.width,
+                key.height,
+                |ctx| {
+                    // the cached chain is the very levels the pool streams: no decode, no encode
+                    let src = textures::StreamSource::Chain { format, levels: chain.levels.clone() };
+                    textures::streamed_texture(ctx, key.width, key.height, src, kind, None)
+                },
+                |ctx| textures::GpuTexture::from_cached_chain(ctx, &key, flags, &chain.levels),
+            );
+            keep_coverage(r, idx, &cov)
         })
     })
 }
@@ -923,17 +1026,18 @@ pub unsafe extern "C" fn rt_add_texture_rgba8_stamped(
         let stamp = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, srgb);
         let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
         let kind = textures::TexKind::from_flags(srgb);
+        let cov = coverage_rgba8(ptr, width, height, slice, kind);
         each_device(ptr, |r| {
             let alias = stamp.as_ref().map(|s| s.key(textures::bc_allowed(&r.ctx)));
-            match textures::GpuTexture::from_rgba8_kind_stamped(
-                &r.ctx, width, height, slice, kind, alias,
-            ) {
-                Ok(tex) => push_texture(r, tex),
-                Err(e) => {
-                    eprintln!("[rostrum-rt] rt_add_texture_rgba8_stamped {width}x{height}: {e}");
-                    types::TEX_NONE
-                }
-            }
+            let idx = add_texture_or_none(
+                r,
+                "rt_add_texture_rgba8_stamped",
+                width,
+                height,
+                |ctx| textures::streamed_texture(ctx, width, height, textures::StreamSource::Rgba8(slice), kind, alias),
+                |ctx| textures::GpuTexture::from_rgba8_kind_stamped(ctx, width, height, slice, kind, alias),
+            );
+            keep_coverage(r, idx, &cov)
         })
     })
 }
@@ -960,29 +1064,75 @@ pub unsafe extern "C" fn rt_add_texture_rgbaf_stamped(
         let stamp = ffi_tex_stamp(path_utf8, file_size, mtime_ticks, host_version, flags);
         let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
         let kind = textures::TexKind::from_flags(flags & !1);
+        let cov = coverage_rgbaf(ptr, width, height, slice, kind);
         each_device(ptr, |r| {
             let alias = stamp.as_ref().map(|s| s.key(textures::bc_allowed(&r.ctx)));
-            match textures::GpuTexture::from_rgba32f_kind_stamped(
-                &r.ctx, width, height, slice, kind, alias,
-            ) {
-                Ok(tex) => push_texture(r, tex),
-                Err(e) => {
-                    eprintln!("[rostrum-rt] rt_add_texture_rgbaf_stamped {width}x{height}: {e}");
-                    types::TEX_NONE
-                }
-            }
+            let idx = add_texture_or_none(
+                r,
+                "rt_add_texture_rgbaf_stamped",
+                width,
+                height,
+                |ctx| textures::streamed_texture(ctx, width, height, textures::StreamSource::Rgbaf(slice), kind, alias),
+                |ctx| textures::GpuTexture::from_rgba32f_kind_stamped(ctx, width, height, slice, kind, alias),
+            );
+            keep_coverage(r, idx, &cov)
         })
     })
 }
 
-/// Adds a texture to the bindless table (a released slot first, renderer.rs place_texture): its index, or TEX_NONE
-/// (destroying it) when the table is full.
-fn push_texture(r: &mut RtRenderer, tex: textures::GpuTexture) -> u32 {
-    if r.texture_table_full() {
-        tex.destroy(&r.ctx);
-        return types::TEX_NONE;
+/// LUNA-NEXT rank 14: the alpha coverage of a texture the host hands over with its pixels, for opacity micromaps
+/// (omm.rs): only when a device builds them, never for normal maps.
+unsafe fn coverage_rgba8(
+    ptr: *mut RtRenderer,
+    w: u32,
+    h: u32,
+    px: &[u8],
+    kind: textures::TexKind,
+) -> Option<std::sync::Arc<omm::Coverage>> {
+    let r = &*ptr;
+    let wanted = !kind.normal_map && (r.omm_enabled() || r.xpu_peers.iter().any(|p| p.omm_enabled()));
+    if wanted { omm::Coverage::from_rgba8(w, h, px) } else { None }
+}
+
+/// coverage_rgba8 for 4-float pixels.
+unsafe fn coverage_rgbaf(
+    ptr: *mut RtRenderer,
+    w: u32,
+    h: u32,
+    px: &[f32],
+    kind: textures::TexKind,
+) -> Option<std::sync::Arc<omm::Coverage>> {
+    let r = &*ptr;
+    let wanted = !kind.normal_map && (r.omm_enabled() || r.xpu_peers.iter().any(|p| p.omm_enabled()));
+    if wanted { omm::Coverage::from_rgbaf(w, h, px) } else { None }
+}
+
+/// Records `cov` for the texture just added at `idx` on `r` (TEX_NONE skipped); returns `idx`.
+fn keep_coverage(r: &mut RtRenderer, idx: u32, cov: &Option<std::sync::Arc<omm::Coverage>>) -> u32 {
+    if let Some(c) = cov {
+        r.set_texture_coverage(idx, c.clone());
     }
-    r.place_texture(tex)
+    idx
+}
+
+/// Adds a texture on one device (RtRenderer::add_texture_streamed_first: a big one through the sparse pool where
+/// the device streams, else whole, a released slot first): its bindless index, or TEX_NONE (said on stderr) when it
+/// could not be made or the table is full.
+fn add_texture_or_none(
+    r: &mut RtRenderer,
+    what: &str,
+    width: u32,
+    height: u32,
+    streamed: impl FnOnce(&VkContext) -> Result<textures::StreamedTexture, String>,
+    whole: impl FnOnce(&VkContext) -> Result<textures::GpuTexture, String>,
+) -> u32 {
+    match r.add_texture_streamed_first(width, height, streamed, whole) {
+        Ok(idx) => idx,
+        Err(e) => {
+            eprintln!("[rostrum-rt] {what} {width}x{height}: {e}");
+            types::TEX_NONE
+        }
+    }
 }
 
 /// Frees the textures at `ids` (bindless indices from rt_add_texture_* / rt_add_light_texture that nothing references
@@ -1186,6 +1336,19 @@ pub unsafe extern "C" fn rt_set_dome_hdri_stamped(
             // no image (width 0) or keep the image (width u32::MAX): colour / intensity / rotation / visibility only
             return set_dome_all(ptr, width, height, None, color, intensity, rot_rad, visible);
         };
+        // no bigger than every card here can hold beside a scene
+        let (mut most_side, mut card) = (u32::MAX, u64::MAX);
+        each_device(ptr, |x| {
+            most_side = most_side.min(x.ctx.max_image_side);
+            card = card.min(x.ctx.total_vram_bytes);
+        });
+        let mut smaller: Option<(u32, u32, Vec<f32>)> = None;
+        for _ in 0..textures::dome_halvings(width, height, most_side, card) {
+            let (w, h, px) = smaller.as_ref().map_or((width, height, pixels), |(w, h, px)| (*w, *h, px.as_slice()));
+            let next = textures::half_f32(w, h, px, textures::TexKind { srgb: false, normal_map: false });
+            smaller = Some(next);
+        }
+        let (width, height, pixels) = smaller.as_ref().map_or((width, height, pixels), |(w, h, px)| (*w, *h, px.as_slice()));
         // built before anything is freed, so a refused size leaves the old dome in place
         let table = match dome_alias::build_dome_alias(width, height, pixels) {
             Ok(t) => t,
@@ -1225,6 +1388,15 @@ pub unsafe extern "C" fn rt_set_dome_hdri_stamped(
         }
         ok
     })
+}
+
+/// Whether the last frame refused (rt_render_frame, rt_render_interactive) was for want of graphics memory.
+static FAILED_FOR_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 1 = the last frame that failed needed more graphics memory than is free; 0 = another reason (on stderr).
+#[no_mangle]
+pub extern "C" fn rt_failed_for_memory() -> i32 {
+    FAILED_FOR_MEMORY.load(std::sync::atomic::Ordering::Relaxed) as i32
 }
 
 #[no_mangle]
@@ -1274,12 +1446,7 @@ pub unsafe extern "C" fn rt_render_frame(
         // M5-A: a multi-GPU setup splits fresh final frames over every device and denoises the merged frame once
         // (Luna has no CPU renderer: without peers the primary GPU renders alone).
         let xpu_out = if !r.xpu_peers.is_empty() {
-            match xpu_render::xpu_frame_blocker(
-                r.aov_slot_count > 0,
-                r.deep_samples_on(),
-                false,
-                reset_accum != 0,
-            ) {
+            match xpu_render::xpu_frame_blocker(false, reset_accum != 0) {
                 None => Some(xpu_render::render_frame_xpu(
                     r,
                     width,
@@ -1331,6 +1498,7 @@ pub unsafe extern "C" fn rt_render_frame(
         r.wf_skip_guides = false;
         if let Err(e) = rendered {
             eprintln!("[rostrum-rt] render_pathtrace failed: {e}");
+            FAILED_FOR_MEMORY.store(mem::out_of_memory(&e), std::sync::atomic::Ordering::Relaxed);
             return 0;
         }
         if !out_color_rgba32f.is_null() || !out_depth_f32.is_null() {
@@ -1385,6 +1553,7 @@ pub unsafe extern "C" fn rt_render_interactive(
             direct_gl,
         ) {
             eprintln!("[rostrum-rt] render_interactive failed: {e}");
+            FAILED_FOR_MEMORY.store(mem::out_of_memory(&e), std::sync::atomic::Ordering::Relaxed);
             return 0;
         }
         if !direct_gl {
@@ -1430,6 +1599,23 @@ pub unsafe extern "C" fn rt_drop_shared_picture(ptr: *mut RtRenderer) -> i32 {
             Ok(()) => 1,
             Err(e) => {
                 eprintln!("[rostrum-rt] drop shared picture: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// Nobody looks at the view: what is only there to draw its next picture goes (RtRenderer::rest). 1 = done.
+#[no_mangle]
+pub unsafe extern "C" fn rt_rest(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_rest", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        match (*ptr).rest() {
+            Ok(()) => 1,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rest: {e}");
                 0
             }
         }
@@ -1517,7 +1703,7 @@ pub unsafe extern "C" fn rt_set_render_flags(
 pub unsafe extern "C" fn rt_set_aov_mask(ptr: *mut RtRenderer, mask: u32) {
     ffi_guard("rt_set_aov_mask", (), || {
         if !ptr.is_null() {
-            (*ptr).set_aov_mask(mask);
+            each_device(ptr, |x| x.set_aov_mask(mask));
         }
     })
 }
@@ -1526,7 +1712,7 @@ pub unsafe extern "C" fn rt_set_aov_mask(ptr: *mut RtRenderer, mask: u32) {
 pub unsafe extern "C" fn rt_set_dome_light_group(ptr: *mut RtRenderer, lg_one_based: u32) {
     ffi_guard("rt_set_dome_light_group", (), || {
         if !ptr.is_null() {
-            (*ptr).set_dome_light_group(lg_one_based);
+            each_device(ptr, |x| x.set_dome_light_group(lg_one_based));
         }
     })
 }
@@ -1557,7 +1743,7 @@ pub unsafe extern "C" fn rt_set_pixel_filter(ptr: *mut RtRenderer, name: *const 
 pub unsafe extern "C" fn rt_set_deep_samples(ptr: *mut RtRenderer, enable: i32) {
     ffi_guard("rt_set_deep_samples", (), || {
         if !ptr.is_null() {
-            (*ptr).set_deep_samples(enable != 0);
+            each_device(ptr, |x| x.set_deep_samples(enable != 0));
         }
     })
 }
@@ -1631,6 +1817,17 @@ pub unsafe extern "C" fn rt_set_path_guiding(ptr: *mut RtRenderer, enable: i32) 
     ffi_guard("rt_set_path_guiding", (), || {
         if !ptr.is_null() {
             each_device(ptr, |x| x.set_path_guiding(enable != 0));
+        }
+    })
+}
+
+/// Luna Rank 12 `rostrum:rt:spectral` (default 0): 1 runs final renders with four wavelengths per path (hero-wavelength
+/// spectral transport); the interactive viewport stays RGB. ROSTRUM_RT_SPECTRAL=0 / 1 overrides it.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_spectral(ptr: *mut RtRenderer, enable: i32) {
+    ffi_guard("rt_set_spectral", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.set_spectral(enable != 0));
         }
     })
 }
@@ -1714,14 +1911,30 @@ pub extern "C" fn rt_is_vulkan_supported() -> i32 {
     })
 }
 
-/// 1 when this engine's GPU has hardware RT (the rendered view and final renders); 0 = raster viewport only.
+/// 1 when this engine traces rays (the rendered view and final renders): hardware RT, or on a GPU without it the
+/// soft kernels over a CWBVH (LUNA-NEXT rank 9; `rt_engine_trace_path` says which); 0 = raster viewport only.
 #[no_mangle]
 pub unsafe extern "C" fn rt_engine_supports_rt(ptr: *const RtRenderer) -> i32 {
     ffi_guard("rt_engine_supports_rt", 0, || {
-        if !ptr.is_null() && (*ptr).ctx.supports_rt {
+        if !ptr.is_null() && (*ptr).can_trace() {
             1
         } else {
             0
+        }
+    })
+}
+
+/// How this engine traces rays: 1 hardware ray tracing, 2 soft (soft_rt.slang over a CWBVH built on the CPU: a GPU
+/// without RT cores), 0 none (raster only). The host says it in the render's status line.
+#[no_mangle]
+pub unsafe extern "C" fn rt_engine_trace_path(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_engine_trace_path", 0, || {
+        if ptr.is_null() || !(*ptr).can_trace() {
+            0
+        } else if (*ptr).trace_path() == "hardware" {
+            1
+        } else {
+            2
         }
     })
 }
@@ -1740,6 +1953,45 @@ pub unsafe extern "C" fn rt_engine_supports_dlss_rr(ptr: *mut RtRenderer) -> i32
         } else {
             0
         }
+    })
+}
+
+/// A UDIM table (udim.rs: 1 + 25 float4s, the layout svm.slang svmSampleImage reads) for `count` (tile, texture id)
+/// pairs at `tiles` (2 * count u32s), written to `out` (udim::UDIM_TABLE_FLOATS = 104 floats).
+#[no_mangle]
+pub unsafe extern "C" fn rt_udim_table(tiles: *const u32, count: u32, out: *mut f32) {
+    ffi_guard("rt_udim_table", (), || {
+        if out.is_null() {
+            return;
+        }
+        let pairs: Vec<(u32, u32)> = if tiles.is_null() || count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(tiles, count as usize * 2).chunks_exact(2).map(|c| (c[0], c[1])).collect()
+        };
+        let table = udim::udim_table(&pairs);
+        std::ptr::copy_nonoverlapping(table.as_ptr(), out, table.len());
+    })
+}
+
+/// A MaterialX network (mtlx.rs's lines: N / P / R / T) lowered to the Cycles nodes Luna's SVM compiler takes,
+/// written as lines into `out` (NUL-terminated) when `cap` holds them. Returns the lowered text's length in bytes
+/// (without the NUL): call with `cap` 0 to size the buffer, then again. A network with no MaterialX surface comes
+/// back unchanged; 0 = no input.
+#[no_mangle]
+pub unsafe extern "C" fn rt_mtlx_lower(text: *const c_char, out: *mut c_char, cap: usize) -> usize {
+    ffi_guard("rt_mtlx_lower", 0, || {
+        if text.is_null() {
+            return 0;
+        }
+        let src = String::from_utf8_lossy(CStr::from_ptr(text).to_bytes());
+        let lowered = mtlx::lower(&mtlx::Graph::parse(&src)).write();
+        let n = lowered.len();
+        if !out.is_null() && cap > n {
+            std::ptr::copy_nonoverlapping(lowered.as_ptr(), out as *mut u8, n);
+            *out.add(n) = 0;
+        }
+        n
     })
 }
 
