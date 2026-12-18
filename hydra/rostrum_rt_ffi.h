@@ -177,6 +177,9 @@ int32_t rt_set_mesh_motion_transforms(
 // Luna M5 Slice E: time slices per final render, 1..64 (1 = off, the default): samples split over that many
 // shutter times when a mesh's motion pair moves.
 void rt_set_motion_slices(RtRenderer* ptr, uint32_t slices);
+// LUNA-NEXT rank 6: the whole render's samples per pixel while the host renders it as accumulated slices (0 = none):
+// each slice chooses light split and path guiding as that render; the slices share one guide table.
+void rt_set_render_samples(RtRenderer* ptr, uint32_t spp);
 // LUNA-NEXT rank 6: deformation blur. A mesh's vertex positions (and optional normals when non-null) (xyz, object
 // space, rt_set_mesh order, `count` = its vertex count) at shutter open and close; each motion slice lerps them (and
 // normalises normals when given, else keeps current normals) and refits its BLAS. null / 0 clears.

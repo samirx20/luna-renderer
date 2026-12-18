@@ -417,6 +417,19 @@ pub unsafe extern "C" fn rt_set_motion_slices(ptr: *mut RtRenderer, slices: u32)
     })
 }
 
+/// LUNA-NEXT rank 6: the whole render's samples per pixel while the host renders it as accumulated slices (core
+/// hydra.cpp's slice loop for deforming scenes), 0 = none: each slice then chooses (light split, path guiding) as
+/// that render and the slices share one guide table.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_render_samples(ptr: *mut RtRenderer, spp: u32) {
+    ffi_guard("rt_set_render_samples", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        each_device(ptr, |x| x.set_render_samples(spp));
+    })
+}
+
 /// LUNA-NEXT rank 6: deformation blur. A mesh's vertex positions (and optional normals when non-null) (3 floats each,
 /// object space, rt_set_mesh order; `count` = its vertex count) at shutter open (`p0`/`n0`) and close (`p1`/`n1`).
 /// With motion slices on, each slice lerps them (and normalises normals when given, else keeps current normals) into

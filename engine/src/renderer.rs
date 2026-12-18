@@ -2177,6 +2177,10 @@ pub struct RtRenderer {
     /// LUNA-NEXT rank 6: set by render_wavefront_sliced to the whole render's samples per pixel while its time slices
     /// run (each slice traces only its share): every per-render choice (light split, path guiding) is the render's
     motion_render_spp: Option<u32>,
+    /// LUNA-NEXT rank 6: the host's own slice loop (core hydra.cpp, deforming scenes: one Hydra render per slice,
+    /// accumulated) names its whole render's samples per pixel here (rt_set_render_samples; None = not in one): its
+    /// slices decide and share the guide table as the in-engine slices do
+    host_render_spp: Option<u32>,
     /// the guide table holds this sliced render's training so far (the next slice continues it)
     slice_guide_live: bool,
     /// samples per pixel the slices traced since the table's last fit (slice_guide_fit_due)
@@ -2740,6 +2744,7 @@ impl RtRenderer {
             idle_guide_live: false,
             idle_guide_spp: 0,
             motion_render_spp: None,
+            host_render_spp: None,
             slice_guide_live: false,
             slice_guide_spp: 0,
             motion_accum_round: 0,
@@ -3447,6 +3452,15 @@ impl RtRenderer {
     /// Luna M5 Slice E: time slices per wavefront render (1 = off; at most MOTION_SLICES_MAX, and never more than a
     /// render's samples). With > 1 and a moving instance, a render's samples are split evenly over `slices` shutter
     /// times (stratified: slice_time): the TLAS is refit and gInstances rewritten at each, all into one accumulation.
+    /// LUNA-NEXT rank 6: the whole render's samples per pixel while the host renders it as accumulated slices
+    /// (0 = no such render). Changes no picture by itself: the next slices choose and guide as that render.
+    pub fn set_render_samples(&mut self, spp: u32) {
+        self.host_render_spp = (spp > 0).then_some(spp);
+        if spp == 0 {
+            self.slice_guide_live = false;
+        }
+    }
+
     pub fn set_motion_slices(&mut self, slices: u32) {
         let s = slices.clamp(1, MOTION_SLICES_MAX);
         if s != self.motion_slices {
@@ -3580,7 +3594,8 @@ impl RtRenderer {
     ) -> Result<(), String> {
         if reset_accum {
             // every slice (and the sparse-texture prepass) of this accumulation uses the same cone scale
-            self.tex_cone_spp = total_spp.max(1);
+            // (a host slice loop's first slice: the whole render's, LUNA-NEXT rank 6)
+            self.tex_cone_spp = self.host_render_spp.unwrap_or(0).max(total_spp).max(1);
         }
         let n = self.motion_slices.min(total_spp.max(1));
         let setup = if n > 1 { self.motion_slice_setup() } else { None };
@@ -7270,7 +7285,8 @@ impl RtRenderer {
         let total_spp = total_spp.max(1);
         // LUNA-NEXT rank 6: a motion-blur time slice chooses as the whole render it is part of (a 256-spp final in 64
         // slices traced 4 spp a slice: under GUIDE_MIN_SPP, so path guiding was off, and the low-spp light split)
-        let decide_spp = render_decide_spp(total_spp, self.motion_render_spp, self.sparse_prepass);
+        let render_spp = self.motion_render_spp.or(self.host_render_spp);
+        let decide_spp = render_decide_spp(total_spp, render_spp, self.sparse_prepass);
 
         // Bounce-0 light-tree splitting (how many local-light shadow rays a camera hit casts). Low spp: the most.
         // Higher spp keeps a floor set by the scene's local light count (2 from 4 lights, 3 from 16), so a
@@ -7435,7 +7451,8 @@ impl RtRenderer {
         let idle_guiding = idle_train && guiding;
         // LUNA-NEXT rank 6: a time slice after the first continues the table the render's slices so far trained, and
         // fits it at its end once a final's fit interval of samples is in (slice_guide_fit_due)
-        let slice_guiding = guiding && self.motion_render_spp.is_some() && !self.sparse_prepass;
+        let slice_guiding =
+            guiding && (self.motion_render_spp.is_some() || self.host_render_spp.is_some()) && !self.sparse_prepass;
         let guide_continue = idle_guide_continues(idle_guiding, reset_accum, self.idle_guide_live)
             || slice_guide_continues(slice_guiding, reset_accum, self.slice_guide_live);
         if !guide_continue {
@@ -11544,6 +11561,10 @@ mod motion_slice_tests {
         assert_eq!(render_decide_spp(1, Some(256), true), 1);
         assert_eq!(render_decide_spp(64, None, false), 64);
         assert_eq!(render_decide_spp(8, Some(4), false), 8);
+        // the host's slice loop (core hydra.cpp, rt_set_render_samples): 64 slices of a 256-spp final, 4 spp each
+        let (in_engine, host): (Option<u32>, Option<u32>) = (None, Some(256));
+        assert!(path_guiding_wanted(true, render_decide_spp(4, in_engine.or(host), false), None));
+        assert_eq!(render_decide_spp(4, None.or(None), false), 4, "no slice loop: the render's own");
     }
 
     #[test]

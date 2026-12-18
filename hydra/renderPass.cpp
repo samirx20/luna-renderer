@@ -2639,6 +2639,8 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     // Luna M5 Slice E: in-engine motion blur time slices for final renders (1 = off, the default: the host's own
     // slice loop keeps working unchanged)
     rt_set_motion_slices(_rt, uint32_t(std::clamp(_delegate->SettingInt("rostrum:rt:motion_slices", 1), 1, 4096)));
+    // LUNA-NEXT rank 6: the host's slice loop (core hydra.cpp) names its whole render's samples (0 = not in one)
+    rt_set_render_samples(_rt, uint32_t(std::max(_delegate->SettingInt("rostrum:rt:render_samples", 0), 0)));
     // M4: the pixel filter's shape (string or token; absent: blackman_harris)
     {
         std::string filterText;
