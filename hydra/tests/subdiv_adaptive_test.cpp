@@ -478,6 +478,91 @@ static void TestGeoAndGpuCage()
                 gc.numEdgeSlots, gc.words.size());
 }
 
+// Luna rank 15: the recorded levels (RefineOps) make the same refined cage as RefineForDicing, for the points they
+// were recorded with and for any other points of the topology (an animated mesh's next frame).
+static float MaxValueGap(std::vector<float> const &a, std::vector<float> const &b)
+{
+    if (a.size() != b.size()) return 1e30f;
+    float worst = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) worst = std::max(worst, std::fabs(a[i] - b[i]));
+    return worst;
+}
+
+static void TestRecordedLevels()
+{
+    struct Case {
+        char const *name;
+        ControlMesh m;
+    };
+    std::vector<Case> cases;
+    cases.push_back({"smooth cube", Cube()});
+    {
+        ControlMesh m = Cube();
+        CreaseAllEdges(m, 2.5f);  // semi-sharp: 3 levels, sharpness decays through them
+        cases.push_back({"semi-sharp cube", m});
+    }
+    {
+        ControlMesh m = Cube();
+        CreaseAllEdges(m, 10.0f);
+        m.cornerIndices = {0, 6};
+        m.cornerSharpnesses = {1.5f, 10.0f};
+        SeamUVs(m);
+        cases.push_back({"sharp cube with corners and UV seams", m});
+    }
+    cases.push_back({"pyramid (triangles + boundary-free n-gons)", Pyramid()});
+    {
+        ControlMesh m = Pyramid();
+        m.faceVertexCounts.pop_back();  // an open pyramid: a boundary
+        m.faceVertexIndices.resize(m.faceVertexIndices.size() - 3);
+        cases.push_back({"open pyramid", m});
+    }
+    for (Case const &c : cases) {
+        DiceSettings s;
+        s.baseLevels = 2;
+        GpuCage plain, rec, moved, refreshed;
+        RefineOps ops;
+        std::string err;
+        CHECK(BuildGpuCage(c.m, s, plain, &err));
+        CHECK(BuildGpuCage(c.m, s, rec, &err, &ops));
+        CHECK(!ops.Empty());
+        CHECK(int(ops.levels.size()) == rec.baseLevels);
+        CHECK(ops.numControl == c.m.positions.size());
+        CHECK(rec.words == plain.words);
+        CHECK(rec.offsets == plain.offsets);
+        CHECK(rec.numVerts == plain.numVerts && rec.baseLevels == plain.baseLevels);
+        float const same = MaxValueGap(rec.values, plain.values);
+        CHECK(same < 1e-5f);
+        // every child's weights sum to 1 (affine: a moved mesh refines moved)
+        size_t badSum = 0;
+        for (RefineOps::Level const &l : ops.levels)
+            for (size_t v = 0; v + 1 < l.start.size(); ++v) {
+                float sum = 0.0f;
+                for (uint32_t k = l.start[v]; k < l.start[v + 1]; ++k) sum += l.w[k];
+                if (std::fabs(sum - 1.0f) > 1e-5f) ++badSum;
+            }
+        CHECK(badSum == 0);
+        // another frame: every point moved (a twist + a squash), the topology the same
+        ControlMesh m2 = c.m;
+        for (Vec3 &p : m2.positions) {
+            float const a = 0.7f * p.y;
+            p = Vec3{p.x * std::cos(a) - p.z * std::sin(a), p.y * 0.6f + 0.1f, p.x * std::sin(a) + p.z * std::cos(a)};
+        }
+        CHECK(BuildGpuCage(m2, s, moved, &err));
+        std::vector<float> vals;
+        CHECK(RefreshGpuCagePositions(rec, ops, m2.positions, vals));
+        float const gap = MaxValueGap(vals, moved.values);
+        CHECK(gap < 1e-5f);
+        CHECK(MaxValueGap(vals, rec.values) > 1e-3f);  // it really moved
+        // the wrong point count is refused, values untouched
+        ControlMesh m3 = m2;
+        m3.positions.push_back(Vec3{});
+        std::vector<float> none;
+        CHECK(!RefreshGpuCagePositions(rec, ops, m3.positions, none));
+        std::printf("recorded levels (%s): %zu levels, %zu KB of weights, same %.2g, moved %.2g\n", c.name,
+                    ops.levels.size(), ops.Bytes() / 1024, double(same), double(gap));
+    }
+}
+
 int main()
 {
     TestSmoothCube();
@@ -488,6 +573,7 @@ int main()
     TestFaceOfTri();
     TestMalformed();
     TestGeoAndGpuCage();
+    TestRecordedLevels();
     if (g_fail) {
         std::fprintf(stderr, "subdiv_adaptive_test: %d check(s) failed\n", g_fail);
         return 1;

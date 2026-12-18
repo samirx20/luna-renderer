@@ -5,7 +5,7 @@
 //! ([`qmc_sample_2d`]), whichever device renders it, so chunks merge with zero bias and zero
 //! seams: the merged frame is the same image a single device would have produced.
 //!
-//! Devices (Vulkan GPUs, the Embree CPU worker) implement [`XpuWorker`] and pull chunks from a
+//! Devices (Vulkan GPUs, the Vulkan CPU device on the soft RT kernels) implement [`XpuWorker`] and pull chunks from a
 //! shared lock-free queue (`AtomicUsize` cursor) at their own pace, so a fast GPU simply takes
 //! more chunks than a slow one and nobody waits for a straggler's fixed share.
 //!
@@ -19,7 +19,7 @@
 //! Device selection: `ROSTRUM_RT_DEVICES` = `all` | `primary` (default when unset or empty) |
 //! a comma-separated list of Vulkan enumeration indices (`0,2`), device UUIDs
 //! (`a1b2c3d4-...`, 32 hex digits, dashes / braces / an nvidia-smi `GPU-` prefix allowed) and
-//! the word `cpu` (the Embree worker). See [`DeviceSelection`].
+//! the word `cpu` (the Vulkan CPU device: lavapipe, SwiftShader). See [`DeviceSelection`].
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -89,16 +89,17 @@ impl std::error::Error for XpuError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum XpuDeviceKind {
-    /// A Vulkan 1.3 device with hardware ray queries.
+    /// A Vulkan 1.3 GPU (hardware ray queries, or the soft RT kernels: LUNA-NEXT rank 9).
     VulkanGpu,
-    /// The CPU worker (Intel Embree 4, or the pure-Rust fallback intersector).
+    /// The CPU worker: the machine's Vulkan CPU implementation (lavapipe, SwiftShader) on the soft RT kernels
+    /// (xpu_render plan_devices; the name is the historical one).
     CpuEmbree,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct XpuDeviceInfo {
-    /// For `VulkanGpu`: position in `vkEnumeratePhysicalDevices` order (what an index in
-    /// `ROSTRUM_RT_DEVICES` refers to). For `CpuEmbree`: 0.
+    /// Position in `vkEnumeratePhysicalDevices` order (what an index in `ROSTRUM_RT_DEVICES` refers to); for
+    /// `CpuEmbree` the Vulkan CPU device's (0 when made by [`XpuDeviceInfo::cpu`] alone).
     pub index: u32,
     pub kind: XpuDeviceKind,
     pub name: String,

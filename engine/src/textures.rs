@@ -1177,13 +1177,26 @@ impl SparseTexturePool {
     /// the level is kept (SHADER_READ_ONLY -> TRANSFER_DST -> SHADER_READ_ONLY on that level). Err when a tile is not
     /// resident or a level is short.
     pub fn upload_tiles(&self, ctx: &VkContext, tiles: &[(TextureId, u8, u32, &[u8])]) -> Result<(), String> {
+        let ids: Vec<(TextureId, u8, u32)> = tiles.iter().map(|&(id, level, tile, _)| (id, level, tile)).collect();
+        self.upload_tiles_with(ctx, &ids, |i, format, lw, lh, rect| pack_rect(format, lw, lh, tiles[i].3, rect))
+    }
+
+    /// [`Self::upload_tiles`] with each tile's packed bytes from `pack(index into tiles, format, level width,
+    /// level height, texel rect)` (None = its level is short or unreadable): a streamed texture whose levels wait in
+    /// a `level_store::LevelStore` reads only the block rows each tile spans.
+    pub fn upload_tiles_with(
+        &self,
+        ctx: &VkContext,
+        tiles: &[(TextureId, u8, u32)],
+        mut pack: impl FnMut(usize, TexFormat, u32, u32, (u32, u32, u32, u32)) -> Option<Vec<u8>>,
+    ) -> Result<(), String> {
         if tiles.is_empty() {
             return Ok(());
         }
         let mut data: Vec<u8> = vec![];
         // per (image, level): its regions
         let mut groups: Vec<(vk::Image, u32, Vec<vk::BufferImageCopy>)> = vec![];
-        for &(id, level, tile, bytes) in tiles {
+        for (i, &(id, level, tile)) in tiles.iter().enumerate() {
             let layout = self.manager.layout(id).map_err(|e| e.to_string())?;
             if !self.manager.is_tile_resident(id, level, tile).map_err(|e| e.to_string())? {
                 return Err(format!("upload_tiles: tile {tile} of level {level} of slot {} is not resident", id.slot));
@@ -1191,7 +1204,7 @@ impl SparseTexturePool {
             let img = self.images.get(&id.slot).ok_or("upload_tiles: texture has no sparse image")?;
             let (lw, lh) = layout.level_extent(level);
             let rect = tile_rect(layout, level, tile);
-            let packed = pack_rect(layout.desc.format, lw, lh, bytes, rect)
+            let packed = pack(i, layout.desc.format, lw, lh, rect)
                 .ok_or_else(|| format!("upload_tiles: level {level} ({lw}x{lh}) of slot {} is short", id.slot))?;
             // offsets stay a multiple of the largest block (16 bytes)
             data.resize(data.len().next_multiple_of(16), 0);

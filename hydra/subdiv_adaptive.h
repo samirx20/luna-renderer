@@ -151,6 +151,27 @@ struct DicedMesh {
     DiceStats stats;
 };
 
+// Luna rank 15: step 1's base levels as weights. Catmull-Clark refinement (semi-sharp creases included) is linear in
+// the points: each level's child point is a fixed weighted sum of its parent points, the weights set by topology and
+// sharpness alone. Recorded once per topology (RefineForDicing / BuildGpuCage with `ops`), they make the refined
+// cage of new points (an animated mesh's next frame) as sparse sums: no topology, no hash maps, no re-refinement.
+struct RefineOps {
+    struct Level {
+        uint32_t numParent = 0;
+        std::vector<uint32_t> start;  // child v's terms are [start[v], start[v + 1])
+        std::vector<uint32_t> idx;    // parent point
+        std::vector<float> w;         // its weight
+    };
+    uint32_t numControl = 0;
+    std::vector<Level> levels;
+    bool Empty() const { return levels.empty(); }
+    size_t Bytes() const {
+        size_t b = 0;
+        for (Level const &l : levels) b += (l.start.size() + l.idx.size() + l.w.size()) * 4;
+        return b;
+    }
+};
+
 namespace detail {
 
 inline uint64_t EdgeKey(uint32_t a, uint32_t b) {
@@ -363,6 +384,77 @@ inline void RefineLevel(Topo const &t, std::vector<T> const &val, SharpMap const
         c.cornerSharp[v] = std::isinf(s) ? s : std::max(0.0f, s - 1.0f);
     }
     BuildTopo(c, sharpOut);
+}
+
+// Luna rank 15: a weighted sum of one level's parent points: RefineLevel run on these records a level's weights.
+struct Lin {
+    std::vector<std::pair<uint32_t, float>> t;
+};
+inline Lin operator+(Lin a, Lin const &b) {
+    a.t.insert(a.t.end(), b.t.begin(), b.t.end());
+    return a;
+}
+inline Lin operator-(Lin a, Lin const &b) {
+    a.t.reserve(a.t.size() + b.t.size());
+    for (auto const &x : b.t) a.t.emplace_back(x.first, -x.second);
+    return a;
+}
+inline Lin operator*(Lin a, float s) {
+    for (auto &x : a.t) x.second *= s;
+    return a;
+}
+
+// One level of `t` (its sharpness `sharp`) as weights into `out` and its child topology into `c` / `sharpOut`,
+// exactly as RefineLevel makes them for points.
+inline void RecordLevel(Topo const &t, SharpMap const &sharp, Topo &c, SharpMap &sharpOut, RefineOps::Level &out) {
+    std::vector<Lin> basis(t.numVerts);
+    for (uint32_t i = 0; i < t.numVerts; ++i) basis[i].t.emplace_back(i, 1.0f);
+    std::vector<Lin> cl;
+    RefineLevel(t, basis, sharp, c, cl, sharpOut);
+    std::vector<Lin>().swap(basis);
+    out = RefineOps::Level{};
+    out.numParent = t.numVerts;
+    out.start.assign(cl.size() + 1, 0u);
+    for (size_t v = 0; v < cl.size(); ++v) {
+        auto &terms = cl[v].t;
+        std::sort(terms.begin(), terms.end(), [](auto const &a, auto const &b) { return a.first < b.first; });
+        size_t const first = out.idx.size();
+        for (auto const &x : terms) {
+            if (out.idx.size() > first && out.idx.back() == x.first) {
+                out.w.back() += x.second;
+            } else {
+                out.idx.push_back(x.first);
+                out.w.push_back(x.second);
+            }
+        }
+        std::vector<std::pair<uint32_t, float>>().swap(terms);  // the level's peak stays one child's terms
+        out.start[v + 1] = uint32_t(out.idx.size());
+    }
+}
+
+// One recorded level applied to points.
+inline bool ApplyLevel(RefineOps::Level const &l, std::vector<Vec3> const &cur, std::vector<Vec3> &next) {
+    if (cur.size() != l.numParent || l.start.empty()) return false;
+    size_t const n = l.start.size() - 1;
+    next.assign(n, Vec3{});
+    for (size_t v = 0; v < n; ++v) {
+        Vec3 s{};
+        for (uint32_t k = l.start[v]; k < l.start[v + 1]; ++k) s = s + cur[l.idx[k]] * l.w[k];
+        next[v] = s;
+    }
+    return true;
+}
+
+// The refined points of `control` through every recorded level. False when `control` is not the recorded count.
+inline bool ApplyRefineOps(RefineOps const &ops, std::vector<Vec3> const &control, std::vector<Vec3> &out) {
+    if (ops.Empty() || control.size() != ops.numControl) return false;
+    std::vector<Vec3> cur = control, next;
+    for (RefineOps::Level const &l : ops.levels) {
+        if (!ApplyLevel(l, cur, next)) return false;
+        cur.swap(next);
+    }
+    out = std::move(cur);
+    return true;
 }
 
 // Approximate Catmull-Clark (Loop & Schaefer 2008) Bezier patches on an all-quad topology.
@@ -620,10 +712,12 @@ struct RefinedCage {
 };
 
 // Step 1: control topology, creases / corners, UV topology and the base Catmull-Clark levels. Returns false (with
-// err) on malformed input; an empty mesh returns true with rc.topo holding no faces.
+// err) on malformed input; an empty mesh returns true with rc.topo holding no faces. With `ops` each level's weights
+// are recorded too and the points refined through them (ApplyRefineOps of the same points gives the same cage).
 inline bool RefineForDicing(ControlMesh const &in, DiceSettings const &settings, RefinedCage &rc,
-                            std::string *err = nullptr) {
+                            std::string *err = nullptr, RefineOps *ops = nullptr) {
     rc = RefinedCage{};
+    if (ops) *ops = RefineOps{};
     auto fail = [&](char const *msg) {
         if (err) *err = msg;
         return false;
@@ -741,11 +835,21 @@ inline bool RefineForDicing(ControlMesh const &in, DiceSettings const &settings,
     SharpMap sharp = std::move(sharp0);
     uvTopo = std::move(u0);
     uvs = std::move(uvVals);
+    if (ops) {
+        ops->numControl = nPts;
+        ops->levels.reserve(size_t(levels));
+    }
     for (int l = 0; l < levels; ++l) {
         Topo c;
         std::vector<Vec3> cp;
         SharpMap cs;
-        RefineLevel(topo, pos, sharp, c, cp, cs);
+        if (ops) {
+            ops->levels.emplace_back();
+            RecordLevel(topo, sharp, c, cs, ops->levels.back());
+            if (!ApplyLevel(ops->levels.back(), pos, cp)) return fail("recorded level does not fit its points");
+        } else {
+            RefineLevel(topo, pos, sharp, c, cp, cs);
+        }
         topo = std::move(c);
         pos = std::move(cp);
         sharp = std::move(cs);
@@ -1094,13 +1198,14 @@ inline void SlotIncidence(std::vector<uint32_t> const &slotOf, uint32_t numSlots
 
 // Step 1 (DiceAdaptive's own RefineForDicing, so both paths dice the same cage) packed for the GPU dicer. Only
 // `settings`' base-level fields and maxTriangles matter here (they choose the levels). Returns false (with err) on
-// malformed input; an empty mesh returns true with numFaces = 0.
+// malformed input; an empty mesh returns true with numFaces = 0. `ops` (optional): the levels' weights, for
+// RefreshGpuCagePositions of later points.
 inline bool BuildGpuCage(ControlMesh const &in, DiceSettings const &settings, GpuCage &out,
-                         std::string *err = nullptr) {
+                         std::string *err = nullptr, RefineOps *ops = nullptr) {
     using namespace detail;
     out = GpuCage{};
     RefinedCage rc;
-    if (!RefineForDicing(in, settings, rc, err)) return false;
+    if (!RefineForDicing(in, settings, rc, err, ops)) return false;
     Topo const &t = rc.topo;
     uint32_t nf = uint32_t(t.faceCount.size());
     if (nf == 0) return true;
@@ -1207,6 +1312,23 @@ inline bool BuildGpuCage(ControlMesh const &in, DiceSettings const &settings, Gp
             out.values.push_back(uv.x);
             out.values.push_back(uv.y);
         }
+    return true;
+}
+
+// Luna rank 15: the `values` of the cage `cage` was built as (BuildGpuCage with `ops`) for new points `control` of
+// the same topology: positions through the recorded levels, the UVs as they are. False = the points don't fit.
+inline bool RefreshGpuCagePositions(GpuCage const &cage, RefineOps const &ops, std::vector<Vec3> const &control,
+                                    std::vector<float> &values) {
+    std::vector<Vec3> pos;
+    if (!detail::ApplyRefineOps(ops, control, pos) || pos.size() != cage.numVerts ||
+        cage.values.size() < size_t(cage.numVerts) * 3)
+        return false;
+    values = cage.values;
+    for (size_t i = 0; i < pos.size(); ++i) {
+        values[3 * i + 0] = pos[i].x;
+        values[3 * i + 1] = pos[i].y;
+        values[3 * i + 2] = pos[i].z;
+    }
     return true;
 }
 

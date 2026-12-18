@@ -148,6 +148,40 @@ pub fn slice_spp(total: u32, n: u32, k: u32) -> u32 {
     total / n + u32::from(k < total % n)
 }
 
+/// LUNA-NEXT rank 6: the most time slices a render takes (rt_set_motion_slices). Each slice is one shutter time for
+/// all its samples, so more slices = smoother blur; a render never takes more slices than samples.
+pub const MOTION_SLICES_MAX: u32 = 4096;
+
+/// LUNA-NEXT rank 6: shutter time (0..1) of slice `k` of `n` in the `round`-th sliced render of one accumulation:
+/// stratum k, at its centre in the first render (round 0) and rotated by the golden ratio in every later one
+/// (Cranley-Patterson), so an accumulation of sliced renders fills the shutter instead of repeating `n` instants.
+pub fn slice_time(k: u32, n: u32, round: u32) -> f32 {
+    let n = n.max(1);
+    let j = (0.5 + round as f64 * 0.618_033_988_749_894_9).fract();
+    ((k.min(n - 1) as f64 + j) / n as f64) as f32
+}
+
+/// LUNA-NEXT rank 6: the samples per pixel a wavefront render chooses by (light split, path guiding): the whole
+/// sliced render's (`motion_render`) for a time slice, its own for anything else and for the 1-spp texture prepass.
+pub fn render_decide_spp(total_spp: u32, motion_render: Option<u32>, prepass: bool) -> u32 {
+    match motion_render {
+        Some(r) if !prepass => r.max(total_spp),
+        _ => total_spp,
+    }
+}
+
+/// LUNA-NEXT rank 6: a guided time slice continues the table of the slices before it (not the first: its reset
+/// starts the table, as a final's Init does) while nothing else used or replaced the table (`live`).
+pub fn slice_guide_continues(slice_guiding: bool, reset_accum: bool, live: bool) -> bool {
+    slice_guiding && !reset_accum && live
+}
+
+/// LUNA-NEXT rank 6: whether a time slice of `slice_spp` fits the guide at its end: once the samples since the last
+/// fit reach a final's fit interval (WF_ROUND_SPP), so a render in many small slices fits as often as one unsliced.
+pub fn slice_guide_fit_due(since_fit: u32, slice_spp: u32) -> bool {
+    since_fit.saturating_add(slice_spp) >= WF_ROUND_SPP
+}
+
 /// Slice E: whether gInstances (now `current` bytes, None = none) takes `need` bytes in place. In-engine motion blur
 /// is time slices on every device: Luna traces with ray queries, and VK_NV_ray_tracing_motion_blur moves rays in
 /// time only in ray-tracing pipelines (traceRayMotionNV), so its motion TLAS (accel.rs Tlas::build_motion) can't
@@ -165,10 +199,11 @@ pub fn streams_texture(w: u32, h: u32, max_image_side: u32) -> bool {
 }
 
 /// A bindless texture streamed through the sparse pool: its pool id and every level, encoded, for re-uploads after
-/// an eviction (the pool frees a level's pages; its texels must come from here when it is asked for again).
+/// an eviction (the pool frees a level's pages; its texels must come from here when it is asked for again). The
+/// levels wait in the renderer's `level_store` (LUNA-NEXT rank 4): RAM up to its budget, the rest in its spill file.
 pub struct SparseTexSrc {
     pub id: crate::sparse_tex::TextureId,
-    pub levels: Vec<Vec<u8>>,
+    pub levels: crate::level_store::StoredLevels,
 }
 /// LUNA-NEXT rank 4: where each tiled texture's request cells sit in gTexFeedback / gTexResidency past the `n`
 /// bindless slots (common.slang sampleSparseTex): `tiled` = (bindless index, pool id, cells across / down) in index
@@ -1837,6 +1872,8 @@ pub struct RtRenderer {
     sparse_pool_tried: bool,
     /// Bindless index -> streamed texture. `textures[i]` of such an index holds only its raster preview.
     sparse_tex: HashMap<u32, SparseTexSrc>,
+    /// LUNA-NEXT rank 4: where the streamed textures' levels wait between uploads (`level_store`).
+    level_store: crate::level_store::LevelStore,
     tex_feedback_buf: Option<GpuBuffer>,
     tex_residency_buf: Option<GpuBuffer>,
     /// N the two buffers above were sized for (bindless slots), 0 = none.
@@ -2137,6 +2174,15 @@ pub struct RtRenderer {
     idle_guide_live: bool,
     /// idle-refine samples per pixel traced since the table's last fit (idle_guide_fit_due)
     idle_guide_spp: u32,
+    /// LUNA-NEXT rank 6: set by render_wavefront_sliced to the whole render's samples per pixel while its time slices
+    /// run (each slice traces only its share): every per-render choice (light split, path guiding) is the render's
+    motion_render_spp: Option<u32>,
+    /// the guide table holds this sliced render's training so far (the next slice continues it)
+    slice_guide_live: bool,
+    /// samples per pixel the slices traced since the table's last fit (slice_guide_fit_due)
+    slice_guide_spp: u32,
+    /// sliced renders accumulated since the last reset: each rotates the slices' shutter times (slice_time)
+    motion_accum_round: u32,
     /// Wave 8 `rostrum:rt:noise_threshold` (Cycles' adaptive_threshold, default 0.01; 0 = adaptive sampling off) and
     /// `rostrum:rt:min_samples` (0 = automatic): the wavefront resolve's adaptive test (wf_adaptive_push_bits)
     noise_threshold: f32,
@@ -2503,6 +2549,7 @@ impl RtRenderer {
             sparse_pool: None,
             sparse_pool_tried: false,
             sparse_tex: HashMap::new(),
+            level_store: crate::level_store::LevelStore::from_env(),
             tex_feedback_buf: None,
             tex_residency_buf: None,
             sparse_tex_slots: 0,
@@ -2692,6 +2739,10 @@ impl RtRenderer {
             idle_guide_frame: false,
             idle_guide_live: false,
             idle_guide_spp: 0,
+            motion_render_spp: None,
+            slice_guide_live: false,
+            slice_guide_spp: 0,
+            motion_accum_round: 0,
             noise_threshold: 0.01,
             adaptive_min_samples: 0,
             caustics: true,
@@ -3393,11 +3444,11 @@ impl RtRenderer {
         done
     }
 
-    /// Luna M5 Slice E: time slices per wavefront render (clamped to 1..=64; 1 = off). With > 1 and a moving
-    /// instance, a render's samples are split evenly over `slices` shutter times (stratified at slice centres):
-    /// the TLAS is refit and gInstances rewritten at each, all into one accumulation.
+    /// Luna M5 Slice E: time slices per wavefront render (1 = off; at most MOTION_SLICES_MAX, and never more than a
+    /// render's samples). With > 1 and a moving instance, a render's samples are split evenly over `slices` shutter
+    /// times (stratified: slice_time): the TLAS is refit and gInstances rewritten at each, all into one accumulation.
     pub fn set_motion_slices(&mut self, slices: u32) {
-        let s = slices.clamp(1, 64);
+        let s = slices.clamp(1, MOTION_SLICES_MAX);
         if s != self.motion_slices {
             self.motion_slices = s;
             if !self.lock_accum {
@@ -3539,13 +3590,19 @@ impl RtRenderer {
         let total = total_spp.max(1);
         let was_locked = self.lock_accum;
         self.lock_accum = true;
+        // LUNA-NEXT rank 6: every slice decides (light split, path guiding) as this whole render and the slices share
+        // one guide table; an accumulation of several sliced renders rotates their shutter times (slice_time)
+        self.motion_render_spp = Some(total);
+        self.slice_guide_live = false;
+        self.motion_accum_round = if reset_accum { 0 } else { self.motion_accum_round.wrapping_add(1) };
+        let round = self.motion_accum_round;
         let mut res = Ok(());
         for k in 0..n {
             let spp_k = slice_spp(total, n, k);
             if spp_k == 0 {
                 continue;
             }
-            let t = (k as f32 + 0.5) / n as f32;
+            let t = slice_time(k, n, round);
             res = self
                 .apply_motion_slice(&gpu_base, &pairs, t)
                 .and_then(|_| {
@@ -3556,6 +3613,8 @@ impl RtRenderer {
             }
         }
         self.lock_accum = was_locked;
+        self.motion_render_spp = None;
+        self.slice_guide_live = false;
         let restored = self.apply_motion_slice(&gpu_base, &pairs, -1.0);
         res.and(restored)
     }
@@ -3995,6 +4054,7 @@ impl RtRenderer {
             }
         };
         let tail = pool.manager.layout(reg.id).map(|l| (l.first_tail, l.mip_levels)).map_err(|e| e.to_string());
+        let keep_from = tail.as_ref().map_or(0, |&(first_tail, _)| first_tail as usize);
         let up = tail.and_then(|(first_tail, mip_levels)| {
             (first_tail..mip_levels).try_for_each(|l| match st.levels.get(l as usize) {
                 Some(b) => pool.upload_level(&self.ctx, reg.id, l, b),
@@ -4008,7 +4068,9 @@ impl RtRenderer {
             return None;
         }
         let idx = self.place_texture(preview);
-        self.sparse_tex.insert(idx, SparseTexSrc { id: reg.id, levels: st.levels });
+        // the streamed levels (above the pinned tail) past the RAM budget wait on disk, read back when asked for
+        let levels = self.level_store.put(st.levels, keep_from);
+        self.sparse_tex.insert(idx, SparseTexSrc { id: reg.id, levels });
         self.sparse_residency_dirty = true;
         Some(idx)
     }
@@ -4112,20 +4174,29 @@ impl RtRenderer {
                 let upd = pool.update_tiled(&self.ctx, &per_slot, &asked)?;
                 for b in &upd.binds {
                     if let Some(src) = self.sparse_tex.values().find(|s| s.id == b.texture) {
-                        if let Some(bytes) = src.levels.get(b.level as usize) {
-                            pool.upload_level(&self.ctx, b.texture, b.level, bytes)?;
+                        if (b.level as usize) < src.levels.len() {
+                            let (l, slot) = (b.level, b.texture.slot);
+                            let bytes = src
+                                .levels
+                                .level(l as usize)
+                                .ok_or_else(|| format!("streamed level {l} of slot {slot}: its bytes can't be read"))?;
+                            pool.upload_level(&self.ctx, b.texture, b.level, &bytes)?;
                         }
                     }
                 }
-                let tiles: Vec<(crate::sparse_tex::TextureId, u8, u32, &[u8])> = upd
+                // a spilled level reads only the block rows each tile spans (level_store::StoredLevels::packed_rect)
+                let tiles: Vec<(crate::sparse_tex::TextureId, u8, u32, &crate::level_store::StoredLevels)> = upd
                     .tile_binds
                     .iter()
                     .filter_map(|b| {
                         let src = self.sparse_tex.values().find(|s| s.id == b.texture)?;
-                        Some((b.texture, b.level, b.tile, src.levels.get(b.level as usize)?.as_slice()))
+                        ((b.level as usize) < src.levels.len()).then_some((b.texture, b.level, b.tile, &src.levels))
                     })
                     .collect();
-                pool.upload_tiles(&self.ctx, &tiles)?;
+                let ids: Vec<(crate::sparse_tex::TextureId, u8, u32)> = tiles.iter().map(|t| (t.0, t.1, t.2)).collect();
+                pool.upload_tiles_with(&self.ctx, &ids, |i, format, lw, lh, rect| {
+                    tiles[i].3.packed_rect(format, tiles[i].1 as usize, lw, lh, rect)
+                })?;
                 let changed = upd.binds.len() + upd.evictions.len() + upd.tile_binds.len() + upd.tile_evictions.len();
                 if changed > 0 {
                     self.sparse_residency_dirty = true;
@@ -7096,6 +7167,7 @@ impl RtRenderer {
         self.guide_slots = 0;
         self.guide_sample_cap = 0;
         self.idle_guide_live = false;
+        self.slice_guide_live = false;
         self.maybe_refresh_descriptors();
     }
 
@@ -7196,6 +7268,9 @@ impl RtRenderer {
         let has_dome = self.dome_intensity > 0.0;
         let has_svm = !self.svm_nodes.is_empty();
         let total_spp = total_spp.max(1);
+        // LUNA-NEXT rank 6: a motion-blur time slice chooses as the whole render it is part of (a 256-spp final in 64
+        // slices traced 4 spp a slice: under GUIDE_MIN_SPP, so path guiding was off, and the low-spp light split)
+        let decide_spp = render_decide_spp(total_spp, self.motion_render_spp, self.sparse_prepass);
 
         // Bounce-0 light-tree splitting (how many local-light shadow rays a camera hit casts). Low spp: the most.
         // Higher spp keeps a floor set by the scene's local light count (2 from 4 lights, 3 from 16), so a
@@ -7203,7 +7278,7 @@ impl RtRenderer {
         // 256+ spp; one-to-three-light scenes drop to 1 as before. Capped so the sun's ray + the split <= 4. Final
         // renders of >= 64 spp take at most 2 (256 spp x 2 = 512 light samples a pixel): a third fewer camera-hit
         // shadow rays than 3, which stays for 17..63 spp where fewer samples need more lights each.
-        let b0_max_split: u32 = b0_split_for(num_local, first_local, total_spp);
+        let b0_max_split: u32 = b0_split_for(num_local, first_local, decide_spp);
         let b0_split_bits = (b0_max_split.min(4)) << 4;
         let num_b0_analytic = ((if first_local > 0 { 1 } else { 0 }) + b0_max_split).min(4) as u64;
 
@@ -7277,7 +7352,7 @@ impl RtRenderer {
         // M4 path guiding: the table comes out of the plan (guide_cells); its training-sample buffer is held back
         // from the headroom at the GPU class's full size
         let guide_env = std::env::var("ROSTRUM_RT_PATH_GUIDING").ok();
-        let final_guiding = path_guiding_wanted(self.path_guiding, total_spp, guide_env.as_deref());
+        let final_guiding = path_guiding_wanted(self.path_guiding, decide_spp, guide_env.as_deref());
         // LUNA-NEXT follow-up (b): the live viewport's idle refine trains the guide from its first frame (2-4 spp
         // frames, one table across them: idle_guide_*); a moving frame never trains (idle_guide_frame is set only
         // around the idle refine's trace in render_interactive_frame)
@@ -7358,12 +7433,18 @@ impl RtRenderer {
         // (same scene, same camera: any change restarts the accumulation, reset_accum) unless a final or a
         // reallocation used the buffers since (free_guide_buffers / a non-idle guided render clear idle_guide_live)
         let idle_guiding = idle_train && guiding;
-        let guide_continue = idle_guide_continues(idle_guiding, reset_accum, self.idle_guide_live);
+        // LUNA-NEXT rank 6: a time slice after the first continues the table the render's slices so far trained, and
+        // fits it at its end once a final's fit interval of samples is in (slice_guide_fit_due)
+        let slice_guiding = guiding && self.motion_render_spp.is_some() && !self.sparse_prepass;
+        let guide_continue = idle_guide_continues(idle_guiding, reset_accum, self.idle_guide_live)
+            || slice_guide_continues(slice_guiding, reset_accum, self.slice_guide_live);
         if !guide_continue {
             self.idle_guide_spp = 0;
+            self.slice_guide_spp = 0;
         }
         let guide_idle_fit =
             idle_guiding && idle_guide_fit_due(self.idle_guide_spp, total_spp, guide_continue && self.guide_params_cpu.table[2] > 0);
+        let slice_fit = slice_guiding && slice_guide_fit_due(self.slice_guide_spp, total_spp);
         let mut pool = vplan.active_paths.min(range_cap).max(1);
         if self.wf_interactive {
             // live viewport only: TDR-safe batch size (finals stay uncapped)
@@ -7700,6 +7781,10 @@ impl RtRenderer {
             self.guide_params_cpu.table[2] = prev_gp.table[2];
             self.guide_params_cpu.table[3] = prev_gp.table[3];
             self.guide_params_cpu.misc[1] = prev_gp.misc[1];
+            // and the grid the table was trained on (a time slice's moved objects change the scene's box; an idle
+            // frame's still view has the same one)
+            self.guide_params_cpu.aabb_min = prev_gp.aabb_min;
+            self.guide_params_cpu.aabb_max = prev_gp.aabb_max;
         }
         // Final renders carry light in the working space (ROSTRUM_RT_WORKING_SPACE, Rec.709 unless acescg); DLSS-RR's guides stay Rec.709. The
         // radiance cache holds working-space values, so a change of space starts it over.
@@ -7782,6 +7867,9 @@ impl RtRenderer {
         // (b) a render that writes the guide table (a final, or an idle frame until it succeeds) ends the idle table
         if guiding {
             self.idle_guide_live = false;
+            if !slice_guiding {
+                self.slice_guide_live = false;
+            }
         }
         let res = self.record_wavefront_batches(
             &mut ring,
@@ -7805,7 +7893,7 @@ impl RtRenderer {
                 sort_materials,
                 guiding,
                 guide_continue,
-                guide_idle_fit,
+                guide_idle_fit: guide_idle_fit || slice_fit,
                 first_local,
                 pipes: WfPipes {
                     refill: p_refill,
@@ -7847,6 +7935,10 @@ impl RtRenderer {
         if idle_guiding {
             self.idle_guide_live = true;
             self.idle_guide_spp = if guide_idle_fit { 0 } else { self.idle_guide_spp.saturating_add(total_spp) };
+        }
+        if slice_guiding {
+            self.slice_guide_live = true;
+            self.slice_guide_spp = if slice_fit { 0 } else { self.slice_guide_spp.saturating_add(total_spp) };
         }
 
         self.frame_index = self.frame_index.wrapping_add(total_spp);
@@ -11438,6 +11530,67 @@ mod motion_slice_tests {
         assert!(!instance_buf_reusable(Some(512), 640));
         assert!(!instance_buf_reusable(None, 640));
         assert!(!instance_buf_reusable(Some(640), 0));
+    }
+
+    // LUNA-NEXT rank 6
+    #[test]
+    fn a_slice_chooses_as_its_whole_render() {
+        // 256 spp in 64 slices: each slice decides as 256 (guiding on, the 256-spp light split)
+        assert_eq!(render_decide_spp(4, Some(256), false), 256);
+        assert!(path_guiding_wanted(true, render_decide_spp(4, Some(256), false), None));
+        assert!(!path_guiding_wanted(true, 4, None), "what the slice alone would have chosen");
+        assert_eq!(b0_split_for(20, 1, render_decide_spp(4, Some(256), false)), b0_split_for(20, 1, 256));
+        // the texture prepass and unsliced renders keep their own
+        assert_eq!(render_decide_spp(1, Some(256), true), 1);
+        assert_eq!(render_decide_spp(64, None, false), 64);
+        assert_eq!(render_decide_spp(8, Some(4), false), 8);
+    }
+
+    #[test]
+    fn slices_share_one_guide_table_and_fit_on_schedule() {
+        assert!(!slice_guide_continues(true, true, true), "the first slice starts the table");
+        assert!(slice_guide_continues(true, false, true));
+        assert!(!slice_guide_continues(true, false, false), "a table something else used or freed");
+        assert!(!slice_guide_continues(false, false, true));
+        // 4-spp slices fit every other slice (8 spp, a final's interval); 8-spp and larger slices every slice
+        let mut since = 0;
+        let mut fits = 0;
+        for _ in 0..64 {
+            if slice_guide_fit_due(since, 4) {
+                fits += 1;
+                since = 0;
+            } else {
+                since += 4;
+            }
+        }
+        assert_eq!(fits, 32);
+        assert!(slice_guide_fit_due(0, 8) && slice_guide_fit_due(0, 100));
+        assert!(!slice_guide_fit_due(0, 1) && slice_guide_fit_due(7, 1));
+    }
+
+    #[test]
+    fn slice_times_stratify_and_later_renders_fill_the_shutter() {
+        // the first render: slice centres, as before
+        for n in [1u32, 2, 7, 64] {
+            for k in 0..n {
+                assert!((slice_time(k, n, 0) - (k as f32 + 0.5) / n as f32).abs() < 1e-6);
+            }
+        }
+        // every time stays in its stratum, in [0, 1)
+        for round in 0..50 {
+            for k in 0..8 {
+                let t = slice_time(k, 8, round);
+                assert!(t >= k as f32 / 8.0 && t < (k + 1) as f32 / 8.0, "{k} {round}: {t}");
+            }
+        }
+        // 32 accumulated 4-slice renders: 128 distinct times, no gap wider than a few strata of 1/128
+        let mut ts: Vec<f32> = (0..32).flat_map(|r| (0..4).map(move |k| slice_time(k, 4, r))).collect();
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+        assert_eq!(ts.len(), 128);
+        let widest = ts.windows(2).map(|w| w[1] - w[0]).fold(ts[0], f32::max).max(1.0 - ts[ts.len() - 1]);
+        assert!(widest < 4.0 / 128.0, "widest gap {widest}");
+        assert!(MOTION_SLICES_MAX >= 1024);
     }
 }
 

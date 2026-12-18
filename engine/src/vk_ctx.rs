@@ -108,6 +108,16 @@ pub fn device_score(discrete: bool, rt: bool, graphics: bool, nvidia: bool, win3
     score
 }
 
+/// LUNA-NEXT rank 9: a CPU Vulkan device's score sits below every GPU's (an integrated GPU with graphics scores 200,
+/// lavapipe as much): it is the primary only on a machine with no GPU at all.
+pub fn cpu_device_score(score: i32, cpu: bool) -> i32 {
+    if cpu {
+        score - 10_000
+    } else {
+        score
+    }
+}
+
 /// The GPU `pick_device` chose and what it can do.
 pub struct PickedDevice {
     pub physical_device: vk::PhysicalDevice,
@@ -126,6 +136,9 @@ pub struct PickedDevice {
     pub supports_rt: bool,
     pub supports_graphics: bool,
     pub discrete: bool,
+    /// LUNA-NEXT rank 9: a Vulkan implementation on the CPU (Mesa lavapipe, SwiftShader): an XPU `cpu` worker on the
+    /// soft RT kernels, never the primary while a GPU exists (cpu_device_score).
+    pub cpu: bool,
     /// `device_score` of this GPU (higher = preferred as the primary device).
     pub score: i32,
 }
@@ -141,6 +154,8 @@ pub struct DeviceCandidate {
     /// Hardware ray tracing (Luna's `rendered` path); `ROSTRUM_RT_FORCE_NO_RT=1` reports false.
     pub supports_rt: bool,
     pub discrete: bool,
+    /// LUNA-NEXT rank 9: a Vulkan implementation on the CPU (lavapipe, SwiftShader): the XPU `cpu` device.
+    pub cpu: bool,
     /// Bytes of DEVICE_LOCAL heaps (a speed / capacity hint only).
     pub vram_bytes: u64,
     /// `device_score`; the highest is the device `VkContext::new` picks.
@@ -360,6 +375,7 @@ impl VkContext {
                         device_luid: d.device_luid,
                         supports_rt: d.supports_rt,
                         discrete: d.discrete,
+                        cpu: d.cpu,
                         vram_bytes,
                         score: d.score,
                     }
@@ -443,11 +459,12 @@ impl VkContext {
             supports_rt,
             supports_graphics,
             discrete: _,
+            cpu: _,
             score: _,
         } = picked;
         if !supports_rt {
             eprintln!(
-                "[rostrum-rt] {device_name}: no hardware ray tracing{}; Luna runs raster only (solid / wireframe / pick)",
+                "[rostrum-rt] {device_name}: no hardware ray tracing{}; Luna traces on its soft RT kernels (soft_rt.slang)",
                 if rt_forced_off() { " (ROSTRUM_RT_FORCE_NO_RT)" } else { "" }
             );
         }
@@ -964,7 +981,11 @@ impl VkContext {
                 .to_string_lossy()
                 .into_owned();
             let discrete = props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU;
-            let score = device_score(discrete, rt, graphics, props.vendor_id == 0x10DE, win32_interop);
+            let cpu = props.device_type == vk::PhysicalDeviceType::CPU;
+            let score = cpu_device_score(
+                device_score(discrete, rt, graphics, props.vendor_id == 0x10DE, win32_interop),
+                cpu,
+            );
             let device_luid = luid_if_valid(id_props.device_luid_valid != 0, id_props.device_luid);
             out.push(PickedDevice {
                 physical_device: pd,
@@ -980,6 +1001,7 @@ impl VkContext {
                 supports_rt: rt,
                 supports_graphics: graphics,
                 discrete,
+                cpu,
                 score,
             });
         }
@@ -2132,6 +2154,7 @@ mod tests {
             device_luid: None,
             supports_rt: true,
             discrete: true,
+            cpu: false,
             vram_bytes: 0,
             score,
         }
@@ -2151,6 +2174,10 @@ mod tests {
         // Same class: RT wins; then a graphics queue (raster viewport) wins.
         assert!(device_score(true, true, true, false, false) > device_score(true, false, true, true, true));
         assert!(device_score(false, false, true, false, false) > device_score(false, false, false, true, true));
+        // LUNA-NEXT rank 9: lavapipe / SwiftShader (graphics, maybe interop) never beat a GPU, even an integrated one
+        let lavapipe = cpu_device_score(device_score(false, false, true, false, true), true);
+        assert!(cpu_device_score(device_score(false, false, false, false, false), false) > lavapipe);
+        assert!(lavapipe < 0 && cpu_device_score(7, false) == 7);
     }
 
     #[test]

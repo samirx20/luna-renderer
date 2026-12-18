@@ -484,6 +484,65 @@ pub fn spectral_wanted(setting: bool, interactive: bool, env: Option<&str>) -> b
     }
 }
 
+/// Mirror of spectral.slang `specThinFilmConductorMono`: the reflectance at one wavelength of a dielectric thin film
+/// (`eta2`, `thickness_nm`) over a metal whose F0 at that wavelength is `f0` (n + ik by Gulbrandsen with a white
+/// edge tint, F82 reflectance against the film, exact complex phase per polarization), every Airy order in closed
+/// form, s and p averaged. The spectral kernels use it for a thin film on a metallic (>= 0.999) material.
+pub fn thin_film_conductor_mono(cos1: f64, thickness_nm: f64, eta2: f64, f0: f64, lambda_nm: f64) -> f64 {
+    let (r12s, r12p, a, phi_s, phi_p, d) = match thin_film_conductor_terms(cos1, thickness_nm, eta2, f0, lambda_nm) {
+        Some(t) => t,
+        None => return 1.0,
+    };
+    let one = |r12: f64, phi: f64| {
+        let c = (d + phi).cos();
+        (r12 * r12 + a * a + 2.0 * r12 * a * c) / (1.0 + r12 * r12 * a * a + 2.0 * r12 * a * c).max(1e-6)
+    };
+    (0.5 * (one(r12s, phi_s) + one(r12p, phi_p))).clamp(0.0, 1.0)
+}
+
+/// The terms of [`thin_film_conductor_mono`]: signed air -> film amplitudes (s, p), the metal's amplitude against
+/// the film, its phases (s, p) and the film's phase delay. None = total internal reflection into the film.
+fn thin_film_conductor_terms(
+    cos1: f64,
+    thickness_nm: f64,
+    eta2: f64,
+    f0: f64,
+    lambda_nm: f64,
+) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let sin2_sq = (1.0 / (eta2 * eta2).max(1e-4)) * (1.0 - cos1 * cos1).max(0.0);
+    if sin2_sq >= 1.0 {
+        return None;
+    }
+    let cos2 = (1.0 - sin2_sq).max(0.0).sqrt();
+    let r12s = (cos1 - eta2 * cos2) / (cos1 + eta2 * cos2).max(1e-6);
+    let r12p = (eta2 * cos1 - cos2) / (eta2 * cos1 + cos2).max(1e-6);
+    let r = f0.clamp(0.0, 0.999);
+    let fq: f64 = 6.0 / 7.0;
+    let fq5 = fq.powi(5);
+    let g = r + (1.0 - r) * fq5;
+    let sr = r.sqrt();
+    let lerp = |x: f64, y: f64, t: f64| x + (y - x) * t;
+    let n = lerp((1.0 + sr) / (1.0 - sr).max(1e-4), (1.0 - r) / (1.0 + r), g);
+    let k = ((r * (n + 1.0) * (n + 1.0) - (n - 1.0) * (n - 1.0)) / (1.0 - r).max(1e-4)).max(0.0).sqrt();
+    let (n2, k2) = (n * n, k * k);
+    let t1 = n2 - k2 - eta2 * eta2 * (1.0 - cos2 * cos2);
+    let t2 = (t1 * t1 + (2.0 * n * k) * (2.0 * n * k)).sqrt();
+    let (u_sq, v_sq) = ((0.5 * (t2 + t1)).max(0.0), (0.5 * (t2 - t1)).max(0.0));
+    let (u, v) = (u_sq.sqrt(), v_sq.sqrt());
+    let (nr, k_sq) = (n / eta2, k2 / (eta2 * eta2));
+    let f0f = ((nr - 1.0) * (nr - 1.0) + k_sq) / ((nr + 1.0) * (nr + 1.0) + k_sq);
+    let b = (7.0 / (fq5 * fq)) * (lerp(f0f, 1.0, fq5) - g);
+    let sc = (1.0 - cos2).clamp(0.0, 1.0);
+    let s5 = sc.powi(5);
+    let a = (lerp(f0f, 1.0, s5) - b * (cos2 * s5 * sc)).clamp(0.0, 1.0).sqrt();
+    let ac = eta2 * cos2;
+    let phi_s = (-2.0 * ac * v).atan2(ac * ac - u_sq - v_sq);
+    let phi_p = (2.0 * ac * (2.0 * n * k * u - (n2 - k2) * v))
+        .atan2(((n2 + k2) * cos2) * ((n2 + k2) * cos2) - eta2 * eta2 * (u_sq + v_sq));
+    let d = std::f64::consts::TAU * (2.0 * eta2 * thickness_nm * cos2) / lambda_nm.max(1.0);
+    Some((r12s, r12p, a, phi_s, phi_p, d))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +684,77 @@ mod tests {
         assert!(!spectral_wanted(true, false, Some("0")));
         assert!(spectral_wanted(false, false, Some(" 1 ")));
         assert!(spectral_wanted(true, false, Some("yes")));
+    }
+
+    // LUNA-NEXT rank 12: a thin film over a metal, per wavelength
+    #[test]
+    fn conductor_film_of_ior_one_is_the_bare_metal() {
+        for &f0 in &[0.04, 0.3, 0.6, 0.95] {
+            for &t in &[0.0, 120.0, 333.0, 900.0] {
+                for &l in &[400.0, 550.0, 700.0] {
+                    let r = thin_film_conductor_mono(1.0, t, 1.0, f0, l);
+                    assert!((r - f0).abs() < 1e-6, "f0 {f0} t {t} l {l}: {r}");
+                }
+            }
+            // grazing still reaches white, whatever the (invisible) film's thickness
+            let a = thin_film_conductor_mono(0.05, 100.0, 1.0, f0, 550.0);
+            let b = thin_film_conductor_mono(0.05, 700.0, 1.0, f0, 550.0);
+            assert!((a - b).abs() < 1e-9 && a > f0);
+        }
+    }
+
+    #[test]
+    fn conductor_film_closed_form_is_the_airy_series() {
+        // r = r12 + (1 - r12^2) r23 e^{id} sum_m (-r12 r23 e^{id})^m, r23 = a e^{i phi}: summed to 400 orders
+        let series = |r12: f64, a: f64, phi: f64, d: f64| {
+            let (zr, zi) = (a * (d + phi).cos(), a * (d + phi).sin());
+            let (qr, qi) = (-r12 * zr, -r12 * zi);
+            let (mut sr, mut si, mut pr, mut pi) = (0.0, 0.0, 1.0, 0.0);
+            for _ in 0..400 {
+                sr += pr;
+                si += pi;
+                let (nr, ni) = (pr * qr - pi * qi, pr * qi + pi * qr);
+                pr = nr;
+                pi = ni;
+            }
+            let t = 1.0 - r12 * r12;
+            let (er, ei) = (r12 + t * (zr * sr - zi * si), t * (zr * si + zi * sr));
+            er * er + ei * ei
+        };
+        for &(cos1, t, eta2, f0, l) in &[
+            (1.0, 300.0, 1.5, 0.6, 550.0),
+            (0.7, 250.0, 2.2, 0.08, 480.0),
+            (0.3, 610.0, 1.33, 0.9, 650.0),
+            (0.9, 90.0, 1.8, 0.25, 420.0),
+        ] {
+            let (r12s, r12p, a, ps, pp, d) = thin_film_conductor_terms(cos1, t, eta2, f0, l).unwrap();
+            let want = 0.5 * (series(r12s, a, ps, d) + series(r12p, a, pp, d));
+            let got = thin_film_conductor_mono(cos1, t, eta2, f0, l);
+            assert!((got - want).abs() < 1e-9, "{cos1} {t} {eta2} {f0} {l}: {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn conductor_film_stays_in_range_and_fringes_move_with_thickness() {
+        for i in 0..=20 {
+            let cos1 = 0.01 + 0.99 * i as f64 / 20.0;
+            for &eta2 in &[1.2, 1.5, 2.2, 2.8] {
+                for &f0 in &[0.0, 0.02, 0.5, 1.0] {
+                    for t in (0..1000).step_by(37) {
+                        let r = thin_film_conductor_mono(cos1, t as f64, eta2, f0, 555.0);
+                        assert!(r.is_finite() && (0.0..=1.0).contains(&r));
+                    }
+                }
+            }
+        }
+        // a blued steel: the film's colour comes from interference, so the spectrum changes with thickness
+        let spec = |t: f64| [420.0, 500.0, 580.0, 660.0].map(|l| thin_film_conductor_mono(1.0, t, 2.2, 0.1, l));
+        let (a, b) = (spec(60.0), spec(90.0));
+        assert!(a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 0.05), "{a:?} vs {b:?}");
+        // a quarter wave (in the film) apart flips a fringe: max and min of one wavelength
+        let l = 550.0;
+        let rs: Vec<f64> = (0..200).map(|t| thin_film_conductor_mono(1.0, t as f64, 2.2, 0.1, l)).collect();
+        let (lo, hi) = rs.iter().fold((1.0f64, 0.0f64), |(lo, hi), &r| (lo.min(r), hi.max(r)));
+        assert!(hi - lo > 0.2, "fringe contrast {lo}..{hi}");
     }
 }

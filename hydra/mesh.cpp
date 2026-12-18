@@ -19,6 +19,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -1001,24 +1003,148 @@ void DicedTangents(std::vector<RtHostVertex> &outVerts, std::vector<uint32_t> co
     }
 }
 
+// Luna rank 15: step 1's topology work once per topology. An animated subdivision mesh changes only its points (a
+// new geomVersion, so a new cage key, every frame). The packed cage of a topology is kept here; the second time the
+// topology comes with other points (it animates) its base levels' weights are recorded (rs::RefineOps), and from
+// then on a frame's refined cage is those weights applied to its points: sparse sums, no topology, no hash maps,
+// no re-refinement. The same points again (the engine let its cage go) reuse the cage as it is.
+struct GpuCageTemplate {
+    rs::GpuCage gc;          // the topology's packed cage; its positions are the points of `pointsKey`
+    rs::RefineOps ops;       // empty until the topology is seen with other points
+    uint64_t pointsKey = 0;
+    size_t bytes = 0;
+};
+
+std::mutex gCageTplMutex;
+std::unordered_map<uint64_t, std::shared_ptr<GpuCageTemplate>> gCageTpl;
+std::vector<uint64_t> gCageTplOrder;  // least recently used first
+size_t gCageTplBytes = 0;
+// host RAM the kept cages may take (a hero mesh at the 2 M-triangle cap is tens of MB); the oldest go first
+constexpr size_t kCageTplMaxBytes = size_t(512) << 20;
+
+uint64_t HashWords(uint64_t h, void const *data, size_t bytes)
+{
+    unsigned char const *p = static_cast<unsigned char const *>(data);
+    size_t i = 0;
+    for (; i + 8 <= bytes; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001B3ULL;
+        h ^= h >> 29;
+    }
+    for (; i < bytes; ++i) h = (h ^ p[i]) * 0x100000001B3ULL;
+    return (h ^ bytes) * 0x9E3779B97F4A7C15ULL;
+}
+
+template <class T>
+uint64_t HashVec(uint64_t h, std::vector<T> const &v)
+{
+    return HashWords(h, v.data(), v.size() * sizeof(T));
+}
+
+// Everything step 1 reads except the points' values: the topology, creases, corners, UVs, the point count and the
+// settings that choose the base levels.
+uint64_t CageTopologyKey(RtSubdivCage const &cage, rs::DiceSettings const &ds)
+{
+    uint64_t h = 0xCBF29CE484222325ULL;
+    h = HashVec(h, cage.faceVertexCounts);
+    h = HashVec(h, cage.faceVertexIndices);
+    h = HashVec(h, cage.faceVaryingUv);
+    h = HashVec(h, cage.creaseIndices);
+    h = HashVec(h, cage.creaseLengths);
+    h = HashVec(h, cage.creaseSharpnesses);
+    h = HashVec(h, cage.cornerIndices);
+    h = HashVec(h, cage.cornerSharpnesses);
+    uint64_t const tail[4] = {uint64_t(cage.points.size()), uint64_t(ds.maxTriangles), uint64_t(ds.maxBaseLevels),
+                              uint64_t(ds.baseLevels)};
+    return HashWords(h, tail, sizeof(tail));
+}
+
+std::shared_ptr<GpuCageTemplate> FindCageTemplate(uint64_t key)
+{
+    std::lock_guard<std::mutex> lock(gCageTplMutex);
+    auto it = gCageTpl.find(key);
+    if (it == gCageTpl.end()) return nullptr;
+    auto o = std::find(gCageTplOrder.begin(), gCageTplOrder.end(), key);
+    if (o != gCageTplOrder.end()) {
+        gCageTplOrder.erase(o);
+        gCageTplOrder.push_back(key);
+    }
+    return it->second;
+}
+
+void StoreCageTemplate(uint64_t key, std::shared_ptr<GpuCageTemplate> const &tpl)
+{
+    tpl->bytes = tpl->gc.words.size() * 4 + tpl->gc.values.size() * 4 + tpl->ops.Bytes();
+    std::lock_guard<std::mutex> lock(gCageTplMutex);
+    auto it = gCageTpl.find(key);
+    if (it != gCageTpl.end()) {
+        gCageTplBytes -= std::min(gCageTplBytes, it->second->bytes);
+        gCageTplOrder.erase(std::find(gCageTplOrder.begin(), gCageTplOrder.end(), key));
+        gCageTpl.erase(it);
+    }
+    gCageTpl.emplace(key, tpl);
+    gCageTplOrder.push_back(key);
+    gCageTplBytes += tpl->bytes;
+    while (gCageTplBytes > kCageTplMaxBytes && gCageTplOrder.size() > 1) {
+        uint64_t const old = gCageTplOrder.front();
+        gCageTplOrder.erase(gCageTplOrder.begin());
+        auto o = gCageTpl.find(old);
+        if (o != gCageTpl.end()) {
+            gCageTplBytes -= std::min(gCageTplBytes, o->second->bytes);
+            gCageTpl.erase(o);
+        }
+    }
+}
+
 // Luna rank 15: TessellateAdaptiveSubdiv on the engine's GPU dicer (engine subdiv_gpu.rs). Step 1 runs here only
-// when the engine does not hold `cageKey` yet (BuildGpuCage = DiceAdaptive's own refinement), then the camera steps
-// and the UV tangents run on the GPU. Same settings as the CPU path, so both agree to float rounding. False (out
-// untouched or partial: the caller resets it) when the GPU path cannot run.
+// when the engine does not hold `cageKey` yet (BuildGpuCage = DiceAdaptive's own refinement, or a kept topology's
+// recorded levels applied to the new points: GpuCageTemplate), then the camera steps and the UV tangents run on the
+// GPU. Same settings as the CPU path, so both agree to float rounding. False (out untouched or partial: the caller
+// resets it) when the GPU path cannot run.
 bool TessellateAdaptiveSubdivGpu(RtSubdivCage const &cage, RtSubdivCamera const &cam, uint64_t cageKey,
                                  RtSubdivDiced &out)
 {
     if (!cam.gpu || cage.Empty() || !cam.Valid()) return false;
     rs::DiceSettings const ds = MakeDiceSettings(cam);
     if (!rt_subdiv_gpu_has_cage(cam.gpu, cageKey)) {
-        rs::GpuCage gc;
-        std::string err;
-        if (!rs::BuildGpuCage(MakeControlMesh(cage), ds, gc, &err) || gc.numFaces == 0) return false;
+        uint64_t const topoKey = CageTopologyKey(cage, ds);
+        uint64_t const pointsKey = HashVec(0x84222325CBF29CE4ULL, cage.points);
+        std::shared_ptr<GpuCageTemplate> tpl = FindCageTemplate(topoKey);
+        std::vector<float> fresh;  // the new points' values through tpl's recorded levels
+        if (tpl && tpl->pointsKey != pointsKey && !tpl->ops.Empty()) {
+            std::vector<rs::Vec3> ctrl;
+            ctrl.reserve(cage.points.size());
+            for (GfVec3f const &p : cage.points) ctrl.push_back(rs::Vec3{p[0], p[1], p[2]});
+            if (!rs::RefreshGpuCagePositions(tpl->gc, tpl->ops, ctrl, fresh)) {
+                fresh.clear();
+                tpl = nullptr;  // rebuilt below
+            }
+        } else if (tpl && tpl->pointsKey != pointsKey) {
+            // seen before with other points: it animates. Rebuild once, recording the levels' weights.
+            auto rec = std::make_shared<GpuCageTemplate>();
+            std::string err;
+            if (!rs::BuildGpuCage(MakeControlMesh(cage), ds, rec->gc, &err, &rec->ops) || rec->gc.numFaces == 0)
+                return false;
+            rec->pointsKey = pointsKey;
+            StoreCageTemplate(topoKey, rec);
+            tpl = rec;
+        }
+        if (!tpl) {
+            auto fst = std::make_shared<GpuCageTemplate>();
+            std::string err;
+            if (!rs::BuildGpuCage(MakeControlMesh(cage), ds, fst->gc, &err) || fst->gc.numFaces == 0) return false;
+            fst->pointsKey = pointsKey;
+            StoreCageTemplate(topoKey, fst);
+            tpl = fst;
+        }
+        rs::GpuCage const &gc = tpl->gc;
+        std::vector<float> const &values = fresh.empty() ? gc.values : fresh;
         RtSubdivGpuCageDesc cd{};
         cd.words = gc.words.data();
         cd.word_count = uint32_t(gc.words.size());
-        cd.values = gc.values.data();
-        cd.value_count = uint32_t(gc.values.size());
+        cd.values = values.data();
+        cd.value_count = uint32_t(values.size());
         uint32_t const counts[9] = {gc.numVerts, gc.numFaces, gc.numEdges, gc.numUvVerts, gc.numUvEdges,
                                     gc.numCornerSlots, gc.numEdgeSlots, gc.hasUv ? 1u : 0u,
                                     uint32_t(std::max(gc.baseLevels, 0))};

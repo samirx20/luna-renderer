@@ -237,6 +237,49 @@ float specThinFilmMono(float cos1, float thicknessNm, float eta2, float eta3, fl
     return saturate(0.5 * (rs + rp));
 }
 
+// Monochromatic Airy reflectance of a dielectric thin film over a metal (s and p averaged, every order), the exact
+// per-wavelength form of bsdf.slang evalThinFilmIridescence's conductor branch: the metal's n + ik from its F0 at
+// this wavelength (Gulbrandsen, white edge tint: g = Schlick at cos 1/7), its reflectance against the film by the
+// F82 model (R23 = a^2) and the exact phase of its complex Fresnel coefficient per polarization (phi23), then
+// R = (r12^2 + a^2 + 2 r12 a cos(d + phi23)) / (1 + r12^2 a^2 + 2 r12 a cos(d + phi23)), r12 the signed air -> film
+// amplitude, d = 2 pi OPD / l. Film IOR 1 gives the bare metal at any thickness.
+float specThinFilmConductorMono(float cos1, float thicknessNm, float eta2, float f0, float lambdaNm) {
+    float sin2Sq = (1.0 / max(eta2 * eta2, 1e-4)) * max(0.0, 1.0 - cos1 * cos1);
+    if (sin2Sq >= 1.0) return 1.0;
+    float cos2 = sqrt(max(0.0, 1.0 - sin2Sq));
+    float r12s = (cos1 - eta2 * cos2) / max(cos1 + eta2 * cos2, 1e-6);
+    float r12p = (eta2 * cos1 - cos2) / max(eta2 * cos1 + cos2, 1e-6);
+    // the metal at this wavelength (bsdf.slang evalThinFilmIridescence, one channel)
+    float r = min(saturate(f0), 0.999);
+    float fq = 6.0 / 7.0;
+    float fq5 = (fq * fq) * (fq * fq) * fq;
+    float g = r + (1.0 - r) * fq5;
+    float sr = sqrt(r);
+    float n = lerp((1.0 + sr) / max(1.0 - sr, 1e-4), (1.0 - r) / (1.0 + r), g);
+    float k = sqrt(max((r * (n + 1.0) * (n + 1.0) - (n - 1.0) * (n - 1.0)) / max(1.0 - r, 1e-4), 0.0));
+    // bsdf.slang thinFilmConductorPolarized, one channel: F82 reflectance against the film, exact phases
+    float n2 = n * n, k2 = k * k;
+    float t1 = n2 - k2 - eta2 * eta2 * (1.0 - cos2 * cos2);
+    float t2 = sqrt(t1 * t1 + (2.0 * n * k) * (2.0 * n * k));
+    float uSq = max(0.5 * (t2 + t1), 0.0), vSq = max(0.5 * (t2 - t1), 0.0);
+    float u = sqrt(uSq), v = sqrt(vSq);
+    float nr = n / eta2, kSq = k2 / (eta2 * eta2);
+    float F0f = ((nr - 1.0) * (nr - 1.0) + kSq) / ((nr + 1.0) * (nr + 1.0) + kSq);
+    float B = (7.0 / (fq5 * fq)) * (lerp(F0f, 1.0, fq5) - g);
+    float sc = saturate(1.0 - cos2);
+    float s5 = (sc * sc) * (sc * sc) * sc;
+    float a = sqrt(saturate(lerp(F0f, 1.0, s5) - B * (cos2 * s5 * sc)));
+    float ac = eta2 * cos2;
+    float phiS = atan2(-2.0 * ac * v, ac * ac - uSq - vSq);
+    float phiP = atan2(2.0 * ac * (2.0 * n * k * u - (n2 - k2) * v),
+                       ((n2 + k2) * cos2) * ((n2 + k2) * cos2) - eta2 * eta2 * (uSq + vSq));
+    float d = TWO_PI * (2.0 * eta2 * thicknessNm * cos2) / max(lambdaNm, 1.0);
+    float cs = cos(d + phiS), cp = cos(d + phiP);
+    float rs = (r12s * r12s + a * a + 2.0 * r12s * a * cs) / max(1.0 + r12s * r12s * a * a + 2.0 * r12s * a * cs, 1e-6);
+    float rp = (r12p * r12p + a * a + 2.0 * r12p * a * cp) / max(1.0 + r12p * r12p * a * a + 2.0 * r12p * a * cp, 1e-6);
+    return saturate(0.5 * (rs + rp));
+}
+
 #if SPECTRAL_WITH_BSDF
 // bsdf.slang fresnelF82Tint for one wavelength
 float specF82Tint(float cosTheta, float F0, float tint) {
@@ -256,7 +299,8 @@ float specF82Tint(float cosTheta, float F0, float tint) {
 
 // The specular lobe of an evaluated BSDF at the path's wavelengths. Where the reflectance has a spectral form of
 // its own the RGB Fresnel at the view angle is divided out and the per-wavelength one put in: a dielectric thin film
-// (exact Airy per wavelength) and a pure conductor (F82-tint from the upsampled base colour and edge tint). A coat
+// (exact Airy per wavelength), a thin film over a pure conductor (exact Airy against the metal's n + ik) and a pure
+// conductor (F82-tint from the upsampled base colour and edge tint). A coat
 // or sheen on top (their lobes share ev.specular) keeps the plain upsampling.
 float4 specSpecularLobe(EvalMaterial m, float3 specRgb, float cosV) {
     cosV = clamp(abs(cosV), 1e-4, 1.0);
@@ -267,6 +311,16 @@ float4 specSpecularLobe(EvalMaterial m, float3 specRgb, float cosV) {
         float4 fL;
         [unroll]
         for (uint i = 0u; i < 4u; ++i) fL[i] = specThinFilmMono(cosV, m.thinFilmThickness, m.thinFilmIor, m.ior, gSpecLambda[i]);
+        return specReflect(specRgb / fRgb) * fL;
+    }
+    if (plainTop && m.metallic >= 0.999 && m.thinFilmThickness > 1.0) {
+        float3 fRgb = max(evalThinFilmIridescence(cosV, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, 1.0),
+                          float3(1e-3));
+        float4 f0 = min(specReflect(m.baseColor), float4(1.0));
+        float4 fL;
+        [unroll]
+        for (uint i = 0u; i < 4u; ++i)
+            fL[i] = specThinFilmConductorMono(cosV, m.thinFilmThickness, m.thinFilmIor, f0[i], gSpecLambda[i]);
         return specReflect(specRgb / fRgb) * fL;
     }
     if (plainTop && m.metallic >= 0.999 && m.thinFilmThickness <= 1.0) {

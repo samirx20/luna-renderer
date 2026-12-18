@@ -3,6 +3,7 @@ pub mod cinema_post;
 pub mod curves;
 pub mod cwbvh;
 pub mod dlss_rr;
+pub mod level_store;
 pub mod mem;
 pub mod mtlx;
 pub mod oidn;
@@ -404,7 +405,7 @@ pub unsafe extern "C" fn rt_set_mesh_motion_transforms(
     })
 }
 
-/// Luna M5 Slice E: time slices per final (wavefront) render, 1..=64 (1 = off, the default). With > 1 and a mesh
+/// Luna M5 Slice E: time slices per final (wavefront) render, 1..=4096 (1 = off, the default). With > 1 and a mesh
 /// whose rt_set_mesh_motion_transforms pair moves, the render's samples are split over that many shutter times.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_motion_slices(ptr: *mut RtRenderer, slices: u32) {
@@ -1445,7 +1446,7 @@ pub unsafe extern "C" fn rt_render_frame(
             }
         }
         // M5-A: a multi-GPU setup splits fresh final frames over every device and denoises the merged frame once
-        // (Luna has no CPU renderer: without peers the primary GPU renders alone).
+        // (the peers: other GPUs and, with `cpu`, the Vulkan CPU device; without peers the primary renders alone).
         let xpu_out = if !r.xpu_peers.is_empty() {
             match xpu_render::xpu_frame_blocker(false, reset_accum != 0) {
                 None => Some(xpu_render::render_frame_xpu(
