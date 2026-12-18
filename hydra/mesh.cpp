@@ -903,16 +903,12 @@ bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t s
 // crease rules, OpenSubdiv's face-varying "linear none" seams). The pipeline itself is in subdiv_adaptive.h; this is
 // the USD side: cage in, Luna's welded RtHostVertex mesh out.
 
-bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtHostVertex> &outVerts,
-                              std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri, RtSubdivStats *stats)
-{
-    namespace rs = rostrum_subdiv;
-    outVerts.clear();
-    outIndices.clear();
-    outFaceOfTri.clear();
-    if (stats) *stats = RtSubdivStats{};
-    if (cage.Empty() || !cam.Valid()) return false;
+namespace {
 
+namespace rs = rostrum_subdiv;
+
+rs::ControlMesh MakeControlMesh(RtSubdivCage const &cage)
+{
     rs::ControlMesh cm;
     cm.positions.reserve(cage.points.size());
     for (GfVec3f const &p : cage.points) cm.positions.push_back(rs::Vec3{p[0], p[1], p[2]});
@@ -927,7 +923,11 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
     cm.creaseSharpnesses = cage.creaseSharpnesses;
     cm.cornerIndices = cage.cornerIndices;
     cm.cornerSharpnesses = cage.cornerSharpnesses;
+    return cm;
+}
 
+rs::DiceCamera MakeDiceCamera(RtSubdivCamera const &cam)
+{
     rs::DiceCamera dc;
     dc.eye = rs::Vec3{float(cam.eyePos[0]), float(cam.eyePos[1]), float(cam.eyePos[2])};
     // USD row-vector (clip = p * M) -> DiceCamera's row-major column-vector form (clip = M' * p): M' = transpose(M).
@@ -938,42 +938,30 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
     dc.pixelsPerRadian = std::max(cam.pixelsPerRadian, 0.0f);
     dc.pixelsPerUnit = std::max(cam.pixelsPerUnit, 0.0f);
     dc.nearClip = std::max(cam.nearClip, 1e-6f);
+    return dc;
+}
 
+rs::DiceSettings MakeDiceSettings(RtSubdivCamera const &cam)
+{
     rs::DiceSettings ds;
     if (cam.targetEdgePx > 0.0f && std::isfinite(cam.targetEdgePx)) ds.targetEdgePx = cam.targetEdgePx;
     if (cam.offscreenEdgePx > 0.0f && std::isfinite(cam.offscreenEdgePx)) ds.offscreenEdgePx = cam.offscreenEdgePx;
     ds.maxTriangles = std::max<size_t>(cam.maxTriangles, 2);
     ds.maxBaseLevels = std::max(cam.maxBaseLevels, 1);
+    return ds;
+}
 
-    rs::DicedMesh dm;
-    std::string err;
-    if (!rs::DiceAdaptive(cm, dc, ds, dm, &err) || dm.indices.empty()) return false;
-
-    size_t const nv = dm.positions.size();
-    bool const hasUv = dm.uvs.size() == nv;
-    outVerts.resize(nv);
-    for (size_t i = 0; i < nv; ++i) {
-        RtHostVertex &v = outVerts[i];
-        v.pos[0] = dm.positions[i].x;
-        v.pos[1] = dm.positions[i].y;
-        v.pos[2] = dm.positions[i].z;
-        v.normal[0] = dm.normals[i].x;
-        v.normal[1] = dm.normals[i].y;
-        v.normal[2] = dm.normals[i].z;
-        if (hasUv) {
-            v.uv[0] = dm.uvs[i].x;
-            v.uv[1] = dm.uvs[i].y;
-        }
-    }
-
-    // Tangents from the UVs, on the indexed mesh (the dicing already split vertices at UV seams): per triangle the
-    // UV-derived tangent / bitangent, weighted by the corner angle, summed per vertex, projected into the normal's
-    // plane (MikkTSpace's frame construction without its corner grouping, as ComputeTangents above). w = sign of
-    // dot(cross(N, T), B). A vertex with no usable UV direction takes any perpendicular.
+// Tangents from the UVs, on the indexed mesh (the dicing already split vertices at UV seams): per triangle the
+// UV-derived tangent / bitangent, weighted by the corner angle, summed per vertex, projected into the normal's
+// plane (MikkTSpace's frame construction without its corner grouping, as ComputeTangents above). w = sign of
+// dot(cross(N, T), B). A vertex with no usable UV direction takes any perpendicular.
+void DicedTangents(std::vector<RtHostVertex> &outVerts, std::vector<uint32_t> const &indices)
+{
+    size_t const nv = outVerts.size();
     std::vector<GfVec3f> tSum(nv, GfVec3f(0.0f)), bSum(nv, GfVec3f(0.0f));
-    size_t const nt = dm.indices.size() / 3;
+    size_t const nt = indices.size() / 3;
     for (size_t t = 0; t < nt; ++t) {
-        uint32_t const ix[3] = {dm.indices[t * 3 + 0], dm.indices[t * 3 + 1], dm.indices[t * 3 + 2]};
+        uint32_t const ix[3] = {indices[t * 3 + 0], indices[t * 3 + 1], indices[t * 3 + 2]};
         GfVec3f P[3];
         GfVec2f UV[3];
         for (int c = 0; c < 3; ++c) {
@@ -1011,9 +999,132 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
         v.tangent[2] = T[2];
         v.tangent[3] = GfDot(GfCross(N, T), bSum[i]) < 0.0f ? -1.0f : 1.0f;
     }
+}
+
+// Luna rank 15: TessellateAdaptiveSubdiv on the engine's GPU dicer (engine subdiv_gpu.rs). Step 1 runs here only
+// when the engine does not hold `cageKey` yet (BuildGpuCage = DiceAdaptive's own refinement), then the camera steps
+// and the UV tangents run on the GPU. Same settings as the CPU path, so both agree to float rounding. False (out
+// untouched or partial: the caller resets it) when the GPU path cannot run.
+bool TessellateAdaptiveSubdivGpu(RtSubdivCage const &cage, RtSubdivCamera const &cam, uint64_t cageKey,
+                                 RtSubdivDiced &out)
+{
+    if (!cam.gpu || cage.Empty() || !cam.Valid()) return false;
+    rs::DiceSettings const ds = MakeDiceSettings(cam);
+    if (!rt_subdiv_gpu_has_cage(cam.gpu, cageKey)) {
+        rs::GpuCage gc;
+        std::string err;
+        if (!rs::BuildGpuCage(MakeControlMesh(cage), ds, gc, &err) || gc.numFaces == 0) return false;
+        RtSubdivGpuCageDesc cd{};
+        cd.words = gc.words.data();
+        cd.word_count = uint32_t(gc.words.size());
+        cd.values = gc.values.data();
+        cd.value_count = uint32_t(gc.values.size());
+        uint32_t const counts[9] = {gc.numVerts, gc.numFaces, gc.numEdges, gc.numUvVerts, gc.numUvEdges,
+                                    gc.numCornerSlots, gc.numEdgeSlots, gc.hasUv ? 1u : 0u,
+                                    uint32_t(std::max(gc.baseLevels, 0))};
+        static_assert(sizeof(cd.counts) == sizeof(counts), "RtSubdivGpuCageDesc::counts");
+        std::memcpy(cd.counts, counts, sizeof(counts));
+        cd.uv_value_offset = gc.uvValueOffset;
+        static_assert(sizeof(cd.offsets) == sizeof(uint32_t) * rs::GpuCage::kSections, "RtSubdivGpuCageDesc::offsets");
+        std::memcpy(cd.offsets, gc.offsets.data(), sizeof(cd.offsets));
+        if (!rt_subdiv_gpu_set_cage(cam.gpu, cageKey, &cd)) return false;
+    }
+    rs::DiceCamera const dc = MakeDiceCamera(cam);
+    RtSubdivGpuDiceDesc dd{};
+    dd.max_triangles = uint64_t(ds.maxTriangles);
+    dd.eye[0] = dc.eye.x;
+    dd.eye[1] = dc.eye.y;
+    dd.eye[2] = dc.eye.z;
+    for (size_t i = 0; i < 16; ++i) dd.world_to_clip[i] = dc.worldToClip[i];
+    dd.has_frustum = dc.hasFrustum ? 1u : 0u;
+    dd.orthographic = dc.orthographic ? 1u : 0u;
+    dd.pixels_per_radian = dc.pixelsPerRadian;
+    dd.pixels_per_unit = dc.pixelsPerUnit;
+    dd.near_clip = dc.nearClip;
+    dd.target_edge_px = ds.targetEdgePx;
+    dd.offscreen_edge_px = ds.offscreenEdgePx;
+    dd.frustum_margin_ndc = ds.frustumMarginNdc;
+    dd.min_edge_segments = ds.minEdgeSegments;
+    dd.max_edge_segments = ds.maxEdgeSegments;
+    RtSubdivGpuDiceResult res{};
+    if (!rt_subdiv_gpu_dice(cam.gpu, cageKey, &dd, &res) || res.triangle_count == 0 || res.vertex_count == 0)
+        return false;
+    size_t const nv = res.vertex_count, nt = res.triangle_count;
+    std::vector<float> packed(nv * RT_SUBDIV_GPU_VERTEX_FLOATS);
+    out.indices.resize(nt * 3);
+    out.faceOfTri.resize(nt);
+    out.geoOfVertex.resize(nv);
+    if (!rt_subdiv_gpu_take(cam.gpu, packed.data(), out.indices.data(), out.faceOfTri.data(), out.geoOfVertex.data(),
+                            res.vertex_count, res.triangle_count))
+        return false;
+    out.vertices.resize(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        float const *g = &packed[i * RT_SUBDIV_GPU_VERTEX_FLOATS];
+        RtHostVertex &v = out.vertices[i];
+        for (int k = 0; k < 3; ++k) {
+            v.pos[k] = g[0 + k];
+            v.normal[k] = g[3 + k];
+        }
+        for (int k = 0; k < 4; ++k) v.tangent[k] = g[6 + k];
+        v.uv[0] = g[10];
+        v.uv[1] = g[11];
+    }
+    out.geoCount = res.geo_count;
+    out.onGpu = true;
+    out.stats.baseLevels = int(res.base_levels);
+    out.stats.baseQuads = res.base_quads;
+    out.stats.triangles = nt;
+    out.stats.vertices = nv;
+    out.stats.scale = res.scale;
+    out.stats.capped = res.capped != 0;
+    out.stats.overBudget = res.over_budget != 0;
+    return true;
+}
+
+}  // namespace
+
+bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtHostVertex> &outVerts,
+                              std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri,
+                              RtSubdivStats *stats, std::vector<uint32_t> *outGeoOfVertex, uint32_t *outGeoCount)
+{
+    outVerts.clear();
+    outIndices.clear();
+    outFaceOfTri.clear();
+    if (outGeoOfVertex) outGeoOfVertex->clear();
+    if (outGeoCount) *outGeoCount = 0;
+    if (stats) *stats = RtSubdivStats{};
+    if (cage.Empty() || !cam.Valid()) return false;
+
+    rs::ControlMesh const cm = MakeControlMesh(cage);
+    rs::DiceCamera const dc = MakeDiceCamera(cam);
+    rs::DiceSettings const ds = MakeDiceSettings(cam);
+
+    rs::DicedMesh dm;
+    std::string err;
+    if (!rs::DiceAdaptive(cm, dc, ds, dm, &err) || dm.indices.empty()) return false;
+
+    size_t const nv = dm.positions.size();
+    bool const hasUv = dm.uvs.size() == nv;
+    outVerts.resize(nv);
+    for (size_t i = 0; i < nv; ++i) {
+        RtHostVertex &v = outVerts[i];
+        v.pos[0] = dm.positions[i].x;
+        v.pos[1] = dm.positions[i].y;
+        v.pos[2] = dm.positions[i].z;
+        v.normal[0] = dm.normals[i].x;
+        v.normal[1] = dm.normals[i].y;
+        v.normal[2] = dm.normals[i].z;
+        if (hasUv) {
+            v.uv[0] = dm.uvs[i].x;
+            v.uv[1] = dm.uvs[i].y;
+        }
+    }
+    DicedTangents(outVerts, dm.indices);
 
     outIndices = std::move(dm.indices);
     outFaceOfTri = std::move(dm.faceOfTri);
+    if (outGeoOfVertex && dm.geoOfVertex.size() == nv) *outGeoOfVertex = std::move(dm.geoOfVertex);
+    if (outGeoCount && outGeoOfVertex && outGeoOfVertex->size() == nv) *outGeoCount = dm.geoCount;
     if (stats) {
         stats->baseLevels = dm.stats.baseLevels;
         stats->baseQuads = dm.stats.baseQuads;
@@ -1081,12 +1192,28 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam)
     mix(Bits(oc.offscreenEdgePx));
     mix(uint64_t(oc.maxTriangles));
     mix(uint64_t(oc.maxBaseLevels));
-    mix((oc.hasFrustum ? 1u : 0u) | (oc.orthographic ? 2u : 0u));
+    mix((oc.hasFrustum ? 1u : 0u) | (oc.orthographic ? 2u : 0u) | (oc.gpu ? 4u : 0u));
     if (h == 0) h = 1;
     if (cache.key == h && cache.Valid()) return true;
 
     RtSubdivDiced next;
-    if (!TessellateAdaptiveSubdiv(m.subdivCage, oc, next.vertices, next.indices, next.faceOfTri, &next.stats)) {
+    bool diced = false;
+    if (oc.gpu) {
+        // Luna rank 15: the engine's GPU dicer; the refined cage it holds is keyed by everything step 1 reads
+        // (geomVersion is unique per geometry, the cap and the level limit choose the base levels)
+        uint64_t ck = 1469598103934665603ULL;
+        for (uint64_t x : {uint64_t(m.geomVersion), uint64_t(std::max<size_t>(oc.maxTriangles, 2)),
+                           uint64_t(std::max(oc.maxBaseLevels, 1))}) {
+            for (int b = 0; b < 8; ++b) {
+                ck ^= (x >> (8 * b)) & 0xFFu;
+                ck *= 1099511628211ULL;
+            }
+        }
+        diced = TessellateAdaptiveSubdivGpu(m.subdivCage, oc, ck, next);
+        if (!diced) next = RtSubdivDiced{};  // the CPU path below (DiceAdaptive)
+    }
+    if (!diced && !TessellateAdaptiveSubdiv(m.subdivCage, oc, next.vertices, next.indices, next.faceOfTri,
+                                            &next.stats, &next.geoOfVertex, &next.geoCount)) {
         cache = RtSubdivDiced{};
         return false;
     }

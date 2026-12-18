@@ -188,7 +188,7 @@ fn main() {
         "GUIDE_BIND_SAMPLES=47",
         "GUIDE_BIND_SAMPLE_COUNT=48",
     ];
-    let shaders: [(&str, &str, &str, &[&str]); 82] = [
+    let shaders: [(&str, &str, &str, &[&str]); 104] = [
         ("gbuffer.slang", "csGBuffer", "gbuffer.spv", &["RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiInitial", "restir_di_initial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiTemporal", "restir_di_temporal.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
@@ -470,6 +470,29 @@ fn main() {
         // no standalone G-buffer gather pass (its gCvOut would sit on gNvdbBuf's binding 80)
         ("caustics_vcm.slang", "csCausticPhotonClear", "caustic_photon_clear.spv", &["CV_ENABLE_GATHER_PASS=0"]),
         ("caustics_vcm.slang", "csCausticPhotonTrace", "caustic_photon_trace.spv", &["CV_ENABLE_GATHER_PASS=0"]),
+        // Luna rank 15: GPU adaptive Catmull-Clark dicing + watertight displacement (subdiv_gpu.rs, its own set)
+        ("subdiv_dice.slang", "csSdCorner", "sd_corner.spv", &[]),
+        ("subdiv_dice.slang", "csSdInterior", "sd_interior.spv", &[]),
+        ("subdiv_dice.slang", "csSdPatch", "sd_patch.spv", &[]),
+        ("subdiv_dice.slang", "csSdEdgeCurve", "sd_edge_curve.spv", &[]),
+        ("subdiv_dice.slang", "csSdEdgeMetric", "sd_edge_metric.spv", &[]),
+        ("subdiv_dice.slang", "csSdCount", "sd_count.spv", &[]),
+        ("subdiv_dice.slang", "csSdReduce", "sd_reduce.spv", &[]),
+        ("subdiv_dice.slang", "csSdEdgeSeg", "sd_edge_seg.spv", &[]),
+        ("subdiv_dice.slang", "csSdSizes", "sd_sizes.spv", &[]),
+        ("subdiv_dice.slang", "csSdScanLocal", "sd_scan_local.spv", &[]),
+        ("subdiv_dice.slang", "csSdScanBlocks", "sd_scan_blocks.spv", &[]),
+        ("subdiv_dice.slang", "csSdScanAdd", "sd_scan_add.spv", &[]),
+        ("subdiv_dice.slang", "csSdCornerVerts", "sd_corner_verts.spv", &[]),
+        ("subdiv_dice.slang", "csSdEdgeVerts", "sd_edge_verts.spv", &[]),
+        ("subdiv_dice.slang", "csSdInnerVerts", "sd_inner_verts.spv", &[]),
+        ("subdiv_dice.slang", "csSdEmitTris", "sd_emit_tris.spv", &[]),
+        ("subdiv_dice.slang", "csSdTangentAccum", "sd_tangent_accum.spv", &[]),
+        ("subdiv_dice.slang", "csSdTangentFinal", "sd_tangent_final.spv", &[]),
+        ("subdiv_dice.slang", "csSdDispAccum", "sd_disp_accum.spv", &[]),
+        ("subdiv_dice.slang", "csSdDispApply", "sd_disp_apply.spv", &[]),
+        ("subdiv_dice.slang", "csSdDispNormalAccum", "sd_disp_normal_accum.spv", &[]),
+        ("subdiv_dice.slang", "csSdDispNormalFinal", "sd_disp_normal_final.spv", &[]),
     ];
 
     let mut jobs: Vec<Job> = Vec::new();

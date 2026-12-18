@@ -575,4 +575,81 @@ int32_t rt_pick_prepare_hiding(RtRenderer* ptr, uint32_t width, uint32_t height,
 // 0, 1, 3). 1 = written.
 int32_t rt_pick_normal(const RtRenderer* ptr, uint32_t object_id, uint32_t instance, uint32_t triangle, float* out_xyz);
 
+// --- Luna rank 15: GPU adaptive Catmull-Clark dicing (engine subdiv_gpu.rs + shaders/subdiv_dice.slang) ---
+// Step 1 (refinement, creases, UV topology) stays in hydra (subdiv_adaptive.h BuildGpuCage), uploaded once per refined
+// topology; each camera reruns only the GPU steps. Every call returns 0 when the GPU path cannot run (no dicer,
+// ROSTRUM_RT_SUBDIV_GPU=0, out of memory, a failed check): the caller dices / displaces on the CPU instead.
+
+// subdiv_adaptive.h GpuCage: counts = numVerts, numFaces, numEdges, numUvVerts, numUvEdges, numCornerSlots,
+// numEdgeSlots, hasUv, baseLevels; offsets = GpuCage::offsets.
+struct RtSubdivGpuCageDesc {
+    const uint32_t* words;
+    uint32_t word_count;
+    const float* values;
+    uint32_t value_count;
+    uint32_t counts[9];
+    uint32_t uv_value_offset;
+    uint32_t offsets[36];
+};
+// rostrum_subdiv::DiceCamera + DiceSettings of one dicing (world_to_clip row-major: clip = M * (x, y, z, 1)).
+struct RtSubdivGpuDiceDesc {
+    uint64_t max_triangles;
+    float eye[3];
+    float world_to_clip[16];
+    uint32_t has_frustum;
+    uint32_t orthographic;
+    float pixels_per_radian;
+    float pixels_per_unit;
+    float near_clip;
+    float target_edge_px;
+    float offscreen_edge_px;
+    float frustum_margin_ndc;
+    int32_t min_edge_segments;
+    int32_t max_edge_segments;
+};
+struct RtSubdivGpuDiceResult {
+    uint32_t vertex_count;
+    uint32_t triangle_count;
+    uint32_t geo_count;      // geometric points (DicedMesh::geoCount)
+    uint32_t base_levels;
+    uint32_t base_quads;
+    uint32_t capped;
+    uint32_t over_budget;
+    float scale;
+};
+// renderPass.cpp DisplaceMeshCrackFree's inputs: the material's true displacement and its height image (or none:
+// the procedural kind). height_key names the image across calls (0 = re-upload it every call).
+struct RtSubdivGpuDisplaceDesc {
+    uint64_t height_key;
+    const float* height;
+    uint32_t height_w;
+    uint32_t height_h;
+    float scale;
+    float mid;
+    uint32_t proc_kind;
+    float proc_scale;
+    float proc_detail;
+    float proc_roughness;
+};
+static constexpr uint32_t RT_SUBDIV_GPU_VERTEX_FLOATS = 12u;  // position 3, normal 3, tangent xyz + sign, uv 2
+
+// 1 when the GPU dicer runs on this renderer (made on first use).
+int32_t rt_subdiv_gpu_available(RtRenderer* ptr);
+// 1 when the refined cage `key` is held (no upload needed); held cages past the engine's byte budget go least
+// recently used first.
+int32_t rt_subdiv_gpu_has_cage(RtRenderer* ptr, uint64_t key);
+// Uploads a refined cage under `key` and builds its patches on the GPU. 1 = held.
+int32_t rt_subdiv_gpu_set_cage(RtRenderer* ptr, uint64_t key, const RtSubdivGpuCageDesc* desc);
+// Dices cage `key` for one camera; 1 = done, `out` holds the sizes for rt_subdiv_gpu_take.
+int32_t rt_subdiv_gpu_dice(RtRenderer* ptr, uint64_t key, const RtSubdivGpuDiceDesc* desc, RtSubdivGpuDiceResult* out);
+// The last dicing: RT_SUBDIV_GPU_VERTEX_FLOATS per vertex, 3 indices + 1 control face per triangle, 1 geometric point
+// per vertex (counts as rt_subdiv_gpu_dice gave them). 1 = copied.
+int32_t rt_subdiv_gpu_take(RtRenderer* ptr, float* verts, uint32_t* indices, uint32_t* face_of_tri,
+                           uint32_t* geo_of_vertex, uint32_t vertex_count, uint32_t triangle_count);
+// Displaces a dicing in place, welded by its geometric points (one normal, one height per point: watertight).
+// 1 = done; 0 = verts untouched.
+int32_t rt_subdiv_gpu_displace(RtRenderer* ptr, float* verts, uint32_t vertex_count, const uint32_t* indices,
+                               uint32_t index_count, const uint32_t* geo_of_vertex, uint32_t geo_count,
+                               const RtSubdivGpuDisplaceDesc* desc);
+
 }  // extern "C"

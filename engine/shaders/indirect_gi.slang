@@ -187,6 +187,7 @@ float3 evalSecondaryDirect(HitSurface hit, EvalMaterial mat, float3 wo, inout ui
         for (uint c = 0u; c < nScan; ++c) {
             uint li = (numLights <= 16u) ? c : min(uint(rand01(rng) * float(numLights)), numLights - 1u);
             GpuLight gl = gLights[li];
+            if (!lightReachesInstance(gl, hit.instanceIdx)) continue;  // light linking, as the path tracer
             uint lt = asuint(gl.posType.w);
             float3 dirApprox;
             float invD2 = 1.0;
@@ -222,7 +223,8 @@ float3 evalSecondaryDirect(HitSurface hit, EvalMaterial mat, float3 wo, inout ui
                 float bestNoL = dot(mat.normal, bestLs.dir);
                 if (bestNoL > 1e-5 && dot(hit.geomNormal, bestLs.dir) > 0.0) {
                     float tMax = bestLs.isDistant ? 1e20 : max(bestLs.dist - 2e-3, 1e-4);
-                    if (!bestLs.castShadow || traceVisibility(shadowOrig, bestLs.dir, 1e-4, tMax)) {
+                    if (!bestLs.castShadow
+                        || traceVisibilityEx(shadowOrig, bestLs.dir, 1e-4, tMax, -1.0, lightShadowLinkTag(bestLi)) == 0u) {
                         BsdfEval bestEv = evalBsdf(mat, wo, bestLs.dir);
                         float pSelect = (bestW / wSum) * (float(nScan) / float(numLights)) * pPick;
                         rad += (bestEv.diffuse + bestEv.specular) * bestLs.radiance * bestNoL / max(bestLs.pdf * pSelect, 1e-7);
@@ -246,7 +248,7 @@ static const uint GI_RECONNECTABLE = 1u;
 static const float GI_RECONNECT_ROUGHNESS = 0.25;
 
 float3 giSuffixRadiance(HitSurface h2, EvalMaterial m2, float3 wo2, float3 direct2, float camDist, uint frameIdx,
-                        inout uint rng) {
+                        inout uint rng, bool insert = true) {
     float3 vPos[GI_SUFFIX_BOUNCES + 1u];
     float3 vNorm[GI_SUFFIX_BOUNCES + 1u];
     float vCell[GI_SUFFIX_BOUNCES + 1u];
@@ -302,12 +304,86 @@ float3 giSuffixRadiance(HitSurface h2, EvalMaterial m2, float3 wo2, float3 direc
     float3 L = tail;
     for (int k = int(n) - 1; k >= 0; --k) {
         L = vDirect[k] + vWeight[k] * L;
-        if (k > 0) {
+        if (k > 0 && insert) {
             hashCacheInsert(vPos[k], vNorm[k], vCell[k], L, frameIdx);
             hashCacheInsert(vPos[k], vNorm[k], vCell[k] * 2.5, L, frameIdx);
         }
     }
     return L;
+}
+
+// ReSTIR PT random replay shift (Lin et al. 2022) for a sample whose x2 is not a reconnection vertex (glossy, metal,
+// glass): the sample keeps its path's 31-bit random seed (GiReservoir.pad bits 1..31), and its path is replayed
+// from another visible point with the same random numbers. The first direction is a cosine sample in the visible
+// point's own frame from the same (u1, u2): the same local direction, so its solid-angle Jacobian is 1, and the rest
+// of the path (NEE, suffix) is the same estimator on the same numbers (primary sample space, Jacobian 1).
+static const float GI_REPLAY_EPS = 1e-3;
+
+bool giReconnectable(GiReservoir r) {
+    return (r.pad & GI_RECONNECTABLE) != 0u;
+}
+
+uint giSeed(GiReservoir r) {
+    return r.pad >> 1u;
+}
+
+uint giPathRng(uint seed) {
+    return max(hash32(seed ^ 0x9E3779B9u), 1u);
+}
+
+float giCamDist(float3 v) {
+    return max(length(v - gCam.camPosNear.xyz), 0.05);
+}
+
+// The first bounce of the path with this seed, from visible point (v, n)
+bool giReplayX2(uint seed, float3 v, float3 n, out HitSurface h2, out float3 wi, out uint prng) {
+    prng = giPathRng(seed);
+    float3 T, B;
+    buildOnb(n, T, B);
+    float3 l = sampleCosineHemisphere(rand02(prng));
+    wi = normalize(T * l.x + B * l.y + n * l.z);
+    return traceClosest(offsetRay(v, n), wi, 1e-4, 1e20, h2);
+}
+
+// Replay-domain target (solid angle at the visible point): the radiance cache's luma at x2 (+ eps, so the target is
+// > 0 wherever the path can carry light) times cosV. Deterministic within a frame (no jitter), one function for
+// every replayed sample; the exact radiance is computed only for the sample that is kept (giReplayRadiance).
+float giReplayTargetAt(float3 v, float3 n, float3 x2, float3 n2) {
+    float3 d = x2 - v;
+    float t = length(d);
+    if (t < 1e-4) return 0.0;
+    float cosV = dot(n, d / t);
+    if (cosV <= 0.0) return 0.0;
+    float cell = max(0.08, 0.035 * (giCamDist(v) + t));
+    float3 r;
+    if (hashCacheQueryRaw(x2, n2, cell, r) == 0u) hashCacheQueryRaw(x2, n2, cell * 2.5, r);
+    return (max(luma(r), 0.0) + GI_REPLAY_EPS) * cosV;
+}
+
+// The target of the path with this seed replayed at (v, n); x2 / n2 its new first bounce
+float giReplayTarget(uint seed, float3 v, float3 n, out float3 x2, out float3 n2) {
+    HitSurface h;
+    float3 wi;
+    uint prng;
+    x2 = v;
+    n2 = n;
+    if (!giReplayX2(seed, v, n, h, wi, prng)) return 0.0;
+    x2 = h.pos;
+    n2 = h.shadeNormal;
+    return giReplayTargetAt(v, n, x2, n2);
+}
+
+// The replayed path's radiance at x2 toward (v, n): the same estimator csIndirectGi ran, on the same numbers
+bool giReplayRadiance(uint seed, float3 v, float3 n, out float3 L) {
+    HitSurface h2;
+    float3 wi;
+    uint prng;
+    L = float3(0.0);
+    if (!giReplayX2(seed, v, n, h2, wi, prng)) return false;
+    EvalMaterial m2 = evaluateMaterial(h2, false);
+    float3 direct2 = evalSecondaryDirect(h2, m2, -wi, prng);
+    L = clamp(giSuffixRadiance(h2, m2, -wi, direct2, giCamDist(v), 0u, prng, false), float3(0.0), float3(200.0));
+    return true;
 }
 
 // --- Stage 3A: Trace 1-bounce Diffuse GI (+ Hash Cache) + Glossy/Transmission Specular ---
@@ -356,7 +432,10 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
     if (metallic < 0.99 && transmission < 0.95) {
         float3 T, B;
         buildOnb(N, T, B);
-        float3 wiLocal = sampleCosineHemisphere(rand02(rng));
+        // the path runs on its own random stream from a stored seed, so another pixel can replay it (giReplayX2)
+        uint pathSeed = hash32(rng ^ (idx * 0x27D4EB2Fu)) >> 1u;
+        uint prng = giPathRng(pathSeed);
+        float3 wiLocal = sampleCosineHemisphere(rand02(prng));
         float3 wi = normalize(T * wiLocal.x + B * wiLocal.y + N * wiLocal.z);
 
         HitSurface h2;
@@ -367,9 +446,9 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
 
         if (traceClosest(rayOrig, wi, 1e-4, 1e20, h2)) {
             EvalMaterial m2 = evaluateMaterial(h2, false);
-            float3 direct2 = evalSecondaryDirect(h2, m2, -wi, rng);
+            float3 direct2 = evalSecondaryDirect(h2, m2, -wi, prng);
 
-            sampleRad = giSuffixRadiance(h2, m2, -wi, direct2, camDist, frameIdx, rng);
+            sampleRad = giSuffixRadiance(h2, m2, -wi, direct2, camDist, frameIdx, prng);
             // x2 is a reconnection vertex (its Lo may be reused from another visible point) only where Lo barely
             // depends on direction (rough, not a mirror) and x2 is not too close (the shift's Jacobian stays tame)
             reconnect = m2.roughness >= GI_RECONNECT_ROUGHNESS && m2.metallic < 0.5 && m2.transmission < 0.5
@@ -379,7 +458,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
             hashCacheInsert(h2.pos, m2.normal, cell2, sampleRad, frameIdx);
             hashCacheInsert(h2.pos, m2.normal, cell2 * 2.5, sampleRad, frameIdx);
             samplePos = h2.pos;
-            sampleNorm = m2.normal;
+            sampleNorm = h2.shadeNormal;  // as the replayed sample (giReplayTarget) keys the cache
         } else {
             // 1st-bounce ray missed scene -> went directly to sky/analytic light, which is ALREADY
             // evaluated by Pass 2 (ReSTIR DI). Adding it here would double-count direct lighting!
@@ -400,7 +479,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
         giRes.weightSum = luma(sampleRad) * PI;
         giRes.W = (pHat > 1e-8) ? (PI / NoL) : 0.0;
         giRes.M = 1u;
-        giRes.pad = reconnect ? GI_RECONNECTABLE : 0u;
+        giRes.pad = (reconnect ? GI_RECONNECTABLE : 0u) | (pathSeed << 1u);
     }
     gGiResA[idx] = giRes;
 
@@ -577,13 +656,6 @@ float giSolidToArea(float3 v, float3 sPos, float3 sNorm) {
 
 float giTargetOf(GiReservoir r, float3 v, float3 n) {
     return giTargetA(v, n, r.samplePos, r.sampleNormal, r.sampleRadiance);
-}
-
-// The target of r's sample at another visible point (v, n): the reconnection shift exists only where r's x2 is
-// reconnectable (else its Lo is not the radiance toward v: the shift fails, target 0, and MIS gives the sample to
-// the reservoir it came from)
-float giTargetShifted(GiReservoir r, float3 v, float3 n) {
-    return ((r.pad & GI_RECONNECTABLE) != 0u) ? giTargetOf(r, v, n) : 0.0;
 }
 
 bool giStream(inout GiReservoir acc, GiReservoir r, float pHat, float w, inout uint rng) {
@@ -763,37 +835,83 @@ void csRestirGiSpatial(uint3 tid : SV_DispatchThreadID) {
     }
 
     // Pairwise MIS with confidence weights, as ReSTIR DI's spatial pass (restir_di.slang): a = M_c / k, b = M_i,
-    // each pair's share (a + b) / T; targets in area measure at each reservoir's own shading point.
+    // each pair's share (a + b) / T. A sample is shifted by reconnection at x2 where x2 allows it (targets in area
+    // measure at each reservoir's own shading point), else by random replay (solid-angle targets, Jacobian 1); a
+    // replay traces one ray, so only the first neighbour pair replays (for the others the shift fails both ways).
     GiReservoir combined = center;
     combined.weightSum = 0.0;
     combined.targetPdf = 0.0;
     bool fromNeighbor = false;
-    float pcXc = centerValid ? giTargetOf(center, g.pos, g.N) : 0.0;
+    bool replayed = false;
+    float pcXc = 0.0;
+    float wcBase = 0.0;
+    if (centerValid) {
+        bool rc = giReconnectable(center);
+        pcXc = rc ? giTargetOf(center, g.pos, g.N) : giReplayTargetAt(g.pos, g.N, center.samplePos, center.sampleNormal);
+        wcBase = rc ? center.W * giSolidToArea(center.visiblePos, center.samplePos, center.sampleNormal) : center.W;
+    }
     float mc = (k == 0u) ? 1.0 : 0.0;
     float a = float(center.M) / float(max(k, 1u));
     for (uint i = 0u; i < k; ++i) {
         GiReservoir nb = gGiResB[nbIdx[i]];
+        bool replayPair = (i == 0u);
         float b = float(min(nb.M, 16u));
         float share = (a + b) / max(T, 1.0);
         if (centerValid) {
-            float piXc = giTargetShifted(center, nb.visiblePos, nb.visibleNormal);
+            float piXc = 0.0;
+            if (giReconnectable(center)) {
+                piXc = giTargetOf(center, nb.visiblePos, nb.visibleNormal);
+            } else if (replayPair) {
+                float3 x2, n2;
+                piXc = giReplayTarget(giSeed(center), nb.visiblePos, nb.visibleNormal, x2, n2);
+            }
             float d = a * pcXc + b * piXc;
             mc += d > 0.0 ? share * a * pcXc / d : 0.0;
         }
         if (nb.W > 0.0) {
-            float pcYi = giTargetShifted(nb, g.pos, g.N);
-            float piYi = giTargetOf(nb, nb.visiblePos, nb.visibleNormal);
+            GiReservoir cand = nb;
+            float pcYi = 0.0, piYi, wBase;
+            if (giReconnectable(nb)) {
+                pcYi = giTargetOf(nb, g.pos, g.N);
+                piYi = giTargetOf(nb, nb.visiblePos, nb.visibleNormal);
+                wBase = nb.W * giSolidToArea(nb.visiblePos, nb.samplePos, nb.sampleNormal);
+            } else {
+                piYi = giReplayTargetAt(nb.visiblePos, nb.visibleNormal, nb.samplePos, nb.sampleNormal);
+                wBase = nb.W;
+                if (replayPair) pcYi = giReplayTarget(giSeed(nb), g.pos, g.N, cand.samplePos, cand.sampleNormal);
+            }
             float d = a * pcYi + b * piYi;
             float mi = d > 0.0 ? share * b * piYi / d : 0.0;
-            float wA = nb.W * giSolidToArea(nb.visiblePos, nb.samplePos, nb.sampleNormal);
-            if (giStream(combined, nb, pcYi, mi * pcYi * wA, rng)) fromNeighbor = true;
+            if (giStream(combined, cand, pcYi, mi * pcYi * wBase, rng)) {
+                fromNeighbor = giReconnectable(nb);
+                replayed = !giReconnectable(nb);
+            }
         }
     }
     if (centerValid) {
-        float wA = center.W * giSolidToArea(center.visiblePos, center.samplePos, center.sampleNormal);
-        if (giStream(combined, center, pcXc, mc * pcXc * wA, rng)) fromNeighbor = false;
+        if (giStream(combined, center, pcXc, mc * pcXc * wcBase, rng)) {
+            fromNeighbor = false;
+            replayed = false;
+        }
     }
-    float Wfinal = giFinishW(combined, g.pos, g.N);
+    float Wfinal = 0.0;
+    if (giReconnectable(combined)) {
+        Wfinal = giFinishW(combined, g.pos, g.N);
+    } else if (combined.targetPdf > 0.0) {
+        // solid-angle measure already; the same cap as giFinishW (W * NoS <= 4)
+        float3 toX = combined.samplePos - g.pos;
+        float NoX = max(dot(g.N, toX / max(length(toX), 1e-3)), 1e-3);
+        Wfinal = min(combined.weightSum / combined.targetPdf, 4.0 / NoX);
+    }
+    // a replayed sample keeps its target's approximation only for the weights: its radiance is the replayed path's
+    if (replayed && Wfinal > 0.0) {
+        float3 L;
+        if (giReplayRadiance(giSeed(combined), g.pos, g.N, L)) {
+            combined.sampleRadiance = L;
+        } else {
+            Wfinal = 0.0;
+        }
+    }
 
     // Visibility: a sample taken from a neighbour must be visible from THIS point, else it lights through walls
     // and creases (bright off-surface bleed). One shadow ray.

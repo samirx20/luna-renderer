@@ -14,6 +14,7 @@ pub mod ser;
 pub mod sms;
 pub mod sparse_tex;
 pub mod spectral;
+pub mod subdiv_gpu;
 pub mod tex_cache;
 pub mod textures;
 pub mod types;

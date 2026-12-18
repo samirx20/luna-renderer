@@ -634,6 +634,65 @@ void DisplaceMeshCrackFree(
     outFaceOfTri = std::move(faces);
 }
 
+// Luna rank 15: DisplaceMeshCrackFree's three passes for a camera dicing, on the engine's GPU
+// (rt_subdiv_gpu_displace), welded by the dicing's geometric points (RtSubdivDiced::geoOfVertex) instead of quantised
+// positions: every UV-seam copy of a point gets one summed face normal and one mean height, so the displaced surface
+// stays watertight. Same heights (image bilinear on `st`, or the procedural kind on the position), same mid / scale,
+// same normal and tangent rebuild. No uniform pre-refinement (a dicing is already camera-dense) and no final weld (the
+// dicing is welded). False, outputs empty, when it cannot run: the caller displaces on the CPU.
+bool DisplaceDicedOnGpu(RtRenderer *rt, RtSubdivDiced const &dc, RtMaterialData const &md, int imgW, int imgH,
+                        std::vector<float> const *imgPix, uint64_t imgKey, std::vector<RtHostVertex> &outVerts,
+                        std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaces)
+{
+    outVerts.clear();
+    outIndices.clear();
+    outFaces.clear();
+    size_t const nv = dc.vertices.size();
+    if (!rt || nv == 0 || dc.indices.empty() || dc.geoCount == 0 || dc.geoOfVertex.size() != nv) return false;
+    constexpr size_t kF = RT_SUBDIV_GPU_VERTEX_FLOATS;
+    std::vector<float> packed(nv * kF);
+    for (size_t i = 0; i < nv; ++i) {
+        RtHostVertex const &v = dc.vertices[i];
+        float *g = &packed[i * kF];
+        for (int k = 0; k < 3; ++k) {
+            g[0 + k] = v.pos[k];
+            g[3 + k] = v.normal[k];
+        }
+        for (int k = 0; k < 4; ++k) g[6 + k] = v.tangent[k];
+        g[10] = v.uv[0];
+        g[11] = v.uv[1];
+    }
+    bool const useImg = imgPix && !imgPix->empty() && imgW > 0 && imgH > 0 &&
+                        imgPix->size() >= size_t(imgW) * size_t(imgH);
+    RtSubdivGpuDisplaceDesc dd{};
+    dd.height_key = useImg ? imgKey : 0;
+    dd.height = useImg ? imgPix->data() : nullptr;
+    dd.height_w = useImg ? uint32_t(imgW) : 0u;
+    dd.height_h = useImg ? uint32_t(imgH) : 0u;
+    dd.scale = md.displacementScale;
+    dd.mid = md.displacementMid;
+    dd.proc_kind = md.displacementProcKind;
+    dd.proc_scale = md.displacementProcScale;
+    dd.proc_detail = md.displacementProcDetail;
+    dd.proc_roughness = md.displacementProcRoughness;
+    if (!rt_subdiv_gpu_displace(rt, packed.data(), uint32_t(nv), dc.indices.data(), uint32_t(dc.indices.size()),
+                                dc.geoOfVertex.data(), dc.geoCount, &dd))
+        return false;
+    outVerts = dc.vertices;
+    for (size_t i = 0; i < nv; ++i) {
+        float const *g = &packed[i * kF];
+        RtHostVertex &v = outVerts[i];
+        for (int k = 0; k < 3; ++k) {
+            v.pos[k] = g[0 + k];
+            v.normal[k] = g[3 + k];
+        }
+        for (int k = 0; k < 3; ++k) v.tangent[k] = g[6 + k];  // w (handedness) kept
+    }
+    outIndices = dc.indices;
+    outFaces = dc.faceOfTri;
+    return true;
+}
+
 uint64_t ComputeMatDispHash(RtMaterialData const &m)
 {
     if (m.displacementMethod < 2 || std::abs(m.displacementScale) < 1e-6f) return 0ULL;
@@ -1788,11 +1847,27 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
             }
             bool const hImg = !heights.tiles.empty();
             if (hImg || boundMat->displacementProcKind != 0) {
-                DisplaceMeshCrackFree(
-                    baseVerts, baseIndices, baseMask, baseFaces, diced, m.hasUv1, *boundMat,
-                    hImg ? &heights : nullptr,
-                    dispVerts, dispIndices, dispMask, dispFaces
-                );
+                // Luna rank 15: a camera dicing displaces on the GPU (watertight by its geometric points); the CPU
+                // path when there is no dicing, no GPU dicer, a UDIM height set (the GPU samples one picture), or the
+                // GPU call fails
+                bool gpuDisplaced = false;
+                bool const udim = boundMat->displacementTex.find("<UDIM>") != std::string::npos ||
+                                  boundMat->displacementTex.find("<udim>") != std::string::npos;
+                if (diced && subCam && subCam->gpu && !udim) {
+                    // the height picture's cache entry (_heightCache, keyed by its path) names it for the engine
+                    auto const *tile = hImg ? &heights.tiles.front() : nullptr;
+                    uint64_t const imgKey = tile ? (uint64_t(std::hash<std::string>{}(boundMat->displacementTex)) | 1u) : 0u;
+                    gpuDisplaced = DisplaceDicedOnGpu(subCam->gpu, dc, *boundMat, tile ? tile->w : 0,
+                                                      tile ? tile->h : 0, tile ? tile->pix : nullptr, imgKey,
+                                                      dispVerts, dispIndices, dispFaces);
+                }
+                if (!gpuDisplaced) {
+                    DisplaceMeshCrackFree(
+                        baseVerts, baseIndices, baseMask, baseFaces, diced, m.hasUv1, *boundMat,
+                        hImg ? &heights : nullptr,
+                        dispVerts, dispIndices, dispMask, dispFaces
+                    );
+                }
                 useDisplaced = !dispVerts.empty();
             }
         }
@@ -2437,6 +2512,10 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         // the per-mesh triangle cap follows the card (2 M on a 4 GB laptop, tens of millions on 80 GB+), measured once
         if (_diceTriBudget == 0) _diceTriBudget = RtSubdivCamera::TriangleBudget(rt_vram_free_headroom(_rt));
         subCam.maxTriangles = _diceTriBudget;
+        // Luna rank 15: steps 2-4 of the dicing (and the displacement of a dicing) on the GPU; the CPU path stays the
+        // fallback per mesh. rostrum:rt:adaptive_subdiv_gpu = false dices on the CPU only.
+        if (_delegate->SettingBool("rostrum:rt:adaptive_subdiv_gpu", true) && rt_subdiv_gpu_available(_rt))
+            subCam.gpu = _rt;
     }
 
     // Wave 24: a final render that will be denoised: OIDN's DLL load + device init run on a worker thread meanwhile

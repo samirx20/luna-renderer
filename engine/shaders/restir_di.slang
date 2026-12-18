@@ -70,11 +70,22 @@ bool updateDiRes(inout DiReservoir r, uint lightIdx, float3 samplePos, float3 ra
 
 // Target p_hat of a reservoir sample at shading point (pos, mat, wo): luma(f * Le * NoL * G), G = cosL / d^2 for a
 // local light (area measure), 1 for dome / distant. geom returns G, so shading is f * Le * NoL * G * W.
-float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, out float3 dir, out float dist, out float geom) {
+// Light linking (as the path tracer): a linked light lights only the instances in its set; the dome lights all
+bool diReaches(DiReservoir s, uint inst) {
+    return s.lightIdx == RES_DOME || lightReachesInstance(gLights[s.lightIdx], inst);
+}
+
+// Shadow linking: a shadow ray toward a shadow-linked light is blocked only by that light's blocker set
+bool diVisible(DiReservoir s, float3 orig, float3 dir, float tMax) {
+    uint tag = (s.lightIdx == RES_DOME) ? 0u : lightShadowLinkTag(s.lightIdx);
+    return traceVisibilityEx(orig, dir, 1e-4, tMax, -1.0, tag) == 0u;
+}
+
+float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, uint inst, out float3 dir, out float dist, out float geom) {
     dir = float3(0, 1, 0);
     dist = 1e20;
     geom = 0.0;
-    if (s.lightIdx == RES_INVALID) return 0.0;
+    if (s.lightIdx == RES_INVALID || !diReaches(s, inst)) return 0.0;
     geom = diGeom(s, pos, dir, dist);
     float NoL = dot(mat.normal, dir);
     if (NoL <= 1e-5 || geom <= 0.0) return 0.0;
@@ -82,10 +93,10 @@ float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, out f
     return max(luma((ev.diffuse + ev.specular) * s.radiance * NoL * geom), 0.0);
 }
 
-float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo) {
+float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, uint inst) {
     float3 dir;
     float dist, geom;
-    return evalDiTarget(s, pos, mat, wo, dir, dist, geom);
+    return evalDiTarget(s, pos, mat, wo, inst, dir, dist, geom);
 }
 
 // W caps at 50 in solid-angle terms (W * G), as before the area measure.
@@ -114,6 +125,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
     float3 pos, wo;
     float linDepth;
     EvalMaterial mat = gbufMaterial(px, pos, wo, linDepth);
+    uint inst = gbufInstance(px);
 
     DiReservoir res = emptyDiRes();
     uint numLights = gCam.sceneParams.x;
@@ -155,6 +167,10 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
             }
         } else if (uPick < pDome + pDist) {
             uint li = min(uint(rand01(rng) * float(firstLocal)), firstLocal - 1u);
+            if (!lightReachesInstance(gLights[li], inst)) {
+                res.M += 1u;
+                continue;
+            }
             LightSample ls;
             if (sampleAnalyticLight(li, pos, rand02(rng), ls)) {
                 float NoL = dot(mat.normal, ls.dir);
@@ -184,6 +200,10 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
                 li = firstLocal + min(uint(rand01(rng) * float(numLocal)), numLocal - 1u);
             }
             GpuLight gl = gLights[li];
+            if (!lightReachesInstance(gl, inst)) {
+                res.M += 1u;
+                continue;
+            }
             uint lt = asuint(gl.posType.w);
             float maxR = (lt == LIGHT_RECT) ? 0.6 * (gl.tangentWidth.w + gl.bitangentHeight.w) : gl.tangentWidth.w;
             if (dot(mat.normal, gl.posType.xyz - pos) <= (-maxR - 1e-4)) {
@@ -227,7 +247,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
             diGeom(res, pos, dir, dist);
             float3 orig = offsetRay(pos, mat.normal);
             float tMax = (dist > 1e10) ? 1e20 : max(dist - 2e-3, 1e-4);
-            if (!traceVisibility(orig, dir, 1e-4, tMax)) {
+            if (!diVisible(res, orig, dir, tMax)) {
                 res.W = 0.0;
                 res.weightSum = 0.0;
             }
@@ -260,6 +280,7 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
     float3 pos, wo;
     float linDepth;
     EvalMaterial mat = gbufMaterial(px, pos, wo, linDepth);
+    uint inst = gbufInstance(px);
 
     float2 motion = gGbufMotion[px].xy;
     float2 prevUv = (float2(px) + 0.5) / float2(W, H) + motion;
@@ -294,7 +315,7 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
                     mc * curr.targetPdf * curr.W, rng);
     }
     if (clampedM > 0u && prev.lightIdx != RES_INVALID && prev.W > 0.0) {
-        float pHat = evalDiTarget(prev, pos, mat, wo);
+        float pHat = evalDiTarget(prev, pos, mat, wo, inst);
         float denom = Mp * prev.targetPdf + Mc * pHat;
         float mp = denom > 0.0 ? Mp * prev.targetPdf / denom : 0.0;
         updateDiRes(combined, prev.lightIdx, prev.samplePos, prev.radiance, prev.flags, pHat, mp * pHat * prev.W, rng);
@@ -329,6 +350,7 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
     float3 pos, wo;
     float linDepth;
     EvalMaterial mat = gbufMaterial(px, pos, wo, linDepth);
+    uint inst = gbufInstance(px);
 
     DiReservoir center = gDiResB[idx];
     bool centerValid = center.lightIdx != RES_INVALID && center.W > 0.0;
@@ -374,12 +396,12 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
         float nDepth;
         EvalMaterial nMat = gbufMaterial(nbPx[i], nPos, nWo, nDepth);
         if (centerValid) {
-            float piXc = evalDiTarget(center, nPos, nMat, nWo);
+            float piXc = evalDiTarget(center, nPos, nMat, nWo, gbufInstance(nbPx[i]));
             float d = a * pcXc + b * piXc;
             mc += d > 0.0 ? share * a * pcXc / d : 0.0;
         }
         if (nb.lightIdx != RES_INVALID && nb.W > 0.0) {
-            float pcYi = evalDiTarget(nb, pos, mat, wo);
+            float pcYi = evalDiTarget(nb, pos, mat, wo, inst);
             float piYi = nb.targetPdf;
             float d = a * pcYi + b * piYi;
             float mi = d > 0.0 ? share * b * piYi / d : 0.0;
@@ -409,7 +431,7 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
         if (fromNeighbor && (combined.flags & 4u) == 0u) {
             float3 orig = offsetRay(pos, mat.normal);
             float tMax = (dist > 1e10) ? 1e20 : max(dist - 2e-3, 1e-4);
-            vis = traceVisibility(orig, dir, 1e-4, tMax);
+            vis = diVisible(combined, orig, dir, tMax);
         }
 
         if (vis) {

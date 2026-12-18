@@ -432,6 +432,52 @@ static void TestMalformed()
     CHECK(!DiceAdaptive(uvBad, Cam(4.0f), DiceSettings{}, d, &err));
 }
 
+// 7. Geometric point ids (the GPU displacement's weld) and the GPU cage package (Luna rank 15).
+static void TestGeoAndGpuCage()
+{
+    ControlMesh m = Cube();
+    SeamUVs(m);
+    DicedMesh d = Dice(m, Cam(4.0f));
+    CHECK(d.geoOfVertex.size() == d.positions.size());
+    // one point id per position: every UV-seam copy of a point shares it, distinct points never do
+    std::map<uint32_t, std::array<uint32_t, 3>> posOf;
+    std::map<std::array<uint32_t, 3>, uint32_t> geoAt;
+    size_t badRange = 0, badShare = 0;
+    for (size_t i = 0; i < d.positions.size(); ++i) {
+        uint32_t g = d.geoOfVertex[i];
+        if (g >= d.geoCount) ++badRange;
+        std::array<uint32_t, 3> k = {FBits(d.positions[i].x), FBits(d.positions[i].y), FBits(d.positions[i].z)};
+        auto [it, isNew] = posOf.emplace(g, k);
+        if (!isNew && it->second != k) ++badShare;
+        auto [jt, isNewPos] = geoAt.emplace(k, g);
+        if (!isNewPos && jt->second != g) ++badShare;
+    }
+    CHECK(badRange == 0);
+    CHECK(badShare == 0);
+    CHECK(posOf.size() < d.positions.size());  // the seams split vertices, not points
+
+    GpuCage gc;
+    std::string err;
+    CHECK(BuildGpuCage(m, DiceSettings{}, gc, &err));
+    CHECK(gc.numFaces == d.stats.baseQuads);
+    CHECK(gc.baseLevels == d.stats.baseLevels);
+    CHECK(gc.hasUv);
+    CHECK(gc.numCornerSlots > gc.numVerts);  // seam corners: one slot per (vertex, UV vertex)
+    CHECK(gc.numEdgeSlots > gc.numEdges);
+    CHECK(gc.values.size() == size_t(gc.numVerts) * 3 + size_t(gc.numUvVerts) * 2);
+    size_t prev = 0, badOrder = 0;
+    for (int sec = 0; sec < GpuCage::kSections; ++sec) {
+        if (gc.offsets[size_t(sec)] < prev || gc.offsets[size_t(sec)] > gc.words.size()) ++badOrder;
+        prev = gc.offsets[size_t(sec)];
+    }
+    CHECK(badOrder == 0);
+    // every face corner / side has its incidence entry once
+    CHECK(gc.words[gc.offsets[28] + gc.numCornerSlots] == gc.numFaces * 4);
+    CHECK(gc.words[gc.offsets[34] + gc.numEdgeSlots] == gc.numFaces * 4);
+    std::printf("gpu cage: %u quads, %u corner slots, %u edge slots, %zu words\n", gc.numFaces, gc.numCornerSlots,
+                gc.numEdgeSlots, gc.words.size());
+}
+
 int main()
 {
     TestSmoothCube();
@@ -441,6 +487,7 @@ int main()
     TestBudgetCap();
     TestFaceOfTri();
     TestMalformed();
+    TestGeoAndGpuCage();
     if (g_fail) {
         std::fprintf(stderr, "subdiv_adaptive_test: %d check(s) failed\n", g_fail);
         return 1;

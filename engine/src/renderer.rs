@@ -2183,6 +2183,10 @@ pub struct RtRenderer {
     pub cinema_post: Option<crate::cinema_post::CinemaPostState>,
     /// Wave 24: CinemaPostState::new failed once (no retry every frame).
     cinema_post_failed: bool,
+    /// Luna rank 15: the GPU Catmull-Clark dicer (subdiv_gpu.rs), made on the first rt_subdiv_gpu_* call.
+    pub subdiv_gpu: Option<crate::subdiv_gpu::SubdivGpu>,
+    /// SubdivGpu::new failed once: hydra dices on the CPU from then on (no retry per mesh).
+    pub subdiv_gpu_failed: bool,
     pub pipeline_cache_store: PersistentPipelineCache,
 
     // Luna Raster (raster.rs): the viewport's solid / wireframe / pick pass, and the deferred BLAS / TLAS.
@@ -2714,6 +2718,8 @@ impl RtRenderer {
             hash_cache_dirty: true,
             cinema_post,
             cinema_post_failed: false,
+            subdiv_gpu: None,
+            subdiv_gpu_failed: false,
             pipeline_cache_store,
             view_mode: ViewMode::Rendered,
             raster_opts: RasterOptions::default(),
@@ -10761,6 +10767,7 @@ impl Drop for RtRenderer {
         if let Some(b) = self.guide_count_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.spectral_table_buf.take() { b.destroy(&self.ctx); }
         if let Some(mut cp) = self.cinema_post.take() { cp.destroy(&self.ctx); }
+        if let Some(mut sg) = self.subdiv_gpu.take() { sg.destroy(&self.ctx); }
         if let Some(td) = self.temporal.take() { td.destroy(&self.ctx); }
         if let Some(b) = self.deep_buf.take() { b.destroy(&self.ctx); }
         if let Some(mut d) = self.dlss_rr.take() { d.destroy(&self.ctx); }

@@ -160,6 +160,9 @@ struct RtSubdivCamera {
     size_t maxTriangles = 2000000;
     int maxBaseLevels = 7;          // global Catmull-Clark levels a semi-sharp crease may ask for (the triangle cap
                                     // lowers them when the refined cage alone would break it)
+    // Luna rank 15: the engine whose GPU dicer runs steps 2-4 (engine subdiv_gpu.rs); null = dice on the CPU. A GPU
+    // failure falls back to the CPU (DiceAdaptive) for that mesh. rostrum:rt:adaptive_subdiv_gpu = false keeps it null.
+    RtRenderer *gpu = nullptr;
 
     // Triangle cap for one diced mesh when `freeVramBytes` of VRAM are free (0 = unknown -> 2 M, the 4 GB size): a
     // sixteenth of it at kDicedTriBytes a triangle (vertices, index, BLAS share, face map), never under 2 M, at most
@@ -195,6 +198,11 @@ struct RtSubdivDiced {
     std::vector<RtHostVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<uint32_t> faceOfTri;   // authored (Hydra) face of each triangle
+    // Each vertex's geometric point (DicedMesh::geoOfVertex: UV-seam copies share one), [0, geoCount): the GPU
+    // displacement welds by it (one normal, one height per point: watertight). Empty = displace on the CPU.
+    std::vector<uint32_t> geoOfVertex;
+    uint32_t geoCount = 0;
+    bool onGpu = false;                // the GPU dicer made it (Luna rank 15), else DiceAdaptive
     RtSubdivStats stats;
     uint64_t key = 0;                  // 0 = nothing diced yet
     uint32_t version = 0;
@@ -252,15 +260,19 @@ struct RtMeshData;
 // + triangle indices (counter-clockwise) + each triangle's authored face. Returns false, leaving the outputs empty,
 // when the cage is empty, the camera is not Valid() or DiceAdaptive rejects the input: the caller keeps the plain
 // triangulation.
+// outGeoOfVertex / outGeoCount (optional): each vertex's geometric point (RtSubdivDiced::geoOfVertex).
 bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtHostVertex> &outVerts,
                               std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri,
-                              RtSubdivStats *stats = nullptr);
+                              RtSubdivStats *stats = nullptr, std::vector<uint32_t> *outGeoOfVertex = nullptr,
+                              uint32_t *outGeoCount = nullptr);
 
 // Dices mesh `m` for a WORLD-space camera, through the cache in m.subdivDiced (re-dices only when its key changes).
 // The camera is taken into the mesh's object space through the instance nearest the eye (all instances share one
 // BLAS, so the nearest one sets the density; with several instances the frustum test is off). Returns true when
 // m.subdivDiced holds a valid result for this camera; false = use m.vertices / m.indices (no cage, no camera, or a
-// mesh whose uv1 / vertex colour / clay mask the dicing does not carry). Call under RtScene::lock.
+// mesh whose uv1 / vertex colour / clay mask the dicing does not carry). Call under RtScene::lock. With
+// worldCam.gpu the engine's GPU dicer dices (the refined cage uploaded once per geometry version), the CPU path when
+// it fails.
 bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam);
 
 // A live sculpt step's rows into a mesh's host vertices in place (core hydra.cpp Hydra::write_rows -> delegate.cpp

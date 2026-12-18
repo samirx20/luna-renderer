@@ -66,7 +66,8 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
     gOutDepth[px] = depth;
     gOutAlbedo[px] = float4(mat.baseColor, mat.metallic);
     gOutNormal[px] = float4(mat.normal, mat.roughness);
-    gGbufPosObj[px] = float4(hit.pos, asfloat(hit.objectId));
+    // .w: the instance (gbuf_material.slang gbufInstance: its material, and light linking in ReSTIR DI)
+    gGbufPosObj[px] = float4(hit.pos, asfloat(hit.instanceIdx));
     // Store motion.xy, linear hit.t, and packed materialIdx + instanceIdx
     gGbufMotion[px] = float4(motion.x, motion.y, hit.t, float(hit.materialIdx));
     // the rest of the material the viewport's lighting passes shade with (gbuf_material.slang)

@@ -39,6 +39,9 @@
 //   seam splits vertices exactly where the UVs differ.
 //   Normals: patch normals (dP/du x dP/dv), accumulated over the faces that share a vertex, then normalised.
 //   Winding: output triangles keep the control faces' orientation (counter-clockwise faces -> counter-clockwise tris).
+//   GPU (Luna rank 15): BuildGpuCage packs step 1's refined cage once per topology; engine subdiv_gpu.rs runs steps
+//   2-4 (patches, edge factors, the cap's binary search over a GPU triangle count, tessellation) with the same
+//   formulas, vertex sharing and point numbering. DiceAdaptive stays the CPU fallback and the reference.
 #pragma once
 
 #include <algorithm>
@@ -140,6 +143,11 @@ struct DicedMesh {
     std::vector<Vec2> uvs;            // empty when the control mesh has no face-varying UVs
     std::vector<uint32_t> indices;    // triangle list
     std::vector<uint32_t> faceOfTri;  // control face index of each triangle
+    // The geometric point of each vertex: UV-seam copies of one point share it (ids [0, refined vertices) = corners,
+    // then each refined edge's inner points in edge order, then each quad's inner grid in emit order). Displacement
+    // welds by it (one normal and one height per point: watertight); the GPU dicer numbers points the same way.
+    std::vector<uint32_t> geoOfVertex;
+    uint32_t geoCount = 0;
     DiceStats stats;
 };
 
@@ -598,11 +606,24 @@ inline uint64_t EdgePointKey(uint32_t e, uint32_t idx) { return kKeyEdge | (uint
 
 }  // namespace detail
 
-// Main entry. Returns false (with err) on malformed input; an empty mesh returns true with nothing emitted.
-inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSettings const &settings, DicedMesh &out,
-                         std::string *err = nullptr) {
-    using namespace detail;
-    out = DicedMesh{};
+namespace detail {
+
+// Step 1's result: the all-quad refined cage (camera independent). DiceAdaptive dices it for a camera; BuildGpuCage
+// packs it for the GPU dicer (engine subdiv_gpu.rs), which runs steps 2-4 there.
+struct RefinedCage {
+    Topo topo;
+    std::vector<Vec3> pos;
+    bool hasUv = false;
+    Topo uvTopo;  // UV topology (same faces), when hasUv
+    std::vector<Vec2> uvs;
+    int levels = 0;
+};
+
+// Step 1: control topology, creases / corners, UV topology and the base Catmull-Clark levels. Returns false (with
+// err) on malformed input; an empty mesh returns true with rc.topo holding no faces.
+inline bool RefineForDicing(ControlMesh const &in, DiceSettings const &settings, RefinedCage &rc,
+                            std::string *err = nullptr) {
+    rc = RefinedCage{};
     auto fail = [&](char const *msg) {
         if (err) *err = msg;
         return false;
@@ -711,11 +732,15 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
     size_t quads1 = t0.faceVerts.size();  // quads after level 1
     while (levels > 1 && quads1 * (size_t(1) << (2 * (levels - 1))) * 2 > settings.maxTriangles) --levels;
 
-    Topo topo = std::move(t0);
-    std::vector<Vec3> pos = in.positions;
+    Topo &topo = rc.topo;
+    std::vector<Vec3> &pos = rc.pos;
+    Topo &uvTopo = rc.uvTopo;
+    std::vector<Vec2> &uvs = rc.uvs;
+    topo = std::move(t0);
+    pos = in.positions;
     SharpMap sharp = std::move(sharp0);
-    Topo uvTopo = std::move(u0);
-    std::vector<Vec2> uvs = std::move(uvVals);
+    uvTopo = std::move(u0);
+    uvs = std::move(uvVals);
     for (int l = 0; l < levels; ++l) {
         Topo c;
         std::vector<Vec3> cp;
@@ -733,6 +758,27 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
             uvs = std::move(cuv);
         }
     }
+    rc.hasUv = hasUv;
+    rc.levels = levels;
+    return true;
+}
+
+}  // namespace detail
+
+// Main entry. Returns false (with err) on malformed input; an empty mesh returns true with nothing emitted.
+inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSettings const &settings, DicedMesh &out,
+                         std::string *err = nullptr) {
+    using namespace detail;
+    out = DicedMesh{};
+    RefinedCage rc;
+    if (!RefineForDicing(in, settings, rc, err)) return false;
+    if (rc.topo.faceCount.empty()) return true;
+    Topo const &topo = rc.topo;
+    std::vector<Vec3> const &pos = rc.pos;
+    Topo const &uvTopo = rc.uvTopo;
+    std::vector<Vec2> const &uvs = rc.uvs;
+    bool const hasUv = rc.hasUv;
+    int const levels = rc.levels;
     uint32_t nf = uint32_t(topo.faceCount.size());
     uint32_t ne = uint32_t(topo.edgeV0.size());
     out.stats.baseLevels = levels;
@@ -822,16 +868,25 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
         }
     }
 
+    // ---- geometric point ids (DicedMesh::geoOfVertex)
+    std::vector<uint32_t> edgeGeoBase(ne, 0);
+    uint32_t geoNext = topo.numVerts;
+    for (uint32_t e = 0; e < ne; ++e) {
+        edgeGeoBase[e] = geoNext;
+        geoNext += edgeSeg[e] - 1;
+    }
+
     // ---- emit
     out.indices.reserve(tris * 3);
     out.faceOfTri.reserve(tris);
     std::unordered_map<std::pair<uint64_t, uint64_t>, uint32_t, PairHash> shared;
     shared.reserve(size_t(topo.numVerts) + size_t(ne) * 2);
-    auto newVertex = [&](Vec3 p, Vec2 uv) -> uint32_t {
+    auto newVertex = [&](Vec3 p, Vec2 uv, uint32_t geo) -> uint32_t {
         uint32_t id = uint32_t(out.positions.size());
         out.positions.push_back(p);
         out.normals.push_back(Vec3{});
         if (hasUv) out.uvs.push_back(uv);
+        out.geoOfVertex.push_back(geo);
         return id;
     };
     auto addNormal = [&](uint32_t id, uint32_t f, float u, float v) {
@@ -868,7 +923,7 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
             uint32_t id;
             if (it == shared.end()) {
                 Vec2 uv = hasUv ? U.corner[uvTopo.faceVerts[us + k]] : Vec2{};
-                id = newVertex(P.corner[v], uv);
+                id = newVertex(P.corner[v], uv, v);
                 shared.emplace(key, id);
             } else {
                 id = it->second;
@@ -897,7 +952,7 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
                 if (it == shared.end()) {
                     Vec3 p = EvalCubic(edgeCurve[e], float(ci) / float(m));
                     Vec2 uv = hasUv ? EvalCubic(uvEdgeCurve[ue], float(cui) / float(m)) : Vec2{};
-                    id = newVertex(p, uv);
+                    id = newVertex(p, uv, edgeGeoBase[e] + ci - 1);
                     shared.emplace(key, id);
                 } else {
                     id = it->second;
@@ -922,7 +977,7 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
                 float u = float(i) / float(q.nu), v = float(j) / float(q.nv);
                 Vec3 p = EvalPatch(P.patch[f], u, v);
                 Vec2 uv = hasUv ? EvalPatch(U.patch[f], u, v) : Vec2{};
-                uint32_t id = newVertex(p, uv);
+                uint32_t id = newVertex(p, uv, geoNext++);
                 addNormal(id, f, u, v);
                 grid[size_t(i - 1) + size_t(j - 1) * gw] = id;
             }
@@ -961,8 +1016,197 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
         }
     }
     for (auto &n : out.normals) n = NormalizeOr(n, Vec3{0.0f, 0.0f, 1.0f});
+    out.geoCount = geoNext;
     out.stats.triangles = out.faceOfTri.size();
     out.stats.vertices = out.positions.size();
+    return true;
+}
+
+// ---- GPU dicing (Luna rank 15): step 1 here, steps 2-4 on the GPU (engine shaders/subdiv_dice.slang) ----
+//
+// The refined cage packed as one u32 blob + one f32 blob, uploaded once per refined topology (engine
+// rt_subdiv_gpu_set_cage); only the camera steps rerun per dicing. Sections (GpuCage::offsets index, each an array
+// of u32 in `words`; the same numbering as subdiv_dice.slang S_*):
+//   geometry set  0 faceVerts[4F]  1 faceEdges[4F]  2 edgeV0[E]  3 edgeV1[E]  4 edgeFace0[E]  5 edgeFace1[E]
+//                 6 edgeFlags[E] (bit 0: sharp for the patch build: edgeSharp > 0 or not 2 faces)
+//                 7 vEdgeStart[V+1]  8 vEdges  9 vFaceStart[V+1]  10 vFaces  11 vFlags[V] (bit 0: corner sharpness)
+//   UV set        12..23, the same twelve arrays for the UV topology (empty without UVs)
+//   24 faceOrigin[F]
+//   output-vertex sharing (DiceAdaptive's shared map, made once instead of per dicing):
+//   25 cornerSlot[4F]: the corner vertex of face f corner k; one slot per distinct (vertex, UV vertex)
+//   26 slotVertex[C]  27 slotUvVertex[C]  28 slotIncStart[C+1]  29 slotInc (f * 4 + k, ascending f: the normal sum
+//      runs in DiceAdaptive's order)
+//   30 edgeSlot[4F]: the side points of face f side k; one slot per distinct (edge, UV edge, UV direction flip)
+//   31 edgeSlotEdge[S]  32 edgeSlotUvEdge[S]  33 edgeSlotFlip[S] (1: the UV edge runs against the edge)
+//   34 edgeSlotIncStart[S+1]  35 edgeSlotInc (f * 4 + k, ascending f)
+// `values`: refined positions (xyz per vertex), then refined UVs (xy per UV vertex) from uvValueOffset.
+struct GpuCage {
+    static constexpr int kSections = 36;
+    uint32_t numVerts = 0, numFaces = 0, numEdges = 0;
+    uint32_t numUvVerts = 0, numUvEdges = 0;
+    uint32_t numCornerSlots = 0, numEdgeSlots = 0;
+    bool hasUv = false;
+    int baseLevels = 0;
+    std::array<uint32_t, kSections> offsets{};
+    std::vector<uint32_t> words;
+    std::vector<float> values;
+    uint32_t uvValueOffset = 0;
+};
+
+namespace detail {
+
+inline void PutTopoSections(GpuCage &g, int first, Topo const &t) {
+    auto put = [&](int sec, std::vector<uint32_t> const &v) {
+        g.offsets[size_t(sec)] = uint32_t(g.words.size());
+        g.words.insert(g.words.end(), v.begin(), v.end());
+    };
+    size_t ne = t.edgeV0.size();
+    std::vector<uint32_t> edgeFlags(ne, 0u), vFlags(t.numVerts, 0u);
+    for (size_t e = 0; e < ne; ++e) edgeFlags[e] = (t.edgeSharp[e] > 0.0f || t.edgeFaceCount[e] != 2) ? 1u : 0u;
+    for (uint32_t v = 0; v < t.numVerts; ++v)
+        vFlags[v] = (v < t.cornerSharp.size() && t.cornerSharp[v] > 0.0f) ? 1u : 0u;
+    put(first + 0, t.faceVerts);
+    put(first + 1, t.faceEdges);
+    put(first + 2, t.edgeV0);
+    put(first + 3, t.edgeV1);
+    put(first + 4, t.edgeFace0);
+    put(first + 5, t.edgeFace1);
+    put(first + 6, edgeFlags);
+    put(first + 7, t.vEdgeStart);
+    put(first + 8, t.vEdges);
+    put(first + 9, t.vFaceStart);
+    put(first + 10, t.vFaces);
+    put(first + 11, vFlags);
+}
+
+// CSR of (f * 4 + k) incidences per slot, in ascending face order (`slotOf` is per face side / corner).
+inline void SlotIncidence(std::vector<uint32_t> const &slotOf, uint32_t numSlots, std::vector<uint32_t> &start,
+                          std::vector<uint32_t> &inc) {
+    start.assign(size_t(numSlots) + 1, 0u);
+    for (uint32_t s : slotOf) ++start[size_t(s) + 1];
+    for (uint32_t i = 0; i < numSlots; ++i) start[i + 1] += start[i];
+    inc.assign(slotOf.size(), 0u);
+    std::vector<uint32_t> fill(start.begin(), start.end() - 1);
+    for (size_t i = 0; i < slotOf.size(); ++i) inc[fill[slotOf[i]]++] = uint32_t(i);
+}
+
+}  // namespace detail
+
+// Step 1 (DiceAdaptive's own RefineForDicing, so both paths dice the same cage) packed for the GPU dicer. Only
+// `settings`' base-level fields and maxTriangles matter here (they choose the levels). Returns false (with err) on
+// malformed input; an empty mesh returns true with numFaces = 0.
+inline bool BuildGpuCage(ControlMesh const &in, DiceSettings const &settings, GpuCage &out,
+                         std::string *err = nullptr) {
+    using namespace detail;
+    out = GpuCage{};
+    RefinedCage rc;
+    if (!RefineForDicing(in, settings, rc, err)) return false;
+    Topo const &t = rc.topo;
+    uint32_t nf = uint32_t(t.faceCount.size());
+    if (nf == 0) return true;
+    for (uint32_t f = 0; f < nf; ++f)
+        if (t.faceCount[f] != 4 || t.faceStart[f] != 4 * f) {
+            if (err) *err = "refined cage is not all quads";
+            return false;
+        }
+    bool const hasUv = rc.hasUv;
+    Topo const &ut = rc.uvTopo;
+    out.numVerts = t.numVerts;
+    out.numFaces = nf;
+    out.numEdges = uint32_t(t.edgeV0.size());
+    out.hasUv = hasUv;
+    out.baseLevels = rc.levels;
+    out.numUvVerts = hasUv ? ut.numVerts : 0u;
+    out.numUvEdges = hasUv ? uint32_t(ut.edgeV0.size()) : 0u;
+    PutTopoSections(out, 0, t);
+    if (hasUv) {
+        PutTopoSections(out, 12, ut);
+    } else {
+        for (int sec = 12; sec < 24; ++sec) out.offsets[size_t(sec)] = uint32_t(out.words.size());
+    }
+    auto put = [&](int sec, std::vector<uint32_t> const &v) {
+        out.offsets[size_t(sec)] = uint32_t(out.words.size());
+        out.words.insert(out.words.end(), v.begin(), v.end());
+    };
+    put(24, t.faceOrigin);
+
+    // corner slots: DiceAdaptive's (CornerKey(v), CornerKey(uv vertex)) keys
+    std::vector<uint32_t> cornerSlot(size_t(nf) * 4, 0u), slotV, slotUv;
+    {
+        std::unordered_map<uint64_t, uint32_t> ids;
+        ids.reserve(size_t(t.numVerts) * 2);
+        for (uint32_t i = 0; i < nf * 4; ++i) {
+            uint32_t v = t.faceVerts[i];
+            uint32_t uvv = hasUv ? ut.faceVerts[i] : 0u;
+            uint64_t key = (uint64_t(v) << 32) | uvv;
+            auto it = ids.find(key);
+            uint32_t id;
+            if (it == ids.end()) {
+                id = uint32_t(slotV.size());
+                ids.emplace(key, id);
+                slotV.push_back(v);
+                slotUv.push_back(uvv);
+            } else {
+                id = it->second;
+            }
+            cornerSlot[i] = id;
+        }
+    }
+    // edge slots: (edge, UV edge, flip); the side point with canonical index ci has UV index flip ? m - ci : ci
+    std::vector<uint32_t> edgeSlot(size_t(nf) * 4, 0u), esEdge, esUvEdge, esFlip;
+    {
+        std::unordered_map<std::pair<uint64_t, uint64_t>, uint32_t, PairHash> ids;
+        ids.reserve(t.edgeV0.size() * 2);
+        for (uint32_t i = 0; i < nf * 4; ++i) {
+            uint32_t e = t.faceEdges[i];
+            bool fwd = t.faceVerts[i] == t.edgeV0[e];
+            uint32_t ue = hasUv ? ut.faceEdges[i] : 0u;
+            bool ufwd = hasUv ? (ut.faceVerts[i] == ut.edgeV0[ue]) : fwd;
+            uint32_t flip = (fwd != ufwd) ? 1u : 0u;
+            auto key = std::make_pair(uint64_t(e), (uint64_t(ue) << 1) | flip);
+            auto it = ids.find(key);
+            uint32_t id;
+            if (it == ids.end()) {
+                id = uint32_t(esEdge.size());
+                ids.emplace(key, id);
+                esEdge.push_back(e);
+                esUvEdge.push_back(ue);
+                esFlip.push_back(flip);
+            } else {
+                id = it->second;
+            }
+            edgeSlot[i] = id;
+        }
+    }
+    out.numCornerSlots = uint32_t(slotV.size());
+    out.numEdgeSlots = uint32_t(esEdge.size());
+    std::vector<uint32_t> start, inc;
+    put(25, cornerSlot);
+    put(26, slotV);
+    put(27, slotUv);
+    SlotIncidence(cornerSlot, out.numCornerSlots, start, inc);
+    put(28, start);
+    put(29, inc);
+    put(30, edgeSlot);
+    put(31, esEdge);
+    put(32, esUvEdge);
+    put(33, esFlip);
+    SlotIncidence(edgeSlot, out.numEdgeSlots, start, inc);
+    put(34, start);
+    put(35, inc);
+
+    out.values.reserve(size_t(t.numVerts) * 3 + (hasUv ? rc.uvs.size() * 2 : 0));
+    for (Vec3 const &p : rc.pos) {
+        out.values.push_back(p.x);
+        out.values.push_back(p.y);
+        out.values.push_back(p.z);
+    }
+    out.uvValueOffset = uint32_t(out.values.size());
+    if (hasUv)
+        for (Vec2 const &uv : rc.uvs) {
+            out.values.push_back(uv.x);
+            out.values.push_back(uv.y);
+        }
     return true;
 }
 

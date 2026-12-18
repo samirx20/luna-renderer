@@ -44,6 +44,11 @@ uint4 gbufPackExtra(EvalMaterial m) {
         octPack12(m.geomNormal) | (unorm8(m.diffuseRoughness) << 24u));
 }
 
+// The instance seen at G-buffer pixel px (gGbufPosObj.w, its bits)
+uint gbufInstance(uint2 px) {
+    return asuint(gGbufPosObj[px].w);
+}
+
 // The EvalMaterial at G-buffer pixel px (its position, view direction and linear depth too)
 EvalMaterial gbufMaterial(uint2 px, out float3 pos, out float3 wo, out float linearDepth) {
     float4 posObj = gGbufPosObj[px];
@@ -57,7 +62,9 @@ EvalMaterial gbufMaterial(uint2 px, out float3 pos, out float3 wo, out float lin
     linearDepth = mot.z;
     wo = normalize(gCam.camPosNear.xyz - pos);
 
-    uint matIdx = uint(max(mot.w, 0.0));
+    // the instance's material (exact: gGbufMotion.w is a half float, which holds integers only up to 2048)
+    uint inst = gbufInstance(px);
+    uint matIdx = (inst == 0xFFFFFFFFu) ? 0u : gInstances[inst].materialIndex;  // sky: none
     GpuMaterial gm = gMaterials[matIdx];
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
 
