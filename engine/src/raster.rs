@@ -410,8 +410,9 @@ pub struct RasterUniforms {
     pub counts: [u32; 4],
     /// x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity.
     pub look: [f32; 4],
-    /// x = 1 while the Line Style's pass runs on this frame: the pick target's w then carries its normal and
-    /// material (line_pick.slang packLineW) instead of the decals' 16:16 normal. yzw unused.
+    /// x = 1 while the Line Style's pass runs on this frame: the pick target's z then carries the material + 1
+    /// instead of the triangle, and Solid writes w (the decals' own 16:16 normal) for the pass's creases, which
+    /// Solid's decals then don't read (line_pick.slang). yzw unused.
     pub line: [u32; 4],
 }
 
@@ -720,6 +721,8 @@ pub struct RasterState {
     targets: Option<RasterTargets>,
     /// A frame has been drawn into the current targets (pick reads need one).
     frame_valid: bool,
+    /// That frame drew the Line Style (pick z = material, not triangle): never reused as a pick (pick_reusable).
+    lined: bool,
     pick_rb: Option<GpuBuffer>,
     /// The Line Style's pass, made by the first frame that draws lines.
     line: Option<LineGpu>,
@@ -1219,6 +1222,7 @@ impl RasterState {
             env_layout_ready: false,
             targets: None,
             frame_valid: false,
+            lined: false,
             pick_rb: None,
             line: None,
             line_failed: false,
@@ -1231,6 +1235,12 @@ impl RasterState {
 
     pub fn frame_valid(&self) -> bool {
         self.frame_valid
+    }
+
+    /// The last frame can answer a pick as it stands: drawn, and without the Line Style (whose frames hold the
+    /// material in pick z, not the triangle).
+    pub fn pick_reusable(&self) -> bool {
+        self.frame_valid && !self.lined
     }
 
     pub fn decal_count(&self) -> u32 {
@@ -1262,11 +1272,9 @@ impl RasterState {
         height: u32,
         line: bool,
     ) -> Result<(), String> {
-        if self
-            .targets
-            .as_ref()
-            .map_or(false, |t| t.width == width && t.height == height && t.storage == line)
-        {
+        if self.targets.as_ref().map_or(false, |t| {
+            t.width == width && t.height == height && t.storage == line
+        }) {
             return Ok(());
         }
         if let Some(old) = self.targets.take() {
@@ -1775,6 +1783,7 @@ impl RasterState {
             }
         }
         self.frame_valid = true;
+        self.lined = frame.line.is_some();
         Ok(())
     }
 
@@ -1798,7 +1807,14 @@ impl RasterState {
         let (Some(t), Some(line)) = (self.targets.as_ref(), self.line.as_mut()) else {
             return;
         };
-        if let Err(e) = line.bind(ctx, t.color.view, t.depth_out.view, t.pick.view, t.width, t.height) {
+        if let Err(e) = line.bind(
+            ctx,
+            t.color.view,
+            t.depth_out.view,
+            t.pick.view,
+            t.width,
+            t.height,
+        ) {
             eprintln!("[rostrum-rt] Line Style viewport pass: {e}");
         }
     }
@@ -1818,7 +1834,8 @@ impl RasterState {
                 (
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     vk::ImageLayout::GENERAL,
-                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
                     vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     vk::PipelineStageFlags2::COMPUTE_SHADER,
                     vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
@@ -1850,10 +1867,16 @@ impl RasterState {
                 })
         };
         let to_compute = images.map(|i| barrier(i, true));
-        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_compute));
+        ctx.device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_compute),
+        );
         line.record(ctx, cmd, push);
         let back = images.map(|i| barrier(i, false));
-        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&back));
+        ctx.device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&back),
+        );
     }
 
     /// Records copies of the whole colour / depth-out attachments into host buffers (the non-GL readback path).
@@ -2488,7 +2511,12 @@ mod tests {
         );
         // private targets of another size: draw a pick frame of the asked size
         assert_eq!(
-            pick_frame_plan(Some(&cam), true, pick_size_guard(Some((640, 360)), false), &small),
+            pick_frame_plan(
+                Some(&cam),
+                true,
+                pick_size_guard(Some((640, 360)), false),
+                &small
+            ),
             PickFrame::Render
         );
         assert_eq!(pick_size_guard(Some((640, 360)), true), Some((640, 360)));

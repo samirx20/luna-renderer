@@ -411,7 +411,7 @@ pub fn render_frame_xpu(
         }
     }
     // the Line Style on the merged frame, from the merged AOV 8 (sample 0's slice); off: untouched
-    r.apply_line_style_flat(width as usize, height as usize, &mut color);
+    r.apply_line_style_flat(width as usize, height as usize, &mut color, &depth);
     Ok((color, depth))
 }
 

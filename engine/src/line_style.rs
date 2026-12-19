@@ -3,8 +3,13 @@
 //!
 //! ONE method, three copies that must agree (each one's test draws `line_style_scene.txt` and must give its mask):
 //! - this file: Luna finals and exports (the read-back frame, `RtRenderer::apply_line_style_flat`);
-//! - `shaders/line_style.slang` (`line_gpu.rs`): the viewport, a post pass over Luna Raster's own targets;
-//! - `apps/3d/core/src/line_style_pass.h`: Cycles finals, over its depth / normal / IndexOB / IndexMA passes.
+//! - `shaders/line_style.slang` (`line_gpu.rs`): the viewport, a post pass over Luna Raster's own targets (Solid,
+//!   Material) and over the live path tracer's (Rendered: `LinePtGpu`, its ids and normals packed by line_pack.slang);
+//! - `apps/3d/core/src/line_style_pass.h`: Cycles finals, over its depth / normal / IndexOB (primId) passes and
+//!   CryptoMaterial's first rank.
+//!
+//! Depth for the silhouette and the taper is planar (view-space z) in all of them: the viewport and Luna finals turn
+//! window depth into it through the inverse projection (`planar_depth`), Cycles' Z pass is it.
 //!
 //! The rule, pixel by pixel, against its 4 neighbours (right, left, down, up; off-frame neighbours skipped):
 //! - foreground: depth finite and > 0 (background: infinite or <= 0);
@@ -294,33 +299,72 @@ pub fn apply_line_style(rgba: &mut [[f32; 4]], buf: &EdgeBuffers<'_>, style: &Li
     }
 }
 
-// --- Luna Raster's pick target, w channel, while the Line Style is on (raster.slang packLineW) ---
-//
-// Off, the pick target's w holds the smooth normal at 16:16 (packDecalNormal). On, it holds what the line pass needs:
-// the normal octahedral at 10:10 (bits 0..19, each 1..1023; 0 = no normal) and the material + 1 at 12 bits (bits
-// 20..31, wrapping past 4094; 0 = none).
+// --- Luna Raster's pick target (line_pick.slang): x object id, z material + 1 while lines draw, w the decal normal ---
 
-pub const LINE_W_NORMAL_BITS: u32 = 10;
-pub const LINE_W_MATERIAL_SHIFT: u32 = 20;
+/// line_pick.slang packDecalNormal: the unit normal octahedral, each coordinate 1..65535 (0 = none).
+pub fn pack_decal_normal(n: [f32; 3]) -> u32 {
+    if dot3(n, n) <= MIN_NORMAL_LEN_SQ {
+        return 0;
+    }
+    let l1 = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-20);
+    let v = [n[0] / l1, n[1] / l1, n[2] / l1];
+    let (mut ex, mut ey) = (v[0], v[1]);
+    if v[2] < 0.0 {
+        ex = (1.0 - v[1].abs()) * if v[0] >= 0.0 { 1.0 } else { -1.0 };
+        ey = (1.0 - v[0].abs()) * if v[1] >= 0.0 { 1.0 } else { -1.0 };
+    }
+    let q = |e: f32| ((e * 0.5 + 0.5).clamp(0.0, 1.0) * 65534.0).round() as u32 + 1;
+    q(ex) | (q(ey) << 16)
+}
 
-/// raster.slang packLineW.
-pub fn pack_line_w(normal: Option<[f32; 3]>, material: Option<u32>) -> u32 {
-    let nq = match normal {
-        Some(n) if dot3(n, n) > MIN_NORMAL_LEN_SQ => {
-            let l1 = (n[0].abs() + n[1].abs() + n[2].abs()).max(1e-20);
-            let v = [n[0] / l1, n[1] / l1, n[2] / l1];
-            let (mut ex, mut ey) = (v[0], v[1]);
-            if v[2] < 0.0 {
-                ex = (1.0 - v[1].abs()) * if v[0] >= 0.0 { 1.0 } else { -1.0 };
-                ey = (1.0 - v[0].abs()) * if v[1] >= 0.0 { 1.0 } else { -1.0 };
-            }
-            let q = |e: f32| ((e * 0.5 + 0.5).clamp(0.0, 1.0) * 1022.0).round() as u32 + 1;
-            q(ex) | (q(ey) << LINE_W_NORMAL_BITS)
-        }
-        _ => 0,
-    };
-    let m = material.map_or(0, |m| (m % 4095) + 1);
-    nq | (m << LINE_W_MATERIAL_SHIFT)
+// --- Depth for the taper: planar (view-space z), the same in the viewport, Luna finals and Cycles ---
+
+/// Planar depth (distance along the camera's forward axis) of pixel (x, y) from its window depth `d` (0..1, Vulkan
+/// clip, 1 = nothing there) through `inv_proj` (the inverse of the Vulkan-depth projection, column-major as glam
+/// stores it): line_style.slang's DEPTH_WINDOW path. Background (d >= 1 or not finite): infinity.
+pub fn planar_depth(
+    inv_proj: &[[f32; 4]; 4],
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    d: f32,
+) -> f32 {
+    if !(d < 1.0) || !d.is_finite() || w == 0 || h == 0 {
+        return f32::INFINITY;
+    }
+    let ndc = [
+        (x as f32 + 0.5) / w as f32 * 2.0 - 1.0,
+        (y as f32 + 0.5) / h as f32 * 2.0 - 1.0,
+        d,
+        1.0,
+    ];
+    let row = |r: usize| (0..4).map(|c| inv_proj[c][r] * ndc[c]).sum::<f32>();
+    let (vz, vw) = (row(2), row(3));
+    if vw.abs() < 1e-20 {
+        return f32::INFINITY;
+    }
+    let z = -vz / vw;
+    if z > 0.0 && z.is_finite() {
+        z
+    } else {
+        f32::INFINITY
+    }
+}
+
+/// Luna finals' planar depth for a whole frame from its read-back window depth (row 0 = the top, as read back).
+pub fn planar_depths(
+    inv_proj: &[[f32; 4]; 4],
+    w: usize,
+    h: usize,
+    window_depth: &[f32],
+) -> Vec<f32> {
+    (0..w * h)
+        .map(|i| match window_depth.get(i) {
+            Some(&d) => planar_depth(inv_proj, i % w, i / w, w, h, d),
+            None => f32::INFINITY,
+        })
+        .collect()
 }
 
 /// The mask comparison the three versions' tests share: every pixel set in one has a set pixel within
@@ -614,20 +658,65 @@ mod tests {
         assert_eq!(style.radius_px(0.0), 1.25);
     }
 
-    /// raster.slang packLineW's format: a normal's octahedral 10:10 and the material + 1 above.
+    /// line_pick.slang packDecalNormal's format: octahedral 16:16, 0 = none.
     #[test]
-    fn the_pick_w_packs_normal_and_material() {
-        assert_eq!(pack_line_w(None, None), 0);
-        let w = pack_line_w(Some([0.0, 0.0, 1.0]), Some(6));
-        assert_eq!(w >> LINE_W_MATERIAL_SHIFT, 7);
-        assert_eq!(w & 0x3FF, 512);
-        assert_eq!((w >> 10) & 0x3FF, 512);
-        assert_ne!(
-            pack_line_w(Some([1.0, 0.0, 0.0]), None) & 0xFFFFF,
-            w & 0xFFFFF
-        );
-        assert_eq!(pack_line_w(None, Some(4094)) >> 20, 4095);
-        assert_eq!(pack_line_w(None, Some(4095)) >> 20, 1, "wraps past 4094");
+    fn the_pick_w_is_the_decal_normal() {
+        assert_eq!(pack_decal_normal([0.0, 0.0, 0.0]), 0);
+        let z = pack_decal_normal([0.0, 0.0, 1.0]);
+        assert_eq!(z & 0xFFFF, 32768);
+        assert_eq!(z >> 16, 32768);
+        assert_ne!(pack_decal_normal([1.0, 0.0, 0.0]), z);
+        assert_ne!(pack_decal_normal([0.0, 0.0, -1.0]), 0);
+    }
+
+    /// Planar depth from window depth gives the view-space z back for every pixel, the frame edges included (the
+    /// taper is the same in the middle and at the corners), and background stays background.
+    #[test]
+    fn planar_depth_is_the_same_across_the_frame() {
+        let proj = glam::Mat4::perspective_rh(1.2, 1.6, 0.1, 100.0);
+        let inv = proj.inverse().to_cols_array_2d();
+        let (w, h) = (16usize, 10usize);
+        for &z in &[0.5f32, 2.0, 5.0, 40.0] {
+            for &(x, y) in &[(0usize, 0usize), (8, 5), (15, 9), (0, 9)] {
+                // window depth depends on the planar depth only, wherever the pixel is
+                let clip = proj * glam::Vec4::new(0.0, 0.0, -z, 1.0);
+                let d = clip.z / clip.w;
+                let got = planar_depth(&inv, x, y, w, h, d);
+                assert!((got - z).abs() < z * 1e-3, "z {z} at ({x},{y}): {got}");
+            }
+        }
+        assert!(planar_depth(&inv, 3, 3, w, h, 1.0).is_infinite());
+    }
+
+    /// Luna finals' route: the shared scene's planar depths written as window depth through a projection, then read
+    /// back as planar, give the shared mask.
+    #[test]
+    fn the_finals_route_through_window_depth_gives_the_mask() {
+        let s = fixture::scene();
+        let proj = glam::Mat4::perspective_rh(1.0, s.width as f32 / s.height as f32, 0.1, 100.0);
+        let inv = proj.inverse().to_cols_array_2d();
+        let window: Vec<f32> = s
+            .depth
+            .iter()
+            .map(|&z| {
+                if z.is_finite() && z > 0.0 {
+                    let c = proj * glam::Vec4::new(0.0, 0.0, -z, 1.0);
+                    c.z / c.w
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        let depth = planar_depths(&inv, s.width, s.height, &window);
+        let b = EdgeBuffers {
+            depth: &depth,
+            ..buffers(&s)
+        };
+        let got: Vec<bool> = detect_edges(&b, &fixture::style())
+            .iter()
+            .map(|&a| a > 0.5)
+            .collect();
+        assert!(masks_match_within_1px(&got, &s.mask, s.width, s.height));
     }
 
     #[test]

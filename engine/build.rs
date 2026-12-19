@@ -539,6 +539,8 @@ fn main() {
     for (entry, out_name) in [("csLineEdges", "line_edges_cs.spv"), ("csLineComposite", "line_composite_cs.spv")] {
         compile_graphics_shader(&slangc, &shader_dir, &out_dir, "line_style.slang", entry, "compute", out_name);
     }
+    // ... and over the live Rendered view: the path tracer's passes packed into the pick texel it reads (LinePtGpu).
+    compile_graphics_shader(&slangc, &shader_dir, &out_dir, "line_pack.slang", "csLinePack", "compute", "line_pack_cs.spv");
 
     // Optional native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction C++ bridge
     println!("cargo::rustc-check-cfg=cfg(have_dlss_rr)");

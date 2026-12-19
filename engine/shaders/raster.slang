@@ -16,8 +16,9 @@
 // y = instance within the mesh, z = triangle within the mesh, w = the surface's smooth shading normal, octahedral
 // 16:16 (packDecalNormal; 0 = none: Solid / wireframe, hair, holdouts), read by the deferred decals only (the host's
 // pick readback, raster.rs map_pick_elements, overwrites w with the triangle); background x = 0xFFFFFFFF. While the
-// Line Style's pass runs (gRU.line.x = 1; line_gpu.rs, line_style.slang) w holds its normal and material instead
-// (line_pick.slang packLineW), in Solid as in Material, and the decals read the normal from that.
+// Line Style's pass runs (gRU.line.x = 1; line_gpu.rs, line_style.slang): z holds the material + 1 instead of the
+// triangle (such a frame is never read back as a pick), and Solid writes w too (the pass's creases), which the decals
+// ignore there, so they see exactly what they see with the Line Style off (line_pick.slang).
 //
 // Render pass (raster.rs): subpass 0 draws the surfaces (meshes, hair ribbons) into colour, depth-out,
 // pick and D32; subpass 1 reads depth-out, pick and colour back as input attachments for the deferred layers: the
@@ -45,7 +46,7 @@ struct RasterUniforms {
     float4 clayColor;      // rgb = single clay colour (flag SINGLE_COLOR), a unused
     uint4 counts;          // x = analytic lights, y = decals, z = volumes, w = ENV_* bits
     float4 look;           // x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity
-    uint4 line;            // x = 1: the Line Style's pass runs on this frame (pick w = packLineW); yzw unused
+    uint4 line;            // x = 1: the Line Style's pass runs on this frame (pick z = material + 1); yzw unused
 };
 
 static const uint SHADE_SOLID = 0u;
@@ -134,28 +135,7 @@ float3 xformDir(float4 r0, float4 r1, float4 r2, float3 v) {
     return float3(dot(r0.xyz, v), dot(r1.xyz, v), dot(r2.xyz, v));
 }
 
-// The smooth shading normal (unit, world) for the deferred decals, in the pick target's w: octahedral, each of the
-// two coordinates as 1..65535 (16 bits), so 0 is never a normal and means "none".
-uint packDecalNormal(float3 n) {
-    float3 v = n / max(abs(n.x) + abs(n.y) + abs(n.z), 1e-20);
-    float2 e = v.xy;
-    if (v.z < 0.0) e = (1.0 - abs(v.yx)) * float2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
-    uint2 q = uint2(round(saturate(e * 0.5 + 0.5) * 65534.0)) + 1u;
-    return q.x | (q.y << 16u);
-}
-
-// packDecalNormal's normal back; false for 0 (none).
-bool unpackDecalNormal(uint w, out float3 n) {
-    n = float3(0.0);
-    if (w == 0u) return false;
-    float2 e = (float2(float(w & 0xFFFFu), float(w >> 16u)) - 1.0) / 65534.0 * 2.0 - 1.0;
-    float3 v = float3(e, 1.0 - abs(e.x) - abs(e.y));
-    float t = saturate(-v.z);
-    v.x += v.x >= 0.0 ? -t : t;
-    v.y += v.y >= 0.0 ? -t : t;
-    n = normalize(v);
-    return true;
-}
+// packDecalNormal / unpackDecalNormal: line_pick.slang.
 
 uint instanceFlags(GpuInstance inst) {
     return uint(inst.normalRow1.w + 0.5);
@@ -332,7 +312,7 @@ bool alphaCut(GpuMaterial mat, float2 uv) {
     return false;
 }
 
-// The Line Style's pass reads this frame's pick w (line_pick.slang packLineW).
+// The Line Style's pass reads this frame's pick (line_pick.slang): z = material + 1, w = the normal in Solid too.
 bool lineOn() {
     return gRU.line.x != 0u;
 }
@@ -410,7 +390,7 @@ FsOut fsRaster(VsOut i) {
     if ((flags & FLAG_WIRE_OVERLAY) != 0u) {
         lit = lerp(lit, gRU.wireColor.rgb, edge * saturate(gRU.wireColor.a));
     }
-    if (lineOn()) o.pick.w = packLineW(Nw, true, inst.materialIndex);
+    if (lineOn()) o.pick = uint4(o.pick.x, o.pick.y, inst.materialIndex + 1u, packDecalNormal(Nw));
     o.color = float4(max(lit, float3(0.0)), 1.0);
     return o;
 }
@@ -502,7 +482,7 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
     if ((inst.objectId & OBJ_TAG_HOLDOUT) != 0u) {
         FsOut ho;
         ho.depth = i.pos.z;
-        ho.pick = uint4(inst.objectId, i.localInst, i.triIdx, 0u);
+        ho.pick = uint4(inst.objectId, i.localInst, lineOn() ? inst.materialIndex + 1u : i.triIdx, 0u);
         ho.color = float4(0.0);
         return ho;
     }
@@ -572,9 +552,8 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
     o.depth = i.pos.z;
     // w: the smooth shading normal (facing the eye, as Cycles' Geometry Normal) for the deferred decals' angle fade
     bool hairInst = (inst.objectId & 0x80000000u) != 0u;
-    uint pickW = lineOn() ? packLineW(hit.shadeNormal, !hairInst, inst.materialIndex)
-                          : (hairInst ? 0u : packDecalNormal(hit.shadeNormal));
-    o.pick = uint4(inst.objectId, i.localInst, i.triIdx, pickW);
+    uint pickW = hairInst ? 0u : packDecalNormal(hit.shadeNormal);
+    o.pick = uint4(inst.objectId, i.localInst, lineOn() ? inst.materialIndex + 1u : i.triIdx, pickW);
     o.color = float4(max(Lo, float3(0.0)), 1.0);
     return o;
 }
@@ -785,7 +764,8 @@ float4 fsDecal(DeferredOut i) : SV_Target0 {
     float3 b = float3(dot(dc.toBox0.xyz, P) + dc.toBox0.w, dot(dc.toBox1.xyz, P) + dc.toBox1.w, dot(dc.toBox2.xyz, P) + dc.toBox2.w);
     if (any(abs(b) > float3(0.5))) discard;
     float3 n;
-    bool hasN = lineOn() ? unpackLineNormal(pk.w, n) : unpackDecalNormal(pk.w, n);
+    // Solid writes w only for the Line Style's pass: the decals read none there, as with it off
+    bool hasN = (lineOn() && gRU.params.x == SHADE_SOLID) ? false : unpackDecalNormal(pk.w, n);
     if (!hasN) n = dc.facingCosA.xyz;  // no normal written there: taken as facing it (no fade)
     float fadeK = dc.params.y;
     float fade = fadeK == 0.0 ? 1.0 : saturate((dot(n, dc.facingCosA.xyz) - dc.facingCosA.w) * fadeK);

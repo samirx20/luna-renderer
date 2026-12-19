@@ -70,9 +70,9 @@ LinePx linePixel(int2 p) {
     o.n = float3(0.0);
     if (pk.x != LINE_PICK_NONE) {
         o.obj = (pk.x & LINE_PICK_ID_MASK) + 1u;
-        o.mat = unpackLineMaterial(pk.w);
+        o.mat = pk.z;
         float3 n;
-        if (unpackLineNormal(pk.w, n)) o.n = n;
+        if (unpackDecalNormal(pk.w, n)) o.n = n;
     }
     return o;
 }

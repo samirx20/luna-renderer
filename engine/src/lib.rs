@@ -1411,7 +1411,46 @@ static FAILED_FOR_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// 1 = the last frame that failed needed more graphics memory than is free; 0 = another reason (on stderr).
 #[no_mangle]
 pub extern "C" fn rt_failed_for_memory() -> i32 {
-    FAILED_FOR_MEMORY.load(std::sync::atomic::Ordering::Relaxed) as i32
+    ffi_guard("rt_failed_for_memory", 0, || {
+        FAILED_FOR_MEMORY.load(std::sync::atomic::Ordering::Relaxed) as i32
+    })
+}
+
+#[cfg(test)]
+mod ffi_tests {
+    use super::ffi_guard;
+
+    #[test]
+    fn ffi_guard_catches_panic_and_returns_fallback() {
+        let out = ffi_guard("test_panicking_export", -1i32, || {
+            panic!("simulated FFI panic");
+        });
+        assert_eq!(out, -1);
+        let ok = ffi_guard("test_ok_export", -1i32, || 7);
+        assert_eq!(ok, 7);
+    }
+
+    #[test]
+    fn every_rt_export_is_inside_ffi_guard() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for file in ["lib.rs", "subdiv_gpu.rs"] {
+            let text = std::fs::read_to_string(src_dir.join(file)).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let t = line.trim();
+                if t.starts_with("pub extern \"C\" fn rt_") || t.starts_with("pub unsafe extern \"C\" fn rt_") {
+                    let window = lines[i..(i + 30).min(lines.len())].join("\n");
+                    let body = window.split_once('{').map(|x| x.1).unwrap_or(&window);
+                    let head: String = body.chars().take(200).collect();
+                    assert!(
+                        head.contains("ffi_guard(") || head.contains("guard("),
+                        "{file}:{}: {t} is not wrapped in ffi_guard",
+                        i + 1
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[no_mangle]

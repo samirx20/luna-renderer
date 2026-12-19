@@ -2223,6 +2223,15 @@ pub struct RtRenderer {
     pub cinema_post: Option<crate::cinema_post::CinemaPostState>,
     /// Screen-space Shoot Line Style settings (replaces Grease Pencil lineArt modifier).
     pub line_style: crate::line_style::LineStyle,
+    /// The inverse of the last path-traced frame's Vulkan-depth projection (build_camera_uniforms): Luna finals' line
+    /// taper reads planar depth from the window depth through it, as the viewport does (line_style.slang DEPTH_WINDOW).
+    line_inv_proj: [[f32; 4]; 4],
+    /// The Line Style over the live Rendered view (line_gpu.rs LinePtGpu), made by the first such frame with lines.
+    line_pt: Option<crate::line_gpu::LinePtGpu>,
+    line_pt_failed: bool,
+    /// out_color holds lines drawn by line_pt over a progressive frame: its clean colour is put back before the next
+    /// trace continues from it (render_pathtrace_impl), and finals' read-back draws no second set.
+    line_pt_drawn: bool,
     /// Wave 24: CinemaPostState::new failed once (no retry every frame).
     cinema_post_failed: bool,
     /// Luna rank 15: the GPU Catmull-Clark dicer (subdiv_gpu.rs), made on the first rt_subdiv_gpu_* call.
@@ -2409,7 +2418,7 @@ impl RtRenderer {
                 crate::cinema_post::SPV_POST_PREFILTER, crate::cinema_post::SPV_POST_DOWN,
                 crate::cinema_post::SPV_POST_UP, crate::cinema_post::SPV_POST_COMPOSITE,
                 // the Line Style's viewport pass (line_gpu.rs), made by the first frame that draws lines
-                crate::line_gpu::SPV_LINE_EDGES, crate::line_gpu::SPV_LINE_COMPOSITE,
+                crate::line_gpu::SPV_LINE_EDGES, crate::line_gpu::SPV_LINE_COMPOSITE, crate::line_gpu::SPV_LINE_PACK,
             ]),
         );
         let sampler = create_linear_sampler(&ctx)?;
@@ -2769,6 +2778,10 @@ impl RtRenderer {
             hash_cache_dirty: true,
             cinema_post,
             line_style: crate::line_style::LineStyle::default(),
+            line_inv_proj: Mat4::IDENTITY.to_cols_array_2d(),
+            line_pt: None,
+            line_pt_failed: false,
+            line_pt_drawn: false,
             cinema_post_failed: false,
             subdiv_gpu: None,
             subdiv_gpu_failed: false,
@@ -4651,7 +4664,7 @@ impl RtRenderer {
     /// Luna finals and exports: the Line Style over a read-back RGBA frame (`width` x `height`, 4 floats a pixel),
     /// from sample 0's object, material and hit distance (AOV 8, which set_line_style adds to the frame's passes)
     /// and the normal guide (read back while creases are on). Off, or without that pass: untouched.
-    pub fn apply_line_style_flat(&self, width: usize, height: usize, rgba_flat: &mut [f32]) {
+    pub fn apply_line_style_flat(&self, width: usize, height: usize, rgba_flat: &mut [f32], window_depth: &[f32]) {
         if !self.line_style.draws() || width == 0 || height == 0 {
             return;
         }
@@ -4664,6 +4677,8 @@ impl RtRenderer {
         let Some(pds) = self.aov_cpu.get(off..off + n * 4) else {
             return;
         };
+        // planar depth for the taper (the viewport's and Cycles' measure, the same at the frame edges as in the middle)
+        let planar = crate::line_style::planar_depths(&self.line_inv_proj, width, height, window_depth);
         let mut depth = vec![f32::INFINITY; n];
         let mut object_ids = vec![0u32; n];
         let mut material_ids = vec![0u32; n];
@@ -4676,8 +4691,11 @@ impl RtRenderer {
             object_ids[i] = (o & PICK_ID_MASK) + 1;
             let m = pds[i * 4 + 1].to_bits();
             material_ids[i] = if m == u32::MAX { 0 } else { m.wrapping_add(1) };
+            // foreground where sample 0 met a surface (its hit distance), measured as planar depth
             let t = pds[i * 4 + 2];
-            depth[i] = if t.is_finite() && t > 0.0 && t < 1e9 { t } else { f32::INFINITY };
+            if t.is_finite() && t > 0.0 && t < 1e9 {
+                depth[i] = if planar[i].is_finite() { planar[i] } else { t };
+            }
         }
         let normals: Vec<[f32; 3]> = if self.aov_normal_cpu.len() >= n * 4 {
             self.aov_normal_cpu[..n * 4].chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect()
@@ -6536,6 +6554,7 @@ impl RtRenderer {
             Vec4::new(0.0, 0.0, 0.5, 1.0),
         );
         let proj_vk = remap * proj_mat;
+        self.line_inv_proj = proj_vk.inverse().to_cols_array_2d();
         let view_proj = proj_vk * view_mat;
         let inv_view_proj = view_proj.inverse();
         let inv_view = view_mat.inverse();
@@ -6749,6 +6768,16 @@ impl RtRenderer {
         let has_volumes = !white_furnace && !self.volumes.is_empty();
         let async_ok = async_gl && self.sem_ready.is_some();
         self.ctx.wait_async()?;
+        // the last Rendered-view frame's lines come off before this one continues from its colour (line_pt)
+        if std::mem::take(&mut self.line_pt_drawn) {
+            if let (Some(l), Some(t)) = (self.line_pt.as_ref(), self.targets.as_ref()) {
+                // (new targets since, of another size: a new picture, nothing to put back)
+                if l.size() == Some((t.width, t.height)) {
+                    let color = t.out_color.image;
+                    self.ctx.submit_one_shot(|cmd| l.record_restore(&self.ctx, cmd, color))?;
+                }
+            }
+        }
 
         let total_spp = spp.max(1);
         let full_px_u64 = (width as u64) * (height as u64);
@@ -8818,7 +8847,8 @@ impl RtRenderer {
     /// Denoise the idle path-traced accumulation (OIDN, albedo + normal guides) and keep the result
     /// in `idle_dn_buf` (RGBA32F, width*height) so it can be shown until the next denoise.
     fn idle_denoise_capture(&mut self, width: u32, height: u32) -> Result<(), String> {
-        let (color, _depth) = self.readback_color_and_depth(true)?;
+        // the held picture without lines: the Rendered view's line pass draws them over it on the GPU (line_pt)
+        let (color, _depth) = self.readback_color_and_depth_unlined(true)?;
         if self.oidn.is_none() {
             return Err("OIDN unavailable".into());
         }
@@ -8992,8 +9022,20 @@ impl RtRenderer {
             // noisy accumulation before the GL side is told the frame is ready.
             // (b) idle-refine frames train path guiding (and sample it after the first fit); moving frames never do
             self.idle_guide_frame = true;
-            let traced =
-                self.render_pathtrace_impl(width, height, view_mat, proj_mat, spp_idle, 4, false, first_pt, use_async && !hold);
+            // the Line Style draws on this frame after it is traced (and denoised): traced synchronously then, the
+            // GL side told once the lines are on (below)
+            let lined = self.line_style.draws() && !self.line_pt_failed;
+            let traced = self.render_pathtrace_impl(
+                width,
+                height,
+                view_mat,
+                proj_mat,
+                spp_idle,
+                4,
+                false,
+                first_pt,
+                use_async && !hold && !lined,
+            );
             self.idle_guide_frame = false;
             if let Err(e) = traced {
                 // a lost device takes every later call with it (nothing to fall back to here); any other failure
@@ -9035,12 +9077,25 @@ impl RtRenderer {
                         })?;
                     }
                 }
-                if use_async {
-                    // Exactly one ready-signal per frame for the GL compositor (the PT above ran sync).
-                    let sig_sem = self.ready_sem_for_signal()?;
-                    self.ctx.submit_async(None, sig_sem, |_| {})?;
-                    self.sem_ready_out = sig_sem.is_some();
+            }
+            // The Line Style on the shown picture (sample 0's ids in AOV 8, the mean normal guide, the window depth),
+            // its clean colour kept for the next frame to continue from (render_pathtrace_impl puts it back)
+            if lined {
+                if let Some((pack, push)) = self.line_pt_prepare(width, height, crate::line_gpu::PACK_WAVEFRONT) {
+                    let l = self.line_pt.as_ref().unwrap();
+                    let color = self.targets.as_ref().unwrap().out_color.image;
+                    self.ctx.submit_one_shot(|cmd| {
+                        l.record_save(&self.ctx, cmd, color);
+                        l.record(&self.ctx, cmd, &pack, &push);
+                    })?;
+                    self.line_pt_drawn = true;
                 }
+            }
+            if use_async && (hold || lined) {
+                // Exactly one ready-signal per frame for the GL compositor (the PT above ran sync).
+                let sig_sem = self.ready_sem_for_signal()?;
+                self.ctx.submit_async(None, sig_sem, |_| {})?;
+                self.sem_ready_out = sig_sem.is_some();
             }
             if !use_async {
                 self.ctx.submit_one_shot(|cmd| unsafe {
@@ -9135,6 +9190,9 @@ impl RtRenderer {
         let hash_buf = self.hash_cache_buf.buffer;
         let hash_bytes = (HASH_TABLE_SIZE * std::mem::size_of::<HashCacheCell>()) as u64;
 
+        // the Line Style over this moving frame (G-buffer ids + normal, the window depth), after its composite
+        self.line_pt_drawn = false;
+        let line_a = self.line_pt_prepare(width, height, crate::line_gpu::PACK_GBUFFER);
         // before the closures below borrow self (ready_sem_for_signal takes it mutably)
         let ready_sig = if use_async { self.ready_sem_for_signal()? } else { None };
         let barrier = |cmd: vk::CommandBuffer| unsafe {
@@ -9276,6 +9334,10 @@ impl RtRenderer {
             );
             self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
 
+            if let (Some((pack, push)), Some(l)) = (line_a.as_ref(), self.line_pt.as_ref()) {
+                l.record(&self.ctx, cmd, pack, push);
+            }
+
             if !use_async {
                 let copy_img = |img: vk::Image, dst: vk::Buffer| {
                     GpuImage::transition(&self.ctx, cmd, img, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
@@ -9354,7 +9416,62 @@ impl RtRenderer {
     /// 3D volume's scatter vertices have no surface to give DLSS-RR albedo / normal / roughness guides, so scenes
     /// with volume grids keep SVGF + OIDN in the viewport.
     fn viewport_dlss_eligible(&self) -> bool {
-        self.aov_slot_count == 0 && self.volumes.is_empty()
+        // the Line Style draws on the traced picture at its own size (line_pt), never under DLSS's upscale (its AOV 8
+        // already makes aov_slot_count non-zero; said here too)
+        self.aov_slot_count == 0 && self.volumes.is_empty() && !self.line_style.draws()
+    }
+
+    /// The live Rendered view's line pass, bound to this frame's targets: (pack, line) push constants when lines draw
+    /// on it, None when off (nothing made, bound or run) or when the pass can't be made (said once).
+    fn line_pt_prepare(
+        &mut self,
+        width: u32,
+        height: u32,
+        mode: u32,
+    ) -> Option<(crate::line_gpu::LinePackPush, crate::line_gpu::LinePush)> {
+        if !self.line_style.draws() || self.line_pt_failed {
+            return None;
+        }
+        let t = self.targets.as_ref()?;
+        if t.width != width || t.height != height {
+            return None;
+        }
+        let inputs = crate::line_gpu::LinePtInputs {
+            color: t.out_color.view,
+            depth: t.out_depth.view,
+            normal: t.out_normal.view,
+            pos_obj: t.gbuf_pos_obj.view,
+            aov: self.aov_buf.as_ref().map(|b| b.buffer),
+            instances: self.instance_buf.as_ref().map(|b| b.buffer),
+            width,
+            height,
+        };
+        let slot = self.aov_slots[crate::xpu::AOV_PRIM_DEPTH_SC as usize];
+        if (mode == crate::line_gpu::PACK_WAVEFRONT && (slot == u32::MAX || inputs.aov.is_none()))
+            || (mode == crate::line_gpu::PACK_GBUFFER && inputs.instances.is_none())
+        {
+            return None;
+        }
+        if self.line_pt.is_none() {
+            match crate::line_gpu::LinePtGpu::new(&self.ctx) {
+                Ok(l) => self.line_pt = Some(l),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] Line Style in the Rendered view unavailable: {e}");
+                    self.line_pt_failed = true;
+                    return None;
+                }
+            }
+        }
+        if let Err(e) = self.ctx.wait_async().and_then(|_| self.line_pt.as_mut().unwrap().bind(&self.ctx, &inputs)) {
+            eprintln!("[rostrum-rt] Line Style in the Rendered view unavailable: {e}");
+            self.line_pt_failed = true;
+            return None;
+        }
+        let inv_proj = Mat4::from_cols_array_2d(&self.line_inv_proj);
+        Some((
+            crate::line_gpu::LinePackPush::new(mode, slot, width, height),
+            crate::line_gpu::LinePush::new(&self.line_style, inv_proj, crate::line_gpu::DEPTH_WINDOW, width, height),
+        ))
     }
 
     fn any_mesh_moving(&self) -> bool {
@@ -9892,6 +10009,14 @@ impl RtRenderer {
         out_ids: &mut [u32],
         out_depth: &mut [f32],
     ) -> Result<(), String> {
+        // a frame that drew the Line Style holds the material in pick z, not the face: a read straight after one
+        // (Hydra's primId / elementId AOVs) gets a pick frame of the same view first
+        let lined = self.raster.as_ref().map_or(false, |r| r.frame_valid() && !r.pick_reusable());
+        if let (true, Some((cw, ch, view, proj))) =
+            (lined, self.last_raster.as_ref().map(|c| (c.width, c.height, c.view, c.proj)))
+        {
+            self.pick_prepare(cw, ch, view, proj)?;
+        }
         let raster = self.raster.as_mut().ok_or("raster pick: no raster frame yet")?;
         raster.read_region(&self.ctx, x, y, w, h, out_ids, out_depth)?;
         if !self.face_maps.is_empty() {
@@ -9945,7 +10070,7 @@ impl RtRenderer {
         let exported = self.targets.as_ref().map_or(false, |t| t.out_color.win32_handle != 0);
         let targets = pick_size_guard(self.targets.as_ref().map(|t| (t.width, t.height)), exported);
         let hiding = !hidden.is_empty();
-        let frame_valid = !hiding && self.raster.as_ref().map_or(false, |r| r.frame_valid());
+        let frame_valid = !hiding && self.raster.as_ref().map_or(false, |r| r.pick_reusable());
         match pick_frame_plan(self.last_raster.as_ref(), frame_valid, targets, &ask) {
             PickFrame::Reuse => Ok(true),
             PickFrame::Refuse => Ok(false),
@@ -10065,8 +10190,10 @@ impl RtRenderer {
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let mut res = self.readback_color_and_depth_unlined(denoise);
         // a path-traced frame (a Luna Raster frame drew its lines on the GPU: line_gpu.rs); off: returns at once
-        if let (Ok((color, _)), Some(t), true) = (res.as_mut(), self.targets.as_ref(), self.last_mode_pathtrace) {
-            self.apply_line_style_flat(t.width as usize, t.height as usize, color);
+        if let (Ok((color, depth)), Some(t), true) =
+            (res.as_mut(), self.targets.as_ref(), self.last_mode_pathtrace && !self.line_pt_drawn)
+        {
+            self.apply_line_style_flat(t.width as usize, t.height as usize, color, depth);
         }
         res
     }
@@ -10935,6 +11062,7 @@ impl Drop for RtRenderer {
         // Lazily made pipelines (AOV / full path tracer) join the on-disk cache too.
         self.pipeline_cache_store.save(&self.ctx);
         if let Some(r) = self.raster.take() { r.destroy(&self.ctx); }
+        if let Some(l) = self.line_pt.take() { l.destroy(&self.ctx); }
         if let Some(b) = self.raster_light_buf.take() { b.destroy(&self.ctx); }
         if let Some(t) = self.targets.take() { t.destroy(&self.ctx); }
         if let Some(t) = self.tlas.take() { t.destroy(&self.ctx); }
