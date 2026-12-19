@@ -4,6 +4,8 @@ pub mod curves;
 pub mod cwbvh;
 pub mod dlss_rr;
 pub mod level_store;
+pub mod line_gpu;
+pub mod line_style;
 pub mod mem;
 pub mod mtlx;
 pub mod oidn;
@@ -290,8 +292,6 @@ pub unsafe extern "C" fn rt_set_mesh(
             prev_transforms,
             // A new mesh starts unmasked; the host sends its mask after (rt_set_mesh_mask_shade).
             mask_shade: Vec::new(),
-            // 0x800: a Grease Pencil stroke / fill mesh (hydra's `pencilColor` primvar), flat in raster solid.
-            pencil: (opaque & 0x800) != 0,
         };
         for p in r.xpu_peers.iter_mut() {
             p.set_mesh(mesh_id, mesh.clone());
@@ -2421,5 +2421,45 @@ pub unsafe extern "C" fn rt_pick_normal(
             }
             None => 0,
         }
+    })
+}
+
+/// Set Shoot screen-space Line Style parameters on the renderer.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn rt_set_line_style(
+    ptr: *mut RtRenderer,
+    enabled: i32,
+    silhouettes: i32,
+    creases: i32,
+    crease_angle_deg: f32,
+    material_borders: i32,
+    object_borders: i32,
+    thickness_px: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    opacity: f32,
+    depth_taper: f32,
+) -> i32 {
+    ffi_guard("rt_set_line_style", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let style = crate::line_style::LineStyle {
+            enabled: enabled != 0,
+            silhouettes: silhouettes != 0,
+            creases: creases != 0,
+            material_borders: material_borders != 0,
+            object_borders: object_borders != 0,
+            crease_angle_deg,
+            thickness_px,
+            color: [r, g, b],
+            opacity,
+            depth_taper,
+            ..Default::default()
+        };
+        each_device(ptr, |x| x.set_line_style(style.clone()));
+        1
     })
 }

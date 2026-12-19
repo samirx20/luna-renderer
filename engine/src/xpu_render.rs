@@ -256,7 +256,7 @@ impl XpuWorker for GpuSliceWorker {
         let res = r.render_pathtrace(frame.width, frame.height, self.view, self.proj, n, self.max_bounces, false, true);
         r.xpu_sample_base = 0;
         res?;
-        let (col, dep) = r.readback_color_and_depth(false)?;
+        let (col, dep) = r.readback_color_and_depth_unlined(false)?;
         let px = frame.pixel_count();
         if col.len() < px * 4 {
             return Err(format!("readback of {} floats for a {}x{} frame", col.len(), frame.width, frame.height));
@@ -410,6 +410,8 @@ pub fn render_frame_xpu(
             }
         }
     }
+    // the Line Style on the merged frame, from the merged AOV 8 (sample 0's slice); off: untouched
+    r.apply_line_style_flat(width as usize, height as usize, &mut color);
     Ok((color, depth))
 }
 

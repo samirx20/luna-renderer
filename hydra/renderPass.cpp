@@ -1199,7 +1199,7 @@ std::vector<std::pair<uint32_t, uint32_t>> HdRostrumRTRenderPass::_LoadUdimTextu
     return out;
 }
 
-// Projected decals for Luna: Raster's material view (Storm's depth decals; pencil:luna's sibling: decals:luna) and
+// Projected decals for Luna: Raster's material view (Storm's depth decals; decals:luna) and
 // the path tracer (decal_pt.slang, over each surface hit's base colour), from the renderer settings core hydra.cpp
 // set_decals writes (decal_stage.h Projections): rostrum:decals:toBox (world -> unit box per picture), :picture,
 // :opacity, :fade (degrees), :targets (prim paths joined by spaces, "" = every surface), :multiply (1 = Multiply
@@ -1785,7 +1785,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         std::vector<uint32_t> dispFaces;
         bool useDisplaced = false;
         if (boundMat && boundMat->displacementMethod >= 2 && std::abs(boundMat->displacementScale) > 1e-6f &&
-            !m.isHair && !m.isPencil &&
+            !m.isHair &&
             (!boundMat->displacementTex.empty() || boundMat->displacementProcKind != 0)) {
             // every tile of a UDIM height map (a plain image: itself as tile 1001), each decoded once (_heightCache)
             auto loadHeight = [&](std::string const &resolved) -> FloatHeightImage const * {
@@ -1879,7 +1879,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
 
         // The 8-bit ray mask (RT_RAY_*) rides in bits 16..23 (RT_MESH_RAYMASK8); a holdout tags its object id.
         int32_t opaqueMask = RT_MESH_RAYMASK8 | (opaque ? 1 : 0) | (int32_t(m.rayMask) << 16) |
-                             (m.isHair ? 0x200 : 0) | (m.isShadowCatcher ? 0x400 : 0) | (m.isPencil ? 0x800 : 0) |
+                             (m.isHair ? 0x200 : 0) | (m.isShadowCatcher ? 0x400 : 0) |
                              (m.isHoldout ? RT_MESH_HOLDOUT : 0);
         _objMeta[uint32_t(idRef)] = {path, m.material, m.hydraPrimId};
         // 32-byte GPU vertices (octahedral normal / tangent, packed colour): what the engine stores, 1/3 smaller
@@ -2660,6 +2660,22 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         _delegate->SettingFloat("rostrum:rt:fog_density", 0.0f),
         _delegate->SettingFloat("rostrum:rt:fog_height", 0.0f),
         _delegate->SettingFloat("rostrum:rt:fog_anisotropy", 0.3f));
+
+    // Shoot screen-space Line Style (compiled from shot.lineStyle in compile/src/shot.rs)
+    rt_set_line_style(
+        _rt,
+        _delegate->SettingBool("rostrum:rt:line_style", false) ? 1 : 0,
+        _delegate->SettingBool("rostrum:rt:line_silhouettes", true) ? 1 : 0,
+        _delegate->SettingBool("rostrum:rt:line_creases", true) ? 1 : 0,
+        _delegate->SettingFloat("rostrum:rt:line_crease_angle", 60.0f),
+        _delegate->SettingBool("rostrum:rt:line_material_borders", true) ? 1 : 0,
+        _delegate->SettingBool("rostrum:rt:line_object_borders", true) ? 1 : 0,
+        _delegate->SettingFloat("rostrum:rt:line_thickness", 1.5f),
+        _delegate->SettingFloat("rostrum:rt:line_r", 0.0f),
+        _delegate->SettingFloat("rostrum:rt:line_g", 0.0f),
+        _delegate->SettingFloat("rostrum:rt:line_b", 0.0f),
+        _delegate->SettingFloat("rostrum:rt:line_opacity", 1.0f),
+        _delegate->SettingFloat("rostrum:rt:line_depth_taper", 0.5f));
 
     VtValue const *vMeta = _delegate->SettingValue("rostrum:rt:volumes_meta");
     VtValue const *vVox = _delegate->SettingValue("rostrum:rt:volumes_voxels");

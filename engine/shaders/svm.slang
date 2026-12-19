@@ -850,7 +850,7 @@ float4 svmRunGraph(
                 } else if (subOp == 2u) {
                     res0 = float4(hit.displayColor, 1.0);
                 } else if (subOp == 7u) {
-                    // Attribute › Fac of a colour primvar (displayColor / rostrumColor / pencilColor): Cycles' average
+                    // Attribute › Fac of a colour primvar (displayColor / rostrumColor): Cycles' average
                     float f = (hit.displayColor.r + hit.displayColor.g + hit.displayColor.b) * (1.0 / 3.0);
                     res0 = float4(f, f, f, 1.0);
                 } else if (subOp == 3u) {

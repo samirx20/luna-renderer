@@ -192,7 +192,7 @@ int32_t rt_set_mesh_deform_motion(
     const float* n1,
     uint32_t count
 );
-// rt_set_mesh `opaque` flags (bit 0 = opaque; 0x200 hair, 0x400 shadow catcher, 0x800 pencil below)
+// rt_set_mesh `opaque` flags (bit 0 = opaque; 0x200 hair, 0x400 shadow catcher)
 static constexpr int32_t RT_MESH_RAYMASK8 = 0x1000;  // bits 16..23 hold the 8-bit ray mask (RT_RAY_*)
 static constexpr int32_t RT_MESH_HOLDOUT = 0x2000;   // rostrumMatte = 1: object id tagged RT_PICK_TAG_HOLDOUT
 // The secondary UV set (`st1` / `uv1` / `UVMap.001`) of a mesh already set: 2 floats per vertex, count = its vertex
@@ -536,8 +536,6 @@ int32_t rt_set_raster_decals(
     const uint32_t* targets,
     const uint32_t* multiply
 );
-// rt_set_mesh `opaque` flag: a Grease Pencil mesh, drawn flat in its display colour in Luna Raster's solid view.
-static constexpr int32_t RT_MESH_PENCIL = 0x800;
 // count = the mesh's vertex count (rt_set_mesh order), or 0 / null to clear. Call after each rt_set_mesh.
 int32_t rt_set_mesh_mask_shade(RtRenderer* ptr, uint64_t mesh_id, const float* shade, uint32_t count);
 int32_t rt_render_raster(
@@ -654,5 +652,10 @@ int32_t rt_subdiv_gpu_take(RtRenderer* ptr, float* verts, uint32_t* indices, uin
 int32_t rt_subdiv_gpu_displace(RtRenderer* ptr, float* verts, uint32_t vertex_count, const uint32_t* indices,
                                uint32_t index_count, const uint32_t* geo_of_vertex, uint32_t geo_count,
                                const RtSubdivGpuDisplaceDesc* desc);
+
+// Shoot screen-space Line Style parameters.
+int32_t rt_set_line_style(RtRenderer* ptr, int32_t enabled, int32_t silhouettes, int32_t creases,
+                          float crease_angle_deg, int32_t material_borders, int32_t object_borders,
+                          float thickness_px, float r, float g, float b, float opacity, float depth_taper);
 
 }  // extern "C"

@@ -91,7 +91,6 @@ fn run_white_furnace(r: &mut RtRenderer) -> Result<(), String> {
                 transforms: vec![Mat4::IDENTITY],
                 prev_transforms: vec![Mat4::IDENTITY],
                 mask_shade: Vec::new(),
-                pencil: false,
             },
         );
         r.render_pathtrace(128, 128, view, proj, 64, 8, true, true)?;
@@ -136,7 +135,7 @@ fn run_cornell_bench(r: &mut RtRenderer, out_dir: &PathBuf) -> Result<(), String
 
     let add_quad = |r: &mut RtRenderer, id: u64, p0, p1, p2, p3, mat_id: u32| {
         let (v, i) = make_quad(p0, p1, p2, p3);
-        r.set_mesh(id, MeshCpu { vertices: v, indices: i, material_id: mat_id, object_id: id as u32, display_color: [1.0; 3], opaque: true, ray_mask: 0x03, transforms: vec![Mat4::IDENTITY], prev_transforms: vec![Mat4::IDENTITY], mask_shade: Vec::new(), pencil: false });
+        r.set_mesh(id, MeshCpu { vertices: v, indices: i, material_id: mat_id, object_id: id as u32, display_color: [1.0; 3], opaque: true, ray_mask: 0x03, transforms: vec![Mat4::IDENTITY], prev_transforms: vec![Mat4::IDENTITY], mask_shade: Vec::new() });
     };
     // Room: x in [-1,1], y in [0,2], z in [-1,1]
     add_quad(r, 1, Vec3::new(-1.0, 0.0,  1.0), Vec3::new( 1.0, 0.0,  1.0), Vec3::new( 1.0, 0.0, -1.0), Vec3::new(-1.0, 0.0, -1.0), 1); // floor
@@ -146,9 +145,9 @@ fn run_cornell_bench(r: &mut RtRenderer, out_dir: &PathBuf) -> Result<(), String
     add_quad(r, 5, Vec3::new( 1.0, 0.0, -1.0), Vec3::new( 1.0, 0.0,  1.0), Vec3::new( 1.0, 2.0,  1.0), Vec3::new( 1.0, 2.0, -1.0), 3); // right green
 
     let (sv, si) = make_sphere(32, 64, 0.32);
-    r.set_mesh(10, MeshCpu { vertices: sv.clone(), indices: si.clone(), material_id: 4, object_id: 10, display_color: [1.0; 3], opaque: true, ray_mask: 0x03, transforms: vec![Mat4::from_translation(Vec3::new(-0.48, 0.32, -0.25))], prev_transforms: vec![], mask_shade: Vec::new(), pencil: false });
-    r.set_mesh(11, MeshCpu { vertices: sv.clone(), indices: si.clone(), material_id: 5, object_id: 11, display_color: [1.0; 3], opaque: false, ray_mask: 0x03, transforms: vec![Mat4::from_translation(Vec3::new(0.45, 0.32, 0.15))], prev_transforms: vec![], mask_shade: Vec::new(), pencil: false });
-    r.set_mesh(12, MeshCpu { vertices: sv, indices: si, material_id: 6, object_id: 12, display_color: [1.0; 3], opaque: true, ray_mask: 0x03, transforms: vec![Mat4::from_translation(Vec3::new(0.05, 0.32, -0.55))], prev_transforms: vec![], mask_shade: Vec::new(), pencil: false });
+    r.set_mesh(10, MeshCpu { vertices: sv.clone(), indices: si.clone(), material_id: 4, object_id: 10, display_color: [1.0; 3], opaque: true, ray_mask: 0x03, transforms: vec![Mat4::from_translation(Vec3::new(-0.48, 0.32, -0.25))], prev_transforms: vec![], mask_shade: Vec::new() });
+    r.set_mesh(11, MeshCpu { vertices: sv.clone(), indices: si.clone(), material_id: 5, object_id: 11, display_color: [1.0; 3], opaque: false, ray_mask: 0x03, transforms: vec![Mat4::from_translation(Vec3::new(0.45, 0.32, 0.15))], prev_transforms: vec![], mask_shade: Vec::new() });
+    r.set_mesh(12, MeshCpu { vertices: sv, indices: si, material_id: 6, object_id: 12, display_color: [1.0; 3], opaque: true, ray_mask: 0x03, transforms: vec![Mat4::from_translation(Vec3::new(0.05, 0.32, -0.55))], prev_transforms: vec![], mask_shade: Vec::new() });
 
     // Overhead warm ceiling rect light (0.6 x 0.6 m, 18 W normalized)
     let area_light = GpuLight {

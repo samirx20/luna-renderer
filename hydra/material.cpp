@@ -1383,7 +1383,7 @@ struct SvmCompiler {
         // Color / Vector = the colour, Fac = its average, Alpha = 1. Other primvars fall through (unchanged).
         if (id.size() >= 9 && id.compare(id.size() - 9, 9, "attribute") == 0) {
             std::string const name = p.String("attribute", p.String("attribute_name", ""));
-            if (name == "displayColor" || name == "rostrumColor" || name == "pencilColor" || name == "Col" ||
+            if (name == "displayColor" || name == "rostrumColor" || name == "Col" ||
                 name == "color") {
                 Reg d = AllocReg();
                 uint32_t const sub = (outSock == "fac") ? 7u : (outSock == "alpha") ? 3u : 2u;

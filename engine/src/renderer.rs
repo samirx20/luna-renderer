@@ -14,7 +14,7 @@ use crate::raster::{
     raster_mode_for, ribbon_vertex_count, triangle_world_normal, AccelPolicy, DrawKind,
     GpuRasterDecal, PickFrame, RasterBindings, RasterCam, RasterDraw, RasterFrame, RasterOptions,
     RasterState, RasterUniforms, ViewMode, ENV_PREFILTERED, ENV_SHOW_DOME, FLAG_HAS_MASK,
-    HOST_FLAGS, INSTANCE_FLAG_PENCIL, MAX_RASTER_LIGHTS, OBJECT_TAG_HAIR, PICK_ID_MASK,
+    HOST_FLAGS, MAX_RASTER_LIGHTS, OBJECT_TAG_HAIR, PICK_ID_MASK,
 };
 use crate::textures::{create_linear_sampler, GpuTexture};
 use crate::types::*;
@@ -528,9 +528,6 @@ pub struct MeshCpu {
     /// Per-vertex clay mask shade (`primvars:rostrumMaskShade`, 1 = unmasked), same length as `vertices` or
     /// empty. Only the raster viewport reads it.
     pub mask_shade: Vec<f32>,
-    /// A Grease Pencil stroke / fill mesh (`pencilColor` primvar): flat in its display colour in raster solid
-    /// (Storm's flat pencils); the path tracer and material mode shade its own material.
-    pub pencil: bool,
 }
 
 /// GpuInstance.normal_row1[3]: raster.slang's per-instance flags (the path tracer ignores the rows' w).
@@ -1097,14 +1094,6 @@ pub fn deformed_vertices(
     out
 }
 
-fn instance_flags_w(pencil: bool) -> f32 {
-    if pencil {
-        INSTANCE_FLAG_PENCIL as f32
-    } else {
-        0.0
-    }
-}
-
 /// Records a mesh's new instance transforms. `prev_transforms` stays at the transforms of the last rendered
 /// frame (`commit_rendered_transforms`), so several host updates between two frames still give motion vectors
 /// from what was on screen. A changed instance count starts without motion. Returns whether the instance count
@@ -1171,7 +1160,6 @@ struct MeshRange {
     disp_col: [f32; 3],
     /// Hair / curves (object id tag): raster draws its segments as ribbons, not its prism tubes.
     hair: bool,
-    pencil: bool,
     /// LUNA-NEXT rank 5: the path tracer traces this mesh's analytic segments instead of its tubes (None = tubes).
     curve: Option<CurveRange>,
 }
@@ -1961,6 +1949,8 @@ pub struct RtRenderer {
     pub transparent_bg: bool,
     pub all_opaque_scene: bool,
     pub aov_mask: u32,
+    /// The AOVs the host asked for (rt_set_aov_mask); `aov_mask` adds what the Line Style reads (apply_aov_mask).
+    pub aov_host_mask: u32,
     pub aov_slot_count: u32,
     pub aov_slots: [u32; 22],
     pub dome_light_group: u32,
@@ -2231,6 +2221,8 @@ pub struct RtRenderer {
     pub light_grid_buf: Option<GpuBuffer>,
     pub hash_cache_dirty: bool,
     pub cinema_post: Option<crate::cinema_post::CinemaPostState>,
+    /// Screen-space Shoot Line Style settings (replaces Grease Pencil lineArt modifier).
+    pub line_style: crate::line_style::LineStyle,
     /// Wave 24: CinemaPostState::new failed once (no retry every frame).
     cinema_post_failed: bool,
     /// Luna rank 15: the GPU Catmull-Clark dicer (subdiv_gpu.rs), made on the first rt_subdiv_gpu_* call.
@@ -2416,6 +2408,8 @@ impl RtRenderer {
                 // Wave 24: the cinema post's pipelines go through the same driver cache
                 crate::cinema_post::SPV_POST_PREFILTER, crate::cinema_post::SPV_POST_DOWN,
                 crate::cinema_post::SPV_POST_UP, crate::cinema_post::SPV_POST_COMPOSITE,
+                // the Line Style's viewport pass (line_gpu.rs), made by the first frame that draws lines
+                crate::line_gpu::SPV_LINE_EDGES, crate::line_gpu::SPV_LINE_COMPOSITE,
             ]),
         );
         let sampler = create_linear_sampler(&ctx)?;
@@ -2616,6 +2610,7 @@ impl RtRenderer {
             transparent_bg: false,
             all_opaque_scene: false,
             aov_mask: 0,
+            aov_host_mask: 0,
             aov_slot_count: 0,
             aov_slots: [u32::MAX; 22],
             dome_light_group: 0,
@@ -2773,6 +2768,7 @@ impl RtRenderer {
             light_grid_buf: None,
             hash_cache_dirty: true,
             cinema_post,
+            line_style: crate::line_style::LineStyle::default(),
             cinema_post_failed: false,
             subdiv_gpu: None,
             subdiv_gpu_failed: false,
@@ -4408,6 +4404,15 @@ impl RtRenderer {
     }
 
     pub fn set_aov_mask(&mut self, mask: u32) {
+        self.aov_host_mask = mask;
+        self.apply_aov_mask();
+    }
+
+    /// The AOVs rendered: the host's, plus sample 0's object / material / hit distance (AOV 8) while the Line Style
+    /// draws: Luna finals outline from them (apply_line_style_flat). Off: exactly the host's.
+    fn apply_aov_mask(&mut self) {
+        let line = if self.line_style.draws() { 1u32 << crate::xpu::AOV_PRIM_DEPTH_SC } else { 0 };
+        let mask = self.aov_host_mask | line;
         if self.aov_mask == mask {
             return;
         }
@@ -4626,6 +4631,72 @@ impl RtRenderer {
 
     pub fn target_dims(&self) -> Option<(u32, u32)> {
         self.targets.as_ref().map(|t| (t.width, t.height))
+    }
+
+    /// The shot's Line Style (rt_set_line_style). The viewport draws it on the GPU (line_gpu.rs), finals on the
+    /// read-back frame (apply_line_style_flat), both by line_style.rs's one method.
+    pub fn set_line_style(&mut self, style: crate::line_style::LineStyle) {
+        if self.line_style == style {
+            return;
+        }
+        self.line_style = style;
+        self.apply_aov_mask();
+    }
+
+    /// Whether a final frame reads back the normal guide for the Line Style's creases.
+    fn line_needs_normals(&self) -> bool {
+        self.line_style.draws() && self.line_style.creases
+    }
+
+    /// Luna finals and exports: the Line Style over a read-back RGBA frame (`width` x `height`, 4 floats a pixel),
+    /// from sample 0's object, material and hit distance (AOV 8, which set_line_style adds to the frame's passes)
+    /// and the normal guide (read back while creases are on). Off, or without that pass: untouched.
+    pub fn apply_line_style_flat(&self, width: usize, height: usize, rgba_flat: &mut [f32]) {
+        if !self.line_style.draws() || width == 0 || height == 0 {
+            return;
+        }
+        let n = width * height;
+        let slot = self.aov_slots[crate::xpu::AOV_PRIM_DEPTH_SC as usize];
+        if rgba_flat.len() < n * 4 || slot == u32::MAX {
+            return;
+        }
+        let off = slot as usize * n * 4;
+        let Some(pds) = self.aov_cpu.get(off..off + n * 4) else {
+            return;
+        };
+        let mut depth = vec![f32::INFINITY; n];
+        let mut object_ids = vec![0u32; n];
+        let mut material_ids = vec![0u32; n];
+        for i in 0..n {
+            // ids as uint bits, 0xFFFFFFFF where sample 0 met no surface (wavefront.slang WF_AOV_PDS)
+            let o = pds[i * 4].to_bits();
+            if o == u32::MAX {
+                continue;
+            }
+            object_ids[i] = (o & PICK_ID_MASK) + 1;
+            let m = pds[i * 4 + 1].to_bits();
+            material_ids[i] = if m == u32::MAX { 0 } else { m.wrapping_add(1) };
+            let t = pds[i * 4 + 2];
+            depth[i] = if t.is_finite() && t > 0.0 && t < 1e9 { t } else { f32::INFINITY };
+        }
+        let normals: Vec<[f32; 3]> = if self.aov_normal_cpu.len() >= n * 4 {
+            self.aov_normal_cpu[..n * 4].chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect()
+        } else {
+            vec![[0.0; 3]; n]
+        };
+        let buf = crate::line_style::EdgeBuffers {
+            width,
+            height,
+            depth: &depth,
+            normals: &normals,
+            object_ids: &object_ids,
+            material_ids: &material_ids,
+        };
+        let mut rgba: Vec<[f32; 4]> = rgba_flat[..n * 4].chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect();
+        crate::line_style::apply_line_style(&mut rgba, &buf, &self.line_style);
+        for (dst, px) in rgba_flat.chunks_exact_mut(4).zip(&rgba) {
+            dst.copy_from_slice(px);
+        }
     }
 
     pub fn read_aov(&self, aov_id: u32, dst: &mut [f32], fpp: usize) -> Result<(), String> {
@@ -4857,7 +4928,6 @@ impl RtRenderer {
                 obj_id: m.object_id,
                 disp_col: m.display_color,
                 hair: (m.object_id & OBJECT_TAG_HAIR) != 0,
-                pencil: m.pencil,
                 curve,
             });
         }
@@ -4882,7 +4952,6 @@ impl RtRenderer {
                 obj_id: 0,
                 disp_col: [0.5, 0.5, 0.5],
                 hair: false,
-                pencil: false,
                 curve: None,
             });
             self.has_placeholder_mesh = true;
@@ -5006,7 +5075,7 @@ impl RtRenderer {
                 let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
                 let nr0 = [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow];
                 let curve_flag = if r.curve.is_some() { INSTANCE_FLAG_CURVES as f32 } else { 0.0 };
-                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, instance_flags_w(r.pencil) + curve_flag];
+                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, curve_flag];
                 let nr2 = [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))];
 
                 let inst_idx = gpu_instances.len() as u32;
@@ -5593,7 +5662,7 @@ impl RtRenderer {
                         prev_model_row1: prow_mat.y_axis.to_array(),
                         prev_model_row2: prow_mat.z_axis.to_array(),
                         normal_row0: [nmat.x_axis.x, nmat.x_axis.y, nmat.x_axis.z, if (ray_mask & 2) != 0 { 1.0 } else { 0.0 }],
-                        normal_row1: [nmat.y_axis.x, nmat.y_axis.y, nmat.y_axis.z, instance_flags_w(m.pencil) + curve_flag],
+                        normal_row1: [nmat.y_axis.x, nmat.y_axis.y, nmat.y_axis.z, curve_flag],
                         normal_row2: [nmat.z_axis.x, nmat.z_axis.y, nmat.z_axis.z, pack_instance_nr2_w(uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))],
                         display_color: [disp_col[0], disp_col[1], disp_col[2], curve.map_or(1.0, |c| f32::from_bits(c.seg_off))],
                         link_masks: self.mesh_links.get(&mesh_id).copied().unwrap_or(LINK_ALL),
@@ -8041,7 +8110,11 @@ impl RtRenderer {
         // Wave 24: Russian roulette from bounce 2 on diffuse / glossy bounces (wavefront.slang WF_P2_RR_LATE);
         // ROSTRUM_RT_RR_EARLY=0 keeps every bounce safe until 4 as before
         // Wave 24: no one reads this render's albedo / normal guides (wavefront.slang WF_P2_NO_GUIDES, exit only)
-        let no_guides_bit = if self.wf_skip_guides && (self.aov_mask & (1u32 << 22)) == 0 { 1u32 << 15 } else { 0 };
+        let no_guides_bit = if self.wf_skip_guides && (self.aov_mask & (1u32 << 22)) == 0 && !self.line_needs_normals() {
+            1u32 << 15
+        } else {
+            0
+        };
         // Wave 24: adaptive sampling off: no one reads the even / odd luminance sums (wavefront.slang WF_P2_NO_LUM)
         let no_lum_bit = if !(self.noise_threshold > 0.0) { 1u32 << 16 } else { 0 };
         // Wave 25: nobody reads the diffuse / specular split either (the same frame as no_guides_bit, and no adaptive
@@ -9707,9 +9780,21 @@ impl RtRenderer {
             self.dome_rot_rad,
         );
 
+        // The Line Style's pass (line_gpu.rs) over this frame's targets: Solid and Material, never a pick-only frame
+        // (its picture is not shown) or wireframe (no faces to outline). Off: no push, no storage use, nothing runs.
+        let line_push = (self.line_style.draws() && mode.raster_shading() != crate::raster::SHADE_WIRE && !self.pick_frame).then(|| {
+            let inv_proj = (gl_to_vk_depth_remap() * proj_mat).inverse();
+            crate::line_gpu::LinePush::new(&self.line_style, inv_proj, crate::line_gpu::DEPTH_WINDOW, w, h)
+        });
+        // the targets take storage use while the Line Style is on at all (not per frame: a pick-only or wireframe
+        // frame between two lined ones must not remake them)
+        let line_targets = self.line_style.draws();
         let ctx = &self.ctx;
         let raster = self.raster.as_mut().ok_or("raster state missing")?;
-        raster.ensure_targets(ctx, w, h)?;
+        raster.ensure_targets(ctx, w, h, line_targets)?;
+        if line_push.is_some() {
+            raster.prepare_line(ctx);
+        }
         raster.bind(ctx, &bindings, self.fallback_tex.image.view, self.sampler);
         let mut flags = o.flags & HOST_FLAGS;
         if raster.has_mask {
@@ -9752,6 +9837,7 @@ impl RtRenderer {
                 o.hair_width_scale,
                 o.volume_grid_alpha,
             ],
+            line: [line_push.is_some() as u32, 0, 0, 0],
         });
 
         let frame = RasterFrame {
@@ -9762,6 +9848,7 @@ impl RtRenderer {
             // a pick-only frame leaves the presentation images as they are: the picture out to the view stays the one
             // it was given
             present: if self.pick_frame { None } else { Some((dst_color, dst_depth)) },
+            line: line_push,
         };
         let mut rec_err: Option<String> = None;
         let record = |cmd: vk::CommandBuffer| {
@@ -9976,6 +10063,20 @@ impl RtRenderer {
         &mut self,
         denoise: bool,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let mut res = self.readback_color_and_depth_unlined(denoise);
+        // a path-traced frame (a Luna Raster frame drew its lines on the GPU: line_gpu.rs); off: returns at once
+        if let (Ok((color, _)), Some(t), true) = (res.as_mut(), self.targets.as_ref(), self.last_mode_pathtrace) {
+            self.apply_line_style_flat(t.width as usize, t.height as usize, color);
+        }
+        res
+    }
+
+    /// readback_color_and_depth without the Line Style: an XPU slice's (its lines go on the merged frame once,
+    /// xpu_render.rs render_frame_xpu, where the merged AOV 8 holds sample 0's ids).
+    pub fn readback_color_and_depth_unlined(
+        &mut self,
+        denoise: bool,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let res = self.readback_color_and_depth_impl(denoise);
         // ROSTRUM_RT_TIMESTAMPS=1: the frame ends with its output, so its per-stage summary prints here
         if let Some(t) = self.gpu_ts.as_mut() {
@@ -9997,7 +10098,7 @@ impl RtRenderer {
         let px = (w as usize) * (h as usize);
         let need_builtin = (self.aov_mask & (1u32 << 22)) != 0;
         let aov_split = denoise && self.last_mode_pathtrace && !self.last_was_furnace;
-        let need_albedo_normal = denoise || need_builtin;
+        let need_albedo_normal = denoise || need_builtin || self.line_needs_normals();
         let need_diff_spec = aov_split || need_builtin;
         let aov_slots_bytes = (self.aov_slot_count as usize) * px * 16;
         let has_lazy_aovs = self.aov_slot_count > 0
@@ -10970,7 +11071,6 @@ mod motion_tests {
             prev_transforms: transforms.clone(),
             transforms,
             mask_shade: Vec::new(),
-            pencil: false,
         }
     }
 

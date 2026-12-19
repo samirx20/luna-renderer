@@ -172,7 +172,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
-    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang"] {
+    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang"] {
         let p = shader_dir.join(shared);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
@@ -534,6 +534,10 @@ fn main() {
         ("csPrefilterEnv", "compute", "raster_prefilter_cs.spv"),
     ] {
         compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster.slang", entry, stage, out_name);
+    }
+    // The Line Style's viewport pass (line_gpu.rs) over Luna Raster's targets: compute only, no ray query.
+    for (entry, out_name) in [("csLineEdges", "line_edges_cs.spv"), ("csLineComposite", "line_composite_cs.spv")] {
+        compile_graphics_shader(&slangc, &shader_dir, &out_dir, "line_style.slang", entry, "compute", out_name);
     }
 
     // Optional native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction C++ bridge

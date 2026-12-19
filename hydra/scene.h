@@ -346,9 +346,6 @@ struct RtMeshData {
     bool isShadowCatcher = false;
     // rostrumMatte = 1: a holdout (primary rays hit it and end transparent; it still shadows and bounces light).
     bool isHoldout = false;
-    // A Grease Pencil stroke / fill mesh (its `pencilColor` primvar): Luna Raster's solid view draws it flat in
-    // that colour (rt_set_mesh flag 0x800), as Storm's flat pencils did (pencil:luna replaces pencil:storm).
-    bool isPencil = false;
     int32_t hydraPrimId = -1;
     uint8_t rayMask = RT_RAY_ALL;  // 8-bit TLAS instance mask (RT_RAY_* in rostrum_rt_ffi.h)
     // M3 §4 light & shadow linking (Cycles' model; core/src/cycles_lights.cpp publishes the sets on the prim):

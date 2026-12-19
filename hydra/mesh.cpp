@@ -789,13 +789,6 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
     // A colour that varies over the mesh lives in its vertices (multiplied in the shaders): the constant is white.
     d.displayColor = d.hasVertexColor ? GfVec3f(1.0f, 1.0f, 1.0f)
                                       : Constant<GfVec3f>(sd, id, "displayColor", d.displayColor);
-    // Grease Pencil (python pencils.py tube_of / fill_of): the stroke's colour in the `pencilColor` primvar. Luna
-    // Raster's solid view draws the mesh flat in it (the first point's colour stands for the stroke's); material and
-    // rendered views shade the pencil's own material, which reads the primvar itself.
-    if (!FindPrimvar(sd, id, TfToken("pencilColor")).value.IsEmpty()) {
-        d.isPencil = true;
-        d.displayColor = Constant<GfVec3f>(sd, id, "pencilColor", d.displayColor);
-    }
 
     ReadRayFlags(sd, id, d, true);
 

@@ -9,7 +9,7 @@
 //! read, so `material` mode runs Luna's exact material code (bsdf.slang evaluateMaterial: textures, the SVM graph,
 //! bump; evalBsdf) in ONE fragment pipeline made at startup: never a pipeline per material.
 //!
-//! Subpass 0 draws the surfaces (meshes; hair as camera-facing ribbons; Grease Pencil flat in solid) into colour
+//! Subpass 0 draws the surfaces (meshes; hair as camera-facing ribbons) into colour
 //! RGBA32F, depth-out R32F, pick RGBA32UI and D32. Subpass 1 reads depth-out, pick and colour back as input
 //! attachments for the deferred layers: the dome behind (material mode), depth decals (Storm's, against Luna's
 //! depth), VDB volume proxies. Colour and depth are then copied into the renderer's presentation targets, the images
@@ -21,6 +21,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use std::ffi::CString;
 
+use crate::line_gpu::{LineGpu, LinePush};
 use crate::mem::{GpuBuffer, GpuImage};
 use crate::vk_ctx::VkContext;
 
@@ -76,9 +77,6 @@ pub const ENV_SHOW_DOME: u32 = 2;
 pub const ENV_W: u32 = 128;
 pub const ENV_H: u32 = 64;
 pub const ENV_LEVELS: u32 = 6;
-
-/// GpuInstance.normal_row1[3] bits (raster.slang INST_*; the path tracer ignores the rows' w).
-pub const INSTANCE_FLAG_PENCIL: u32 = 1;
 
 /// Object-id tag of a hair / curves mesh (rt_set_mesh), drawn as ribbons in raster.
 pub const OBJECT_TAG_HAIR: u32 = 0x8000_0000;
@@ -412,6 +410,9 @@ pub struct RasterUniforms {
     pub counts: [u32; 4],
     /// x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity.
     pub look: [f32; 4],
+    /// x = 1 while the Line Style's pass runs on this frame: the pick target's w then carries its normal and
+    /// material (line_pick.slang packLineW) instead of the decals' 16:16 normal. yzw unused.
+    pub line: [u32; 4],
 }
 
 /// raster.slang GpuRasterDecal (std430, 112 bytes): one projected decal, as raster's deferred fsDecal and the path
@@ -654,11 +655,17 @@ pub struct RasterFrame<'a> {
     pub env: Option<EnvKey>,
     /// The renderer's presentation colour / depth (GENERAL layout, same size) to copy into.
     pub present: Option<(vk::Image, vk::Image)>,
+    /// The Line Style's pass over this frame's targets (line_gpu.rs), drawn before the copies out; None = off (the
+    /// targets were made without storage use and nothing of the pass runs).
+    pub line: Option<LinePush>,
 }
 
 struct RasterTargets {
     width: u32,
     height: u32,
+    /// Made with storage use too, for the Line Style's pass (only while it is on: storage can cost the colour
+    /// attachments their compression on some GPUs).
+    storage: bool,
     color: GpuImage,
     depth_out: GpuImage,
     pick: GpuImage,
@@ -714,6 +721,9 @@ pub struct RasterState {
     /// A frame has been drawn into the current targets (pick reads need one).
     frame_valid: bool,
     pick_rb: Option<GpuBuffer>,
+    /// The Line Style's pass, made by the first frame that draws lines.
+    line: Option<LineGpu>,
+    line_failed: bool,
 }
 
 fn shader_module(ctx: &VkContext, spv: &[u8], what: &str) -> Result<vk::ShaderModule, String> {
@@ -1210,6 +1220,8 @@ impl RasterState {
             targets: None,
             frame_valid: false,
             pick_rb: None,
+            line: None,
+            line_failed: false,
         })
     }
 
@@ -1231,6 +1243,9 @@ impl RasterState {
         if let Some(t) = self.targets.take() {
             t.destroy(ctx);
         }
+        if let Some(l) = self.line.take() {
+            l.destroy(ctx);
+        }
         self.frame_valid = false;
     }
 
@@ -1238,30 +1253,40 @@ impl RasterState {
         self.env_key.as_ref() != Some(key)
     }
 
-    /// (Re)makes the attachments at `width` x `height` and points the input attachments at them. The caller has the
-    /// device idle for a resize.
+    /// (Re)makes the attachments at `width` x `height` (with storage use while `line`: the Line Style's pass reads
+    /// and writes them) and points the input attachments at them. The caller has the device idle for a resize.
     pub fn ensure_targets(
         &mut self,
         ctx: &VkContext,
         width: u32,
         height: u32,
+        line: bool,
     ) -> Result<(), String> {
         if self
             .targets
             .as_ref()
-            .map_or(false, |t| t.width == width && t.height == height)
+            .map_or(false, |t| t.width == width && t.height == height && t.storage == line)
         {
             return Ok(());
         }
         if let Some(old) = self.targets.take() {
             old.destroy(ctx);
         }
+        // the Line Style turned off: its pass and scratch go too (made again by the next frame that draws lines)
+        if !line {
+            if let Some(l) = self.line.take() {
+                l.destroy(ctx);
+            }
+        }
         self.frame_valid = false;
         let w = width.max(1);
         let h = height.max(1);
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        if line {
+            usage |= vk::ImageUsageFlags::STORAGE;
+        }
         let color = GpuImage::new_2d(ctx, w, h, COLOR_FORMAT, usage, false)?;
         let depth_out = GpuImage::new_2d(ctx, w, h, DEPTH_OUT_FORMAT, usage, false)?;
         let pick = GpuImage::new_2d(ctx, w, h, PICK_FORMAT, usage, false)?;
@@ -1303,6 +1328,7 @@ impl RasterState {
         self.targets = Some(RasterTargets {
             width: w,
             height: h,
+            storage: line,
             color,
             depth_out,
             pick,
@@ -1691,6 +1717,10 @@ impl RasterState {
             }
             dev.cmd_end_render_pass(cmd);
 
+            if let Some(push) = frame.line.as_ref() {
+                self.record_line(ctx, cmd, push);
+            }
+
             if let Some((dst_color, dst_depth)) = frame.present {
                 // (exported presentation images: their ownership transfers wrap the whole command buffer, vk_ctx.rs)
                 let to_xfer = [
@@ -1746,6 +1776,84 @@ impl RasterState {
         }
         self.frame_valid = true;
         Ok(())
+    }
+
+    /// Makes the Line Style's pass (the first time) and points it at the current targets, before a frame that draws
+    /// lines is recorded (it may submit its scratch's layout change; the caller has no frame in flight). A GPU that
+    /// can't make it draws no lines (said once), never a failed frame.
+    pub fn prepare_line(&mut self, ctx: &VkContext) {
+        if self.line_failed || !self.targets.as_ref().map_or(false, |t| t.storage) {
+            return;
+        }
+        if self.line.is_none() {
+            match LineGpu::new(ctx) {
+                Ok(l) => self.line = Some(l),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] Line Style viewport pass unavailable: {e}");
+                    self.line_failed = true;
+                    return;
+                }
+            }
+        }
+        let (Some(t), Some(line)) = (self.targets.as_ref(), self.line.as_mut()) else {
+            return;
+        };
+        if let Err(e) = line.bind(ctx, t.color.view, t.depth_out.view, t.pick.view, t.width, t.height) {
+            eprintln!("[rostrum-rt] Line Style viewport pass: {e}");
+        }
+    }
+
+    /// The Line Style's pass over the finished attachments (TRANSFER_SRC after the render pass): to GENERAL for the
+    /// compute pass, then back for the copies out. Nothing unless prepare_line made it ready for these targets.
+    unsafe fn record_line(&self, ctx: &VkContext, cmd: vk::CommandBuffer, push: &LinePush) {
+        let (Some(t), Some(line)) = (self.targets.as_ref(), self.line.as_ref()) else {
+            return;
+        };
+        if !t.storage || !line.ready() {
+            return;
+        }
+        let images = [t.color.image, t.depth_out.image, t.pick.image];
+        let barrier = |image: vk::Image, to_compute: bool| {
+            let (old, new, src_stage, src_access, dst_stage, dst_access) = if to_compute {
+                (
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                )
+            } else {
+                (
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::TRANSFER_READ,
+                )
+            };
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(dst_stage)
+                .dst_access_mask(dst_access)
+                .old_layout(old)
+                .new_layout(new)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+        };
+        let to_compute = images.map(|i| barrier(i, true));
+        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_compute));
+        line.record(ctx, cmd, push);
+        let back = images.map(|i| barrier(i, false));
+        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&back));
     }
 
     /// Records copies of the whole colour / depth-out attachments into host buffers (the non-GL readback path).
@@ -1896,6 +2004,9 @@ impl RasterState {
         }
         if let Some(b) = self.pick_rb.take() {
             b.destroy(ctx);
+        }
+        if let Some(l) = self.line.take() {
+            l.destroy(ctx);
         }
         unsafe {
             for p in self
@@ -2447,8 +2558,8 @@ mod tests {
 
     #[test]
     fn uniforms_are_std140_sized() {
-        // 3 x float4x4 + 7 x 16-byte vectors; raster.slang RasterUniforms must match, field for field.
-        assert_eq!(std::mem::size_of::<RasterUniforms>(), 3 * 64 + 7 * 16);
+        // 3 x float4x4 + 8 x 16-byte vectors; raster.slang RasterUniforms must match, field for field.
+        assert_eq!(std::mem::size_of::<RasterUniforms>(), 3 * 64 + 8 * 16);
         assert_eq!(std::mem::size_of::<RasterUniforms>() % 16, 0);
         // field offsets in raster.slang order
         let u = RasterUniforms::default();
@@ -2457,6 +2568,7 @@ mod tests {
         assert_eq!(&u.eye_ortho as *const _ as usize - base, 192);
         assert_eq!(&u.counts as *const _ as usize - base, 272);
         assert_eq!(&u.look as *const _ as usize - base, 288);
+        assert_eq!(&u.line as *const _ as usize - base, 304);
     }
 
     #[test]

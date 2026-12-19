@@ -15,9 +15,11 @@
 // Pick target (R32G32B32A32_UINT): x = GpuInstance.objectId (Luna's mesh id + hair / shadow-catcher / holdout tags),
 // y = instance within the mesh, z = triangle within the mesh, w = the surface's smooth shading normal, octahedral
 // 16:16 (packDecalNormal; 0 = none: Solid / wireframe, hair, holdouts), read by the deferred decals only (the host's
-// pick readback, raster.rs map_pick_elements, overwrites w with the triangle); background x = 0xFFFFFFFF.
+// pick readback, raster.rs map_pick_elements, overwrites w with the triangle); background x = 0xFFFFFFFF. While the
+// Line Style's pass runs (gRU.line.x = 1; line_gpu.rs, line_style.slang) w holds its normal and material instead
+// (line_pick.slang packLineW), in Solid as in Material, and the decals read the normal from that.
 //
-// Render pass (raster.rs): subpass 0 draws the surfaces (meshes, hair ribbons, Grease Pencil) into colour, depth-out,
+// Render pass (raster.rs): subpass 0 draws the surfaces (meshes, hair ribbons) into colour, depth-out,
 // pick and D32; subpass 1 reads depth-out, pick and colour back as input attachments for the deferred layers: the
 // dome behind (material mode), depth decals, VDB volume proxies.
 
@@ -29,6 +31,7 @@
 #include "common.slang"
 #include "bsdf.slang"
 #include "lights.slang"
+#include "line_pick.slang"
 
 // raster.rs RasterUniforms (std140: float4x4 / float4 / uint4 only)
 struct RasterUniforms {
@@ -42,6 +45,7 @@ struct RasterUniforms {
     float4 clayColor;      // rgb = single clay colour (flag SINGLE_COLOR), a unused
     uint4 counts;          // x = analytic lights, y = decals, z = volumes, w = ENV_* bits
     float4 look;           // x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity
+    uint4 line;            // x = 1: the Line Style's pass runs on this frame (pick w = packLineW); yzw unused
 };
 
 static const uint SHADE_SOLID = 0u;
@@ -66,7 +70,6 @@ static const uint ENV_LEVELS = 6u;
 static const uint ENV_DIFFUSE_BAND = 5u;
 
 // GpuInstance.normalRow1.w bit flags (renderer.rs INSTANCE_FLAG_*; the path tracer ignores the w components)
-static const uint INST_PENCIL = 1u;        // a Grease Pencil stroke / fill mesh: flat in its colour in solid
 
 // raster.rs GpuRasterDecal (std430): a deferred depth decal, as Storm's view_post kDecal.
 struct GpuRasterDecal {
@@ -329,6 +332,11 @@ bool alphaCut(GpuMaterial mat, float2 uv) {
     return false;
 }
 
+// The Line Style's pass reads this frame's pick w (line_pick.slang packLineW).
+bool lineOn() {
+    return gRU.line.x != 0u;
+}
+
 [shader("fragment")]
 FsOut fsRaster(VsOut i) {
     uint flags = gRU.params.y;
@@ -356,12 +364,6 @@ FsOut fsRaster(VsOut i) {
         } else {
             o.color = float4(wc * edge, edge);  // faces stay clear (premultiplied) but hide the edges behind them
         }
-        return o;
-    }
-
-    // Grease Pencil in solid: flat in its own colour (pencilColor -> displayColor), as Blender's Solid view.
-    if ((instanceFlags(inst) & INST_PENCIL) != 0u) {
-        o.color = float4(max(inst.displayColor.rgb, float3(0.0)), 1.0);
         return o;
     }
 
@@ -408,6 +410,7 @@ FsOut fsRaster(VsOut i) {
     if ((flags & FLAG_WIRE_OVERLAY) != 0u) {
         lit = lerp(lit, gRU.wireColor.rgb, edge * saturate(gRU.wireColor.a));
     }
+    if (lineOn()) o.pick.w = packLineW(Nw, true, inst.materialIndex);
     o.color = float4(max(lit, float3(0.0)), 1.0);
     return o;
 }
@@ -569,7 +572,9 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
     o.depth = i.pos.z;
     // w: the smooth shading normal (facing the eye, as Cycles' Geometry Normal) for the deferred decals' angle fade
     bool hairInst = (inst.objectId & 0x80000000u) != 0u;
-    o.pick = uint4(inst.objectId, i.localInst, i.triIdx, hairInst ? 0u : packDecalNormal(hit.shadeNormal));
+    uint pickW = lineOn() ? packLineW(hit.shadeNormal, !hairInst, inst.materialIndex)
+                          : (hairInst ? 0u : packDecalNormal(hit.shadeNormal));
+    o.pick = uint4(inst.objectId, i.localInst, i.triIdx, pickW);
     o.color = float4(max(Lo, float3(0.0)), 1.0);
     return o;
 }
@@ -780,7 +785,8 @@ float4 fsDecal(DeferredOut i) : SV_Target0 {
     float3 b = float3(dot(dc.toBox0.xyz, P) + dc.toBox0.w, dot(dc.toBox1.xyz, P) + dc.toBox1.w, dot(dc.toBox2.xyz, P) + dc.toBox2.w);
     if (any(abs(b) > float3(0.5))) discard;
     float3 n;
-    if (!unpackDecalNormal(pk.w, n)) n = dc.facingCosA.xyz;  // no normal written there: taken as facing it (no fade)
+    bool hasN = lineOn() ? unpackLineNormal(pk.w, n) : unpackDecalNormal(pk.w, n);
+    if (!hasN) n = dc.facingCosA.xyz;  // no normal written there: taken as facing it (no fade)
     float fadeK = dc.params.y;
     float fade = fadeK == 0.0 ? 1.0 : saturate((dot(n, dc.facingCosA.xyz) - dc.facingCosA.w) * fadeK);
     // Luna loads pictures flipped (USD's v = 0 at the bottom row): the box's top (+y) is v = 1.
