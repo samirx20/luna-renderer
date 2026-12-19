@@ -2232,6 +2232,12 @@ pub struct RtRenderer {
     /// out_color holds lines drawn by line_pt over a progressive frame: its clean colour is put back before the next
     /// trace continues from it (render_pathtrace_impl), and finals' read-back draws no second set.
     line_pt_drawn: bool,
+    /// The progressive accumulation's means (out_color as the trace left it), kept while the viewport shows something
+    /// else in out_color: a held denoised picture (show_held_picture) or the Line Style. The trace's continue mode
+    /// rebuilds its sums from out_color, so render_pathtrace_impl puts these back first (restore_accumulation).
+    accum_keep: Option<GpuImage>,
+    /// out_color holds a display picture over the kept accumulation (accum_keep is the truth).
+    display_over_accum: bool,
     /// Wave 24: CinemaPostState::new failed once (no retry every frame).
     cinema_post_failed: bool,
     /// Luna rank 15: the GPU Catmull-Clark dicer (subdiv_gpu.rs), made on the first rt_subdiv_gpu_* call.
@@ -2782,6 +2788,8 @@ impl RtRenderer {
             line_pt: None,
             line_pt_failed: false,
             line_pt_drawn: false,
+            accum_keep: None,
+            display_over_accum: false,
             cinema_post_failed: false,
             subdiv_gpu: None,
             subdiv_gpu_failed: false,
@@ -6768,15 +6776,13 @@ impl RtRenderer {
         let has_volumes = !white_furnace && !self.volumes.is_empty();
         let async_ok = async_gl && self.sem_ready.is_some();
         self.ctx.wait_async()?;
-        // the last Rendered-view frame's lines come off before this one continues from its colour (line_pt)
-        if std::mem::take(&mut self.line_pt_drawn) {
-            if let (Some(l), Some(t)) = (self.line_pt.as_ref(), self.targets.as_ref()) {
-                // (new targets since, of another size: a new picture, nothing to put back)
-                if l.size() == Some((t.width, t.height)) {
-                    let color = t.out_color.image;
-                    self.ctx.submit_one_shot(|cmd| l.record_restore(&self.ctx, cmd, color))?;
-                }
-            }
+        // the accumulation continues from its own means, never from what the viewport showed over them (a held
+        // denoised picture, the Line Style): put back here before the trace reads them (keep_accumulation)
+        self.line_pt_drawn = false;
+        if reset_accum {
+            self.display_over_accum = false; // a new accumulation: nothing to continue from
+        } else {
+            self.restore_accumulation()?;
         }
 
         let total_spp = spp.max(1);
@@ -8846,6 +8852,78 @@ impl RtRenderer {
 
     /// Denoise the idle path-traced accumulation (OIDN, albedo + normal guides) and keep the result
     /// in `idle_dn_buf` (RGBA32F, width*height) so it can be shown until the next denoise.
+    /// Keeps the accumulation's means (out_color as the trace left it) before the viewport draws a display picture
+    /// over them. Once per frame: a second overlay (lines over the held picture) keeps nothing more.
+    fn keep_accumulation(&mut self) -> Result<(), String> {
+        if self.display_over_accum {
+            return Ok(());
+        }
+        let Some((w, h)) = self.targets.as_ref().map(|t| (t.width, t.height)) else {
+            return Ok(());
+        };
+        if self.accum_keep.as_ref().map_or(true, |k| k.width != w || k.height != h) {
+            if let Some(old) = self.accum_keep.take() {
+                self.ctx.wait_in_flight()?;
+                old.destroy(&self.ctx);
+            }
+            let keep = GpuImage::new_2d(
+                &self.ctx,
+                w,
+                h,
+                vk::Format::R32G32B32A32_SFLOAT,
+                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
+                false,
+            )?;
+            self.ctx.submit_one_shot(|cmd| {
+                GpuImage::transition(&self.ctx, cmd, keep.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            })?;
+            self.accum_keep = Some(keep);
+        }
+        let (src, dst) = (self.targets.as_ref().unwrap().out_color.image, self.accum_keep.as_ref().unwrap().image);
+        self.ctx.submit_one_shot(|cmd| unsafe { copy_color_general(&self.ctx, cmd, src, dst, w, h) })?;
+        self.display_over_accum = true;
+        Ok(())
+    }
+
+    /// Puts the kept accumulation back into out_color (keep_accumulation), if a display picture went over it.
+    fn restore_accumulation(&mut self) -> Result<(), String> {
+        if !std::mem::take(&mut self.display_over_accum) {
+            return Ok(());
+        }
+        let (Some(t), Some(k)) = (self.targets.as_ref(), self.accum_keep.as_ref()) else {
+            return Ok(());
+        };
+        // (new targets of another size since: a new picture, nothing to continue)
+        if (k.width, k.height) != (t.width, t.height) {
+            return Ok(());
+        }
+        let (src, dst, w, h) = (k.image, t.out_color.image, t.width, t.height);
+        self.ctx.submit_one_shot(|cmd| unsafe { copy_color_general(&self.ctx, cmd, src, dst, w, h) })
+    }
+
+    /// The viewport's held denoised picture (idle_dn_buf) shown in out_color, the accumulation kept under it.
+    fn show_held_picture(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let Some(dn_buf) = self.idle_dn_buf.as_ref().map(|d| d.buffer) else {
+            return Ok(());
+        };
+        self.keep_accumulation()?;
+        self.ctx.submit_one_shot(|cmd| unsafe {
+            let t = self.targets.as_ref().unwrap();
+            let img = t.out_color.image;
+            GpuImage::transition(&self.ctx, cmd, img, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            let region = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D { width, height, depth: 1 })];
+            self.ctx.device.cmd_copy_buffer_to_image(cmd, dn_buf, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
+            GpuImage::transition(&self.ctx, cmd, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
+        })
+    }
+
     fn idle_denoise_capture(&mut self, width: u32, height: u32) -> Result<(), String> {
         // the held picture without lines: the Rendered view's line pass draws them over it on the GPU (line_pt)
         let (color, _depth) = self.readback_color_and_depth_unlined(true)?;
@@ -9058,36 +9136,16 @@ impl RtRenderer {
                     }
                 }
                 if self.idle_dn_samples > 0 {
-                    if let Some(dn) = self.idle_dn_buf.as_ref() {
-                        let dn_buf = dn.buffer;
-                        self.ctx.submit_one_shot(|cmd| unsafe {
-                            let t = self.targets.as_ref().unwrap();
-                            let img = t.out_color.image;
-                            GpuImage::transition(&self.ctx, cmd, img, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
-                            let region = [vk::BufferImageCopy::default()
-                                .image_subresource(vk::ImageSubresourceLayers {
-                                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                                    mip_level: 0,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                })
-                                .image_extent(vk::Extent3D { width, height, depth: 1 })];
-                            self.ctx.device.cmd_copy_buffer_to_image(cmd, dn_buf, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &region);
-                            GpuImage::transition(&self.ctx, cmd, img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::GENERAL);
-                        })?;
-                    }
+                    self.show_held_picture(width, height)?;
                 }
             }
-            // The Line Style on the shown picture (sample 0's ids in AOV 8, the mean normal guide, the window depth),
-            // its clean colour kept for the next frame to continue from (render_pathtrace_impl puts it back)
+            // The Line Style on the shown picture (sample 0's ids in AOV 8, the mean normal guide, the window depth), the
+            // accumulation kept first (keep_accumulation) for the next frame to continue from
             if lined {
                 if let Some((pack, push)) = self.line_pt_prepare(width, height, crate::line_gpu::PACK_WAVEFRONT) {
+                    self.keep_accumulation()?;
                     let l = self.line_pt.as_ref().unwrap();
-                    let color = self.targets.as_ref().unwrap().out_color.image;
-                    self.ctx.submit_one_shot(|cmd| {
-                        l.record_save(&self.ctx, cmd, color);
-                        l.record(&self.ctx, cmd, &pack, &push);
-                    })?;
+                    self.ctx.submit_one_shot(|cmd| l.record(&self.ctx, cmd, &pack, &push))?;
                     self.line_pt_drawn = true;
                 }
             }
@@ -9192,6 +9250,8 @@ impl RtRenderer {
 
         // the Line Style over this moving frame (G-buffer ids + normal, the window depth), after its composite
         self.line_pt_drawn = false;
+        // the composite writes out_color whole: a kept accumulation from before is stale
+        self.display_over_accum = false;
         let line_a = self.line_pt_prepare(width, height, crate::line_gpu::PACK_GBUFFER);
         // before the closures below borrow self (ready_sem_for_signal takes it mutably)
         let ready_sig = if use_async { self.ready_sem_for_signal()? } else { None };
@@ -10330,6 +10390,9 @@ impl RtRenderer {
 
                     let p_pack = self.extra_pipe("oidn_pack")?;
                     let p_unpack = self.extra_pipe("oidn_unpack")?;
+                    // the denoised beauty (and the cinema post) go into out_color in place: the accumulation's own
+                    // means are kept for a progressive render that continues after this read
+                    self.keep_accumulation()?;
                     let cnt_buf = self.wf_counters_buf.buffer;
                     let flag_rb = self.oidn_flag_rb.buffer;
                     let mut all_ok = true;
@@ -11050,6 +11113,31 @@ fn caustic_progressive_radius(r0: f32, iteration: u32, alpha: f32) -> f32 {
     r2.sqrt() as f32
 }
 
+/// Copies one RGBA32F image into another of the same size, both in GENERAL, everything written before visible to the
+/// copy and the copy visible to everything after.
+unsafe fn copy_color_general(ctx: &VkContext, cmd: vk::CommandBuffer, src: vk::Image, dst: vk::Image, w: u32, h: u32) {
+    let all = || {
+        [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)]
+    };
+    ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&all()));
+    let layers = vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let region = [vk::ImageCopy::default()
+        .src_subresource(layers)
+        .dst_subresource(layers)
+        .extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+    ctx.device.cmd_copy_image(cmd, src, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &region);
+    ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&all()));
+}
+
 impl Drop for RtRenderer {
     fn drop(&mut self) {
         // Wave 24: an OIDN init still running finishes (and its denoiser is released) before anything goes
@@ -11063,6 +11151,7 @@ impl Drop for RtRenderer {
         self.pipeline_cache_store.save(&self.ctx);
         if let Some(r) = self.raster.take() { r.destroy(&self.ctx); }
         if let Some(l) = self.line_pt.take() { l.destroy(&self.ctx); }
+        if let Some(k) = self.accum_keep.take() { k.destroy(&self.ctx); }
         if let Some(b) = self.raster_light_buf.take() { b.destroy(&self.ctx); }
         if let Some(t) = self.targets.take() { t.destroy(&self.ctx); }
         if let Some(t) = self.tlas.take() { t.destroy(&self.ctx); }
@@ -11983,5 +12072,131 @@ mod hash_cache_tests {
     fn frame_sums_never_overflow() {
         // indirect_gi.slang: HASH_FRAME_SAMPLES * HASH_SAMPLE_CEIL * HASH_RAD_SCALE < 2^32
         assert!(256.0f64 * 16000.0 * 1024.0 < 4294967296.0);
+    }
+}
+
+/// The live viewport's held denoised picture never feeds the progressive accumulation: a refine after a held frame
+/// equals a refine with no hold in between (the trace's continue mode rebuilds its sums from out_color, which the
+/// hold overwrites for display; keep_accumulation / restore_accumulation). Skipped without a ray-tracing GPU.
+#[cfg(test)]
+mod held_picture_tests {
+    use super::*;
+    use crate::types::{GpuLight, GpuMaterial, GpuVertex, LIGHT_RECT, VERTEX_COLOR_NONE};
+
+    const W: u32 = 32;
+    const H: u32 = 24;
+
+    fn quad(p: [Vec3; 4]) -> MeshCpu {
+        let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize();
+        let t = (p[1] - p[0]).normalize();
+        let v = |q: Vec3, u: f32, w: f32| {
+            GpuVertex::new(q.to_array(), n.to_array(), [t.x, t.y, t.z, 1.0], [u, w], VERTEX_COLOR_NONE)
+        };
+        MeshCpu {
+            vertices: vec![v(p[0], 0.0, 0.0), v(p[1], 1.0, 0.0), v(p[2], 1.0, 1.0), v(p[3], 0.0, 1.0)],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material_id: 1,
+            object_id: 1,
+            display_color: [1.0; 3],
+            opaque: true,
+            ray_mask: 0x03,
+            transforms: vec![Mat4::IDENTITY],
+            prev_transforms: vec![Mat4::IDENTITY],
+            mask_shade: Vec::new(),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Between {
+        Nothing,
+        /// the viewport's held picture (flat grey, unlike the accumulation, as a denoised picture is) shown
+        Held,
+        /// a denoised read-back (zero-copy OIDN and the cinema post write out_color in place; without OIDN the
+        /// host path leaves it alone and this is Nothing)
+        DenoisedRead,
+    }
+
+    /// Two refine frames (4 spp from a reset, then 2 more continuing), with `between` done between them. None: no RT
+    /// device.
+    fn refine(between: Between) -> Option<Vec<f32>> {
+        let mut r = match RtRenderer::new(false) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("no Vulkan device ({e}): the held-picture test is skipped");
+                return None;
+            }
+        };
+        if let Err(e) = r.require_rt() {
+            eprintln!("no ray tracing ({e}): the held-picture test is skipped");
+            return None;
+        }
+        r.set_materials(vec![
+            GpuMaterial::default(),
+            GpuMaterial {
+                base_color_alpha: [0.7, 0.6, 0.5, 1.0],
+                rough_metal_ior_spec: [0.6, 0.0, 1.5, 0.5],
+                ..Default::default()
+            },
+        ]);
+        r.set_mesh(
+            1,
+            quad([
+                Vec3::new(-1.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, -1.0),
+                Vec3::new(-1.0, 0.0, -1.0),
+            ]),
+        );
+        r.set_lights(vec![GpuLight {
+            pos_type: [0.0, 1.5, 0.0, f32::from_bits(LIGHT_RECT)],
+            dir_intensity: [0.0, -1.0, 0.0, 10.0],
+            color_area: [1.0, 1.0, 1.0, 0.25],
+            tangent_width: [1.0, 0.0, 0.0, 0.5],
+            bitangent_height: [0.0, 0.0, 1.0, 0.5],
+            extra: [0.0, 0.0, 1.0, 0.0],
+            ..GpuLight::default()
+        }]);
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 1.2, 2.2), Vec3::ZERO, Vec3::Y);
+        let proj = Mat4::perspective_rh_gl(50.0f32.to_radians(), W as f32 / H as f32, 0.05, 50.0);
+        r.render_pathtrace_impl(W, H, view, proj, 4, 4, false, true, false).unwrap();
+        if between == Between::DenoisedRead {
+            r.readback_color_and_depth_unlined(true).unwrap();
+        }
+        if between == Between::Held {
+            let px = (W * H) as usize;
+            let bytes = (px * 16) as u64;
+            let buf = GpuBuffer::new(
+                &r.ctx,
+                bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                false,
+            )
+            .unwrap();
+            buf.write_mapped(bytemuck::cast_slice(&vec![0.5f32; px * 4]));
+            r.idle_dn_buf = Some(buf);
+            r.show_held_picture(W, H).unwrap();
+            let (shown, _) = r.readback_color_and_depth_unlined(false).unwrap();
+            assert!(shown.iter().all(|&c| c == 0.5), "the held picture is what the viewport shows");
+        }
+        r.render_pathtrace_impl(W, H, view, proj, 2, 4, false, false, false).unwrap();
+        let (color, _) = r.readback_color_and_depth_unlined(false).unwrap();
+        if let Some(b) = r.idle_dn_buf.take() {
+            b.destroy(&r.ctx);
+        }
+        Some(color)
+    }
+
+    #[test]
+    fn a_refine_after_a_held_picture_equals_one_without() {
+        let Some(plain) = refine(Between::Nothing) else {
+            return;
+        };
+        assert!(plain.iter().any(|&c| c > 0.01), "the scene is lit");
+        for (between, what) in [(Between::Held, "the held picture"), (Between::DenoisedRead, "the denoised read")] {
+            let other = refine(between).unwrap();
+            let worst = plain.iter().zip(&other).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst <= 1e-4, "{what} leaked into the accumulation: off by up to {worst}");
+        }
     }
 }

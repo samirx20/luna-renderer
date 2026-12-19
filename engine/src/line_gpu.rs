@@ -374,8 +374,7 @@ pub struct LinePtInputs {
 }
 
 /// The Line Style over the live Rendered view: csLinePack into its own pick scratch, then LineGpu's two dispatches.
-/// Also keeps a copy of the clean colour (`record_save` / `record_restore`): a progressive frame continues from the
-/// colour it left, so the lines drawn on it are taken off before the next frame traces.
+/// (The progressive accumulation under the lines is kept and put back by the renderer: keep_accumulation.)
 pub struct LinePtGpu {
     line: LineGpu,
     dsl: vk::DescriptorSetLayout,
@@ -384,7 +383,6 @@ pub struct LinePtGpu {
     layout: vk::PipelineLayout,
     p_pack: vk::Pipeline,
     pick: Option<GpuImage>,
-    clean: Option<GpuImage>,
     stand_in: GpuBuffer,
     bound: Option<LinePtInputs>,
 }
@@ -471,13 +469,12 @@ impl LinePtGpu {
             layout,
             p_pack,
             pick: None,
-            clean: None,
             stand_in,
             bound: None,
         })
     }
 
-    /// Points the pass at `inp`, making its pick scratch and clean-colour copy at that size. Rewrites the sets only
+    /// Points the pass at `inp`, making its pick scratch at that size. Rewrites the sets only
     /// when something changed; the caller has no frame using them in flight (after the renderer's wait_async).
     pub fn bind(&mut self, ctx: &VkContext, inp: &LinePtInputs) -> Result<(), String> {
         let (w, h) = (inp.width, inp.height);
@@ -486,7 +483,7 @@ impl LinePtGpu {
             .as_ref()
             .map_or(true, |p| p.width != w || p.height != h);
         if resized {
-            for old in [self.pick.take(), self.clean.take()].into_iter().flatten() {
+            if let Some(old) = self.pick.take() {
                 old.destroy(ctx);
             }
             self.bound = None;
@@ -498,27 +495,16 @@ impl LinePtGpu {
                 vk::ImageUsageFlags::STORAGE,
                 false,
             )?;
-            let clean = GpuImage::new_2d(
-                ctx,
-                w,
-                h,
-                vk::Format::R32G32B32A32_SFLOAT,
-                vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST,
-                false,
-            )?;
             ctx.submit_one_shot(|cmd| {
-                for img in [pick.image, clean.image] {
-                    GpuImage::transition(
-                        ctx,
-                        cmd,
-                        img,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::GENERAL,
-                    );
-                }
+                GpuImage::transition(
+                    ctx,
+                    cmd,
+                    pick.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::GENERAL,
+                );
             })?;
             self.pick = Some(pick);
-            self.clean = Some(clean);
         }
         if self.bound.as_ref() == Some(inp) && self.line.ready() {
             return Ok(());
@@ -569,11 +555,6 @@ impl LinePtGpu {
         self.bound.is_some() && self.line.ready()
     }
 
-    /// The size of the clean-colour copy (the frame it was bound to).
-    pub fn size(&self) -> Option<(u32, u32)> {
-        self.clean.as_ref().map(|c| (c.width, c.height))
-    }
-
     /// Records the pack, then the line pass. Every bound image is in GENERAL; the tracer's writes before this are
     /// made visible here, and the colour this draws is made visible to the transfers / shaders after it.
     pub fn record(
@@ -613,55 +594,6 @@ impl LinePtGpu {
         unsafe { all_to_compute(ctx, cmd) };
     }
 
-    /// Copies `color` (the bound colour image, GENERAL) into the clean copy, before the lines go on it.
-    pub fn record_save(&self, ctx: &VkContext, cmd: vk::CommandBuffer, color: vk::Image) {
-        if let Some(clean) = self.clean.as_ref() {
-            unsafe { self.copy(ctx, cmd, color, clean.image, clean.width, clean.height) };
-        }
-    }
-
-    /// Puts the clean copy back into `color` (GENERAL): the picture as the tracer left it, without its lines.
-    pub fn record_restore(&self, ctx: &VkContext, cmd: vk::CommandBuffer, color: vk::Image) {
-        if let Some(clean) = self.clean.as_ref() {
-            unsafe { self.copy(ctx, cmd, clean.image, color, clean.width, clean.height) };
-        }
-    }
-
-    unsafe fn copy(
-        &self,
-        ctx: &VkContext,
-        cmd: vk::CommandBuffer,
-        src: vk::Image,
-        dst: vk::Image,
-        w: u32,
-        h: u32,
-    ) {
-        let layers = vk::ImageSubresourceLayers {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            mip_level: 0,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let region = [vk::ImageCopy::default()
-            .src_subresource(layers)
-            .dst_subresource(layers)
-            .extent(vk::Extent3D {
-                width: w,
-                height: h,
-                depth: 1,
-            })];
-        all_to_compute(ctx, cmd);
-        ctx.device.cmd_copy_image(
-            cmd,
-            src,
-            vk::ImageLayout::GENERAL,
-            dst,
-            vk::ImageLayout::GENERAL,
-            &region,
-        );
-        all_to_compute(ctx, cmd);
-    }
-
     pub fn destroy(self, ctx: &VkContext) {
         let Self {
             line,
@@ -670,12 +602,11 @@ impl LinePtGpu {
             layout,
             p_pack,
             pick,
-            clean,
             stand_in,
             ..
         } = self;
         line.destroy(ctx);
-        for img in [pick, clean].into_iter().flatten() {
+        if let Some(img) = pick {
             img.destroy(ctx);
         }
         stand_in.destroy(ctx);
@@ -884,9 +815,9 @@ mod tests {
             .collect()
     }
 
-    /// Runs LinePtGpu (pack + lines) over the shared scene fed as the path tracer's passes in `mode`, then puts the
-    /// clean colour back; returns (the mask drawn, whether the restore gave the clean colour back exactly).
-    fn draw_live(ctx: &VkContext, mode: u32) -> (Vec<bool>, bool) {
+    /// Runs LinePtGpu (pack + lines) over the shared scene fed as the path tracer's passes in `mode`; returns the
+    /// mask drawn.
+    fn draw_live(ctx: &VkContext, mode: u32) -> Vec<bool> {
         let s = fixture::scene();
         let (w, h) = (s.width as u32, s.height as u32);
         let n = s.width * s.height;
@@ -957,7 +888,6 @@ mod tests {
             up(bytemuck::cast_slice(&instances)),
         );
         let b_out = up(bytemuck::cast_slice(&color));
-        let b_back = up(bytemuck::cast_slice(&color));
         let reg = region(w, h);
 
         let mut pass = LinePtGpu::new(ctx).unwrap();
@@ -1006,21 +936,12 @@ mod tests {
                     vk::ImageLayout::GENERAL,
                 );
             }
-            pass.record_save(ctx, cmd, img_c.image);
             pass.record(ctx, cmd, &pack, &push);
             ctx.device.cmd_copy_image_to_buffer(
                 cmd,
                 img_c.image,
                 vk::ImageLayout::GENERAL,
                 b_out.buffer,
-                &reg,
-            );
-            pass.record_restore(ctx, cmd, img_c.image);
-            ctx.device.cmd_copy_image_to_buffer(
-                cmd,
-                img_c.image,
-                vk::ImageLayout::GENERAL,
-                b_back.buffer,
                 &reg,
             );
         })
@@ -1030,27 +951,23 @@ mod tests {
             unsafe { std::ptr::copy_nonoverlapping(b.mapped as *const f32, v.as_mut_ptr(), n * 4) };
             v
         };
-        let (out, back) = (read(&b_out), read(&b_back));
+        let out = read(&b_out);
         // black lines at opacity 1 over a non-black picture: a drawn pixel is the line colour, fully covered
         let got: Vec<bool> = (0..n)
             .map(|i| out[i * 4..i * 4 + 3].iter().all(|&c| c == 0.0) && out[i * 4 + 3] > 0.99)
             .collect();
-        let restored = back
-            .iter()
-            .zip(&color)
-            .all(|(a, b)| a.to_bits() == b.to_bits());
         pass.destroy(ctx);
-        for b in [b_c, b_d, b_n, b_p, b_aov, b_inst, b_out, b_back] {
+        for b in [b_c, b_d, b_n, b_p, b_aov, b_inst, b_out] {
             b.destroy(ctx);
         }
         for i in [img_c, img_d, img_n, img_p] {
             i.destroy(ctx);
         }
-        (got, restored)
+        got
     }
 
     /// The live Rendered view, still frames: AOV 8 + the normal guide packed and drawn give the shared mask within
-    /// 1 px, and the clean colour comes back byte for byte (the next progressive frame continues from it).
+    /// 1 px (the accumulation under the lines is put back by the renderer: renderer.rs's hold / refine test).
     #[test]
     fn the_live_path_trace_still_frame_draws_the_shared_scene() {
         let Ok(ctx) = VkContext::new() else {
@@ -1058,13 +975,12 @@ mod tests {
             return;
         };
         let s = fixture::scene();
-        let (got, restored) = draw_live(&ctx, PACK_WAVEFRONT);
+        let got = draw_live(&ctx, PACK_WAVEFRONT);
         assert!(
             masks_match_within_1px(&got, &s.mask, s.width, s.height),
             "AOV 8 drew:\n{}",
             mask_rows(&got, s.width, s.height)
         );
-        assert!(restored, "the clean colour comes back exactly");
     }
 
     /// The live Rendered view, moving frames: the G-buffer's instance (object id + material from the instance
@@ -1076,7 +992,7 @@ mod tests {
             return;
         };
         let s = fixture::scene();
-        let (got, _) = draw_live(&ctx, PACK_GBUFFER);
+        let got = draw_live(&ctx, PACK_GBUFFER);
         assert!(
             masks_match_within_1px(&got, &s.mask, s.width, s.height),
             "the G-buffer drew:\n{}",
