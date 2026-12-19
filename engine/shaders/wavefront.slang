@@ -2317,7 +2317,7 @@ void wfVolumeNee(
         uint meta = shadowMeta | WF_SM_VOLUME;
         if (((shadowMeta >> WF_SM_NBIN_SHIFT) & 7u) == GUIDE_BIN_VOLUME && !isDelta) {
             // Rank 10: an unoccluded volume NEE ray trains the medium's guide cell (Le luma / light pdf, f16)
-            float tw = luma709(max(lRad, float3(0.0))) / lPdf;
+            float tw = luma(max(lRad, float3(0.0))) / lPdf;
             if (!(tw > 0.0 && tw < 65000.0)) meta = (meta & ~(7u << WF_SM_NBIN_SHIFT)) | (WF_SPX_NBIN_NONE << WF_SM_NBIN_SHIFT);
             else meta = (meta & 0xFFFFu) | (f32tof16(tw) << 16u);
         } else {

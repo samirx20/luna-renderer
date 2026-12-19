@@ -5200,9 +5200,7 @@ impl RtRenderer {
     /// built on the CPU (cwbvh.rs) into one storage buffer at binding 0. Instance order, InstanceIndex / InstanceID,
     /// masks and opaque flags are the hardware TLAS's (build_instance_lists), so the kernels read the same hits.
     fn build_soft_accel(&mut self) -> Result<(), String> {
-        unsafe {
-            let _ = self.ctx.wait_idle();
-        }
+        let _ = self.ctx.wait_in_flight();
         self.destroy_accel();
         let mut blases: Vec<crate::cwbvh::BlasBlock> = Vec::with_capacity(self.scene_ranges.len());
         let mut instances: Vec<crate::cwbvh::SoftInstance> = Vec::new();
