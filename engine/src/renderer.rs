@@ -2991,6 +2991,11 @@ impl RtRenderer {
     }
 
     pub fn set_mesh(&mut self, id: u64, mesh: MeshCpu) {
+        if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
+            let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
+                + std::mem::size_of_val(mesh.indices.as_slice());
+            eprintln!("perf-info 3d rt.mesh 0.0 ms id={id} verts={} tris={} bytes={bytes}", mesh.vertices.len(), mesh.indices.len() / 3);
+        }
         // new geometry: its triangles are new too, the host sends their faces again (rt_set_mesh_face_map)
         self.face_maps.remove(&id);
         self.uv1_sets.remove(&id);
@@ -3230,9 +3235,14 @@ impl RtRenderer {
     /// A new TLAS (and gInstances) over the BLASes as they stand (`mesh_blas_info` addresses), for when a BLAS was
     /// replaced (refit_dynamic_blases); the BLASes and the vertex / index arenas stay.
     fn rebuild_tlas_only(&mut self) -> Result<(), String> {
+        let perf_on = std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off"));
+        let t0 = if perf_on { Some(std::time::Instant::now()) } else { None };
         let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
         let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
         let tlas = Tlas::build(&self.ctx, &vk_instances)?;
+        if let Some(t0) = t0 {
+            eprintln!("perf-info 3d rt.tlas {:.1} ms mode=rebuild instances={} reason=tlas_only", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
+        }
         if let Some(old) = self.tlas.replace(tlas) {
             old.destroy(&self.ctx);
         }
@@ -3919,13 +3929,19 @@ impl RtRenderer {
     }
 
     pub fn add_texture_rgba8(&mut self, w: u32, h: u32, rgba: &[u8], srgb: bool) -> Result<u32, String> {
+        let perf_on = std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off"));
+        let t0 = if perf_on { Some(std::time::Instant::now()) } else { None };
         let kind = crate::textures::TexKind { srgb, normal_map: false };
-        self.add_texture_streamed_first(
+        let out = self.add_texture_streamed_first(
             w,
             h,
             |ctx| crate::textures::streamed_texture(ctx, w, h, crate::textures::StreamSource::Rgba8(rgba), kind, None),
             |ctx| GpuTexture::from_rgba8(ctx, w, h, rgba, srgb),
-        )
+        );
+        if let Some(t0) = t0 {
+            eprintln!("perf-info 3d rt.texture {:.1} ms w={w} h={h} bytes={} srgb={srgb}", t0.elapsed().as_secs_f64() * 1000.0, rgba.len());
+        }
+        out
     }
 
     /// Every texture the host adds (lib.rs rt_add_texture_*, add_texture_rgba8): a big one (streams_texture) through
@@ -5272,7 +5288,15 @@ impl RtRenderer {
             .map(|(r, &a)| (r.mesh_id, r.v_off, r.i_off, r.uv1_off_plus_1, r.mat_id, r.obj_id, r.disp_col, r.opaque, r.ray_mask, a))
             .collect();
         let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
+        let t_tlas = if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
         let tlas = Tlas::build(&self.ctx, &vk_instances)?;
+        if let Some(t0) = t_tlas {
+            eprintln!("perf-info 3d rt.tlas {:.1} ms mode=rebuild instances={} reason=full", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
+        }
         if let Some(old) = self.instance_buf.take() {
             old.destroy(&self.ctx);
         }
@@ -5707,7 +5731,15 @@ impl RtRenderer {
                 }
             }
             if let Some(tlas) = self.tlas.as_ref() {
+                let t_refit = if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 if tlas.refit(&self.ctx, &vk_instances).is_ok() {
+                    if let Some(t0) = t_refit {
+                        eprintln!("perf-info 3d rt.tlas {:.1} ms mode=refit instances={}", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
+                    }
                     if let Some(old) = self.instance_buf.take() { old.destroy(&self.ctx); }
                     self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
                         &self.ctx,
@@ -10738,8 +10770,12 @@ impl RtRenderer {
                     }
                 }
             }
+            let oidn_dt = t_oidn.elapsed();
+            if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
+                eprintln!("perf-info 3d rt.oidn {:.1} ms w={w} h={h}", oidn_dt.as_secs_f64() * 1000.0);
+            }
             if let Some(t) = self.gpu_ts.as_mut() {
-                t.add_host(TsStage::OidnRun, t_oidn.elapsed());
+                t.add_host(TsStage::OidnRun, oidn_dt);
             }
         }
 
