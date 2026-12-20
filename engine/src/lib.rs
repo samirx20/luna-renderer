@@ -695,6 +695,26 @@ pub unsafe extern "C" fn rt_set_camera_optics(
     })
 }
 
+/// Per-shot linear-HDR film finishing pass (`rostrum:rt:bloom`, `bloom_threshold`, `halation`, `vignette`,
+/// `film_grain`). All strengths 0 leaves the frame untouched.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_cinema_post(
+    ptr: *mut RtRenderer,
+    bloom: f32,
+    bloom_threshold: f32,
+    halation: f32,
+    vignette: f32,
+    grain: f32,
+) {
+    ffi_guard("rt_set_cinema_post", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| {
+                x.set_cinema_post(bloom, bloom_threshold, halation, vignette, grain);
+            });
+        }
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_bounce_limits(
     ptr: *mut RtRenderer,

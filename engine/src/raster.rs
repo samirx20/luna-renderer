@@ -37,6 +37,7 @@ const SPV_DECAL_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_dec
 const SPV_DECAL_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_decal_fs.spv"));
 const SPV_VOLUME_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_volume_vs.spv"));
 const SPV_VOLUME_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_volume_fs.spv"));
+const SPV_GTAO_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_gtao_fs.spv"));
 const SPV_PREFILTER_CS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/raster_prefilter_cs.spv"));
 
@@ -109,6 +110,8 @@ pub const B_IN_DEPTH: u32 = 47;
 pub const B_IN_PICK: u32 = 48;
 pub const B_IN_COLOR: u32 = 49;
 pub const B_UV1: u32 = 50;
+pub const B_SAMPLED_DEPTH: u32 = 58;
+pub const B_SAMPLED_PICK: u32 = 59;
 
 /// One descriptor-set-layout entry (a pure description, so the layout is testable without a device).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +177,9 @@ pub fn descriptor_layout(textures: u32) -> Vec<LayoutEntry> {
         e(B_IN_DEPTH, vk::DescriptorType::INPUT_ATTACHMENT, 1, frag),
         e(B_IN_PICK, vk::DescriptorType::INPUT_ATTACHMENT, 1, frag),
         e(B_IN_COLOR, vk::DescriptorType::INPUT_ATTACHMENT, 1, frag),
+        // Sampled depth & pick for the Material-mode GTAO + contact-shadow pass (fsGtao, Texture2D::Load).
+        e(B_SAMPLED_DEPTH, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
+        e(B_SAMPLED_PICK, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
     ]
 }
 
@@ -291,6 +297,8 @@ pub struct PassPlan {
     pub volumes: bool,
     /// Material shading: the prefiltered dome must be current (csPrefilterEnv before the pass when it is not).
     pub needs_env: bool,
+    /// Material mode GTAO + screen-space contact shadows over the finished colour target (fsGtao).
+    pub gtao: bool,
 }
 
 /// The passes of one raster frame; `None` in `Rendered` (the path tracer draws that).
@@ -316,6 +324,7 @@ pub fn plan_passes(
         decals: material && decals > 0,
         volumes: volumes > 0,
         needs_env: material,
+        gtao: material && (host_flags & FLAG_CAVITY) != 0,
     })
 }
 
@@ -674,11 +683,13 @@ struct RasterTargets {
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
     framebuffer: vk::Framebuffer,
+    gtao_fb: vk::Framebuffer,
 }
 
 impl RasterTargets {
     fn destroy(self, ctx: &VkContext) {
         unsafe {
+            ctx.device.destroy_framebuffer(self.gtao_fb, None);
             ctx.device.destroy_framebuffer(self.framebuffer, None);
             ctx.device.destroy_image_view(self.depth_view, None);
             ctx.device.destroy_image(self.depth_image, None);
@@ -698,6 +709,7 @@ struct SurfacePipes {
 
 pub struct RasterState {
     render_pass: vk::RenderPass,
+    gtao_pass: vk::RenderPass,
     desc_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     desc_pool: vk::DescriptorPool,
@@ -708,6 +720,8 @@ pub struct RasterState {
     pipe_background: vk::Pipeline,
     pipe_decal: vk::Pipeline,
     pipe_volume: vk::Pipeline,
+    /// Post-subpass Material-mode GTAO + screen-space contact shadows (fsGtao).
+    pipe_gtao: vk::Pipeline,
     /// csPrefilterEnv.
     pipe_prefilter: vk::Pipeline,
     ubo: GpuBuffer,
@@ -758,6 +772,8 @@ enum BlendMode {
     Off,
     /// Premultiplied over: ONE, ONE_MINUS_SRC_ALPHA.
     Premultiplied,
+    /// Multiplicative AO / contact shadow: dst.rgb *= src.rgb, dst.a unchanged.
+    Multiply,
 }
 
 struct PipeDesc<'a> {
@@ -853,6 +869,15 @@ fn create_graphics_pipe(
             .color_blend_op(vk::BlendOp::ADD)
             .src_alpha_blend_factor(vk::BlendFactor::ONE)
             .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA),
+        BlendMode::Multiply => vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::DST_COLOR)
+            .dst_color_blend_factor(vk::BlendFactor::ZERO)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA),
     };
@@ -1019,6 +1044,57 @@ impl RasterState {
         let render_pass = unsafe { dev.create_render_pass(&rp_ci, None) }
             .map_err(|e| format!("raster create_render_pass: {e}"))?;
 
+        // --- GTAO / contact-shadow render pass: multiplies colour in place (TRANSFER_SRC -> COLOR_ATTACHMENT -> TRANSFER_SRC) ---
+        let gtao_att = [vk::AttachmentDescription::default()
+            .format(COLOR_FORMAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];
+        let gtao_color = [att(0, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let gtao_sub = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&gtao_color)];
+        let gtao_deps = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::TRANSFER,
+                )
+                .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::TRANSFER_READ,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                )
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_READ,
+                ),
+        ];
+        let gtao_rp_ci = vk::RenderPassCreateInfo::default()
+            .attachments(&gtao_att)
+            .subpasses(&gtao_sub)
+            .dependencies(&gtao_deps);
+        let gtao_pass = unsafe { dev.create_render_pass(&gtao_rp_ci, None) }
+            .map_err(|e| format!("raster create_render_pass(gtao): {e}"))?;
+
         // --- Descriptors (descriptor_layout) ---
         let entries = descriptor_layout(ctx.max_raster_textures);
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = entries
@@ -1084,6 +1160,7 @@ impl RasterState {
         let fs_decal = shader_module(ctx, SPV_DECAL_FS, "fsDecal")?;
         let vs_volume = shader_module(ctx, SPV_VOLUME_VS, "vsVolume")?;
         let fs_volume = shader_module(ctx, SPV_VOLUME_FS, "fsVolume")?;
+        let fs_gtao = shader_module(ctx, SPV_GTAO_FS, "fsGtao")?;
         let cs_prefilter = shader_module(ctx, SPV_PREFILTER_CS, "csPrefilterEnv")?;
         let modules = vec![
             vs_raster,
@@ -1096,18 +1173,20 @@ impl RasterState {
             fs_decal,
             vs_volume,
             fs_volume,
+            fs_gtao,
             cs_prefilter,
         ];
         let n = |s: &str| CString::new(s).unwrap();
         let (n_vs, n_fs, n_rib, n_mat) =
             (n("vsRaster"), n("fsRaster"), n("vsRibbon"), n("fsMaterial"));
-        let (n_full, n_bg, n_dvs, n_dfs, n_vvs, n_vfs) = (
+        let (n_full, n_bg, n_dvs, n_dfs, n_vvs, n_vfs, n_gtao) = (
             n("vsFullscreen"),
             n("fsBackground"),
             n("vsDecal"),
             n("fsDecal"),
             n("vsVolume"),
             n("fsVolume"),
+            n("fsGtao"),
         );
         let mk =
             |d: &PipeDesc, what: &str| create_graphics_pipe(ctx, pipe_layout, render_pass, d, what);
@@ -1159,6 +1238,22 @@ impl RasterState {
             ),
             "volume",
         )?;
+        let pipe_gtao = create_graphics_pipe(
+            ctx,
+            pipe_layout,
+            gtao_pass,
+            &PipeDesc {
+                vs: vs_full,
+                vs_name: &n_full,
+                fs: fs_gtao,
+                fs_name: &n_gtao,
+                subpass: 0,
+                color_attachments: 1,
+                depth: DepthMode::Off,
+                blend: BlendMode::Multiply,
+            },
+            "gtao",
+        )?;
         let cs_name = n("csPrefilterEnv");
         let cs_ci = [vk::ComputePipelineCreateInfo::default()
             .stage(
@@ -1202,6 +1297,7 @@ impl RasterState {
 
         Ok(Self {
             render_pass,
+            gtao_pass,
             desc_layout,
             pipe_layout,
             desc_pool,
@@ -1211,6 +1307,7 @@ impl RasterState {
             pipe_background,
             pipe_decal,
             pipe_volume,
+            pipe_gtao,
             pipe_prefilter,
             ubo,
             mask_buf,
@@ -1295,9 +1392,10 @@ impl RasterState {
         if line {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
+        let sampled_usage = usage | vk::ImageUsageFlags::SAMPLED;
         let color = GpuImage::new_2d(ctx, w, h, COLOR_FORMAT, usage, false)?;
-        let depth_out = GpuImage::new_2d(ctx, w, h, DEPTH_OUT_FORMAT, usage, false)?;
-        let pick = GpuImage::new_2d(ctx, w, h, PICK_FORMAT, usage, false)?;
+        let depth_out = GpuImage::new_2d(ctx, w, h, DEPTH_OUT_FORMAT, sampled_usage, false)?;
+        let pick = GpuImage::new_2d(ctx, w, h, PICK_FORMAT, sampled_usage, false)?;
         let (depth_image, depth_memory, depth_view) = unsafe { create_depth_image(ctx, w, h)? };
         let views = [color.view, depth_out.view, pick.view, depth_view];
         let fb_ci = vk::FramebufferCreateInfo::default()
@@ -1308,6 +1406,15 @@ impl RasterState {
             .layers(1);
         let framebuffer = unsafe { ctx.device.create_framebuffer(&fb_ci, None) }
             .map_err(|e| format!("raster create_framebuffer: {e}"))?;
+        let gtao_views = [color.view];
+        let gtao_fb_ci = vk::FramebufferCreateInfo::default()
+            .render_pass(self.gtao_pass)
+            .attachments(&gtao_views)
+            .width(w)
+            .height(h)
+            .layers(1);
+        let gtao_fb = unsafe { ctx.device.create_framebuffer(&gtao_fb_ci, None) }
+            .map_err(|e| format!("raster create_framebuffer(gtao): {e}"))?;
 
         let input = |view: vk::ImageView, layout: vk::ImageLayout| {
             [vk::DescriptorImageInfo::default()
@@ -1317,7 +1424,7 @@ impl RasterState {
         let i_depth = input(depth_out.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let i_pick = input(pick.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let i_color = input(color.view, vk::ImageLayout::GENERAL);
-        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(3);
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(5);
         for (binding, info) in [
             (B_IN_DEPTH, &i_depth),
             (B_IN_PICK, &i_pick),
@@ -1328,6 +1435,15 @@ impl RasterState {
                     .dst_set(self.desc_set)
                     .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+                    .image_info(info),
+            );
+        }
+        for (binding, info) in [(B_SAMPLED_DEPTH, &i_depth), (B_SAMPLED_PICK, &i_pick)] {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(info),
             );
         }
@@ -1344,6 +1460,7 @@ impl RasterState {
             depth_memory,
             depth_view,
             framebuffer,
+            gtao_fb,
         });
         Ok(())
     }
@@ -1725,6 +1842,10 @@ impl RasterState {
             }
             dev.cmd_end_render_pass(cmd);
 
+            if plan.gtao {
+                self.record_gtao(ctx, cmd, t, area, &viewport);
+            }
+
             if let Some(push) = frame.line.as_ref() {
                 self.record_line(ctx, cmd, push);
             }
@@ -1817,6 +1938,94 @@ impl RasterState {
         ) {
             eprintln!("[rostrum-rt] Line Style viewport pass: {e}");
         }
+    }
+
+    /// Material-mode GTAO + screen-space contact shadows over the finished attachments (TRANSFER_SRC after the
+    /// main render pass): transitions depth_out and pick to SHADER_READ_ONLY_OPTIMAL for fsGtao, multiplies colour
+    /// in place via gtao_pass, then restores TRANSFER_SRC_OPTIMAL for Line Style / copies out / pick readback.
+    unsafe fn record_gtao(
+        &self,
+        ctx: &VkContext,
+        cmd: vk::CommandBuffer,
+        t: &RasterTargets,
+        area: vk::Rect2D,
+        viewport: &[vk::Viewport],
+    ) {
+        let dev = &ctx.device;
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let barrier = |image: vk::Image, to_read: bool| {
+            let (old, new, src_stage, src_access, dst_stage, dst_access) = if to_read {
+                (
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                )
+            } else {
+                (
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+                    vk::AccessFlags2::SHADER_READ,
+                    vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::TRANSFER,
+                    vk::AccessFlags2::SHADER_STORAGE_READ
+                        | vk::AccessFlags2::SHADER_STORAGE_WRITE
+                        | vk::AccessFlags2::TRANSFER_READ,
+                )
+            };
+            vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(src_stage)
+                .src_access_mask(src_access)
+                .dst_stage_mask(dst_stage)
+                .dst_access_mask(dst_access)
+                .old_layout(old)
+                .new_layout(new)
+                .image(image)
+                .subresource_range(range)
+        };
+        let to_read = [
+            barrier(t.depth_out.image, true),
+            barrier(t.pick.image, true),
+        ];
+        dev.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&to_read),
+        );
+        let begin = vk::RenderPassBeginInfo::default()
+            .render_pass(self.gtao_pass)
+            .framebuffer(t.gtao_fb)
+            .render_area(area);
+        dev.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
+        dev.cmd_set_viewport(cmd, 0, viewport);
+        dev.cmd_set_scissor(cmd, 0, &[area]);
+        dev.cmd_bind_descriptor_sets(
+            cmd,
+            vk::PipelineBindPoint::GRAPHICS,
+            self.pipe_layout,
+            0,
+            &[self.desc_set],
+            &[],
+        );
+        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_gtao);
+        dev.cmd_draw(cmd, 3, 1, 0, 0);
+        dev.cmd_end_render_pass(cmd);
+        let back = [
+            barrier(t.depth_out.image, false),
+            barrier(t.pick.image, false),
+        ];
+        dev.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&back),
+        );
     }
 
     /// The Line Style's pass over the finished attachments (TRANSFER_SRC after the render pass): to GENERAL for the
@@ -2042,6 +2251,7 @@ impl RasterState {
                         &self.pipe_background,
                         &self.pipe_decal,
                         &self.pipe_volume,
+                        &self.pipe_gtao,
                         &self.pipe_prefilter,
                     ]
                     .into_iter(),
@@ -2056,6 +2266,7 @@ impl RasterState {
             ctx.device.destroy_pipeline_layout(self.pipe_layout, None);
             ctx.device
                 .destroy_descriptor_set_layout(self.desc_layout, None);
+            ctx.device.destroy_render_pass(self.gtao_pass, None);
             ctx.device.destroy_render_pass(self.render_pass, None);
         }
         self.ubo.destroy(ctx);
@@ -2614,9 +2825,9 @@ mod tests {
     /// Every binding raster.slang's entry points reference (slangc -target spirv-asm, `Decorate .. Binding`):
     /// vsRaster 1 2 3 42 43, fsRaster 1 4 9 43, vsRibbon 1 2 3 43, fsMaterial 1 2 3 4 5 6 8 9 30 31 41 43 45,
     /// csPrefilterEnv 6 8 46, fsBackground 6 8 43 47, vsDecal 43 44, fsDecal 9 43 44 47 48 49, vsVolume 32 43,
-    /// fsVolume 6 8 32 33 43 45 47.
-    const SHADER_BINDINGS: [u32; 21] = [
-        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59.
+    const SHADER_BINDINGS: [u32; 23] = [
+        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59,
     ];
 
     #[test]
@@ -2671,7 +2882,9 @@ mod tests {
     #[test]
     fn input_attachments_are_fragment_only_and_the_rest_reach_compute() {
         for e in descriptor_layout(MAX_BINDLESS_TEXTURES) {
-            if e.ty == vk::DescriptorType::INPUT_ATTACHMENT {
+            if e.ty == vk::DescriptorType::INPUT_ATTACHMENT
+                || e.ty == vk::DescriptorType::SAMPLED_IMAGE
+            {
                 assert_eq!(
                     e.stages,
                     vk::ShaderStageFlags::FRAGMENT,
@@ -2692,6 +2905,12 @@ mod tests {
             .map(|e| e.binding)
             .collect();
         assert_eq!(inputs, vec![B_IN_DEPTH, B_IN_PICK, B_IN_COLOR]);
+        let sampled: Vec<u32> = descriptor_layout(MAX_BINDLESS_TEXTURES)
+            .iter()
+            .filter(|e| e.ty == vk::DescriptorType::SAMPLED_IMAGE)
+            .map(|e| e.binding)
+            .collect();
+        assert_eq!(sampled, vec![B_SAMPLED_DEPTH, B_SAMPLED_PICK]);
     }
 
     #[test]
@@ -2711,6 +2930,7 @@ mod tests {
         );
         assert_eq!(count(vk::DescriptorType::STORAGE_IMAGE), 1);
         assert_eq!(count(vk::DescriptorType::INPUT_ATTACHMENT), 3);
+        assert_eq!(count(vk::DescriptorType::SAMPLED_IMAGE), 2);
         let total: u32 = p.iter().map(|s| s.descriptor_count).sum();
         let want: u32 = l.iter().map(|e| e.count).sum();
         assert_eq!(total, want);
@@ -2720,11 +2940,13 @@ mod tests {
     fn material_mode_has_its_own_pipeline_and_the_prefilter() {
         let m = plan_passes(ViewMode::Material, 0, 0, 0, 0, false).unwrap();
         assert_eq!(m.surface, SurfacePipe::Material);
-        assert!(m.needs_env);
-        let s = plan_passes(ViewMode::Solid, FLAG_XRAY, 0, 0, 0, true).unwrap();
-        // solid stays on fsRaster, ignores X-ray (a wireframe flag), never prefilters or draws the dome
+        assert!(m.needs_env && !m.gtao);
+        let m_ao = plan_passes(ViewMode::Material, FLAG_CAVITY, 0, 0, 0, false).unwrap();
+        assert!(m_ao.gtao);
+        let s = plan_passes(ViewMode::Solid, FLAG_XRAY | FLAG_CAVITY, 0, 0, 0, true).unwrap();
+        // solid stays on fsRaster, ignores X-ray (a wireframe flag), never prefilters, draws the dome or runs fsGtao
         assert_eq!(s.surface, SurfacePipe::Opaque);
-        assert!(!s.needs_env && !s.background);
+        assert!(!s.needs_env && !s.background && !s.gtao);
         let w = plan_passes(ViewMode::Wireframe, 0, 0, 0, 0, false).unwrap();
         assert_eq!(w.surface, SurfacePipe::Opaque);
         let x = plan_passes(ViewMode::Wireframe, FLAG_XRAY, 0, 0, 0, false).unwrap();

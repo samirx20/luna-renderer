@@ -531,6 +531,7 @@ fn main() {
         ("fsDecal", "fragment", "raster_decal_fs.spv"),
         ("vsVolume", "vertex", "raster_volume_vs.spv"),
         ("fsVolume", "fragment", "raster_volume_fs.spv"),
+        ("fsGtao", "fragment", "raster_gtao_fs.spv"),
         ("csPrefilterEnv", "compute", "raster_prefilter_cs.spv"),
     ] {
         compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster.slang", entry, stage, out_name);

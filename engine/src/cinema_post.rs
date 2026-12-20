@@ -16,16 +16,14 @@ pub const SPV_POST_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_
 pub const SPV_POST_UP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_up.spv"));
 pub const SPV_POST_COMPOSITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/post_composite.spv"));
 
-fn env_f32(name: &str, default: f32, lo: f32, hi: f32) -> f32 {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|v| v.is_finite())
-        .map(|v| v.clamp(lo, hi))
-        .unwrap_or(default)
+fn clamp_finite(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { default }
 }
 
-#[derive(Clone, Copy)]
+/// Per-shot film finishing parameters driven by the shot's own post fields / `compNodes`
+/// (`rostrum:rt:bloom`, `bloom_threshold`, `halation`, `vignette`, `film_grain`).
+/// Neutral by default so a shot with no post effects leaves the rendered image untouched.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CinemaPostParams {
     pub bloom: f32,
     pub bloom_threshold: f32,
@@ -34,16 +32,26 @@ pub struct CinemaPostParams {
     pub grain: f32,
 }
 
-impl CinemaPostParams {
-    pub fn from_env() -> Self {
+impl Default for CinemaPostParams {
+    fn default() -> Self {
         Self {
-            // DreamWorks / Cooke cinema prime defaults: threshold 5.5 keeps studio crystal/softbox reflections
-            // razor-sharp while blooming true high-energy emitters (flames, streetlamps, headlights, neon, fairy lights)
-            bloom: env_f32("ROSTRUM_RT_BLOOM", 0.75, 0.0, 4.0),
-            bloom_threshold: env_f32("ROSTRUM_RT_BLOOM_THRESHOLD", 5.5, 0.2, 20.0),
-            halation: env_f32("ROSTRUM_RT_HALATION", 0.70, 0.0, 4.0),
-            vignette: env_f32("ROSTRUM_RT_VIGNETTE", 0.08, 0.0, 1.0),
-            grain: env_f32("ROSTRUM_RT_FILM_GRAIN", 0.25, 0.0, 4.0),
+            bloom: 0.0,
+            bloom_threshold: 5.5,
+            halation: 0.0,
+            vignette: 0.0,
+            grain: 0.0,
+        }
+    }
+}
+
+impl CinemaPostParams {
+    pub fn sanitized(self) -> Self {
+        Self {
+            bloom: clamp_finite(self.bloom, 0.0, 0.0, 4.0),
+            bloom_threshold: clamp_finite(self.bloom_threshold, 5.5, 0.01, 20.0),
+            halation: clamp_finite(self.halation, 0.0, 0.0, 4.0),
+            vignette: clamp_finite(self.vignette, 0.0, 0.0, 1.0),
+            grain: clamp_finite(self.grain, 0.0, 0.0, 4.0),
         }
     }
 
@@ -149,6 +157,7 @@ pub struct CinemaPostState {
     // the camera's exposure gain (core: 1.2 x 2^EV, 1.0 with physical exposure off): raw scene-linear = exposed
     // linear x gain, so the bloom's HDR levels are set in exposed units and multiplied by it (as core's clamps are)
     exposure_gain: f32,
+    params: CinemaPostParams,
 }
 
 impl CinemaPostState {
@@ -251,12 +260,22 @@ impl CinemaPostState {
             p_composite,
             pyramid: None,
             exposure_gain: 1.0,
+            params: CinemaPostParams::default(),
         })
     }
 
     /// The camera's exposure gain (`rostrum:rt:ev_gain`); non-positive or non-finite = 1.0 (exposure off).
     pub fn set_exposure_gain(&mut self, gain: f32) {
         self.exposure_gain = if gain.is_finite() && gain > 0.0 { gain } else { 1.0 };
+    }
+
+    /// Per-shot film post parameters from the shot's own fields / `compNodes`.
+    pub fn set_params(&mut self, params: CinemaPostParams) {
+        self.params = params.sanitized();
+    }
+
+    pub fn params(&self) -> CinemaPostParams {
+        self.params
     }
 
     fn update_set(
@@ -307,7 +326,7 @@ impl CinemaPostState {
         height: u32,
         frame_idx: u32,
     ) -> Result<(), String> {
-        let params = CinemaPostParams::from_env();
+        let params = self.params;
         if params.is_noop() || width < 8 || height < 8 {
             return Ok(());
         }

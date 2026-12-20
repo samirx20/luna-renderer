@@ -117,15 +117,6 @@ pub fn resp_strength_from_env() -> f32 {
         .unwrap_or(0.75)
 }
 
-pub fn film_grain_from_env() -> f32 {
-    std::env::var("ROSTRUM_RT_FILM_GRAIN")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|&g| g.is_finite())
-        .map(|g| g.clamp(0.0, 4.0))
-        .unwrap_or(1.0)
-}
-
 /// Halton radical inverse in [0, 1)
 pub fn halton(mut index: u32, base: u32) -> f32 {
     let mut f = 1.0f32;

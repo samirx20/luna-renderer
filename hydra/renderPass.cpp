@@ -2636,6 +2636,15 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     rt_set_camera_optics(_rt, apertureR, focusDist, blades, rotDeg * kPi / 180.0f, ratio, filterW,
                          panoType, fisheyeFov * kPi / 180.0f, fisheyeLens, evGain, clampInd, clampDir,
                          lockAccum ? 1 : 0);
+    // Per-shot linear-HDR cinema post (driven by the shot's own post / compNodes; 0 = off).
+    rt_set_cinema_post(
+        _rt,
+        _delegate->SettingFloat("rostrum:rt:bloom", 0.0f),
+        _delegate->SettingFloat("rostrum:rt:bloom_threshold", 5.5f),
+        _delegate->SettingFloat("rostrum:rt:halation", 0.0f),
+        _delegate->SettingFloat("rostrum:rt:vignette", 0.0f),
+        _delegate->SettingFloat("rostrum:rt:film_grain", 0.0f)
+    );
     // Luna M5 Slice E: in-engine motion blur time slices for final renders (1 = off, the default: the host's own
     // slice loop keeps working unchanged)
     rt_set_motion_slices(_rt, uint32_t(std::clamp(_delegate->SettingInt("rostrum:rt:motion_slices", 1), 1, 4096)));

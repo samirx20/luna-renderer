@@ -267,6 +267,14 @@ void rt_set_camera_optics(
     float clamp_direct,
     int32_t lock_accum
 );
+void rt_set_cinema_post(
+    RtRenderer* ptr,
+    float bloom,
+    float bloom_threshold,
+    float halation,
+    float vignette,
+    float grain
+);
 void rt_set_bounce_limits(RtRenderer* ptr, uint32_t diffuse_bounces, uint32_t glossy_bounces);
 void rt_set_volume_bounces(RtRenderer* ptr, int32_t volume_bounces);
 void rt_set_cancel(RtRenderer* ptr, int32_t cancel);

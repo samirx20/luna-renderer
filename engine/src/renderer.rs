@@ -2221,6 +2221,7 @@ pub struct RtRenderer {
     pub light_grid_buf: Option<GpuBuffer>,
     pub hash_cache_dirty: bool,
     pub cinema_post: Option<crate::cinema_post::CinemaPostState>,
+    pub cinema_post_params: crate::cinema_post::CinemaPostParams,
     /// Screen-space Shoot Line Style settings (replaces Grease Pencil lineArt modifier).
     pub line_style: crate::line_style::LineStyle,
     /// The inverse of the last path-traced frame's Vulkan-depth projection (build_camera_uniforms): Luna finals' line
@@ -2783,6 +2784,7 @@ impl RtRenderer {
             light_grid_buf: None,
             hash_cache_dirty: true,
             cinema_post,
+            cinema_post_params: crate::cinema_post::CinemaPostParams::default(),
             line_style: crate::line_style::LineStyle::default(),
             line_inv_proj: Mat4::IDENTITY.to_cols_array_2d(),
             line_pt: None,
@@ -10253,18 +10255,36 @@ impl RtRenderer {
         }
     }
 
+    /// Per-shot film post parameters from the shot's own fields / `compNodes` (`rt_set_cinema_post`).
+    pub fn set_cinema_post(&mut self, bloom: f32, bloom_threshold: f32, halation: f32, vignette: f32, grain: f32) {
+        let p = crate::cinema_post::CinemaPostParams {
+            bloom,
+            bloom_threshold,
+            halation,
+            vignette,
+            grain,
+        }
+        .sanitized();
+        self.cinema_post_params = p;
+        if let Some(cp) = self.cinema_post.as_mut() {
+            cp.set_params(p);
+        }
+    }
+
     /// Wave 24: the cinema post (bloom, halation, vignette, grain), made the first time a frame would apply it; None
     /// while every strength is 0 (CinemaPostParams::is_noop: apply would return at once).
     fn ensure_cinema_post(&mut self) {
-        if self.cinema_post.is_some() || self.cinema_post_failed {
+        if let Some(cp) = self.cinema_post.as_mut() {
+            cp.set_params(self.cinema_post_params);
             return;
         }
-        if crate::cinema_post::CinemaPostParams::from_env().is_noop() {
+        if self.cinema_post_failed || self.cinema_post_params.is_noop() {
             return;
         }
         match crate::cinema_post::CinemaPostState::new(&self.ctx) {
             Ok(mut cp) => {
                 cp.set_exposure_gain(self.ev_gain);
+                cp.set_params(self.cinema_post_params);
                 self.cinema_post = Some(cp);
                 // its 4 pipelines into the disk cache (a no-op when they came from it: same size as loaded)
                 self.pipeline_cache_store.save(&self.ctx);
@@ -10507,7 +10527,7 @@ impl RtRenderer {
                                     let unpack_res = submit_timed(&self.ctx, &mut ts, TsStage::OidnUnpack, |cmd| unsafe {
                                         self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p_unpack);
                                         self.ctx.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_layout, 0, &[self.desc_set], &[]);
-                                        let grain_q8 = ((crate::dlss_rr::film_grain_from_env() * 256.0).round() as u32).min(65535);
+                                        let grain_q8 = ((self.cinema_post_params.grain * 256.0).round() as u32).min(65535);
                                         let push: [u32; 8] = [
                                             pw,
                                             ph,

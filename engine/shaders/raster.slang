@@ -91,6 +91,8 @@ struct GpuRasterDecal {
 [[vk::binding(47, 0)]] [[vk::input_attachment_index(0)]] SubpassInput<float> gInDepth;
 [[vk::binding(48, 0)]] [[vk::input_attachment_index(1)]] SubpassInput<uint4> gInPick;
 [[vk::binding(49, 0)]] [[vk::input_attachment_index(2)]] SubpassInput<float4> gInColor;
+[[vk::binding(58, 0)]] Texture2D<float> gSampledDepth;
+[[vk::binding(59, 0)]] Texture2D<uint4> gSampledPick;
 
 struct RasterPush {
     uint firstInstance;  // this draw's first gInstances index (draw's own firstInstance is 0); deferred: item index
@@ -846,4 +848,223 @@ float4 fsVolume(DeferredOut i) : SV_Target0 {
     float3 col = L + gRU.wireColor.rgb * gridA * (1.0 - alpha);
     alpha = saturate(alpha + gridA * (1.0 - alpha));
     return float4(col, alpha);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Post-subpass Material-mode GTAO + screen-space contact shadows (fsGtao).
+// Reads the finished depth-out and pick attachments as sampled images (Texture2D::Load, no sampler needed so
+// R32_SFLOAT / RGBA32UI work on every Vulkan 1.3 GPU) and multiplies color.rgb (BlendMode::Multiply, alpha kept).
+// ---------------------------------------------------------------------------------------------------------------
+
+float3 loadViewPos(int2 px, float d) {
+    float3 wp = pixelToWorld(float2(px) + 0.5, d);
+    return mul(gRU.viewMat, float4(wp, 1.0)).xyz;
+}
+
+float gtaoSliceIntegral(float h1, float h2, float n) {
+    float cosN = cos(n);
+    float sinN = sin(n);
+    float a = -cos(2.0 * h1 - n) + cosN + 2.0 * h1 * sinN;
+    float b = -cos(2.0 * h2 - n) + cosN + 2.0 * h2 * sinN;
+    float norm = max(cosN + n * sinN, 1e-4);
+    return saturate((0.25 * (a + b)) / norm);
+}
+
+[shader("fragment")]
+float4 fsGtao(DeferredOut i) : SV_Target0 {
+    float strength = saturate(gRU.tuning.z);
+    if (strength <= 0.0) return float4(1.0);
+
+    int2 dims = int2(int(gRU.params.z), int(gRU.params.w));
+    if (dims.x <= 0 || dims.y <= 0) return float4(1.0);
+    int2 px = clamp(int2(i.pos.xy), int2(0, 0), dims - int2(1, 1));
+
+    float d = gSampledDepth.Load(int3(px, 0));
+    if (d >= 1.0) return float4(1.0);
+    uint4 pk = gSampledPick.Load(int3(px, 0));
+    // Skip holdouts and hair ribbons (hair writes pick.w = 0 and would self-occlude darkly at sub-pixel width).
+    if ((pk.x & (OBJ_TAG_HOLDOUT | 0x80000000u)) != 0u) return float4(1.0);
+
+    float3 P = pixelToWorld(float2(px) + 0.5, d);
+    float3 Pv = mul(gRU.viewMat, float4(P, 1.0)).xyz;
+    bool ortho = gRU.eyeOrtho.w > 0.5;
+    float3 Vv = ortho ? float3(0.0, 0.0, 1.0) : normalize(-Pv);
+
+    float3 Nw = float3(0.0);
+    float3 Nv;
+    bool hasN = unpackDecalNormal(pk.w, Nw);
+    if (hasN) {
+        Nv = normalize(mul(gRU.viewMat, float4(Nw, 0.0)).xyz);
+    } else {
+        // Depth-derived fallback picking the closer neighbor on each axis to avoid silhouette bleeding.
+        int2 pxR = min(px + int2(1, 0), dims - int2(1, 1));
+        int2 pxL = max(px - int2(1, 0), int2(0, 0));
+        int2 pxU = min(px + int2(0, 1), dims - int2(1, 1));
+        int2 pxD = max(px - int2(0, 1), int2(0, 0));
+        float3 dR = loadViewPos(pxR, gSampledDepth.Load(int3(pxR, 0))) - Pv;
+        float3 dL = Pv - loadViewPos(pxL, gSampledDepth.Load(int3(pxL, 0)));
+        float3 dU = loadViewPos(pxU, gSampledDepth.Load(int3(pxU, 0))) - Pv;
+        float3 dD = Pv - loadViewPos(pxD, gSampledDepth.Load(int3(pxD, 0)));
+        float3 dx = abs(dR.z) < abs(dL.z) ? dR : dL;
+        float3 dy = abs(dU.z) < abs(dD.z) ? dU : dD;
+        float3 c = cross(dx, dy);
+        float cl = length(c);
+        if (cl <= 1e-8) return float4(1.0);
+        Nv = c / cl;
+    }
+    if (dot(Nv, Vv) < 0.0) {
+        Nv = -Nv;
+        Nw = -Nw;
+    }
+
+    float viewDist = ortho ? 2.0 : max(-Pv.z, 0.05);
+    float worldRadius = clamp(viewDist * 0.12, 0.12, 2.0);
+    float invR2 = 1.0 / max(worldRadius * worldRadius, 1e-6);
+    float pxSize = max(worldPixel(viewDist), 1e-5);
+    float pxRadius = clamp(worldRadius / pxSize, 4.0, 48.0);
+
+    // Horizon-based GTAO across 6 rotated slices x 4 steps each way.
+    const uint DIRS = 6u;
+    const uint STEPS = 4u;
+    float rot = ign(float2(px)) * PI;
+    float jitter = frac(ign(float2(px) + float2(17.0, 31.0)));
+    float aoSum = 0.0;
+    float wSum = 0.0;
+
+    for (uint di = 0u; di < DIRS; ++di) {
+        float phi = rot + (PI * float(di)) / float(DIRS);
+        float2 omega = float2(cos(phi), sin(phi));
+        // Slice basis in view space (screen X/Y match view X/Y because row 0 is NDC y = -1).
+        float3 dirV = float3(omega.x, omega.y, 0.0);
+        float3 orthoDirV = dirV - Vv * dot(dirV, Vv);
+        float3 axisV = cross(dirV, Vv);
+        float axisLen = length(axisV);
+        if (axisLen <= 1e-5) continue;
+        axisV /= axisLen;
+        float3 projN = Nv - axisV * dot(Nv, axisV);
+        float projNLen = length(projN);
+        if (projNLen <= 1e-5) continue;
+        float3 orthoN = projN / projNLen;
+        float cosN = clamp(dot(orthoN, Vv), -1.0, 1.0);
+        float sgn = dot(orthoN, orthoDirV) < 0.0 ? -1.0 : 1.0;
+        float nAng = sgn * acos(cosN);
+
+        // Initialize horizons at the surface tangent so grazing pixels stay unoccluded.
+        float hLo = nAng - 0.5 * PI;
+        float hHi = nAng + 0.5 * PI;
+        float maxCosP = -1.0;
+        float maxCosN = -1.0;
+        bool foundP = false;
+        bool foundN = false;
+
+        for (uint si = 1u; si <= STEPS; ++si) {
+            float t = (float(si) - 0.5 + 0.5 * jitter) / float(STEPS);
+            float stepPx = max(1.0, t * t * pxRadius);
+            int2 off = int2(round(omega * stepPx));
+            if (off.x == 0 && off.y == 0) continue;
+
+            // +dir
+            int2 spP = px + off;
+            if (spP.x >= 0 && spP.y >= 0 && spP.x < dims.x && spP.y < dims.y) {
+                float sd = gSampledDepth.Load(int3(spP, 0));
+                if (sd < 1.0) {
+                    float3 delta = loadViewPos(spP, sd) - Pv;
+                    float dist2 = dot(delta, delta);
+                    if (dist2 > 1e-8 && dist2 < worldRadius * worldRadius * 2.25) {
+                        float falloff = saturate(1.0 - dist2 * invR2 * 0.65);
+                        float hc = dot(delta, Vv) * rsqrt(dist2);
+                        hc = lerp(-1.0, hc, falloff);
+                        if (!foundP || hc > maxCosP) {
+                            maxCosP = hc;
+                            foundP = true;
+                        }
+                    }
+                }
+            }
+
+            // -dir
+            int2 spN = px - off;
+            if (spN.x >= 0 && spN.y >= 0 && spN.x < dims.x && spN.y < dims.y) {
+                float sd = gSampledDepth.Load(int3(spN, 0));
+                if (sd < 1.0) {
+                    float3 delta = loadViewPos(spN, sd) - Pv;
+                    float dist2 = dot(delta, delta);
+                    if (dist2 > 1e-8 && dist2 < worldRadius * worldRadius * 2.25) {
+                        float falloff = saturate(1.0 - dist2 * invR2 * 0.65);
+                        float hc = dot(delta, Vv) * rsqrt(dist2);
+                        hc = lerp(-1.0, hc, falloff);
+                        if (!foundN || hc > maxCosN) {
+                            maxCosN = hc;
+                            foundN = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        float angP = foundP ? acos(clamp(maxCosP, -1.0, 1.0)) : hHi;
+        float angN = foundN ? -acos(clamp(maxCosN, -1.0, 1.0)) : hLo;
+        angP = clamp(angP, max(0.0, hLo), hHi);
+        angN = clamp(angN, hLo, min(0.0, hHi));
+
+        aoSum += projNLen * gtaoSliceIntegral(angP, angN, nAng);
+        wSum += projNLen;
+    }
+
+    float ao = wSum > 1e-4 ? saturate(aoSum / wSum) : 1.0;
+    ao = max(lerp(1.0, pow(max(ao, 0.0), 1.25), strength), 0.15);
+
+    // Short-range screen-space contact shadow toward the brightest shadow-casting analytic light.
+    float contact = 1.0;
+    uint nl = min(gRU.counts.x, 64u);
+    float bestScore = 0.0;
+    float3 bestDir = float3(0.0);
+    float bestDist = 0.0;
+    for (uint li = 0u; li < nl; ++li) {
+        if (asuint(gLights[li].posType.w) == LIGHT_EMISSIVE_MESH) continue;
+        LightSample ls;
+        if (!sampleAnalyticLight(li, P, float2(0.5, 0.5), ls)) continue;
+        if (!ls.castShadow) continue;
+        float3 lv = mul(gRU.viewMat, float4(ls.dir, 0.0)).xyz;
+        float NoL = dot(Nv, lv);
+        if (NoL <= 0.0) continue;
+        float w = ls.isDelta ? 1.0 : 1.0 / max(ls.pdf, 1e-8);
+        float score = dot(ls.radiance, float3(0.2126, 0.7152, 0.0722)) * w * NoL;
+        if (score > bestScore) {
+            bestScore = score;
+            bestDir = ls.dir;
+            bestDist = ls.dist;
+        }
+    }
+
+    if (bestScore > 0.0) {
+        float csLen = min(worldRadius * 0.65, bestDist * 0.9);
+        float bias = max(worldRadius * 0.025, pxSize * 1.5);
+        float thickness = max(worldRadius * 0.25, pxSize * 3.0);
+        const uint CS_STEPS = 8u;
+        float shadow = 1.0;
+        for (uint ci = 1u; ci <= CS_STEPS; ++ci) {
+            float t = (float(ci) - 0.5 + 0.5 * jitter) / float(CS_STEPS);
+            float3 rayW = P + bestDir * (bias + t * csLen);
+            float4 cp = mul(gRU.viewProj, float4(rayW, 1.0));
+            if (cp.w <= 1e-5) break;
+            float2 uv = (cp.xy / cp.w) * 0.5 + 0.5;
+            if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) break;
+            int2 spx = clamp(int2(uv * float2(dims)), int2(0, 0), dims - int2(1, 1));
+            float sd = gSampledDepth.Load(int3(spx, 0));
+            if (sd >= 1.0) continue;
+            float sz = loadViewPos(spx, sd).z;
+            float rz = mul(gRU.viewMat, float4(rayW, 1.0)).z;
+            float diff = sz - rz;
+            if (diff > bias && diff < thickness) {
+                float fade = 1.0 - t * t;
+                shadow = min(shadow, lerp(1.0, 0.25, fade));
+                if (shadow <= 0.3) break;
+            }
+        }
+        contact = lerp(1.0, shadow, 0.65 * strength);
+    }
+
+    float k = saturate(ao * contact);
+    return float4(k, k, k, 1.0);
 }
