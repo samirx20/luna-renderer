@@ -1772,7 +1772,8 @@ mod tests {
         assert!((flatten(&l).1 - (1.0 - 0.9f32.powi(12))).abs() < 1e-5);
         // within epsilon: merged, not added
         let n = l.len();
-        deep_insert(&mut l, ds(l[0].z_front + 1e-5, 0.0, 0.0));
+        let z = l[0].z_front + 1e-5;
+        deep_insert(&mut l, ds(z, 0.0, 0.0));
         assert_eq!(l.len(), n);
     }
 

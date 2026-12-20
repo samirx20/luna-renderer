@@ -133,6 +133,10 @@ void cvToBezier(uint basis, inout float4 p0, inout float4 p1, inout float4 p2, i
         p2 = lerp(a, b, 2.0 / 3.0);
         p3 = b;
     }
+    p0.w = max(p0.w, 0.0);
+    p1.w = max(p1.w, 0.0);
+    p2.w = max(p2.w, 0.0);
+    p3.w = max(p3.w, 0.0);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -202,67 +206,94 @@ CurveHit cvMiss() {
 
 // ---------------------------------------------------------------------------------------------------------------
 // Ray vs linear swept sphere (round cone pa/ra -> pb/rb with spherical caps). rd must be UNIT; returns the entry
-// distance s and (w, normal). Exact (closed-form quadratic, Quilez' rounded-cone formulation).
+// distance s and (w, normal). Origin-shifted cross-product quadratic + Hearn-Baker sphere caps eliminate float32
+// cancellation when camera distance >> strand radius (8-20 um fur tips).
 // ---------------------------------------------------------------------------------------------------------------
 bool cvRoundCone(float3 ro, float3 rd, float sMin, float sMax, float3 pa, float ra, float3 pb, float rb,
                  out float sHit, out float wHit, out float3 nHit) {
     sHit = CV_INF;
     wHit = 0.0;
     nHit = float3(0.0, 0.0, 1.0);
-    float3 ba = pb - pa;
-    float3 oa = ro - pa;
-    float3 ob = ro - pb;
-    float rr = ra - rb;
-    float m0 = dot(ba, ba);
-    float m1 = dot(ba, oa);
-    float m2 = dot(ba, rd);
-    float m3 = dot(rd, oa);
-    float m5 = dot(oa, oa);
-    float m6 = dot(ob, rd);
-    float m7 = dot(ob, ob);
-    float d2 = m0 - rr * rr;
+    // Shift ray origin close to the segment midpoint so every quadratic term is O(r + L), never O(camDist^2).
+    float tShift = dot(0.5 * (pa + pb) - ro, rd);
+    float3 roS = ro + rd * tShift;
+    float sMinS = sMin - tShift;
+    float sMaxS = sMax - tShift;
 
-    if (d2 > 1e-12 * max(m0, 1e-30)) {
-        // conical body
-        float k2 = d2 - m2 * m2;
-        float k1 = d2 * m3 - m1 * m2 + m2 * rr * ra;
-        float k0 = d2 * m5 - m1 * m1 + m1 * rr * ra * 2.0 - m0 * ra * ra;
+    float3 ba = pb - pa;
+    float m0 = dot(ba, ba);
+    float rr = ra - rb;
+    float d2 = m0 - rr * rr;
+    float3 oa = roS - pa;
+
+    if (m0 > 1e-24 && d2 > 1e-12 * m0) {
+        float bl = sqrt(m0);
+        float3 bHat = ba / bl;
+        float sinA = clamp(rr / bl, -0.999999, 0.999999);
+        float sinA2 = sinA * sinA;
+        float3 rdXb = cross(rd, bHat);
+        float3 eXb = cross(oa, bHat);
+        float m2 = dot(bHat, rd);
+        float m1 = dot(bHat, oa);
+        float m3 = dot(oa, rd);
+        float k2 = dot(rdXb, rdXb) - sinA2;
+        float k1 = dot(eXb, rdXb) - sinA2 * m3 + m2 * sinA * ra;
+        float k0 = dot(eXb, eXb) - sinA2 * dot(oa, oa) + 2.0 * m1 * sinA * ra - ra * ra;
         float h = k1 * k1 - k0 * k2;
-        if (h < 0.0) return false; // misses the convex hull of both spheres altogether
-        if (abs(k2) > 1e-12 * max(d2, 1e-30)) {
-            float s = (-sqrt(h) - k1) / k2;
-            float y = m1 - ra * rr + s * m2;
+        if (h < 0.0) return false;
+        if (abs(k2) > 1e-12) {
+            float sh = sqrt(h);
+            float q = -(k1 + ((k1 >= 0.0) ? sh : -sh));
+            float s0 = q / k2;
+            float s1 = (abs(q) > 1e-30) ? (k0 / q) : s0;
+            float sL = min(s0, s1);
+            float sH = max(s0, s1);
+            float s = (k2 > 0.0) ? sL : sH;
+            float y = (m1 + s * m2) * bl - ra * rr;
             if (y > 0.0 && y < d2) {
-                if (s >= sMin && s <= sMax) {
-                    sHit = s;
+                if (s >= sMinS && s <= sMaxS) {
+                    sHit = tShift + s;
                     wHit = y / d2;
-                    nHit = normalize(d2 * (oa + s * rd) - ba * y);
+                    float3 pRel = oa + s * rd;
+                    nHit = normalize(d2 * pRel - ba * y);
                     return true;
                 }
-                return false; // the body is the entry point of the hull: out of the ray's range
+                return false;
             }
         }
     }
-    // spherical caps (also the degenerate case where one sphere swallows the other)
-    float h1 = m3 * m3 - m5 + ra * ra;
-    float h2 = m6 * m6 - m7 + rb * rb;
+    // Hearn-Baker spherical caps (only for positive radii)
     bool found = false;
-    if (h1 > 0.0) {
-        float s = -m3 - sqrt(h1);
-        if (s >= sMin && s <= sMax) {
-            sHit = s;
-            wHit = 0.0;
-            nHit = (oa + s * rd) / max(ra, 1e-30);
-            found = true;
+    float bestS = sMaxS;
+    if (ra > 0.0) {
+        float b = dot(oa, rd);
+        float3 perp = oa - rd * b;
+        float h1 = ra * ra - dot(perp, perp);
+        if (h1 >= 0.0) {
+            float s = -b - sqrt(h1);
+            if (s >= sMinS && s <= bestS) {
+                bestS = s;
+                sHit = tShift + s;
+                wHit = 0.0;
+                nHit = (oa + s * rd) / ra;
+                found = true;
+            }
         }
     }
-    if (h2 > 0.0) {
-        float s = -m6 - sqrt(h2);
-        if (s >= sMin && s <= sMax && s < sHit) {
-            sHit = s;
-            wHit = 1.0;
-            nHit = (ob + s * rd) / max(rb, 1e-30);
-            found = true;
+    if (rb > 0.0) {
+        float3 ob = roS - pb;
+        float b = dot(ob, rd);
+        float3 perp = ob - rd * b;
+        float h2 = rb * rb - dot(perp, perp);
+        if (h2 >= 0.0) {
+            float s = -b - sqrt(h2);
+            if (s >= sMinS && s <= bestS) {
+                bestS = s;
+                sHit = tShift + s;
+                wHit = 1.0;
+                nHit = (ob + s * rd) / rb;
+                found = true;
+            }
         }
     }
     if (found) nHit = normalize(nHit);
@@ -291,44 +322,53 @@ CurveHit intersectLinearCurve(float3 ro, float3 rd, float tMin, float tMax, floa
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Phantom ray-curve iteration in ray-centric coordinates (ray = origin, +z). At curve parameter u, the "phantom"
-// cone is the surface traced by the circle of radius r(u) + dr*w in the normal plane of the curve's tangent line at u;
-// intersecting the ray with it gives (s, w) and the update u += w. At convergence w == 0, i.e. the hit lies on the
-// circle of radius r(u) in the normal plane at u -- exactly on the swept tube.
-// Solves (s^2 - 2 s c.z + |c|^2) - (a s - b)^2 / dd - (R0 + k a s)^2 = 0 with a = D.z, b = c.D, k = dr / dd.
-// Takes the smaller root (the entry side of the phantom cone): with the damped update below this converges onto
-// the tube's entry point (validated against a dense brute-force march, 343/343 random strongly-curved cubics).
+// Phantom ray-curve iteration in ray-centric coordinates (ray = origin, +z), Reshetov & Luebke (HPG 2018).
+// Shifts the ray parameter s = P.z + ds so P.z cancels algebraically: every term in the quadratic is O(r) / O(r^2),
+// eliminating float32 cancellation on sub-pixel 8-20 um fur shafts. When the cone discriminant is negative (common
+// on curved thin strands before convergence), takes the exact phantom closest-point step in XY instead of aborting.
 // ---------------------------------------------------------------------------------------------------------------
-bool cvPhantomCone(float4 P, float4 D, out float sOut, out float wOut) {
+bool cvPhantomCone(float4 P, float4 D, float sMin, out float sOut, out float dsOut, out float wOut, out bool realHit) {
     sOut = 0.0;
+    dsOut = 0.0;
     wOut = 0.0;
-    float3 c = P.xyz;
-    float3 cd = D.xyz;
-    float dd = dot(cd, cd);
-    if (dd < 1e-30) return false;
-    float a = cd.z;
-    float b = dot(c, cd);
-    float k = D.w / dd;
-    float R0 = P.w - k * b;
-    float A = 1.0 - a * a / dd - k * k * a * a;
-    float B = -2.0 * c.z + 2.0 * a * b / dd - 2.0 * R0 * k * a;
-    float C = dot(c, c) - b * b / dd - R0 * R0;
-    float s;
-    if (abs(A) < 1e-9) {
-        if (abs(B) < 1e-20) return false;
-        s = -C / B;
-    } else {
-        float disc = B * B - 4.0 * A * C;
-        if (disc < 0.0) return false;
-        float sq = sqrt(disc);
-        // numerically stable pair
-        float q = -0.5 * (B + ((B >= 0.0) ? sq : -sq));
-        float s0 = q / A;
-        float s1 = (abs(q) > 1e-30) ? C / q : s0;
-        s = min(s0, s1);
+    realHit = false;
+    float dl = length(D.xyz);
+    if (dl < 1e-12) return false;
+    float3 T = D.xyz / dl;
+    float ks = D.w / dl;
+    float u0 = -(P.x * T.x + P.y * T.y);
+    float dPerp = P.x * T.y - P.y * T.x;
+    float aPerp2 = T.x * T.x + T.y * T.y;
+    float R0 = max(P.w + ks * u0, 0.0);
+    float A = aPerp2 - ks * ks * T.z * T.z;
+    float Bhalf = -T.z * (u0 + ks * R0);
+    float C = dPerp * dPerp + T.z * T.z * (P.x * P.x + P.y * P.y) - R0 * R0;
+    float disc = Bhalf * Bhalf - A * C;
+    if (disc >= 0.0 && abs(A) > 1e-20) {
+        float sd = sqrt(disc);
+        float q = -(Bhalf + ((Bhalf >= 0.0) ? sd : -sd));
+        float ds0 = q / A;
+        float ds1 = (abs(q) > 1e-30) ? (C / q) : ds0;
+        float dsL = min(ds0, ds1);
+        float dsH = max(ds0, ds1);
+        float ds = (P.z + dsL >= sMin) ? dsL : dsH;
+        if (P.z + ds >= sMin) {
+            sOut = P.z + ds;
+            dsOut = ds;
+            wOut = (u0 + ds * T.z) / dl;
+            realHit = true;
+            return true;
+        }
     }
-    sOut = s;
-    wOut = (a * s - b) / dd;
+    // Phantom step: closest point on the projected tangent line to the ray axis (never aborts on disc < 0).
+    float xy2 = dot(D.xy, D.xy);
+    if (xy2 < 1e-24) return false;
+    float dw = -dot(P.xy, D.xy) / xy2;
+    float ds = dw * D.z;
+    sOut = P.z + ds;
+    dsOut = ds;
+    wOut = dw;
+    realHit = false;
     return true;
 }
 
@@ -392,22 +432,25 @@ CurveHit intersectCubicCurveBasis(float3 ro, float3 rd, float tMin, float tMax,
             float lam = 1.0;
             float prevDw = 0.0;
             for (int it = 0; it < CV_PHANTOM_ITERS; ++it) {
-                float sN, dw;
-                if (!cvPhantomCone(cvBezier(c[0], c[1], c[2], c[3], u), cvBezierD(c[0], c[1], c[2], c[3], u), sN, dw)) break;
+                float sN, dsN, dw;
+                bool realHit = false;
+                if (!cvPhantomCone(cvBezier(c[0], c[1], c[2], c[3], u), cvBezierD(c[0], c[1], c[2], c[3], u), sMin, sN, dsN, dw, realHit)) break;
                 if (dw * prevDw < 0.0) lam *= 0.5;
                 prevDw = dw;
                 dw = clamp(dw * lam, -invN, invN); // trust region of one sub-segment per step
-                u = clamp(u + dw, ua - invN, ub + invN);
-                if (abs(dw) < 1e-7) break;
+                u = clamp(u + dw, 0.0, 1.0);
+                if (realHit && abs(dw) < 1e-7) break;
             }
             if (u >= 0.0 && u <= 1.0) {
                 float4 P = cvBezier(c[0], c[1], c[2], c[3], u);
                 float4 D = cvBezierD(c[0], c[1], c[2], c[3], u);
-                float sk, dwEnd;
+                float sk, dsEnd, dwEnd;
+                bool endRealHit = false;
                 float dl = length(D.xyz);
-                if (dl > 1e-20 && cvPhantomCone(P, D, sk, dwEnd) && sk >= sMin && sk < bestS) {
+                if (dl > 1e-20 && P.w > 0.0 && cvPhantomCone(P, D, sMin, sk, dsEnd, dwEnd, endRealHit) && endRealHit && sk >= sMin && sk < bestS) {
                     float3 T = D.xyz / dl;
-                    float3 e = float3(0.0, 0.0, sk) - P.xyz;
+                    // Shifted residual: dsEnd avoids sk - P.z cancellation at long camera distances.
+                    float3 e = float3(-P.x, -P.y, dsEnd);
                     float ax = dot(e, T);
                     e -= ax * T;
                     float el = length(e);
@@ -497,12 +540,19 @@ CurveHit intersectRibbonCurve(float3 ro, float3 rd, float tMin, float tMax,
         c[i] = float4(dot(q, dx), dot(q, dy), dot(q, dz), max(cpw[i].w, 0.0));
         maxR = max(maxR, c[i].w);
     }
+    float zRef = 0.5 * (c[0].z + c[3].z);
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        c[i].z -= zRef;
+    }
     float bestS = sMax;
     float bestU = 0.0;
     float bestH = 0.0;
     float3 bestT = float3(0.0, 0.0, 1.0);
     bool found = false;
     const float invN = 1.0 / float(CV_CUBIC_SEGMENTS);
+    float ddMax = 6.0 * max(length(c[2].xy - 2.0 * c[1].xy + c[0].xy), length(c[3].xy - 2.0 * c[2].xy + c[1].xy));
+    float devBound = ddMax * invN * invN * 0.125 * 1.001 + 1e-7 * maxR;
     float4 A = c[0];
     for (int seg = 0; seg < CV_CUBIC_SEGMENTS; ++seg) {
         float ua = float(seg) * invN;
@@ -512,7 +562,7 @@ CurveHit intersectRibbonCurve(float3 ro, float3 rd, float tMin, float tMax,
         float l2 = dot(ab, ab);
         float w = (l2 > 1e-30) ? clamp(dot(-A.xy, ab) / l2, 0.0, 1.0) : 0.0;
         float2 cp = A.xy + ab * w;
-        float rr = lerp(A.w, B.w, w) + maxR * 0.5; // loose bracket; the exact test follows the refinement
+        float rr = lerp(A.w, B.w, w) + devBound; // rigorous curve-deviation bracket even when r << devBound
         if (dot(cp, cp) <= rr * rr) {
             float u = lerp(ua, ub, w);
             // Newton on f(u) = c(u).xy . c'(u).xy = 0 (closest point of the projected curve to the ray)
@@ -530,7 +580,7 @@ CurveHit intersectRibbonCurve(float3 ro, float3 rd, float tMin, float tMax,
             float4 P = cvBezier(c[0], c[1], c[2], c[3], u);
             float4 D = cvBezierD(c[0], c[1], c[2], c[3], u);
             float dist2 = dot(P.xy, P.xy);
-            float s = P.z;
+            float s = zRef + P.z;
             if (P.w > 0.0 && dist2 <= P.w * P.w && s >= sMin && s < bestS && u >= ua - invN && u <= ub + invN) {
                 float dl = length(D.xyz);
                 float3 T = (dl > 1e-20) ? D.xyz / dl : float3(0.0, 0.0, 1.0);

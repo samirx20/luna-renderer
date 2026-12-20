@@ -674,6 +674,7 @@ enum : uint32_t {
     SVM_MIX_CLOSURE = 26,
     SVM_BUMP_HEIGHT = 27,
     SVM_BEVEL = 28,
+    SVM_ATTRIBUTE = 29,
 };
 
 struct SvmCompiler {
@@ -1377,21 +1378,28 @@ struct SvmCompiler {
             return d;
         }
 
-        // Attribute of a colour primvar (Cycles' Attribute node, the Hair info › Colour / Attribute blocks:
-        // core material_blocks.cpp): the hit's displayColor, which carries a mesh's vertex displayColor and a
-        // groom's per-strand rostrumColor (mesh.cpp packs both into the vertex colours, the constant white).
-        // Color / Vector = the colour, Fac = its average, Alpha = 1. Other primvars fall through (unchanged).
+        // Attribute node (Cycles Attribute / MaterialX geompropvalue / Hair info › Colour): looks up any primvar
+        // uploaded to gAttrTable/gAttrData by FNV-1a-64 hash of its name, with displayColor / rostrumColor fallback
+        // for the legacy colour attribute names.
         if (id.size() >= 9 && id.compare(id.size() - 9, 9, "attribute") == 0) {
             std::string const name = p.String("attribute", p.String("attribute_name", ""));
-            if (name == "displayColor" || name == "rostrumColor" || name == "Col" ||
-                name == "color") {
-                Reg d = AllocReg();
-                uint32_t const sub = (outSock == "fac") ? 7u : (outSock == "alpha") ? 3u : 2u;
-                if (outSock == "alpha") {
-                    Emit(SVM_CONST4, d, kNoReg, PackRegs(kNoReg), 0, GfVec4f(1.0f, 1.0f, 1.0f, 1.0f));
-                } else {
-                    Emit(SVM_OBJECT_INFO, d, kNoReg, PackRegs(kNoReg), PackAux(sub), GfVec4f(0));
+            if (!name.empty()) {
+                uint64_t h = 0xcbf29ce484222325ULL;
+                for (unsigned char ch : name) {
+                    h ^= uint64_t(ch);
+                    h *= 0x0100000001b3ULL;
                 }
+                uint32_t const hashLo = uint32_t(h);
+                uint32_t const hashHi = uint32_t(h >> 32);
+                bool const isFallbackColor =
+                    (name == "displayColor" || name == "rostrumColor" || name == "Col" || name == "color");
+                float hashHiF = 0.0f;
+                std::memcpy(&hashHiF, &hashHi, 4);
+                uint32_t const sub = (outSock == "fac") ? 1u : (outSock == "alpha") ? 2u : 0u;
+                Reg d = AllocReg();
+                Emit(SVM_ATTRIBUTE, d, kNoReg, PackRegs(kNoReg), PackAux(sub, hashLo),
+                     GfVec4f(hashHiF, isFallbackColor ? 1.0f : 0.0f, 0.0f, 0.0f),
+                     GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
                 return d;
             }
         }
@@ -1576,6 +1584,7 @@ struct SvmCompiler {
             for (Slot const &sl : kSlots) {
                 if (isAlreadyDirectTex(sl.sock)) continue;
                 if (Reg r = CompileSocket(n, {sl.sock}, sl.srgb, depth); r != kNoReg) {
+                    if (sl.slotId == 0u) mat.baseColorWired = true;
                     Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(sl.slotId), GfVec4f(0));
                 }
             }
@@ -1664,8 +1673,10 @@ struct SvmCompiler {
             std::string const param = Lower(NodeParams{n.parameters}.String("parametrization", "melanin_concentration"));
             bool const direct = param.find("melanin") == std::string::npos && param.find("absorption") == std::string::npos;
             if (direct) {
-                if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg)
+                if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg) {
+                    mat.baseColorWired = true;
                     Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(0), GfVec4f(0));
+                }
             }
             if (Reg r = CompileSocket(n, {"roughness"}, false, depth); r != kNoReg)
                 Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(1), GfVec4f(0));
@@ -1676,8 +1687,10 @@ struct SvmCompiler {
             GfVec3f col = p.Color("color", GfVec3f(1));
             float rgh = p.Float("roughness", 0.02f), ior = p.Float("ior", 1.5f);
             mat.baseColor = col; mat.roughness = rgh; mat.ior = ior; mat.transmission = 1.0f;
-            if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg)
+            if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg) {
+                mat.baseColorWired = true;
                 Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(0), GfVec4f(0));
+            }
             Emit(SVM_CONST4, kNoReg, kNoReg, PackRegs(kNoReg), 0, GfVec4f(0));
             return;
         }
@@ -2370,6 +2383,7 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                         m.hairCuticleShiftRad = ResolveFloat(net, n, "offset", 2.0f * 3.1415926535f / 180.0f);
                         std::string param = Lower(hp.String("parametrization", "melanin_concentration"));
                         if (param.find("melanin") != std::string::npos) {
+                            m.baseColorWired = true;
                             float mel = std::clamp(ResolveFloat(net, n, "melanin", 0.6f), 0.0f, 1.0f);
                             float red = std::clamp(ResolveFloat(net, n, "melanin_redness", 0.5f), 0.0f, 1.0f);
                             float conc = -std::log(std::max(1.0f - mel, 1e-4f));
@@ -2380,6 +2394,7 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                                 std::exp(-(0.697f * eu + 0.400f * ph)),
                                 std::exp(-(1.370f * eu + 1.050f * ph)));
                         } else if (param.find("absorption") != std::string::npos) {
+                            m.baseColorWired = true;
                             GfVec3f sig = ResolveColor(net, n, "absorption_coefficient", GfVec3f(0.25f, 0.52f, 1.36f));
                             m.baseColor = GfVec3f(std::exp(-sig[0]), std::exp(-sig[1]), std::exp(-sig[2]));
                         } else {

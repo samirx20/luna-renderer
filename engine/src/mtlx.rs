@@ -224,6 +224,7 @@ const CATEGORIES: &[&str] = &[
     "normal",
     "tangent",
     "geomcolor",
+    "geompropvalue",
     "constant",
     "dotproduct",
     "crossproduct",
@@ -521,6 +522,15 @@ impl<'a> Lower<'a> {
                 self.add(&p, "cycles_attribute");
                 self.set(&p, "attribute", Val::S("displayColor".into()));
                 out(self, "out", (p.clone(), "color".into()));
+            }
+            "geompropvalue" => {
+                let name = Self::value(node, "geomprop")
+                    .or_else(|| Self::value(node, "geomprop_name"))
+                    .and_then(|v| v.text().map(str::to_string))
+                    .unwrap_or_default();
+                self.add(&p, "cycles_attribute");
+                self.set(&p, "attribute", Val::S(name));
+                out(self, "out", (p.clone(), if float { "fac" } else { "color" }.into()));
             }
             "constant" => {
                 let v = Self::value(node, "value").unwrap_or(Val::F(0.0));
@@ -1470,7 +1480,7 @@ pub const SVM_OPS: &[(&str, &str)] = &[
     ("cycles_combine_xyz", "SVM_SEP_COMB"),
     ("cycles_value", "SVM_CONST4"),
     ("cycles_rgb", "SVM_CONST4"),
-    ("cycles_attribute", "SVM_GEOMETRY"),
+    ("cycles_attribute", "SVM_ATTRIBUTE"),
     ("cycles_noise_texture", "SVM_NOISE_TEX"),
     ("cycles_white_noise", "SVM_WHITE_NOISE"),
     ("cycles_voronoi_texture", "SVM_VORONOI_TEX"),
@@ -1746,5 +1756,32 @@ T /m/surf
         assert_eq!(category("ND_multiply_vector3FA"), Some(("multiply", "vector3FA".into())));
         assert_eq!(category("ND_tiledimage_color3"), Some(("tiledimage", "color3".into())));
         assert_eq!(category("cycles_math"), None);
+    }
+
+    #[test]
+    fn geompropvalue_lowers_to_cycles_attribute() {
+        assert_eq!(category("ND_geompropvalue_float"), Some(("geompropvalue", "float".into())));
+        let src = "\
+N /m/surf ND_open_pbr_surface_surfaceshader
+N /m/foam ND_geompropvalue_float
+P /m/foam geomprop s foam
+R /m/foam out /m/surf emission_luminance
+N /m/col ND_geompropvalue_color3
+P /m/col geomprop s vertexTint
+R /m/col out /m/surf base_color
+T /m/surf
+";
+        let g = lower(&Graph::parse(src));
+        let foam = g.node("/m/foam").unwrap();
+        assert_eq!(foam.id, "cycles_attribute");
+        assert_eq!(foam.params.get("attribute"), Some(&Val::S("foam".into())));
+        assert!(g.rels.iter().any(|r| r.src == "/m/foam" && r.out == "fac"));
+        assert_eq!(wired(&g, "/m/surf", "emission_strength"), Some(("cycles_attribute".into(), "fac".into())));
+        let col = g.node("/m/col").unwrap();
+        assert_eq!(col.id, "cycles_attribute");
+        assert_eq!(col.params.get("attribute"), Some(&Val::S("vertexTint".into())));
+        assert!(g.rels.iter().any(|r| r.src == "/m/col" && r.out == "color"));
+        assert_eq!(wired(&g, "/m/surf", "base_color"), Some(("cycles_attribute".into(), "color".into())));
+        assert!(g.notes.is_empty(), "{:?}", g.notes);
     }
 }

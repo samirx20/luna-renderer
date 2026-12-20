@@ -70,6 +70,7 @@ static_assert(sizeof(RtGpuMaterial) == 368, "RtGpuMaterial must match the engine
 static constexpr uint32_t RT_MAT2_FULL_INDIRECT_DETAIL = 1u;
 static constexpr uint32_t RT_MAT2_COAT_NORMAL_MAP = 2u;   // coat normal kind (bits 1..2): tangent-space normal map
 static constexpr uint32_t RT_MAT2_COAT_BUMP_HEIGHT = 4u;  // coat normal kind: height bump
+static constexpr uint32_t RT_MAT2_BASE_COLOR_WIRED = 16u; // base colour explicitly driven (texture/proc/SVM/melanin)
 
 struct RtGpuVolume {
     float bbox_min_dens[4];
@@ -195,6 +196,32 @@ int32_t rt_set_mesh_deform_motion(
 // rt_set_mesh `opaque` flags (bit 0 = opaque; 0x200 hair, 0x400 shadow catcher)
 static constexpr int32_t RT_MESH_RAYMASK8 = 0x1000;  // bits 16..23 hold the 8-bit ray mask (RT_RAY_*)
 static constexpr int32_t RT_MESH_HOLDOUT = 0x2000;   // rostrumMatte = 1: object id tagged RT_PICK_TAG_HOLDOUT
+static constexpr int32_t RT_MESH_PRIM_COLOR = 0x4000; // curves/points with per-prim/point colour (INST_FLAG_PRIM_COLOR)
+// Generic custom primvar domains for rt_set_mesh_primvars (common.slang sampleMeshAttribute)
+static constexpr uint32_t RT_PRIMVAR_CONSTANT = 0u;      // 1 float4
+static constexpr uint32_t RT_PRIMVAR_VERTEX = 1u;        // 1 float4 per welded vertex (gVertices order)
+static constexpr uint32_t RT_PRIMVAR_TRIANGLE = 2u;      // 1 float4 per triangle (primIdx order)
+static constexpr uint32_t RT_PRIMVAR_CURVE_VERTEX = 3u;  // 2 float4 per curve segment (start, end)
+static constexpr uint32_t RT_PRIMVAR_CURVE_UNIFORM = 4u; // 1 float4 per curve segment
+typedef struct RtMeshPrimvarDesc {
+    uint32_t hash_lo;
+    uint32_t hash_hi;
+    uint32_t domain;
+    uint32_t components;
+    uint32_t data_offset;
+    uint32_t data_count;
+} RtMeshPrimvarDesc;
+static_assert(sizeof(RtMeshPrimvarDesc) == 24, "RtMeshPrimvarDesc must match engine types.rs");
+// Arbitrary per-mesh / per-curve primvars read by Attribute nodes (FNV-1a-64 hash of name). Call after rt_set_mesh;
+// null / 0 clears. 1 = taken.
+int32_t rt_set_mesh_primvars(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const RtMeshPrimvarDesc* descs,
+    uint32_t desc_count,
+    const float* data_f4,
+    uint32_t data_f4_count
+);
 // The secondary UV set (`st1` / `uv1` / `UVMap.001`) of a mesh already set: 2 floats per vertex, count = its vertex
 // count (rt_set_mesh order); null / 0 clears (a mesh without one costs no memory). Call after each rt_set_mesh.
 // 1 = taken.
@@ -665,5 +692,18 @@ int32_t rt_subdiv_gpu_displace(RtRenderer* ptr, float* verts, uint32_t vertex_co
 int32_t rt_set_line_style(RtRenderer* ptr, int32_t enabled, int32_t silhouettes, int32_t creases,
                           float crease_angle_deg, int32_t material_borders, int32_t object_borders,
                           float thickness_px, float r, float g, float b, float opacity, float depth_taper);
+
+// Per-frame engine phase timings (ms), filled by rt_get_frame_timings after each render / raster pass.
+typedef struct RtFrameTimings {
+    double shader_ms;
+    double bvh_ms;
+    double trace_ms;
+    double denoise_ms;
+} RtFrameTimings;
+static_assert(sizeof(RtFrameTimings) == 32, "RtFrameTimings must match engine types.rs");
+int32_t rt_get_frame_timings(const RtRenderer* ptr, RtFrameTimings* out);
+
+// Starts non-blocking background shader prewarm into per-family on-disk VkPipelineCache files (no-op if running).
+void rt_prewarm_shaders(RtRenderer* ptr);
 
 }  // extern "C"

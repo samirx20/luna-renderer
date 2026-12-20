@@ -1,6 +1,7 @@
 #pragma once
 
 #include <pxr/base/gf/matrix4f.h>
+#include <pxr/base/gf/vec3d.h>
 #include <pxr/base/vt/dictionary.h>
 #include <pxr/imaging/hd/renderPass.h>
 #include <pxr/usd/sdf/path.h>
@@ -70,7 +71,7 @@ private:
                      bool reset);
     // subCam: the render camera Catmull-Clark meshes are diced for (RtDiceMeshForCamera), or null (live viewport /
     // no adaptive subdivision: the plain triangulation is uploaded).
-    void _SyncScene(RtSubdivCamera const *subCam);
+    void _SyncScene(RtSubdivCamera const *subCam, bool preserveDiced = false);
     void _SyncRasterDecals();
     uint32_t _LoadTexture2D(std::string const &path, bool srgb);
     uint32_t _LoadLightTexture(std::string const &path);
@@ -174,6 +175,14 @@ private:
     // their targets saw
     std::array<VtValue, 6> _decalSettings;
     size_t _decalMeshCount = size_t(-1);
+    // Shutter & velocity-blur settings last synced to meshes (forces velocity-slice re-sync when they change)
+    float _syncedShutterOpen = 0.0f;
+    float _syncedShutterClose = 0.0f;
+    float _syncedFps = 24.0f;
+    float _syncedSliceT = -1.0f;
+    double _lastDicingMs = 0.0;
+    bool _anyVolumeMaterial = false;
+    std::map<SdfPath, std::pair<uint32_t, std::pair<GfVec3d, GfVec3d>>> _volMeshBounds;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

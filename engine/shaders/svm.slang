@@ -31,6 +31,7 @@ static const uint SVM_SET_BSDF          = 25u;
 static const uint SVM_MIX_CLOSURE       = 26u;
 static const uint SVM_BUMP_HEIGHT       = 27u;
 static const uint SVM_BEVEL             = 28u;
+static const uint SVM_ATTRIBUTE         = 29u;
 
 #ifndef RT_ENABLE_BEVEL
 #define RT_ENABLE_BEVEL 1
@@ -865,6 +866,28 @@ float4 svmRunGraph(
                 } else {
                     float rnd = frac(sin(float(hit.objectId + hit.instanceIdx) * 12.9898 + 78.233) * 43758.5453);
                     res0 = float4(rnd, rnd, rnd, 1.0);
+                }
+                break;
+            }
+            case SVM_ATTRIBUTE: {
+                uint hashLo = dataOff;
+                uint hashHi = asuint(ins.p0.x);
+                float4 val = ins.p1;
+                uint comps = 4u;
+                bool found = sampleMeshAttribute(hit, hashLo, hashHi, val, comps);
+                if (!found && ins.p0.y > 0.5) {
+                    val = float4(hit.displayColor, hit.vertexColor.a);
+                    comps = 3u;
+                    found = true;
+                }
+                if (subOp == 1u) {
+                    float f = (comps == 1u) ? val.x : (val.r + val.g + val.b) * (1.0 / 3.0);
+                    res0 = float4(f, f, f, 1.0);
+                } else if (subOp == 2u) {
+                    float a = found ? val.w : ins.p1.w;
+                    res0 = float4(a, a, a, 1.0);
+                } else {
+                    res0 = float4(val.rgb, 1.0);
                 }
                 break;
             }

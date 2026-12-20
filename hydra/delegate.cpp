@@ -30,7 +30,7 @@ HdRostrumRTDelegate::HdRostrumRTDelegate(HdRenderSettingsMap const &settings)
 
 TfTokenVector const &HdRostrumRTDelegate::GetSupportedRprimTypes() const
 {
-    static TfTokenVector t = {HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves};
+    static TfTokenVector t = {HdPrimTypeTokens->mesh, HdPrimTypeTokens->basisCurves, HdPrimTypeTokens->points};
     return t;
 }
 
@@ -59,6 +59,7 @@ HdRprim *HdRostrumRTDelegate::CreateRprim(TfToken const &typeId, SdfPath const &
 {
     if (typeId == HdPrimTypeTokens->mesh) return new HdRostrumRTMesh(id, &_scene);
     if (typeId == HdPrimTypeTokens->basisCurves) return new HdRostrumRTCurves(id, &_scene);
+    if (typeId == HdPrimTypeTokens->points) return new HdRostrumRTPoints(id, &_scene);
     return nullptr;
 }
 
@@ -197,6 +198,14 @@ VtDictionary HdRostrumRTDelegate::GetRenderStats() const
     // Luna's graphics card stopped answering (a GPU wait passed its time limit, or the device was lost): every Luna
     // call fails at once from then on; the host shows the view as stopped (core hydra.cpp Hydra::luna_lost)
     d[TfToken("rostrum:rt:lost")] = VtValue(rt_device_lost() != 0);
+    VtDictionary td;
+    td[TfToken("syncMs")] = VtValue(_timings.syncMs);
+    td[TfToken("dicingMs")] = VtValue(_timings.dicingMs);
+    td[TfToken("shaderMs")] = VtValue(_timings.shaderMs);
+    td[TfToken("bvhMs")] = VtValue(_timings.bvhMs);
+    td[TfToken("traceMs")] = VtValue(_timings.traceMs);
+    td[TfToken("denoiseMs")] = VtValue(_timings.denoiseMs);
+    d[TfToken("rostrum:rt:timings")] = VtValue(td);
     return d;
 }
 

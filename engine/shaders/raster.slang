@@ -245,9 +245,9 @@ VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     o.worldPos = wp;
     o.worldNormal = s * side;  // interpolates to s * across; fsRaster rounds it into a cylinder's normal
     o.uv = float2(0.5, endSel == 0u ? a0.uv0.y : a1.uv0.y);
-    o.vcolor = float4(1.0);
+    o.vcolor = unpackVertexColor(endSel == 0u ? a0.colorRgba8 : a1.colorRgba8);
     o.uv1 = o.uv;
-    o.bary = float3(1.0);
+    o.bary = float3(1.0 - float(endSel), float(endSel), 0.0);
     o.mask = 1.0;
     o.instIdx = instIdx;
     o.localInst = iid;
@@ -459,10 +459,11 @@ HitSurface rasterHit(VsOut i, GpuInstance inst, float3 Vw, bool isFront) {
     }
     h.uv = i.uv;
     h.uv1 = i.uv1;
+    h.bary = (i.prim == PRIM_RIBBON) ? float2(i.bary.y, 0.0) : i.bary.yz;
     h.vertexColor = i.vcolor;
     h.t = length(gRU.eyeOrtho.xyz - i.worldPos);
     h.instanceIdx = i.instIdx;
-    h.primIdx = i.triIdx;
+    h.primIdx = (i.prim == PRIM_RIBBON) ? (i.triIdx / 6u) : i.triIdx;
     h.materialIdx = inst.materialIndex;
     h.objectId = inst.objectId & OBJ_ID_MASK;
     h.isHair = (inst.objectId & 0x80000000u) != 0u;

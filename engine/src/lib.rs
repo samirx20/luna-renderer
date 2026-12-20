@@ -89,6 +89,7 @@ pub extern "C" fn rt_engine_create(export_win32: i32) -> *mut RtRenderer {
                 eprintln!("[rostrum-rt] Vulkan RT device: {}", r.ctx.device_name);
                 // M5-A: ROSTRUM_RT_DEVICES = all | 0,1 | 0,cpu | primary (default) -> XPU peers / CPU fallback
                 xpu_render::attach_devices(&mut r);
+                r.spawn_shader_prewarm();
                 Box::into_raw(Box::new(r))
             }
             Err(e) => {
@@ -125,6 +126,7 @@ pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
         }
         // the window's first view draws Solid (Luna Raster): its raster state made here, on the parker's worker
         (*ptr).prepare_raster();
+        (*ptr).spawn_shader_prewarm();
         let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
         if *slot == 0 {
             *slot = ptr as usize;
@@ -215,6 +217,8 @@ unsafe fn each_device<T>(ptr: *mut RtRenderer, mut f: impl FnMut(&mut RtRenderer
 pub const MESH_FLAG_RAYMASK8: i32 = 0x1000;
 /// rt_set_mesh `opaque` flag: the mesh is a holdout (`rostrumMatte = 1`); its object id gets `OBJECT_TAG_HOLDOUT`.
 pub const MESH_FLAG_HOLDOUT: i32 = 0x2000;
+/// rt_set_mesh `opaque` flag: curves / points carrying per-curve or per-point colour (`INSTANCE_FLAG_PRIM_COLOR`).
+pub const MESH_FLAG_PRIM_COLOR: i32 = 0x4000;
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_mesh(
@@ -293,10 +297,17 @@ pub unsafe extern "C" fn rt_set_mesh(
             // A new mesh starts unmasked; the host sends its mask after (rt_set_mesh_mask_shade).
             mask_shade: Vec::new(),
         };
+        let has_prim_color = (opaque & MESH_FLAG_PRIM_COLOR) != 0;
         for p in r.xpu_peers.iter_mut() {
             p.set_mesh(mesh_id, mesh.clone());
+            if has_prim_color {
+                p.set_mesh_prim_color(mesh_id, true);
+            }
         }
         r.set_mesh(mesh_id, mesh);
+        if has_prim_color {
+            r.set_mesh_prim_color(mesh_id, true);
+        }
     })
 }
 
@@ -516,6 +527,39 @@ pub unsafe extern "C" fn rt_set_mesh_uv1(
             std::slice::from_raw_parts(uv1 as *const [f32; 2], count as usize).to_vec()
         };
         if each_device(ptr, |x| x.set_mesh_uv1(mesh_id, uv.clone())) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Arbitrary per-mesh / per-curve primvars read by Attribute nodes (`gAttrTable` / `gAttrData`, bindings 82 / 83).
+/// Call after `rt_set_mesh`; null / 0 clears. 1 = taken; 0 = no such mesh or invalid ranges.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_primvars(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    descs: *const crate::types::RtMeshPrimvarDesc,
+    desc_count: u32,
+    data_f4: *const f32,
+    data_f4_count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_primvars", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let d_vec: Vec<crate::types::RtMeshPrimvarDesc> = if descs.is_null() || desc_count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(descs, desc_count as usize).to_vec()
+        };
+        let f_vec: Vec<[f32; 4]> = if data_f4.is_null() || data_f4_count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(data_f4 as *const [f32; 4], data_f4_count as usize).to_vec()
+        };
+        if each_device(ptr, |x| x.set_mesh_primvars(mesh_id, d_vec.clone(), f_vec.clone())) {
             1
         } else {
             0
@@ -1471,6 +1515,29 @@ mod ffi_tests {
             }
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_get_frame_timings(
+    ptr: *const RtRenderer,
+    out: *mut crate::types::RtFrameTimings,
+) -> i32 {
+    ffi_guard("rt_get_frame_timings", 0, || {
+        if ptr.is_null() || out.is_null() {
+            return 0;
+        }
+        *out = (*ptr).last_timings;
+        1
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_prewarm_shaders(ptr: *mut RtRenderer) {
+    ffi_guard("rt_prewarm_shaders", (), || {
+        if !ptr.is_null() {
+            (*ptr).spawn_shader_prewarm();
+        }
+    })
 }
 
 #[no_mangle]

@@ -292,6 +292,69 @@ pub const MAT2_COAT_KIND_MASK: u32 = 3 << 1;
 /// Set by the engine (renderer.rs upload_materials): every node of the bump program has an exact derivative rule
 /// (svm.slang svmRunBumpDual), so the bump normal takes one dual-number pass instead of three graph runs.
 pub const MAT2_BUMP_ANALYTIC: u32 = 1 << 3;
+/// Set when base colour is explicitly driven by a texture, procedural pattern, SVM slot 0 wire, or hair
+/// melanin / absorption parametrization (bsdf.slang skips automatic strand/point colour override).
+pub const MAT2_BASE_COLOR_WIRED: u32 = 1 << 4;
+
+/// Generic custom primvar domains for `rt_set_mesh_primvars` / `sampleMeshAttribute`.
+pub const PRIMVAR_CONSTANT: u32 = 0;
+pub const PRIMVAR_VERTEX: u32 = 1;
+pub const PRIMVAR_TRIANGLE: u32 = 2;
+pub const PRIMVAR_CURVE_VERTEX: u32 = 3;
+pub const PRIMVAR_CURVE_UNIFORM: u32 = 4;
+
+/// FFI descriptor of one custom primvar uploaded via `rt_set_mesh_primvars`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct RtMeshPrimvarDesc {
+    pub hash_lo: u32,
+    pub hash_hi: u32,
+    pub domain: u32,
+    pub components: u32,
+    pub data_offset: u32,
+    pub data_count: u32,
+}
+
+/// Per-frame GPU / host timings reported by `rt_get_frame_timings` (milliseconds).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RtFrameTimings {
+    pub shader_ms: f64,
+    pub bvh_ms: f64,
+    pub trace_ms: f64,
+    pub denoise_ms: f64,
+}
+
+/// Shared CPU mirror of the shader caustic-glass predicate (`common.slang` `shadowCandidateTransmitParts`,
+/// `shadowRayPassesInstanceGlass`, `caustics_vcm.slang` `cvIsCausticGlassInst`, `wavefront.slang`
+/// `wfIsMneeCausticGlass`): only fully opaque, solid, smooth, high-transmission dielectrics hand off to MNEE / SMS.
+pub fn is_smooth_caustic_glass(
+    transmission: f32,
+    roughness: f32,
+    alpha: f32,
+    has_opacity_tex: bool,
+    thin_walled: bool,
+    metallic: f32,
+    caustics_on: bool,
+) -> bool {
+    caustics_on
+        && !thin_walled
+        && !has_opacity_tex
+        && alpha >= 0.999
+        && transmission.clamp(0.0, 1.0) >= 0.95
+        && roughness < 0.08
+        && metallic <= 0.5
+}
+
+/// FNV-1a 64-bit hash of a primvar name, split into `(lo, hi)` 32-bit words (matches material.cpp & svm.slang).
+pub fn fnv1a_64_pair(name: &str) -> (u32, u32) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h as u32, (h >> 32) as u32)
+}
 
 /// M3 scene-driven BSDF specialization: whether a material needs more than the core BSDF (bsdf.slang
 /// RT_BSDF_CORE: EON diffuse, isotropic GGX, metallic, clearcoat, opacity, normal / bump maps). The thresholds are
@@ -688,5 +751,42 @@ mod tests {
         // nothing reported: the old fixed size less the reserve
         assert_eq!(bindless_texture_capacity(&[0, 0]), MAX_BINDLESS_TEXTURES - BINDLESS_RESERVED_SAMPLERS);
         assert_eq!(bindless_texture_capacity(&[3]), 1);
+    }
+
+    #[test]
+    fn mat2_base_color_wired_flag_is_distinct() {
+        let existing = MAT2_FULL_INDIRECT_DETAIL | MAT2_COAT_KIND_MASK | MAT2_BUMP_ANALYTIC;
+        assert_eq!(existing & MAT2_BASE_COLOR_WIRED, 0);
+        assert_eq!(MAT2_BASE_COLOR_WIRED, 16);
+    }
+
+    #[test]
+    fn primvar_desc_layout_and_fnv1a_hash() {
+        assert_eq!(std::mem::size_of::<RtMeshPrimvarDesc>(), 24);
+        assert_ne!(fnv1a_64_pair("foam"), fnv1a_64_pair("displayColor"));
+        assert_ne!(fnv1a_64_pair("foam"), fnv1a_64_pair("rostrumColor"));
+        assert_eq!(fnv1a_64_pair(""), (0x8422_2325, 0xcbf2_9ce4));
+    }
+
+    #[test]
+    fn smooth_caustic_glass_matches_cornea_rules() {
+        assert!(is_smooth_caustic_glass(1.0, 0.0, 1.0, false, false, 0.0, true));
+        // Semi-transparent glass (alpha < 0.999) or opacity-mapped glass must pass shadow rays instead of blocking black.
+        assert!(!is_smooth_caustic_glass(1.0, 0.0, 0.2, false, false, 0.0, true));
+        assert!(!is_smooth_caustic_glass(1.0, 0.0, 1.0, true, false, 0.0, true));
+        // Thin-walled cornea shell uses thin-wall Fresnel pass-through, never solid caustic blocking.
+        assert!(!is_smooth_caustic_glass(1.0, 0.0, 1.0, false, true, 0.0, true));
+        assert!(!is_smooth_caustic_glass(1.0, 0.12, 1.0, false, false, 0.0, true));
+        assert!(!is_smooth_caustic_glass(1.0, 0.0, 1.0, false, false, 0.0, false));
+    }
+
+    #[test]
+    fn frame_timings_c_layout() {
+        assert_eq!(std::mem::size_of::<RtFrameTimings>(), 32);
+        let t = RtFrameTimings::default();
+        assert_eq!(t.shader_ms, 0.0);
+        assert_eq!(t.bvh_ms, 0.0);
+        assert_eq!(t.trace_ms, 0.0);
+        assert_eq!(t.denoise_ms, 0.0);
     }
 }

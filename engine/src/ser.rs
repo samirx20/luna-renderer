@@ -99,7 +99,10 @@ impl SerShadePipeline {
             .groups(&groups)
             .max_pipeline_ray_recursion_depth(1)
             .layout(layout)];
-        let made = unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), ctx.pipeline_cache, &ci, None) };
+        let made = {
+            let _cache_guard = ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), ctx.pipeline_cache, &ci, None) }
+        };
         let pipeline = match made {
             Ok(p) => p[0],
             Err(e) => {

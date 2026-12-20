@@ -3,7 +3,14 @@
 #include "prims.h"
 #include "subdiv_adaptive.h"
 
+#include <pxr/base/gf/half.h>
+#include <pxr/base/gf/vec2d.h>
+#include <pxr/base/gf/vec2h.h>
+#include <pxr/base/gf/vec3d.h>
+#include <pxr/base/gf/vec3h.h>
+#include <pxr/base/gf/vec4d.h>
 #include <pxr/base/gf/vec4f.h>
+#include <pxr/base/gf/vec4h.h>
 #include <pxr/imaging/hd/basisCurvesTopology.h>
 #include <pxr/imaging/hd/dataSourceTypeDefs.h>
 #include <pxr/imaging/hd/meshTopology.h>
@@ -104,6 +111,154 @@ template <class T> bool Varies(Primvar const &pv)
 {
     return pv.interp != HdInterpolationConstant && pv.value.IsHolding<VtArray<T>>() &&
            pv.value.UncheckedGet<VtArray<T>>().size() > 1;
+}
+
+bool IsBuiltinPrimvarName(TfToken const &name)
+{
+    std::string const &s = name.GetString();
+    if (s.rfind("rostrum:volume", 0) == 0) return true;
+    static char const *const kSkip[] = {
+        "points", "normals", "st", "uv", "UVMap", "st1", "uv1", "UVMap.001", "st_1",
+        "displayColor", "displayOpacity", "widths", "velocities", "accelerations",
+        "rostrumMaskShade", "rostrum:authoredPoint", "rostrumLightSet", "rostrumShadowBlocker",
+        "rostrumRayVisibility", "rostrumMatte", "rostrumShadowCatcher", "rostrum:dqsBlend",
+    };
+    for (char const *k : kSkip)
+        if (s == k) return true;
+    return false;
+}
+
+bool ReadPrimvarAsFloat4(VtValue const &v, uint32_t &outComps, std::vector<float> &outF4)
+{
+    outF4.clear();
+    auto push1 = [&](float x) { outF4.insert(outF4.end(), {x, x, x, 1.0f}); };
+    auto push2 = [&](float x, float y) { outF4.insert(outF4.end(), {x, y, 0.0f, 1.0f}); };
+    auto push3 = [&](float x, float y, float z) { outF4.insert(outF4.end(), {x, y, z, 1.0f}); };
+    auto push4 = [&](float x, float y, float z, float w) { outF4.insert(outF4.end(), {x, y, z, w}); };
+
+    if (v.IsHolding<float>()) { outComps = 1; push1(v.UncheckedGet<float>()); return true; }
+    if (v.IsHolding<double>()) { outComps = 1; push1(float(v.UncheckedGet<double>())); return true; }
+    if (v.IsHolding<int>()) { outComps = 1; push1(float(v.UncheckedGet<int>())); return true; }
+    if (v.IsHolding<GfHalf>()) { outComps = 1; push1(float(v.UncheckedGet<GfHalf>())); return true; }
+    if (v.IsHolding<GfVec2f>()) { auto a = v.UncheckedGet<GfVec2f>(); outComps = 2; push2(a[0], a[1]); return true; }
+    if (v.IsHolding<GfVec2d>()) { auto a = v.UncheckedGet<GfVec2d>(); outComps = 2; push2(float(a[0]), float(a[1])); return true; }
+    if (v.IsHolding<GfVec2h>()) { auto a = v.UncheckedGet<GfVec2h>(); outComps = 2; push2(float(a[0]), float(a[1])); return true; }
+    if (v.IsHolding<GfVec3f>()) { auto a = v.UncheckedGet<GfVec3f>(); outComps = 3; push3(a[0], a[1], a[2]); return true; }
+    if (v.IsHolding<GfVec3d>()) { auto a = v.UncheckedGet<GfVec3d>(); outComps = 3; push3(float(a[0]), float(a[1]), float(a[2])); return true; }
+    if (v.IsHolding<GfVec3h>()) { auto a = v.UncheckedGet<GfVec3h>(); outComps = 3; push3(float(a[0]), float(a[1]), float(a[2])); return true; }
+    if (v.IsHolding<GfVec4f>()) { auto a = v.UncheckedGet<GfVec4f>(); outComps = 4; push4(a[0], a[1], a[2], a[3]); return true; }
+    if (v.IsHolding<GfVec4d>()) { auto a = v.UncheckedGet<GfVec4d>(); outComps = 4; push4(float(a[0]), float(a[1]), float(a[2]), float(a[3])); return true; }
+    if (v.IsHolding<GfVec4h>()) { auto a = v.UncheckedGet<GfVec4h>(); outComps = 4; push4(float(a[0]), float(a[1]), float(a[2]), float(a[3])); return true; }
+
+    if (v.IsHolding<VtFloatArray>()) {
+        auto const &a = v.UncheckedGet<VtFloatArray>(); outComps = 1; outF4.reserve(a.size() * 4);
+        for (float x : a) push1(x);
+        return !a.empty();
+    }
+    if (v.IsHolding<VtDoubleArray>()) {
+        auto const &a = v.UncheckedGet<VtDoubleArray>(); outComps = 1; outF4.reserve(a.size() * 4);
+        for (double x : a) push1(float(x));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtIntArray>()) {
+        auto const &a = v.UncheckedGet<VtIntArray>(); outComps = 1; outF4.reserve(a.size() * 4);
+        for (int x : a) push1(float(x));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtHalfArray>()) {
+        auto const &a = v.UncheckedGet<VtHalfArray>(); outComps = 1; outF4.reserve(a.size() * 4);
+        for (GfHalf x : a) push1(float(x));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec2fArray>()) {
+        auto const &a = v.UncheckedGet<VtVec2fArray>(); outComps = 2; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push2(e[0], e[1]);
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec2dArray>()) {
+        auto const &a = v.UncheckedGet<VtVec2dArray>(); outComps = 2; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push2(float(e[0]), float(e[1]));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec2hArray>()) {
+        auto const &a = v.UncheckedGet<VtVec2hArray>(); outComps = 2; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push2(float(e[0]), float(e[1]));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec3fArray>()) {
+        auto const &a = v.UncheckedGet<VtVec3fArray>(); outComps = 3; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push3(e[0], e[1], e[2]);
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec3dArray>()) {
+        auto const &a = v.UncheckedGet<VtVec3dArray>(); outComps = 3; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push3(float(e[0]), float(e[1]), float(e[2]));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec3hArray>()) {
+        auto const &a = v.UncheckedGet<VtVec3hArray>(); outComps = 3; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push3(float(e[0]), float(e[1]), float(e[2]));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec4fArray>()) {
+        auto const &a = v.UncheckedGet<VtVec4fArray>(); outComps = 4; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push4(e[0], e[1], e[2], e[3]);
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec4dArray>()) {
+        auto const &a = v.UncheckedGet<VtVec4dArray>(); outComps = 4; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push4(float(e[0]), float(e[1]), float(e[2]), float(e[3]));
+        return !a.empty();
+    }
+    if (v.IsHolding<VtVec4hArray>()) {
+        auto const &a = v.UncheckedGet<VtVec4hArray>(); outComps = 4; outF4.reserve(a.size() * 4);
+        for (auto const &e : a) push4(float(e[0]), float(e[1]), float(e[2]), float(e[3]));
+        return !a.empty();
+    }
+    return false;
+}
+
+struct RawCustomPrimvar {
+    std::string name;
+    HdInterpolation interp = HdInterpolationConstant;
+    uint32_t components = 1;
+    std::vector<float> rawF4;
+};
+
+void CollectCustomPrimvars(HdSceneDelegate *sd, SdfPath const &id, std::vector<RawCustomPrimvar> &out)
+{
+    out.clear();
+    for (int i = 0; i < HdInterpolationCount; ++i) {
+        auto interp = HdInterpolation(i);
+        if (interp == HdInterpolationInstance) continue;
+        for (HdPrimvarDescriptor const &pd : sd->GetPrimvarDescriptors(id, interp)) {
+            if (IsBuiltinPrimvarName(pd.name)) continue;
+            VtValue val = sd->Get(id, pd.name);
+            uint32_t comps = 1;
+            std::vector<float> raw;
+            if (!ReadPrimvarAsFloat4(val, comps, raw)) continue;
+            out.push_back({pd.name.GetString(), interp, comps, std::move(raw)});
+        }
+    }
+}
+
+uint32_t HashCornerCustomPrimvars(std::vector<RawCustomPrimvar> const &rawPvs, uint32_t corner)
+{
+    uint32_t h = 2166136261u;
+    bool any = false;
+    for (auto const &rp : rawPvs) {
+        if (rp.interp != HdInterpolationFaceVarying) continue;
+        size_t const n = rp.rawF4.size() / 4;
+        if (corner >= n) continue;
+        any = true;
+        for (int c = 0; c < 4; ++c) {
+            uint32_t b = 0;
+            std::memcpy(&b, &rp.rawF4[size_t(corner) * 4 + c], 4);
+            h ^= b;
+            h *= 16777619u;
+        }
+    }
+    return any ? h : 0u;
 }
 
 static std::atomic<uint32_t> gMeshCounter{1};
@@ -454,6 +609,8 @@ void MoveGeom(RtMeshData &from, RtMeshData &to)
     to.vertexPoint = std::move(from.vertexPoint);
     to.normalsT0 = std::move(from.normalsT0);
     to.normalsT1 = std::move(from.normalsT1);
+    to.vertexVelocities = std::move(from.vertexVelocities);
+    to.vertexAccelerations = std::move(from.vertexAccelerations);
     to.pointCount = from.pointCount;
     to.normalsAuthored = from.normalsAuthored;
     to.normalsFlipped = from.normalsFlipped;
@@ -465,11 +622,13 @@ void MoveGeom(RtMeshData &from, RtMeshData &to)
     to.maskShade = std::move(from.maskShade);
     to.faceOfTri = std::move(from.faceOfTri);
     to.hasUv1 = from.hasUv1;
+    to.customPrimvars = std::move(from.customPrimvars);
     to.hasVertexColor = from.hasVertexColor;
     to.displayColor = from.displayColor;
     to.geomVersion = from.geomVersion;
     to.subdivCage = std::move(from.subdivCage);
     to.subdivDiced = std::move(from.subdivDiced);  // same geomVersion: the camera cache stays valid
+    to.subdivCache = std::move(from.subdivCache);
     from.vertices.clear();
     from.indices.clear();
 }
@@ -487,11 +646,15 @@ RtMeshData PartGeom(RtMeshData const &whole, rostrum_parts::Part const &p)
         if (v < whole.maskShade.size()) g.maskShade.push_back(whole.maskShade[v]);
         if (v < whole.normalsT0.size()) g.normalsT0.push_back(whole.normalsT0[v]);
         if (v < whole.normalsT1.size()) g.normalsT1.push_back(whole.normalsT1[v]);
+        if (v < whole.vertexVelocities.size()) g.vertexVelocities.push_back(whole.vertexVelocities[v]);
+        if (v < whole.vertexAccelerations.size()) g.vertexAccelerations.push_back(whole.vertexAccelerations[v]);
     }
     if (g.vertexPoint.size() != g.vertices.size()) g.vertexPoint.clear();
     if (g.maskShade.size() != g.vertices.size()) g.maskShade.clear();
     if (g.normalsT0.size() != g.vertices.size()) g.normalsT0.clear();
     if (g.normalsT1.size() != g.vertices.size()) g.normalsT1.clear();
+    if (g.vertexVelocities.size() != g.vertices.size()) g.vertexVelocities.clear();
+    if (g.vertexAccelerations.size() != g.vertices.size()) g.vertexAccelerations.clear();
     g.indices = p.indices;
     g.faceOfTri.reserve(p.tris.size());
     for (uint32_t t : p.tris) g.faceOfTri.push_back(t < whole.faceOfTri.size() ? whole.faceOfTri[t] : 0u);
@@ -501,6 +664,29 @@ RtMeshData PartGeom(RtMeshData const &whole, rostrum_parts::Part const &p)
     g.hasUv1 = whole.hasUv1;
     g.hasVertexColor = whole.hasVertexColor;
     g.displayColor = whole.displayColor;
+    for (auto const &cp : whole.customPrimvars) {
+        RtMeshData::CustomPrimvar sc;
+        sc.name = cp.name;
+        sc.domain = cp.domain;
+        sc.components = cp.components;
+        size_t const nF4 = cp.dataF4.size() / 4;
+        if (cp.domain == RT_PRIMVAR_CONSTANT) {
+            sc.dataF4 = cp.dataF4;
+        } else if (cp.domain == RT_PRIMVAR_VERTEX) {
+            sc.dataF4.reserve(p.verts.size() * 4);
+            for (uint32_t v : p.verts) {
+                size_t const idx = v < nF4 ? size_t(v) * 4 : 0;
+                if (nF4 > 0) sc.dataF4.insert(sc.dataF4.end(), cp.dataF4.begin() + idx, cp.dataF4.begin() + idx + 4);
+            }
+        } else if (cp.domain == RT_PRIMVAR_TRIANGLE) {
+            sc.dataF4.reserve(p.tris.size() * 4);
+            for (uint32_t t : p.tris) {
+                size_t const idx = t < nF4 ? size_t(t) * 4 : 0;
+                if (nF4 > 0) sc.dataF4.insert(sc.dataF4.end(), cp.dataF4.begin() + idx, cp.dataF4.begin() + idx + 4);
+            }
+        }
+        if (!sc.dataF4.empty()) g.customPrimvars.push_back(std::move(sc));
+    }
     return g;
 }
 
@@ -578,6 +764,8 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         bool const colorVaries = Varies<GfVec3f>(color);
         bool const opacityVaries = Varies<float>(opacity);
         bool const hasVertexColor = colorVaries || opacityVaries;
+        std::vector<RawCustomPrimvar> rawCustomPvs;
+        CollectCustomPrimvars(sd, id, rawCustomPvs);
         // where only the opacity varies, every vertex carries the mesh's constant colour
         GfVec3f const constColor = Constant<GfVec3f>(sd, id, "displayColor", d.displayColor);
         VtIntArray const &counts = topo.GetFaceVertexCounts();
@@ -670,6 +858,7 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
             key.k[8] = hasUv1 ? Bits(v.uv1[0]) : 0u;
             key.k[9] = hasUv1 ? Bits(v.uv1[1]) : 0u;
             key.k[10] = hasMask ? Bits(c.mask) : 0u;
+            key.k[11] = rawCustomPvs.empty() ? 0u : HashCornerCustomPrimvars(rawCustomPvs, c.corner);
             auto [it, isNew] = weld.try_emplace(key, uint32_t(d.vertices.size()));
             if (isNew) {
                 d.vertices.push_back(v);
@@ -682,6 +871,40 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         d.hasUv1 = hasUv1;
         d.hasVertexColor = hasVertexColor;
         d.pointCount = points.size();
+        // Remap custom primvars (ocean foam, point/face/corner attrs) to welded vertices / triangles.
+        for (auto const &rp : rawCustomPvs) {
+            size_t const rawCount = rp.rawF4.size() / 4;
+            if (rawCount == 0) continue;
+            RtMeshData::CustomPrimvar cp;
+            cp.name = rp.name;
+            cp.components = rp.components;
+            if (rp.interp == HdInterpolationConstant) {
+                cp.domain = RT_PRIMVAR_CONSTANT;
+                cp.dataF4.assign(rp.rawF4.begin(), rp.rawF4.begin() + 4);
+            } else if (rp.interp == HdInterpolationUniform) {
+                cp.domain = RT_PRIMVAR_TRIANGLE;
+                cp.dataF4.reserve(d.faceOfTri.size() * 4);
+                for (uint32_t f : d.faceOfTri) {
+                    size_t const idx = (f < rawCount ? size_t(f) : 0) * 4;
+                    cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
+                }
+            } else if (rp.interp == HdInterpolationFaceVarying) {
+                cp.domain = RT_PRIMVAR_VERTEX;
+                cp.dataF4.reserve(keptCorners.size() * 4);
+                for (Corner const *kc : keptCorners) {
+                    size_t const idx = (kc->corner < rawCount ? size_t(kc->corner) : 0) * 4;
+                    cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
+                }
+            } else {
+                cp.domain = RT_PRIMVAR_VERTEX;
+                cp.dataF4.reserve(keptCorners.size() * 4);
+                for (Corner const *kc : keptCorners) {
+                    size_t const idx = (kc->point < rawCount ? size_t(kc->point) : 0) * 4;
+                    cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
+                }
+            }
+            if (!cp.dataF4.empty()) d.customPrimvars.push_back(std::move(cp));
+        }
         // a row's normal is its point's: per point (vertex / varying), or per corner where each corner is its own
         // point (an editable mesh as poly.cpp corners() writes it: faceVertexIndices 0, 1, 2, ...)
         bool rowNormals = normals.value.IsHolding<VtVec3fArray>() &&
@@ -693,6 +916,30 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
             rowNormals = normals.interp == HdInterpolationVertex || normals.interp == HdInterpolationVarying;
         }
         d.normalsAuthored = rowNormals;
+        // Velocity-based deformation blur (liquids with changing topology, particles): read `velocities` & optional
+        // `accelerations` and remap to welded vertices when non-zero.
+        {
+            VtVec3fArray velArr = sd->Get(id, TfToken("velocities")).GetWithDefault<VtVec3fArray>();
+            if (velArr.size() == points.size()) {
+                bool anyVel = false;
+                for (GfVec3f const &vv : velArr) {
+                    if (vv.GetLengthSq() > 1e-12f) { anyVel = true; break; }
+                }
+                if (anyVel) {
+                    d.vertexVelocities.reserve(keptCorners.size());
+                    for (Corner const *kc : keptCorners) {
+                        d.vertexVelocities.push_back(kc->point < velArr.size() ? velArr[kc->point] : GfVec3f(0.0f));
+                    }
+                    VtVec3fArray accArr = sd->Get(id, TfToken("accelerations")).GetWithDefault<VtVec3fArray>();
+                    if (accArr.size() == points.size()) {
+                        d.vertexAccelerations.reserve(keptCorners.size());
+                        for (Corner const *kc : keptCorners) {
+                            d.vertexAccelerations.push_back(kc->point < accArr.size() ? accArr[kc->point] : GfVec3f(0.0f));
+                        }
+                    }
+                }
+            }
+        }
         PopulateShutterNormals(sd, id, d, normals, counts, idx, flip, points.size(), keptCorners);
 
         // M5-B §3: a Catmull-Clark mesh also keeps its control cage (+ creases / corners + face-varying `st`), which
@@ -1259,11 +1506,19 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
 bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam)
 {
     RtSubdivDiced &cache = m.subdivDiced;
-    // The dicing carries position, normal, `st` and tangents only: meshes whose uv1, vertex colour or clay mask the
-    // shaders read keep their plain triangulation.
+    // The dicing carries position, normal, `st` and tangents only: meshes whose uv1, vertex colour, clay mask or
+    // custom vertex/triangle primvars the shaders read keep their plain triangulation.
+    bool hasMeshDomainPv = false;
+    for (auto const &cp : m.customPrimvars) {
+        if (cp.domain == RT_PRIMVAR_VERTEX || cp.domain == RT_PRIMVAR_TRIANGLE) {
+            hasMeshDomainPv = true;
+            break;
+        }
+    }
     if (m.isHair || m.subdivCage.Empty() || !worldCam.Valid() || m.hasUv1 || m.hasVertexColor ||
-        !m.maskShade.empty()) {
+        !m.maskShade.empty() || hasMeshDomainPv) {
         if (cache.key != 0) cache = RtSubdivDiced{};
+        m.subdivCache.clear();
         return false;
     }
 
@@ -1313,7 +1568,27 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam)
     mix(uint64_t(oc.maxBaseLevels));
     mix((oc.hasFrustum ? 1u : 0u) | (oc.orthographic ? 2u : 0u) | (oc.gpu ? 4u : 0u));
     if (h == 0) h = 1;
-    if (cache.key == h && cache.Valid()) return true;
+    auto pruneCache = [&]() {
+        auto &lru = m.subdivCache;
+        lru.erase(std::remove_if(lru.begin(), lru.end(),
+                                 [&](RtSubdivDiced const &e) {
+                                     return !e.Valid() || e.geomVersion != m.geomVersion;
+                                 }),
+                  lru.end());
+        while (lru.size() > 8) lru.erase(lru.begin());
+    };
+    if (cache.key == h && cache.geomVersion == m.geomVersion && cache.Valid()) return true;
+    pruneCache();
+    for (size_t i = 0; i < m.subdivCache.size(); ++i) {
+        if (m.subdivCache[i].key == h && m.subdivCache[i].geomVersion == m.geomVersion && m.subdivCache[i].Valid()) {
+            RtSubdivDiced hit = std::move(m.subdivCache[i]);
+            m.subdivCache.erase(m.subdivCache.begin() + ptrdiff_t(i));
+            if (cache.Valid() && cache.geomVersion == m.geomVersion) m.subdivCache.push_back(std::move(cache));
+            pruneCache();
+            cache = std::move(hit);
+            return true;
+        }
+    }
 
     RtSubdivDiced next;
     bool diced = false;
@@ -1337,7 +1612,13 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam)
         return false;
     }
     next.key = h;
+    next.geomVersion = m.geomVersion;
     next.version = ++gMeshCounter;
+    pruneCache();
+    if (cache.Valid() && cache.geomVersion == m.geomVersion) {
+        m.subdivCache.push_back(std::move(cache));
+        pruneCache();
+    }
     cache = std::move(next);
     return true;
 }
@@ -1360,13 +1641,13 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam)
 namespace {
 
 // Per-control-vertex radius of curve `c` (vertices [first, first + n) of `points`): half the authored `widths`
-// (>= 1e-4 m, 0.004 m wide when unauthored, as the prism strands). Interpolation: constant, uniform = per curve,
+// (>= 0, 0.004 m wide when unauthored, as the prism strands). Interpolation: constant, uniform = per curve,
 // vertex = per control vertex, varying = per segment end (one per span boundary), spread onto the control vertices.
 void CurveRadii(Primvar const &widthsPv, int c, size_t first, int n, size_t varyingFirst, int nVarying,
                 bool bezier, bool window, bool periodic, std::vector<float> &out)
 {
     out.assign(size_t(n), 0.002f);
-    auto rad = [](float w) { return std::max(w * 0.5f, 1e-4f); };
+    auto rad = [](float w) { return std::max(w * 0.5f, 0.0f); };
     if (!widthsPv.value.IsHolding<VtFloatArray>()) return;
     VtFloatArray const &a = widthsPv.value.UncheckedGet<VtFloatArray>();
     auto at = [&](size_t i, float &w) {
@@ -1410,11 +1691,18 @@ void CurveRadii(Primvar const &widthsPv, int c, size_t first, int n, size_t vary
     }
 }
 
+struct CurveSegSrc {
+    uint32_t curve = 0;
+    uint32_t p0 = 0, p1 = 0;
+    uint32_t v0 = 0, v1 = 0;
+};
+
 // Appends the analytic segments of every curve in `topo` to `out` (object space, radius in w), each with the strand
 // parameter at its ends and, with `pointColours` (one per point of `points`, as the prisms' vertex colours), the
-// strand's colour there.
+// strand's colour there. Optionally records source indices per emitted segment for custom curve primvars.
 void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const &points, Primvar const &widthsPv,
-                          bool ribbon, std::vector<GfVec3f> const *pointColours, std::vector<RtCurveSegment> &out)
+                          bool ribbon, std::vector<GfVec3f> const *pointColours, std::vector<RtCurveSegment> &out,
+                          std::vector<CurveSegSrc> *outSrc = nullptr)
 {
     VtIntArray const &counts = topo.GetCurveVertexCounts();
     TfToken const type = topo.GetCurveType();
@@ -1467,11 +1755,17 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
             cv.emplace_back(p[0], p[1], p[2], r);
             cc.push_back(col);
         };
-        if (window && pinned) push(points[pIdx] * 2.0f - points[pIdx + 1], radii[0], packed(pIdx));
+        if (window && pinned) {
+            float const rPhantom0 = radii[0] * 2.0f - (n >= 2 ? radii[1] : radii[0]);
+            push(points[pIdx] * 2.0f - points[pIdx + 1], rPhantom0, packed(pIdx));
+        }
         for (int j = 0; j < n; ++j) push(points[pIdx + size_t(j)], radii[size_t(j)], packed(pIdx + size_t(j)));
         if (window && pinned) {
             size_t const last = pIdx + size_t(n) - 1;
-            push(points[last] * 2.0f - points[last - 1], radii[size_t(n) - 1], packed(last));
+            float const rLast = radii[size_t(n) - 1];
+            float const rPrev = n >= 2 ? radii[size_t(n) - 2] : rLast;
+            float const rPhantomN = rLast * 2.0f - rPrev;
+            push(points[last] * 2.0f - points[last - 1], rPhantomN, packed(last));
         }
         int const m = int(cv.size());
 
@@ -1500,6 +1794,19 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
             }
             if (degenerate) continue;  // every control point on one spot: nothing to hit (the prisms skip it too)
             out.push_back(g);
+            if (outSrc) {
+                auto mapPt = [&](int ce) -> uint32_t {
+                    int ci = ce % m;
+                    if (window && pinned) ci = std::clamp(ci - 1, 0, n - 1);
+                    else ci = std::clamp(ci, 0, n - 1);
+                    return uint32_t(pIdx + size_t(ci));
+                };
+                uint32_t const sv0 = nVarying > 0 ? uint32_t(vIdx + size_t(s % nVarying)) : uint32_t(vIdx);
+                uint32_t const sv1 =
+                    nVarying > 0 ? uint32_t(vIdx + size_t(periodic ? ((s + 1) % nVarying) : std::min(s + 1, nVarying - 1)))
+                                 : uint32_t(vIdx);
+                outSrc->push_back({uint32_t(c), mapPt(e0), mapPt(e1), sv0, sv1});
+            }
         }
         pIdx += size_t(n);
         vIdx += size_t(nVarying);
@@ -1537,14 +1844,18 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     // block reads them (material.cpp cycles_attribute -> SVM_OBJECT_INFO), as Cycles' Hydra hands the primvar to its
     // Attribute node; the solid raster view multiplies them in, as for a mesh's vertex colours.
     Primvar strandColor = FindPrimvar(sd, id, TfToken("rostrumColor"));
-    if (!Varies<GfVec3f>(strandColor)) strandColor = FindPrimvar(sd, id, HdTokens->displayColor);
-    bool const strandColors = Varies<GfVec3f>(strandColor);
+    bool const hasRostrumColor = !strandColor.value.IsEmpty() &&
+        ((strandColor.value.IsHolding<VtVec3fArray>() && !strandColor.value.UncheckedGet<VtVec3fArray>().empty()) ||
+         strandColor.value.IsHolding<GfVec3f>());
+    if (!hasRostrumColor) strandColor = FindPrimvar(sd, id, HdTokens->displayColor);
+    bool const strandColors = hasRostrumColor || Varies<GfVec3f>(strandColor);
     GfVec3f const constColor = Constant<GfVec3f>(sd, id, "displayColor", GfVec3f(0.6f, 0.6f, 0.6f));
     // varying values per curve (one per span boundary): the prisms run control point to control point, so a varying
     // colour is read at the nearest span boundary (segments + 1 values on a nonperiodic curve)
     auto colourAt = [&](size_t curve, size_t first, int n, int j, size_t varyingFirst, int nVarying) {
         GfVec3f col = constColor;
         if (!strandColors) return col;
+        if (strandColor.value.IsHolding<GfVec3f>()) return strandColor.value.UncheckedGet<GfVec3f>();
         if (strandColor.interp == HdInterpolationVarying && nVarying > 0 && n > 1) {
             int const k = std::clamp(int(std::lround(float(j) * float(nVarying - 1) / float(n - 1))), 0, nVarying - 1);
             Fetch(strandColor, int(curve), int(varyingFirst + size_t(k)), 0, &col);
@@ -1589,8 +1900,8 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
             float w0 = 0.004f, w1 = 0.004f;
             Fetch(widthsPv, int(c), int(pIdx + i), int(pIdx + i), &w0);
             Fetch(widthsPv, int(c), int(pIdx + i + 1), int(pIdx + i + 1), &w1);
-            float r0 = std::max(w0 * 0.5f, 1e-4f);
-            float r1 = std::max(w1 * 0.5f, 1e-4f);
+            float r0 = std::max(w0 * 0.5f, 0.0f);
+            float r1 = std::max(w1 * 0.5f, 0.0f);
             GfVec3f const c0 = colourAt(c, pIdx, n, i, varyingFirst, nVarying);
             GfVec3f const c1 = colourAt(c, pIdx, n, i + 1, varyingFirst, nVarying);
 
@@ -1650,7 +1961,49 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
             cvIdx += size_t(std::max(nVarying, 0));
         }
     }
-    ExtractCurveSegments(topo, points, widthsPv, ribbon, strandColors ? &pointColours : nullptr, d.curveSegments);
+    std::vector<CurveSegSrc> segSrcs;
+    ExtractCurveSegments(topo, points, widthsPv, ribbon, strandColors ? &pointColours : nullptr, d.curveSegments,
+                         &segSrcs);
+    // Custom primvars on curves (Constant, Uniform per curve, Vertex/Varying per segment end).
+    std::vector<RawCustomPrimvar> rawCurvePvs;
+    CollectCustomPrimvars(sd, id, rawCurvePvs);
+    for (auto const &rp : rawCurvePvs) {
+        size_t const rawCount = rp.rawF4.size() / 4;
+        if (rawCount == 0) continue;
+        RtMeshData::CustomPrimvar cp;
+        cp.name = rp.name;
+        cp.components = rp.components;
+        if (rp.interp == HdInterpolationConstant) {
+            cp.domain = RT_PRIMVAR_CONSTANT;
+            cp.dataF4.assign(rp.rawF4.begin(), rp.rawF4.begin() + 4);
+        } else if (rp.interp == HdInterpolationUniform) {
+            cp.domain = RT_PRIMVAR_CURVE_UNIFORM;
+            cp.dataF4.reserve(segSrcs.size() * 4);
+            for (auto const &ss : segSrcs) {
+                size_t const idx = (ss.curve < rawCount ? size_t(ss.curve) : 0) * 4;
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
+            }
+        } else if (rp.interp == HdInterpolationVarying) {
+            cp.domain = RT_PRIMVAR_CURVE_VERTEX;
+            cp.dataF4.reserve(segSrcs.size() * 8);
+            for (auto const &ss : segSrcs) {
+                size_t const i0 = (ss.v0 < rawCount ? size_t(ss.v0) : 0) * 4;
+                size_t const i1 = (ss.v1 < rawCount ? size_t(ss.v1) : 0) * 4;
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i0, rp.rawF4.begin() + i0 + 4);
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i1, rp.rawF4.begin() + i1 + 4);
+            }
+        } else {
+            cp.domain = RT_PRIMVAR_CURVE_VERTEX;
+            cp.dataF4.reserve(segSrcs.size() * 8);
+            for (auto const &ss : segSrcs) {
+                size_t const i0 = (ss.p0 < rawCount ? size_t(ss.p0) : 0) * 4;
+                size_t const i1 = (ss.p1 < rawCount ? size_t(ss.p1) : 0) * 4;
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i0, rp.rawF4.begin() + i0 + 4);
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i1, rp.rawF4.begin() + i1 + 4);
+            }
+        }
+        if (!cp.dataF4.empty()) d.customPrimvars.push_back(std::move(cp));
+    }
 
     d.xform = sd->GetTransform(id);
     SampleShutterXforms(sd, id, d);
@@ -1661,9 +2014,216 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     d.hydraPrimId = GetPrimId();
     // per-strand colours live in the vertices (above): the constant is white, as a mesh with vertex colours
     d.hasVertexColor = strandColors;
+    d.hasPrimColor = strandColors;
     d.displayColor = strandColors ? GfVec3f(1.0f, 1.0f, 1.0f) : constColor;
 
     ReadRayFlags(sd, id, d, false);
+    d.geomVersion = ++gMeshCounter;
+    d.xformVersion = d.geomVersion;
+
+    std::lock_guard<std::mutex> g(_scene->lock);
+    _scene->meshes[id] = std::move(d);
+    *bits = HdChangeTracker::Clean;
+}
+
+// --- UsdGeomPoints / HdPoints (snow, dust, sparks, particle emitters) ---
+namespace {
+struct UnitSphereTemplate {
+    std::vector<GfVec3f> verts;
+    std::vector<uint32_t> tris;
+};
+
+UnitSphereTemplate const &IcosahedronTemplate()
+{
+    static UnitSphereTemplate const t = [] {
+        UnitSphereTemplate s;
+        float const phi = 1.618033988749895f;
+        float const invLen = 1.0f / std::sqrt(1.0f + phi * phi);
+        float const a = invLen;
+        float const b = phi * invLen;
+        s.verts = {
+            {-a, b, 0}, {a, b, 0}, {-a, -b, 0}, {a, -b, 0},
+            {0, -a, b}, {0, a, b}, {0, -a, -b}, {0, a, -b},
+            {b, 0, -a}, {b, 0, a}, {-b, 0, -a}, {-b, 0, a},
+        };
+        s.tris = {
+            0, 11, 5,  0, 5, 1,   0, 1, 7,   0, 7, 10,  0, 10, 11,
+            1, 5, 9,   5, 11, 4,  11, 10, 2, 10, 7, 6,  7, 1, 8,
+            3, 9, 4,   3, 4, 2,   3, 2, 6,   3, 6, 8,   3, 8, 9,
+            4, 9, 5,   2, 4, 11,  6, 2, 10,  8, 6, 7,   9, 8, 1,
+        };
+        return s;
+    }();
+    return t;
+}
+
+UnitSphereTemplate const &OctahedronTemplate()
+{
+    static UnitSphereTemplate const t = [] {
+        UnitSphereTemplate s;
+        s.verts = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+        s.tris = {
+            0, 2, 4,  4, 2, 1,  1, 2, 5,  5, 2, 0,
+            4, 3, 0,  1, 3, 4,  5, 3, 1,  0, 3, 5,
+        };
+        return s;
+    }();
+    return t;
+}
+}  // namespace
+
+HdRostrumRTPoints::~HdRostrumRTPoints()
+{
+    std::lock_guard<std::mutex> g(_scene->lock);
+    _scene->meshes.erase(GetId());
+}
+
+TfTokenVector const &HdRostrumRTPoints::GetBuiltinPrimvarNames() const
+{
+    static TfTokenVector names;
+    return names;
+}
+
+void HdRostrumRTPoints::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bits, TfToken const &)
+{
+    SdfPath const &id = GetId();
+    if (*bits & HdChangeTracker::DirtyMaterialId) SetMaterialId(sd->GetMaterialId(id));
+
+    VtVec3fArray points = sd->Get(id, HdTokens->points).GetWithDefault<VtVec3fArray>();
+    Primvar widthsPv = FindPrimvar(sd, id, HdTokens->widths);
+    Primvar colorPv = FindPrimvar(sd, id, HdTokens->displayColor);
+    Primvar opacityPv = FindPrimvar(sd, id, HdTokens->displayOpacity);
+    bool const colorVaries = Varies<GfVec3f>(colorPv);
+    bool const opacityVaries = Varies<float>(opacityPv);
+    bool const hasVertexColor = colorVaries || opacityVaries;
+    GfVec3f const constColor = Constant<GfVec3f>(sd, id, "displayColor", GfVec3f(0.8f, 0.8f, 0.8f));
+
+    VtVec3fArray velArr = sd->Get(id, TfToken("velocities")).GetWithDefault<VtVec3fArray>();
+    bool hasVel = velArr.size() == points.size();
+    if (hasVel) {
+        bool anyVel = false;
+        for (GfVec3f const &vv : velArr) {
+            if (vv.GetLengthSq() > 1e-12f) { anyVel = true; break; }
+        }
+        hasVel = anyVel;
+    }
+    VtVec3fArray accArr = hasVel ? sd->Get(id, TfToken("accelerations")).GetWithDefault<VtVec3fArray>() : VtVec3fArray{};
+    bool const hasAcc = hasVel && accArr.size() == points.size();
+
+    std::vector<RawCustomPrimvar> rawCustomPvs;
+    CollectCustomPrimvars(sd, id, rawCustomPvs);
+
+    // Choose icosahedron (smoother) up to 20k points, octahedron above for speed/memory.
+    UnitSphereTemplate const &tmpl = points.size() <= 20000 ? IcosahedronTemplate() : OctahedronTemplate();
+    size_t const nvT = tmpl.verts.size();
+    size_t const ntT = tmpl.tris.size() / 3;
+    constexpr float kInvTwoPi = 0.15915494309189533577f;
+    constexpr float kInvPi = 0.31830988618379067154f;
+
+    RtMeshData d;
+    d.vertices.reserve(points.size() * nvT);
+    d.indices.reserve(points.size() * tmpl.tris.size());
+    d.vertexPoint.reserve(points.size() * nvT);
+    d.faceOfTri.reserve(points.size() * ntT);
+    if (hasVel) d.vertexVelocities.reserve(points.size() * nvT);
+    if (hasAcc) d.vertexAccelerations.reserve(points.size() * nvT);
+
+    std::vector<uint32_t> keptPointIdx;
+    keptPointIdx.reserve(points.size() * nvT);
+
+    for (size_t i = 0; i < points.size(); ++i) {
+        float w = 0.01f;  // 1 cm default diameter when widths unauthored
+        Fetch(widthsPv, int(i), int(i), int(i), &w);
+        float const r = std::max(w * 0.5f, 0.0f);
+        if (!(r > 0.0f)) continue;
+        GfVec3f const &c = points[i];
+        GfVec3f col = constColor;
+        float alpha = 1.0f;
+        if (colorVaries) Fetch(colorPv, int(i), int(i), int(i), &col);
+        if (opacityVaries) Fetch(opacityPv, int(i), int(i), int(i), &alpha);
+        uint32_t const baseV = uint32_t(d.vertices.size());
+        for (size_t vi = 0; vi < nvT; ++vi) {
+            GfVec3f const &n = tmpl.verts[vi];
+            RtHostVertex hv;
+            hv.pos[0] = c[0] + n[0] * r;
+            hv.pos[1] = c[1] + n[1] * r;
+            hv.pos[2] = c[2] + n[2] * r;
+            hv.normal[0] = n[0];
+            hv.normal[1] = n[1];
+            hv.normal[2] = n[2];
+            hv.uv[0] = 0.5f + std::atan2(n[2], n[0]) * kInvTwoPi;
+            hv.uv[1] = 0.5f - std::asin(std::clamp(n[1], -1.0f, 1.0f)) * kInvPi;
+            GfVec3f const t = AnyPerpendicular(n);
+            hv.tangent[0] = t[0];
+            hv.tangent[1] = t[1];
+            hv.tangent[2] = t[2];
+            hv.tangent[3] = 1.0f;
+            if (hasVertexColor) {
+                hv.color[0] = col[0];
+                hv.color[1] = col[1];
+                hv.color[2] = col[2];
+                hv.color[3] = alpha;
+            }
+            d.vertices.push_back(hv);
+            d.vertexPoint.push_back(uint32_t(i));
+            keptPointIdx.push_back(uint32_t(i));
+            if (hasVel) d.vertexVelocities.push_back(velArr[i]);
+            if (hasAcc) d.vertexAccelerations.push_back(accArr[i]);
+        }
+        for (uint32_t ti : tmpl.tris) d.indices.push_back(baseV + ti);
+        for (size_t fi = 0; fi < ntT; ++fi) d.faceOfTri.push_back(uint32_t(i));
+    }
+
+    // Remap custom primvars (Constant, Vertex/Varying per point -> vertex, Uniform -> triangle).
+    for (auto const &rp : rawCustomPvs) {
+        size_t const rawCount = rp.rawF4.size() / 4;
+        if (rawCount == 0) continue;
+        RtMeshData::CustomPrimvar cp;
+        cp.name = rp.name;
+        cp.components = rp.components;
+        if (rp.interp == HdInterpolationConstant) {
+            cp.domain = RT_PRIMVAR_CONSTANT;
+            cp.dataF4.assign(rp.rawF4.begin(), rp.rawF4.begin() + 4);
+        } else if (rp.interp == HdInterpolationUniform) {
+            cp.domain = RT_PRIMVAR_TRIANGLE;
+            cp.dataF4.reserve(d.faceOfTri.size() * 4);
+            for (uint32_t f : d.faceOfTri) {
+                size_t const idx = (f < rawCount ? size_t(f) : 0) * 4;
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
+            }
+        } else {
+            cp.domain = RT_PRIMVAR_VERTEX;
+            cp.dataF4.reserve(keptPointIdx.size() * 4);
+            for (uint32_t pi : keptPointIdx) {
+                size_t const idx = (pi < rawCount ? size_t(pi) : 0) * 4;
+                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
+            }
+        }
+        if (!cp.dataF4.empty()) d.customPrimvars.push_back(std::move(cp));
+    }
+
+    d.pointCount = points.size();
+    d.xform = sd->GetTransform(id);
+    SampleShutterXforms(sd, id, d);
+    d.visible = sd->GetVisible(id);
+    d.isGuide = sd->GetRenderTag(id) == HdRenderTagTokens->guide;
+    d.isHair = false;
+    d.material = GetMaterialId();
+    d.hydraPrimId = GetPrimId();
+    d.hasVertexColor = hasVertexColor;
+    d.hasPrimColor = colorVaries;
+    d.displayColor = hasVertexColor ? GfVec3f(1.0f, 1.0f, 1.0f) : constColor;
+    ReadRayFlags(sd, id, d, true);
+
+    _UpdateInstancer(sd, bits);
+    HdInstancer::_SyncInstancerAndParents(sd->GetRenderIndex(), GetInstancerId());
+    if (!GetInstancerId().IsEmpty()) {
+        if (auto *inst = static_cast<HdRostrumRTInstancer *>(sd->GetRenderIndex().GetInstancer(GetInstancerId()))) {
+            for (GfMatrix4d const &m : inst->ComputeInstanceTransforms(id)) d.instances.push_back(d.xform * m);
+            if (d.instances.empty()) d.visible = false;
+        }
+    }
+
     d.geomVersion = ++gMeshCounter;
     d.xformVersion = d.geomVersion;
 

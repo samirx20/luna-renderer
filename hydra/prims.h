@@ -6,6 +6,7 @@
 #include <pxr/imaging/hd/light.h>
 #include <pxr/imaging/hd/material.h>
 #include <pxr/imaging/hd/mesh.h>
+#include <pxr/imaging/hd/points.h>
 
 #include <cstdint>
 #include <string>
@@ -182,6 +183,24 @@ class HdRostrumRTCurves final : public HdBasisCurves {
 public:
     HdRostrumRTCurves(SdfPath const &id, RtScene *scene) : HdBasisCurves(id), _scene(scene) {}
     ~HdRostrumRTCurves() override;
+
+    HdDirtyBits GetInitialDirtyBitsMask() const override { return HdChangeTracker::AllDirty; }
+    HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }
+    void _InitRepr(TfToken const &, HdDirtyBits *) override {}
+    void Sync(HdSceneDelegate *sd, HdRenderParam *rp, HdDirtyBits *bits, TfToken const &repr) override;
+    TfTokenVector const &GetBuiltinPrimvarNames() const override;
+
+private:
+    RtScene *_scene;
+};
+
+// UsdGeomPoints / HdPoints (snow, dust, sparks, particle emitters): tessellated into smooth-normal spheres
+// (icosahedron for <= 20k points, octahedron above) carrying per-point widths, displayColor/Opacity, velocities,
+// and custom primvars so both Luna Path and Luna Raster draw particles with zero extra shaders.
+class HdRostrumRTPoints final : public HdPoints {
+public:
+    HdRostrumRTPoints(SdfPath const &id, RtScene *scene) : HdPoints(id), _scene(scene) {}
+    ~HdRostrumRTPoints() override;
 
     HdDirtyBits GetInitialDirtyBitsMask() const override { return HdChangeTracker::AllDirty; }
     HdDirtyBits _PropagateDirtyBits(HdDirtyBits bits) const override { return bits; }

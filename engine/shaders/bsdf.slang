@@ -257,6 +257,8 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     }
     if (hit.materialIdx == 0u) {
         base = hit.displayColor;
+    } else if (instHasPrimColor(gInstances[hit.instanceIdx]) && gm.texIds0.x == TEX_NONE && (gm.texIds2.z & 16u) == 0u) {
+        base = hit.vertexColor.rgb;
     }
 
     // 3D Procedural Albedo Patterns (brick, wave+ramp wood/stripes, noise weathered plaster)

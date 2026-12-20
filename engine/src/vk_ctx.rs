@@ -271,6 +271,8 @@ pub struct VkContext {
     /// Driver pipeline cache used for every compute pipeline (null = none). Filled from / saved to
     /// disk by `pipeline_cache::PersistentPipelineCache`; destroyed with the device.
     pub pipeline_cache: vk::PipelineCache,
+    /// Guards `vkMergePipelineCaches` and `get_pipeline_cache_data` on `pipeline_cache` when background prewarm runs.
+    pub pipeline_cache_lock: std::sync::Arc<std::sync::Mutex<()>>,
     pub gipa: *const std::ffi::c_void,
     pub gdpa: *const std::ffi::c_void,
     /// Texture uploads submitted without waiting (`submit_upload_deferred`): their command buffer, fence and staging
@@ -881,6 +883,7 @@ impl VkContext {
             async_cmd,
             async_fence,
             pipeline_cache: vk::PipelineCache::null(),
+            pipeline_cache_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             gipa,
             gdpa,
             pending_uploads: std::sync::Mutex::new(Vec::new()),

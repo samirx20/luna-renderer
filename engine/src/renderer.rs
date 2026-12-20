@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::accel::{Blas, Tlas};
 use crate::mem::{GpuBuffer, GpuImage};
 use crate::oidn::OidnDenoiser;
-use crate::pipeline_cache::{shader_set_hash, PersistentPipelineCache};
+use crate::pipeline_cache::{shader_set_hash, PersistentPipelineCache, ShaderFamily};
 use crate::raster::{
     accel_policy, env_key, gl_to_vk_depth_remap, map_pick_elements, pick_frame_plan, pick_size_guard, plan_passes,
     raster_mode_for, ribbon_vertex_count, triangle_world_normal, AccelPolicy, DrawKind,
@@ -512,6 +512,68 @@ pub fn wf_push_stages(ctx: &VkContext) -> vk::ShaderStageFlags {
 /// The RT_EXTRA_PIPES entry (key, SPIR-V, entry point) for `key`, if one is embedded.
 fn rt_extra_pipe_entry(key: &str) -> Option<&'static (&'static str, &'static [u8], &'static str)> {
     RT_EXTRA_PIPES.iter().find(|e| e.0 == key)
+}
+
+/// Compute pipeline keys belonging to each on-disk prewarm family (never blocking looks on uncached families).
+fn family_pipe_keys(family: ShaderFamily) -> &'static [&'static str] {
+    match family {
+        ShaderFamily::CorePath => &[
+            "wf_refill",
+            "wf_resolve",
+            "wf_intersect",
+            "wf_intersect_opaque",
+            "wf_shade_core",
+            "wf_shade_core_noc",
+            "wf_shade_simple",
+            "wf_shadow",
+            "wf_shadow_opaque",
+            "wf_exit",
+            "wf_sort_count",
+            "wf_sort_prefix",
+            "wf_sort_scatter",
+            "wf_msort_count",
+            "wf_msort_prefix",
+            "wf_msort_scatter",
+            "wf_guide_record",
+            "wf_guide_fit",
+            "oidn_pack",
+            "oidn_unpack",
+        ],
+        ShaderFamily::ExtBsdf => &[
+            "wf_shade_ext",
+            "wf_shade_svm_core8",
+            "wf_shade_svm_fast",
+            "wf_shade_svm_fast16",
+            "wf_shade_svm_fast8",
+            "wf_shade_svm",
+            "wf_shadow_mnee",
+            "caustic_photon_clear",
+            "caustic_photon_trace",
+        ],
+        ShaderFamily::SssHair => &[
+            "wf_shade_svm_sss",
+            "wf_shade_svm_sss16",
+            "wf_shade_svm_sss8",
+            "wf_shade_svm_hair16",
+            "wf_shade_svm_hair8",
+        ],
+        ShaderFamily::AovMedia => &[
+            "wf_intersect_media",
+            "wf_intersect_aov",
+            "wf_intersect_aov_nomedia",
+            "wf_shade_core_aov",
+            "wf_shade_ext_aov",
+            "wf_shade_simple_aov",
+            "wf_shade_svm_aov",
+            "wf_shade_svm_sss8_aov",
+            "wf_shade_svm_sss_aov",
+            "wf_shadow_media",
+            "wf_shadow_aov",
+            "wf_shadow_aov_lean",
+            "wf_exit_aov",
+        ],
+        ShaderFamily::Raster => &[],
+    }
 }
 
 #[derive(Clone)]
@@ -1160,6 +1222,8 @@ struct MeshRange {
     disp_col: [f32; 3],
     /// Hair / curves (object id tag): raster draws its segments as ribbons, not its prism tubes.
     hair: bool,
+    /// Curves / points carrying authored per-curve or per-point colour (INST_FLAG_PRIM_COLOR).
+    prim_color: bool,
     /// LUNA-NEXT rank 5: the path tracer traces this mesh's analytic segments instead of its tubes (None = tubes).
     curve: Option<CurveRange>,
 }
@@ -1178,10 +1242,21 @@ struct CurveRange {
 /// GpuInstance.normal_row1[3] bit of a curves instance (common.slang INST_FLAG_CURVES); its segments start at
 /// display_color[3]'s bits.
 pub const INSTANCE_FLAG_CURVES: u32 = 2;
+/// GpuInstance.normal_row1[3] bit of curves / points with authored per-curve / per-point colour (INST_FLAG_PRIM_COLOR).
+pub const INSTANCE_FLAG_PRIM_COLOR: u32 = 4;
 
 /// gCvSegments (common.slang / curves.slang CV_BIND_SEGMENTS). Not 70: that is SPECTRAL_BIND (rank 5 and rank 12
 /// were written apart and both took it).
 pub const CURVE_SEG_BIND: u32 = 81;
+/// Generic custom primvars (common.slang gAttrTable / gAttrData; rt_set_mesh_primvars).
+pub const ATTR_TABLE_BIND: u32 = 82;
+pub const ATTR_DATA_BIND: u32 = 83;
+
+#[derive(Clone)]
+struct MeshPrimvarsCpu {
+    descs: Vec<crate::types::RtMeshPrimvarDesc>,
+    data: Vec<[f32; 4]>,
+}
 
 struct FrameTargets {
     width: u32,
@@ -1487,8 +1562,11 @@ impl ComputePipeline {
         let ci = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout)];
-        let pipeline = unsafe { ctx.device.create_compute_pipelines(ctx.pipeline_cache, &ci, None) }
-            .map_err(|(_, e)| format!("create_compute_pipelines({entry}): {e}"))?[0];
+        let pipeline = {
+            let _cache_guard = ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { ctx.device.create_compute_pipelines(ctx.pipeline_cache, &ci, None) }
+                .map_err(|(_, e)| format!("create_compute_pipelines({entry}): {e}"))?[0]
+        };
         Ok(Self { pipeline, module })
     }
 
@@ -2037,6 +2115,13 @@ pub struct RtRenderer {
     /// Wave 24: OIDN's DLL load + device init running on a worker thread since prewarm_oidn (a final render that
     /// will be denoised); the first denoise joins it (take_oidn_init) instead of initialising on the render thread.
     oidn_prewarm: Option<std::thread::JoinHandle<Result<OidnDenoiser, String>>>,
+    /// Per-frame GPU / host phase timings returned by `rt_get_frame_timings`.
+    pub last_timings: RtFrameTimings,
+    /// Stop flag and worker handle for background per-family pipeline cache prewarming.
+    prewarm_stop: Arc<AtomicBool>,
+    prewarm_thread: Option<std::thread::JoinHandle<()>>,
+    /// Completed per-family `VkPipelineCache` handles (raw u64) queued by the prewarm thread for main-thread merge.
+    pending_prewarm_caches: Arc<std::sync::Mutex<Vec<u64>>>,
 
     // Native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction (lazy-loaded when ROSTRUM_RT_DLSS_RR=1)
     pub dlss_rr: Option<crate::dlss_rr::DlssRrState>,
@@ -2289,6 +2374,13 @@ pub struct RtRenderer {
     /// LUNA-NEXT rank 6: per-vertex positions (and optional normals) at shutter open / close
     /// (rt_set_mesh_deform_motion): deformation blur on top of the transform slices (apply_deform_slice).
     mesh_deform: HashMap<u64, MeshDeform>,
+    /// Curves / points carrying authored per-curve or per-point colour (`MESH_FLAG_PRIM_COLOR`).
+    mesh_prim_color: HashSet<u64>,
+    /// Generic custom primvars per mesh (rt_set_mesh_primvars), packed into `attr_table_buf` / `attr_data_buf`.
+    mesh_primvars: HashMap<u64, MeshPrimvarsCpu>,
+    attr_table_buf: Option<GpuBuffer>,
+    attr_data_buf: Option<GpuBuffer>,
+    attr_bufs_dirty: bool,
     /// LUNA-NEXT rank 14: the alpha coverage grid of each texture the host added with its pixels (lib.rs
     /// rt_add_texture_*; not the disk-cached ones), what opacity micromaps are baked from (omm.rs).
     texture_coverage: HashMap<u32, Arc<crate::omm::Coverage>>,
@@ -2346,6 +2438,8 @@ impl RtRenderer {
     /// Compile every RT_EXTRA_PIPES entry in `keys` that is not made yet (on the host, before any command buffer
     /// is recorded), then write the driver's pipeline cache to disk once if anything was compiled.
     pub fn ensure_extra_pipes(&mut self, keys: &[&str]) -> Result<(), String> {
+        self.merge_prewarm_caches();
+        let t_shader = std::time::Instant::now();
         let mut compiled = false;
         for &key in keys {
             if self.extra_pipes.contains_key(key) {
@@ -2365,6 +2459,7 @@ impl RtRenderer {
         }
         if compiled {
             self.pipeline_cache_store.save(&self.ctx);
+            self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
         }
         Ok(())
     }
@@ -2382,9 +2477,12 @@ impl RtRenderer {
         if !self.ctx.hw_ser {
             return None;
         }
+        self.merge_prewarm_caches();
         let spv = crate::ser::ser_spv(key)?;
         if !self.ser_pipes.contains_key(key) {
+            let t_shader = std::time::Instant::now();
             let made = crate::ser::SerShadePipeline::new(&self.ctx, self.pipe_layout, spv);
+            self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
             if let Err(e) = &made {
                 eprintln!("[rostrum-rt] SER shade kernel {key}: {e}; that queue shades on compute");
             } else {
@@ -2682,6 +2780,10 @@ impl RtRenderer {
             oidn: None,
             oidn_tried: false,
             oidn_prewarm: None,
+            last_timings: RtFrameTimings::default(),
+            prewarm_stop: Arc::new(AtomicBool::new(false)),
+            prewarm_thread: None,
+            pending_prewarm_caches: Arc::new(std::sync::Mutex::new(Vec::new())),
             dlss_rr: None,
             dlss_rr_tried: false,
             dlss_rr_active: false,
@@ -2817,6 +2919,11 @@ impl RtRenderer {
             scene_ranges: Vec::new(),
             mesh_motion: HashMap::new(),
             mesh_deform: HashMap::new(),
+            mesh_prim_color: HashSet::new(),
+            mesh_primvars: HashMap::new(),
+            attr_table_buf: None,
+            attr_data_buf: None,
+            attr_bufs_dirty: false,
             texture_coverage: HashMap::new(),
             omm_maps: Vec::new(),
             omm_blases: HashSet::new(),
@@ -2942,6 +3049,9 @@ impl RtRenderer {
             b(VP_TAA_BIND_A, vk::DescriptorType::STORAGE_IMAGE, 1),
             b(VP_TAA_BIND_B, vk::DescriptorType::STORAGE_IMAGE, 1),
             b(VP_GBUF_EXTRA_BIND, vk::DescriptorType::STORAGE_IMAGE, 1),
+            // Generic custom primvar table + data buffers (common.slang gAttrTable / gAttrData)
+            b(ATTR_TABLE_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
+            b(ATTR_DATA_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
         ];
 
         let mut flags = vec![vk::DescriptorBindingFlags::empty(); bindings.len()];
@@ -2971,7 +3081,7 @@ impl RtRenderer {
 
         let pool_sizes = [
             vk::DescriptorPoolSize { ty: Self::scene_descriptor_type(ctx), descriptor_count: 2 },
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 64 },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 72 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: ctx.max_bindless_textures + 4 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 20 },
@@ -3006,10 +3116,133 @@ impl RtRenderer {
         self.mesh_deform.remove(&id);
         // links start unlinked again; the host sends them after each rt_set_mesh (rt_set_mesh_links)
         self.mesh_links.remove(&id);
+        self.mesh_prim_color.remove(&id);
+        if self.mesh_primvars.remove(&id).is_some() {
+            self.attr_bufs_dirty = true;
+        }
         self.meshes.insert(id, mesh);
         self.scene_dirty = true;
         if !self.lock_accum {
             self.accum_index = 0;
+        }
+    }
+
+    /// Stores arbitrary custom primvars (float / vec2 / vec3 / vec4) for a mesh/curve/points prim.
+    pub fn set_mesh_primvars(
+        &mut self,
+        id: u64,
+        descs: Vec<crate::types::RtMeshPrimvarDesc>,
+        data: Vec<[f32; 4]>,
+    ) -> bool {
+        if !self.meshes.contains_key(&id) {
+            return false;
+        }
+        if descs.is_empty() {
+            if self.mesh_primvars.remove(&id).is_some() {
+                self.attr_bufs_dirty = true;
+                if !self.lock_accum {
+                    self.accum_index = 0;
+                }
+            }
+            return true;
+        }
+        for d in &descs {
+            if (d.data_offset as u64) + (d.data_count as u64) > data.len() as u64 {
+                return false;
+            }
+        }
+        self.mesh_primvars.insert(id, MeshPrimvarsCpu { descs, data });
+        self.attr_bufs_dirty = true;
+        if !self.lock_accum {
+            self.accum_index = 0;
+        }
+        true
+    }
+
+    /// Rebuilds `gAttrTable` / `gAttrData` (bindings 82 / 83) in exact `build_instance_lists` instance order.
+    fn rebuild_attr_buffers(&mut self) -> Result<(), String> {
+        let _ = self.ctx.wait_in_flight();
+        if let Some(old) = self.attr_table_buf.take() {
+            old.destroy(&self.ctx);
+        }
+        if let Some(old) = self.attr_data_buf.take() {
+            old.destroy(&self.ctx);
+        }
+        self.attr_bufs_dirty = false;
+        self.descriptors_dirty = true;
+        if self.mesh_primvars.is_empty() || self.has_placeholder_mesh || self.scene_ranges.is_empty() {
+            return Ok(());
+        }
+        let mut num_inst: u32 = 0;
+        let mut any_used = false;
+        for r in &self.scene_ranges {
+            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
+            num_inst += m.transforms.len() as u32;
+            if self.mesh_primvars.contains_key(&r.mesh_id) {
+                any_used = true;
+            }
+        }
+        if !any_used || num_inst == 0 {
+            return Ok(());
+        }
+        let mut table: Vec<[u32; 4]> = vec![[0u32; 4]; 1 + num_inst as usize];
+        table[0] = [num_inst, 0, 0, 0];
+        let mut all_data: Vec<[f32; 4]> = Vec::new();
+        let mut mesh_slice: HashMap<u64, (u32, u32)> = HashMap::new();
+        let mut inst_cursor: usize = 0;
+        for r in &self.scene_ranges {
+            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
+            let inst_cnt = m.transforms.len();
+            let (desc_start, desc_count) = if let Some(&cached) = mesh_slice.get(&r.mesh_id) {
+                cached
+            } else if let Some(mp) = self.mesh_primvars.get(&r.mesh_id) {
+                let start = table.len() as u32;
+                let base_off = all_data.len() as u32;
+                all_data.extend_from_slice(&mp.data);
+                for d in &mp.descs {
+                    table.push([d.hash_lo, d.hash_hi, d.domain, base_off + d.data_offset]);
+                    table.push([d.components, 0, 0, 0]);
+                }
+                let entry = (start, mp.descs.len() as u32);
+                mesh_slice.insert(r.mesh_id, entry);
+                entry
+            } else {
+                (0u32, 0u32)
+            };
+            for _ in 0..inst_cnt {
+                table[1 + inst_cursor] = [desc_start, desc_count, 0, 0];
+                inst_cursor += 1;
+            }
+        }
+        if !all_data.is_empty() {
+            self.attr_table_buf = Some(GpuBuffer::new_device_from_bytes(
+                &self.ctx,
+                bytemuck::cast_slice(&table),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                false,
+            )?);
+            self.attr_data_buf = Some(GpuBuffer::new_device_from_bytes(
+                &self.ctx,
+                bytemuck::cast_slice(&all_data),
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                false,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Marks a mesh (curves / points) as carrying authored per-curve or per-point colour (`INSTANCE_FLAG_PRIM_COLOR`).
+    pub fn set_mesh_prim_color(&mut self, id: u64, on: bool) {
+        let changed = if on {
+            self.mesh_prim_color.insert(id)
+        } else {
+            self.mesh_prim_color.remove(&id)
+        };
+        if changed {
+            self.scene_dirty = true;
+            if !self.lock_accum {
+                self.accum_index = 0;
+            }
         }
     }
 
@@ -3754,6 +3987,10 @@ impl RtRenderer {
         self.mesh_deform.remove(&id);
         self.mesh_motion.remove(&id);
         self.mesh_links.remove(&id);
+        self.mesh_prim_color.remove(&id);
+        if self.mesh_primvars.remove(&id).is_some() {
+            self.attr_bufs_dirty = true;
+        }
         self.dynamic_meshes.remove(&id);
         self.blas_refit_pending.remove(&id);
         if self.meshes.remove(&id).is_some() {
@@ -4972,6 +5209,7 @@ impl RtRenderer {
                 obj_id: m.object_id,
                 disp_col: m.display_color,
                 hair: (m.object_id & OBJECT_TAG_HAIR) != 0,
+                prim_color: self.mesh_prim_color.contains(&id),
                 curve,
             });
         }
@@ -4996,6 +5234,7 @@ impl RtRenderer {
                 obj_id: 0,
                 disp_col: [0.5, 0.5, 0.5],
                 hair: false,
+                prim_color: false,
                 curve: None,
             });
             self.has_placeholder_mesh = true;
@@ -5071,6 +5310,7 @@ impl RtRenderer {
         )?;
 
         self.instance_buf = Some(instance_buf);
+        self.rebuild_attr_buffers()?;
         self.raster_draws = draws;
         self.scene_dirty = false;
         // The pending full build takes the current transforms: no separate refit.
@@ -5118,8 +5358,9 @@ impl RtRenderer {
                 let nr = nmat.transpose();
                 let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
                 let nr0 = [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow];
-                let curve_flag = if r.curve.is_some() { INSTANCE_FLAG_CURVES as f32 } else { 0.0 };
-                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, curve_flag];
+                let inst_flags = (if r.curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
+                    | (if r.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 });
+                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, inst_flags as f32];
                 let nr2 = [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))];
 
                 let inst_idx = gpu_instances.len() as u32;
@@ -5192,6 +5433,7 @@ impl RtRenderer {
         if !self.ctx.supports_rt {
             return self.build_soft_accel();
         }
+        let t_bvh = std::time::Instant::now();
         let (vb_addr, ib_addr) = match (self.vertex_buf.as_ref(), self.index_buf.as_ref()) {
             (Some(v), Some(i)) => (v.device_address, i.device_address),
             _ => return Err("build_accel: no scene geometry uploaded".into()),
@@ -5314,6 +5556,7 @@ impl RtRenderer {
         self.tlas_dirty = false;
         self.instances_dirty = false;
         self.descriptors_dirty = true;
+        self.last_timings.bvh_ms += t_bvh.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 
@@ -5321,6 +5564,7 @@ impl RtRenderer {
     /// built on the CPU (cwbvh.rs) into one storage buffer at binding 0. Instance order, InstanceIndex / InstanceID,
     /// masks and opaque flags are the hardware TLAS's (build_instance_lists), so the kernels read the same hits.
     fn build_soft_accel(&mut self) -> Result<(), String> {
+        let t_bvh = std::time::Instant::now();
         let _ = self.ctx.wait_in_flight();
         self.destroy_accel();
         let mut blases: Vec<crate::cwbvh::BlasBlock> = Vec::with_capacity(self.scene_ranges.len());
@@ -5374,6 +5618,7 @@ impl RtRenderer {
         self.tlas_dirty = false;
         self.instances_dirty = false;
         self.descriptors_dirty = true;
+        self.last_timings.bvh_ms += t_bvh.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 
@@ -5691,7 +5936,9 @@ impl RtRenderer {
             {
                 let Some(m) = self.meshes.get(&mesh_id) else { continue };
                 let curve = range.curve;
-                let curve_flag = if curve.is_some() { INSTANCE_FLAG_CURVES as f32 } else { 0.0 };
+                let inst_flags = (if curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
+                    | (if range.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 });
+                let curve_flag = inst_flags as f32;
                 let safe_mat = if (mat_id as usize) < self.materials.len() { mat_id } else { 0 };
                 let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
                 for (xf, pxf) in m.transforms.iter().zip(prev.iter()) {
@@ -6313,6 +6560,10 @@ impl RtRenderer {
             self.upload_pt_decals()?;
         }
 
+        if self.attr_bufs_dirty {
+            self.rebuild_attr_buffers()?;
+        }
+
         if self.descriptors_dirty {
             self.update_descriptors()?;
             self.descriptors_dirty = false;
@@ -6343,6 +6594,8 @@ impl RtRenderer {
         let b_inst = [vk::DescriptorBufferInfo::default().buffer(self.instance_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_vert = [vk::DescriptorBufferInfo::default().buffer(self.vertex_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_uv1 = [vk::DescriptorBufferInfo::default().buffer(self.uv1_buf.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer)).range(vk::WHOLE_SIZE)];
+        let b_attr_table = [vk::DescriptorBufferInfo::default().buffer(self.attr_table_buf.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer)).range(vk::WHOLE_SIZE)];
+        let b_attr_data = [vk::DescriptorBufferInfo::default().buffer(self.attr_data_buf.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer)).range(vk::WHOLE_SIZE)];
         let b_curves = [vk::DescriptorBufferInfo::default().buffer(self.curve_buf.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer)).range(vk::WHOLE_SIZE)];
         let b_idx  = [vk::DescriptorBufferInfo::default().buffer(self.index_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
         let b_mat  = [vk::DescriptorBufferInfo::default().buffer(self.material_buf.as_ref().unwrap().buffer).range(vk::WHOLE_SIZE)];
@@ -6566,6 +6819,8 @@ impl RtRenderer {
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(VP_TAA_BIND_A).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&i_taa_a),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(VP_TAA_BIND_B).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&i_taa_b),
             vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(VP_GBUF_EXTRA_BIND).descriptor_type(vk::DescriptorType::STORAGE_IMAGE).image_info(&i_gbuf_extra),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(ATTR_TABLE_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_attr_table),
+            vk::WriteDescriptorSet::default().dst_set(self.desc_set).dst_binding(ATTR_DATA_BIND).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&b_attr_data),
         ];
 
         unsafe {
@@ -6771,6 +7026,7 @@ impl RtRenderer {
         async_gl: bool,
     ) -> Result<(), String> {
         self.require_rt()?;
+        self.last_timings = RtFrameTimings::default();
         self.xpu_deep_merged = None;
         // the live viewport's DLSS Quality trace: a smaller width x height into the top left of its full-size targets
         // (the GL interop images keep their size; DLSS reads the subrect)
@@ -7790,6 +8046,26 @@ impl RtRenderer {
             };
             (isect, simple, simple, svm, svm)
         } else {
+            // For low-spp looks/meters, reuse an already-warm superset shade kernel instead of stalling on a
+            // specialized variant compilation.
+            let mut k_shade_svm = k_shade_svm;
+            let mut k_shade_svm_hair = k_shade_svm_hair;
+            if decide_spp <= 8 {
+                let superset = if aov_on { "wf_shade_svm_aov" } else { "wf_shade_svm" };
+                if !self.extra_pipes.contains_key(k_shade_svm) {
+                    if !aov_on
+                        && k_shade_svm.starts_with("wf_shade_svm_sss")
+                        && self.extra_pipes.contains_key("wf_shade_svm_sss")
+                    {
+                        k_shade_svm = "wf_shade_svm_sss";
+                    } else if self.extra_pipes.contains_key(superset) {
+                        k_shade_svm = superset;
+                    }
+                }
+                if !self.extra_pipes.contains_key(k_shade_svm_hair) && self.extra_pipes.contains_key(superset) {
+                    k_shade_svm_hair = superset;
+                }
+            }
             (k_isect, k_shade_simple, k_shade_ext, k_shade_svm, k_shade_svm_hair)
         };
         // Analytic world fog transmittance is built into lean wf_shadow; MNEE only runs on its own queue.
@@ -8024,6 +8300,7 @@ impl RtRenderer {
                 self.slice_guide_live = false;
             }
         }
+        let t_trace = std::time::Instant::now();
         let res = self.record_wavefront_batches(
             &mut ring,
             &mut ts,
@@ -8076,6 +8353,7 @@ impl RtRenderer {
             &mut clear_hash_cache,
         );
         let drained = ring.wait_all(&self.ctx);
+        self.last_timings.trace_ms += t_trace.elapsed().as_secs_f64() * 1000.0;
         if let Some(t) = ts.as_mut() {
             for slot in 0..crate::vk_ctx::CMD_RING_SLOTS {
                 t.collect(&self.ctx, slot);
@@ -9054,6 +9332,7 @@ impl RtRenderer {
         if self.accel_policy(false) != AccelPolicy::Build {
             return self.render_raster(width, height, view_mat, proj_mat, direct_gl);
         }
+        self.last_timings = RtFrameTimings::default();
         self.ensure_targets(width, height)?;
         self.ensure_aov_buf(width, height)?;
         self.all_opaque_scene = self.meshes.values().all(|m| m.opaque && (m.object_id & 0xC000_0000) == 0)
@@ -9890,12 +10169,15 @@ impl RtRenderer {
         proj_mat: Mat4,
         direct_gl: bool,
     ) -> Result<(), String> {
+        self.last_timings = RtFrameTimings::default();
         if self.raster.is_none() {
             if self.raster_failed {
                 return Err("Luna raster unavailable on this GPU".into());
             }
+            let t_shader = std::time::Instant::now();
             match RasterState::new(&self.ctx) {
                 Ok(r) => {
+                    self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
                     self.raster = Some(r);
                     self.raster_mask_dirty = true;
                     self.raster_decals_dirty = true;
@@ -9908,6 +10190,9 @@ impl RtRenderer {
         }
         self.ensure_targets(width, height)?;
         self.sync_raster_scene()?;
+        if self.attr_bufs_dirty {
+            self.rebuild_attr_buffers()?;
+        }
         // The previous (async) frame may still read the uniforms, the descriptor set and the attachments.
         self.ctx.wait_async()?;
         if self.raster_decals_dirty {
@@ -9955,6 +10240,8 @@ impl RtRenderer {
                 .as_ref()
                 .map_or(self.fallback_tex.image.view, |d| d.image.view),
             textures: self.textures.iter().map(|t| t.image.view).collect(),
+            attr_table: buf_or_dummy(&self.attr_table_buf),
+            attr_data: buf_or_dummy(&self.attr_data_buf),
         };
 
         // Same camera as the path tracer (build_camera_uniforms): GL projection, z remapped to Vulkan [0, 1].
@@ -10071,12 +10358,14 @@ impl RtRenderer {
                 raster.record_readback(ctx, cmd, rb_color, rb_depth);
             }
         };
+        let t_trace = std::time::Instant::now();
         if use_async {
             ctx.submit_async(None, ready_sig, record)?;
             self.sem_ready_out = ready_sig.is_some();
         } else {
             ctx.submit_one_shot(record)?;
         }
+        self.last_timings.trace_ms += t_trace.elapsed().as_secs_f64() * 1000.0;
         if let Some(e) = rec_err {
             self.last_raster = None;
             return Err(e);
@@ -10252,6 +10541,119 @@ impl RtRenderer {
         match self.oidn_prewarm.take() {
             Some(h) => h.join().unwrap_or_else(|_| Err("OIDN init thread panicked".into())),
             None => OidnDenoiser::new_for_vulkan_device(Some(self.ctx.device_uuid), self.ctx.device_luid),
+        }
+    }
+
+    /// Precompile uncached shader families into per-family on-disk `VkPipelineCache` files on a background thread
+    /// and merge them into `ctx.pipeline_cache` without blocking any render.
+    pub fn spawn_shader_prewarm(&mut self) {
+        if self.prewarm_thread.is_some() {
+            return;
+        }
+        if std::env::var("ROSTRUM_RT_NO_PREWARM")
+            .map(|v| !matches!(v.trim(), "" | "0"))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(dir) = self.pipeline_cache_store.dir.clone() else {
+            return;
+        };
+        let missing: Vec<ShaderFamily> = ShaderFamily::COMPUTE_FAMILIES
+            .into_iter()
+            .filter(|&fam| !self.pipeline_cache_store.family_cached(fam))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        use ash::vk::Handle;
+        let device = self.ctx.device.clone();
+        let pending = Arc::clone(&self.pending_prewarm_caches);
+        let pipe_layout_raw = self.pipe_layout.as_raw();
+        let supports_rt = self.ctx.supports_rt;
+        let key_prefix = self.pipeline_cache_store.key_prefix.clone();
+        let stop = Arc::clone(&self.prewarm_stop);
+        match std::thread::Builder::new()
+            .name("rostrum-rt-prewarm".into())
+            .spawn(move || {
+                let pipe_layout = vk::PipelineLayout::from_raw(pipe_layout_raw);
+                for fam in missing {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(priv_cache) =
+                        (unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
+                    else {
+                        continue;
+                    };
+                    for &key in family_pipe_keys(fam) {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some(&(k, hw_spv, entry)) = rt_extra_pipe_entry(key) else {
+                            continue;
+                        };
+                        let spv = if supports_rt {
+                            hw_spv
+                        } else if let Some(s) = soft_spv(k) {
+                            s
+                        } else {
+                            continue;
+                        };
+                        if spv.len() % 4 != 0 {
+                            continue;
+                        }
+                        let words: Vec<u32> = spv
+                            .chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        let Ok(module) =
+                            (unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) })
+                        else {
+                            continue;
+                        };
+                        let entry_c = CString::new(entry).unwrap();
+                        let stage = vk::PipelineShaderStageCreateInfo::default()
+                            .stage(vk::ShaderStageFlags::COMPUTE)
+                            .module(module)
+                            .name(&entry_c);
+                        let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe_layout)];
+                        if let Ok(pipes) = unsafe { device.create_compute_pipelines(priv_cache, &ci, None) } {
+                            unsafe { device.destroy_pipeline(pipes[0], None) };
+                        }
+                        unsafe { device.destroy_shader_module(module, None) };
+                    }
+                    if !stop.load(Ordering::Acquire) {
+                        PersistentPipelineCache::save_family_raw(&device, &dir, &key_prefix, fam, priv_cache);
+                        pending.lock().unwrap_or_else(|e| e.into_inner()).push(priv_cache.as_raw());
+                    } else {
+                        unsafe { device.destroy_pipeline_cache(priv_cache, None) };
+                    }
+                }
+            }) {
+            Ok(h) => self.prewarm_thread = Some(h),
+            Err(e) => eprintln!("[rostrum-rt] shader prewarm thread: {e}"),
+        }
+    }
+
+    /// Merges any finished background per-family pipeline caches into `ctx.pipeline_cache` on the main thread
+    /// (zero concurrent access to `ctx.pipeline_cache` across any subsystem).
+    fn merge_prewarm_caches(&mut self) {
+        let ready: Vec<u64> = {
+            let mut q = self.pending_prewarm_caches.lock().unwrap_or_else(|e| e.into_inner());
+            if q.is_empty() {
+                return;
+            }
+            q.drain(..).collect()
+        };
+        use ash::vk::Handle;
+        for raw in ready {
+            let fc = vk::PipelineCache::from_raw(raw);
+            if self.ctx.pipeline_cache != vk::PipelineCache::null() {
+                let _g = self.ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = unsafe { self.ctx.device.merge_pipeline_caches(self.ctx.pipeline_cache, &[fc]) };
+            }
+            unsafe { self.ctx.device.destroy_pipeline_cache(fc, None) };
         }
     }
 
@@ -10511,8 +10913,10 @@ impl RtRenderer {
                                 false,
                                 max_mem_mb,
                             );
+                            let zc_dt = t_oidn.elapsed();
+                            self.last_timings.denoise_ms += zc_dt.as_secs_f64() * 1000.0;
                             if let Some(t) = self.gpu_ts.as_mut() {
-                                t.add_host(TsStage::OidnRun, t_oidn.elapsed());
+                                t.add_host(TsStage::OidnRun, zc_dt);
                             }
 
                             match zc_res {
@@ -10791,6 +11195,7 @@ impl RtRenderer {
                 }
             }
             let oidn_dt = t_oidn.elapsed();
+            self.last_timings.denoise_ms += oidn_dt.as_secs_f64() * 1000.0;
             if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
                 eprintln!("perf-info 3d rt.oidn {:.1} ms w={w} h={h}", oidn_dt.as_secs_f64() * 1000.0);
             }
@@ -11196,6 +11601,11 @@ unsafe fn copy_color_general(ctx: &VkContext, cmd: vk::CommandBuffer, src: vk::I
 
 impl Drop for RtRenderer {
     fn drop(&mut self) {
+        self.prewarm_stop.store(true, Ordering::Release);
+        if let Some(h) = self.prewarm_thread.take() {
+            let _ = h.join();
+        }
+        self.merge_prewarm_caches();
         // Wave 24: an OIDN init still running finishes (and its denoiser is released) before anything goes
         if let Some(h) = self.oidn_prewarm.take() {
             let _ = h.join();
@@ -11215,6 +11625,8 @@ impl Drop for RtRenderer {
         for b in self.blases.drain(..) { b.destroy(&self.ctx); }
         if let Some(b) = self.vertex_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.uv1_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.attr_table_buf.take() { b.destroy(&self.ctx); }
+        if let Some(b) = self.attr_data_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.curve_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.curve_build_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.index_buf.take() { b.destroy(&self.ctx); }

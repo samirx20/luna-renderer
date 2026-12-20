@@ -230,7 +230,8 @@ bool cvIsCausticGlassInst(uint instIdx) {
     if (inst.normalRow0.w <= 0.5) return false;
     GpuMaterial gm = gMaterials[inst.materialIndex];
     return (saturate(gm.coatParams.w) >= 0.95) && ((gm.texIds1.z & 0x40u) == 0u)
-        && (gm.roughMetalIorSpec.x < cvSpecRoughMax()) && (gm.roughMetalIorSpec.y <= 0.5);
+        && (gm.roughMetalIorSpec.x < cvSpecRoughMax()) && (gm.roughMetalIorSpec.y <= 0.5)
+        && (gm.baseColorAlpha.a >= 0.999) && (gm.texIds1.y == TEX_NONE);
 }
 
 // A smooth mirror on a shadow-casting instance (the mirrors SMS reflects off; the photon trace's CV_FLAG_SMS skip
@@ -548,7 +549,7 @@ bool cvMneeSeedStraight(float3 x0, float3 dir, float tMax, float wlNm, out CvCha
         RayDesc ray;
         ray.Origin = origin;
         ray.Direction = dir;
-        ray.TMin = 1e-4;
+        ray.TMin = 1e-5;
         ray.TMax = remaining;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
         q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, ray);
@@ -593,8 +594,8 @@ bool cvMneeSeedStraight(float3 x0, float3 dir, float tMax, float wlNm, out CvCha
             ch.v[ch.count] = cv;
             ch.count += 1u;
         }
-        origin = hp + dir * 1e-3;
-        remaining -= t + 1e-3;
+        origin = hp + dir * 1e-5;
+        remaining -= t + 1e-5;
         if (remaining <= 1e-4) break;
     }
     // The light must be outside every dielectric (stack empty), else the chain does not end in air.
@@ -1009,7 +1010,7 @@ bool cvSmsSeedTrace(float3 x0, float3 dir, float wlNm, bool allowMirror, out CvC
             ch.v[ch.count] = mv;
             ch.count += 1u;
             d = normalize(reflect(d, mv.g.n));
-            origin = mp + d * 1e-3;
+            origin = mp + d * 1e-5;
             continue;
         }
         if (!cvIsCausticGlassInst(instIdx)) break;
@@ -1044,7 +1045,7 @@ bool cvSmsSeedTrace(float3 x0, float3 dir, float wlNm, bool allowMirror, out CvC
             if (dot(wr, wr) < 1e-4) return false;
             d = normalize(wr);
         }
-        origin = hp + d * 1e-3;
+        origin = hp + d * 1e-5;
     }
     return ch.count > 0u && stack.count == 0u;
 }
@@ -1449,7 +1450,7 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
             }
             if (abs(etaI - etaO) <= 1e-4) {      // index-matched interface: pass straight through
                 stack = after;
-                origin = hit.pos + dir * 1e-3;
+                origin = hit.pos + dir * 1e-5;
                 continue;
             }
             float F = mneeFresnelDielectric(cosI, etaI, etaO);

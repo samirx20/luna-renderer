@@ -63,6 +63,15 @@ public:
     // HdRenderDelegate's, and rostrum:rt:meters_per_unit kept on the scene for the material syncs (RtScene)
     void SetRenderSetting(TfToken const &key, VtValue const &value) override;
     VtDictionary GetRenderStats() const override;
+    struct RtTimings {
+        double syncMs = 0.0;
+        double dicingMs = 0.0;
+        double shaderMs = 0.0;
+        double bvhMs = 0.0;
+        double traceMs = 0.0;
+        double denoiseMs = 0.0;
+    };
+    void SetTimings(RtTimings const &t) { _timings = t; }
     void SetProgress(double frac) { _progressDone = frac; }
     // The interactive pass (the viewport's) and whether its engine traces rays: picks go through it, and
     // GetRenderStats says "rostrum:rt:supportsRt" (core luna_policy.h sends Rendered to Cycles without it) and
@@ -94,6 +103,7 @@ private:
     int _supportsDlssRr = -1;  // -1 = not asked yet (no live Rendered frame yet)
     VtDictionary _pickResult;
     VtDictionary _rhiFrame;
+    RtTimings _timings;
     // rostrum:rt:write_rows per mesh: the geomVersion its rows were last written at (`pending` false), or, after a
     // step it didn't take (the caller then set the stage's arrays whole), the geomVersion Luna's mesh had then
     // (`pending` true). Rows are taken only onto a mesh that holds everything the stage does: one this command last

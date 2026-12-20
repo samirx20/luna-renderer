@@ -206,6 +206,7 @@ struct RtSubdivDiced {
     RtSubdivStats stats;
     uint64_t key = 0;                  // 0 = nothing diced yet
     uint32_t version = 0;
+    uint32_t geomVersion = 0;
 
     bool Valid() const { return key != 0 && !indices.empty(); }
 };
@@ -312,9 +313,21 @@ struct RtMeshData {
     bool rowsAll = false;
     // Any vertex's uv1 is authored (`st1` / `uv1` / `UVMap.001`): renderPass sends them (rt_set_mesh_uv1).
     bool hasUv1 = false;
+    // Arbitrary custom primvars (float / vec2 / vec3 / vec4) read by Attribute nodes (rt_set_mesh_primvars).
+    struct CustomPrimvar {
+        std::string name;
+        uint32_t domain = 0;      // RT_PRIMVAR_*
+        uint32_t components = 1;  // 1..4
+        std::vector<float> dataF4;
+    };
+    std::vector<CustomPrimvar> customPrimvars;
     // displayColor / displayOpacity vary over the mesh (Uniform / Vertex / Varying / FaceVarying): the colours live
     // in each vertex's `color` and the mesh's constant `displayColor` is white (the two multiply in the shaders).
     bool hasVertexColor = false;
+    // Curves with strand colours (rostrumColor / varying displayColor) or points with varying displayColor: the
+    // shader shows hit.vertexColor even when the bound material has no explicit base-colour texture / node / hair
+    // parametrization (never set on ordinary meshes so existing meshes keep their exact look).
+    bool hasPrimColor = false;
     // Per-vertex clay mask shade (primvars:rostrumMaskShade, 1 = unmasked), parallel to `vertices`, or empty.
     std::vector<float> maskShade;
     // Hydra's face (the authored face index, Storm's elementId) of each triangle, parallel to indices / 3, or empty
@@ -335,6 +348,10 @@ struct RtMeshData {
     std::vector<GfVec3f> pointsT1;
     std::vector<GfVec3f> normalsT0;
     std::vector<GfVec3f> normalsT1;
+    // Velocity-based deformation blur (liquids with changing topology, UsdGeomPoints particles): per welded vertex
+    // in object space (units / second), used when pointsT0/pointsT1 are empty.
+    std::vector<GfVec3f> vertexVelocities;
+    std::vector<GfVec3f> vertexAccelerations;
     SdfPath material;
     GfVec3f displayColor{0.6f, 0.6f, 0.6f};
     bool visible = true;
@@ -364,6 +381,8 @@ struct RtMeshData {
     // triangulation: the fallback when no camera is given.
     RtSubdivCage subdivCage;
     mutable RtSubdivDiced subdivDiced;
+    // LRU cache (cap 8) of recent camera dicings for the current geomVersion (avoids re-dicing across shots/meters).
+    mutable std::vector<RtSubdivDiced> subdivCache;
     // Curves only (M5-B §4): the analytic segments of every strand, for the procedural curve BLAS (curves.slang).
     // `vertices` / `indices` above keep the 3-sided prism strands (Luna Raster's vsRibbon and the legacy triangle
     // path); empty for meshes.
@@ -431,6 +450,9 @@ struct RtMaterialData {
     bool normalMapIsTangent = false;
     bool isHair = false;
     bool thinWalled = false;
+    // True when base colour is explicitly driven by a texture, procedural pattern, SVM slot 0 wire, or hair
+    // melanin / absorption parametrization (so strand / point colours only stand in for unwired materials).
+    bool baseColorWired = false;
     float thinFilmThickness = 0.0f;  // nm (0 = disabled)
     float thinFilmIor = 1.33f;
     float dispersionScale = 0.0f;    // [0, 1] Cycles Principled v2 transmission_dispersion_scale

@@ -112,6 +112,8 @@ pub const B_IN_COLOR: u32 = 49;
 pub const B_UV1: u32 = 50;
 pub const B_SAMPLED_DEPTH: u32 = 58;
 pub const B_SAMPLED_PICK: u32 = 59;
+pub const B_ATTR_TABLE: u32 = 82;
+pub const B_ATTR_DATA: u32 = 83;
 
 /// One descriptor-set-layout entry (a pure description, so the layout is testable without a device).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +182,8 @@ pub fn descriptor_layout(textures: u32) -> Vec<LayoutEntry> {
         // Sampled depth & pick for the Material-mode GTAO + contact-shadow pass (fsGtao, Texture2D::Load).
         e(B_SAMPLED_DEPTH, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
         e(B_SAMPLED_PICK, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
+        e(B_ATTR_TABLE, sb, 1, all),
+        e(B_ATTR_DATA, sb, 1, all),
     ]
 }
 
@@ -637,6 +641,8 @@ pub struct RasterBindings {
     pub light_grid: vk::Buffer,
     pub dome_view: vk::ImageView,
     pub textures: Vec<vk::ImageView>,
+    pub attr_table: vk::Buffer,
+    pub attr_data: vk::Buffer,
 }
 
 /// What the prefiltered dome was made from: (dome texture serial, colour / intensity / rotation bits).
@@ -1535,6 +1541,8 @@ impl RasterState {
             (B_LIGHT_GRID, sb(b.light_grid)),
             (B_MASK, sb(self.mask_buf.buffer)),
             (B_DECALS, sb(self.decal_buf.buffer)),
+            (B_ATTR_TABLE, sb(b.attr_table)),
+            (B_ATTR_DATA, sb(b.attr_data)),
         ];
         let uniform = [(B_CAMERA, sb(b.camera)), (B_UNIFORMS, sb(self.ubo.buffer))];
         let sampled = |view: vk::ImageView, layout: vk::ImageLayout| {
@@ -2826,8 +2834,8 @@ mod tests {
     /// vsRaster 1 2 3 42 43, fsRaster 1 4 9 43, vsRibbon 1 2 3 43, fsMaterial 1 2 3 4 5 6 8 9 30 31 41 43 45,
     /// csPrefilterEnv 6 8 46, fsBackground 6 8 43 47, vsDecal 43 44, fsDecal 9 43 44 47 48 49, vsVolume 32 43,
     /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59.
-    const SHADER_BINDINGS: [u32; 23] = [
-        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59,
+    const SHADER_BINDINGS: [u32; 25] = [
+        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59, 82, 83,
     ];
 
     #[test]
@@ -2922,7 +2930,7 @@ mod tests {
                 .find(|s| s.ty == t)
                 .map_or(0, |s| s.descriptor_count)
         };
-        assert_eq!(count(vk::DescriptorType::STORAGE_BUFFER), 13);
+        assert_eq!(count(vk::DescriptorType::STORAGE_BUFFER), 15);
         assert_eq!(count(vk::DescriptorType::UNIFORM_BUFFER), 2);
         assert_eq!(
             count(vk::DescriptorType::COMBINED_IMAGE_SAMPLER),

@@ -77,40 +77,67 @@ void SyncMeshMotion(RtRenderer *rt, uint64_t meshId, RtMeshData const &m)
 }
 
 // LUNA-NEXT rank 6: hands the engine a mesh's per-vertex positions (and shutter normals when available at both
-// shutter samples) at shutter open / close (deformation blur) when its points deform over the shutter and its uploaded
-// vertices are its own (`plain`: not diced, not displaced), one per vertex through vertexPoint; clears them otherwise.
-void SyncMeshDeform(RtRenderer *rt, uint64_t meshId, RtMeshData const &m, size_t uploaded, bool plain)
+// shutter samples) at shutter open / close (deformation blur) when its points deform over the shutter OR when it
+// carries authored `velocities` (liquids with changing topology, particles), provided its uploaded vertices are its
+// own (`plain`: not diced, not displaced); clears them otherwise.
+void SyncMeshDeform(RtRenderer *rt, uint64_t meshId, RtMeshData const &m, size_t uploaded, bool plain,
+                    float shutterOpen, float shutterClose, float fps, float sliceT)
 {
-    size_t const np = m.pointsT0.size();
-    if (!plain || np == 0 || m.pointsT1.size() != np || m.vertexPoint.size() != uploaded) {
+    if (!plain || uploaded == 0) {
         rt_set_mesh_deform_motion(rt, meshId, nullptr, nullptr, nullptr, nullptr, 0u);
         return;
     }
-    std::vector<float> a(uploaded * 3), b(uploaded * 3);
-    for (size_t i = 0; i < uploaded; ++i) {
-        uint32_t const p = m.vertexPoint[i];
-        if (p >= np) {
-            rt_set_mesh_deform_motion(rt, meshId, nullptr, nullptr, nullptr, nullptr, 0u);
-            return;
-        }
-        for (int k = 0; k < 3; ++k) {
-            a[i * 3 + size_t(k)] = m.pointsT0[p][k];
-            b[i * 3 + size_t(k)] = m.pointsT1[p][k];
-        }
-    }
-    std::vector<float> na, nb;
-    if (m.normalsT0.size() == uploaded && m.normalsT1.size() == uploaded) {
-        na.resize(uploaded * 3);
-        nb.resize(uploaded * 3);
+    size_t const np = m.pointsT0.size();
+    if (np > 0 && m.pointsT1.size() == np && m.vertexPoint.size() == uploaded) {
+        std::vector<float> a(uploaded * 3), b(uploaded * 3);
         for (size_t i = 0; i < uploaded; ++i) {
+            uint32_t const p = m.vertexPoint[i];
+            if (p >= np) {
+                rt_set_mesh_deform_motion(rt, meshId, nullptr, nullptr, nullptr, nullptr, 0u);
+                return;
+            }
             for (int k = 0; k < 3; ++k) {
-                na[i * 3 + size_t(k)] = m.normalsT0[i][k];
-                nb[i * 3 + size_t(k)] = m.normalsT1[i][k];
+                a[i * 3 + size_t(k)] = m.pointsT0[p][k];
+                b[i * 3 + size_t(k)] = m.pointsT1[p][k];
             }
         }
+        std::vector<float> na, nb;
+        if (m.normalsT0.size() == uploaded && m.normalsT1.size() == uploaded) {
+            na.resize(uploaded * 3);
+            nb.resize(uploaded * 3);
+            for (size_t i = 0; i < uploaded; ++i) {
+                for (int k = 0; k < 3; ++k) {
+                    na[i * 3 + size_t(k)] = m.normalsT0[i][k];
+                    nb[i * 3 + size_t(k)] = m.normalsT1[i][k];
+                }
+            }
+        }
+        rt_set_mesh_deform_motion(rt, meshId, a.data(), b.data(), na.empty() ? nullptr : na.data(),
+                                  nb.empty() ? nullptr : nb.data(), uint32_t(uploaded));
+        return;
     }
-    rt_set_mesh_deform_motion(rt, meshId, a.data(), b.data(), na.empty() ? nullptr : na.data(),
-                              nb.empty() ? nullptr : nb.data(), uint32_t(uploaded));
+    // Velocity-based deformation blur (liquids / particles): used for in-engine motion_slices (sliceT < 0).
+    // When sliceT >= 0 (host slice loop), the sliced position is already baked into the uploaded vertices.
+    if (sliceT < 0.0f && m.vertexVelocities.size() == uploaded && shutterClose > shutterOpen && fps > 0.0f) {
+        float const dt0 = shutterOpen / fps;
+        float const dt1 = shutterClose / fps;
+        bool const hasAcc = m.vertexAccelerations.size() == uploaded;
+        std::vector<float> a(uploaded * 3), b(uploaded * 3);
+        for (size_t i = 0; i < uploaded; ++i) {
+            GfVec3f const pBase(m.vertices[i].pos[0], m.vertices[i].pos[1], m.vertices[i].pos[2]);
+            GfVec3f const &v = m.vertexVelocities[i];
+            GfVec3f const acc = hasAcc ? m.vertexAccelerations[i] : GfVec3f(0.0f);
+            GfVec3f const p0 = pBase + v * dt0 + acc * (0.5f * dt0 * dt0);
+            GfVec3f const p1 = pBase + v * dt1 + acc * (0.5f * dt1 * dt1);
+            for (int k = 0; k < 3; ++k) {
+                a[i * 3 + size_t(k)] = p0[k];
+                b[i * 3 + size_t(k)] = p1[k];
+            }
+        }
+        rt_set_mesh_deform_motion(rt, meshId, a.data(), b.data(), nullptr, nullptr, uint32_t(uploaded));
+        return;
+    }
+    rt_set_mesh_deform_motion(rt, meshId, nullptr, nullptr, nullptr, nullptr, 0u);
 }
 
 uint32_t CryptoRotl(uint32_t x, int r) { return (x << r) | (x >> (32 - r)); }
@@ -1263,8 +1290,9 @@ bool HdRostrumRTRenderPass::_Drawn(RtMeshData const &m) const
     return rostrum_tags::MeshDrawn(m.visible, m.isGuide, _showGuides);  // T-21: render_tags.h
 }
 
-void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
+void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preserveDiced)
 {
+    _lastDicingMs = 0.0;
     RtScene &scene = _delegate->Scene();
     std::lock_guard<std::mutex> lock(scene.lock);
 
@@ -1398,7 +1426,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         if (prefetchPaths.size() > 1) prefetch = std::make_unique<RtTexPrefetch>(std::move(prefetchPaths));
         _texPrefetch = prefetch.get();
 
+        _anyVolumeMaterial = false;
         for (auto const &[path, m] : scene.materials) {
+            if (m.hasVolume && (m.volDensity > 0.0f || m.volEmissionStrength > 0.0f)) _anyVolumeMaterial = true;
             uint32_t idx = uint32_t(gpuMats.size());
             _matIndices[path] = idx;
             _matDispHashes[path] = ComputeMatDispHash(m);
@@ -1580,6 +1610,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
                                     ? uint32_t(ld.fusedBumpHeightReg + 1)
                                     : 0u;
             }
+            if (m.baseColorWired || !m.baseColorTex.empty() || m.procMode != 0u) {
+                g.tex_ids2[2] |= RT_MAT2_BASE_COLOR_WIRED;
+            }
 
             gpuMats.push_back(g);
         }
@@ -1592,6 +1625,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         _texPrefetch = nullptr;
         prefetch.reset();  // joins the decoders (any picture the loop didn't ask for is dropped)
         _syncedMatVer = scene.materialsVersion;
+        if (!_anyVolumeMaterial) _volMeshBounds.clear();
         // Only force mesh geometry/BLAS re-sync if material slot indices actually changed!
         // Parameter-only material animation (e.g. animated water waves) only updates the
         // material/SVM buffer (~0.1ms) and must NOT rebuild every BLAS in the scene!
@@ -1632,6 +1666,18 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         }
     }
 
+    float const shutterOpen = _delegate->SettingFloat("rostrum:rt:shutter_open", 0.0f);
+    float const shutterClose = _delegate->SettingFloat("rostrum:rt:shutter_close", 0.0f);
+    float const fps = _delegate->SettingFloat("rostrum:rt:frames_per_second", 24.0f);
+    float const sliceT = _delegate->SettingFloat("rostrum:rt:slice_t", -1.0f);
+    bool const shutterChanged =
+        (shutterOpen != _syncedShutterOpen) || (shutterClose != _syncedShutterClose) ||
+        (fps != _syncedFps) || (sliceT != _syncedSliceT);
+    _syncedShutterOpen = shutterOpen;
+    _syncedShutterClose = shutterClose;
+    _syncedFps = fps;
+    _syncedSliceT = sliceT;
+
     // T-21: the pass's guide tag changed since the last sync: every guide mesh syncs again (uploaded or removed)
     bool const guidesFlipped = _guidesSynced != _showGuides;
     _guidesSynced = _showGuides;
@@ -1639,12 +1685,21 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         auto &idRef = _meshIds[path];
         if (idRef == 0) idRef = _nextMeshId++;
         if (guidesFlipped && m.isGuide) _meshGeomVersions.erase(path);
+        if (shutterChanged && !m.vertexVelocities.empty()) _meshGeomVersions.erase(path);
         bool const drawn = _Drawn(m);
 
         // M5-B §3 camera-adaptive Catmull-Clark (Cycles' adaptive subdivision: final renders dice for the render
         // camera, the live viewport keeps the plain triangulation). RtDiceMeshForCamera is cached on the mesh and
         // re-dices only when the camera or the geometry changed; a new dicing (version) re-uploads the mesh.
-        bool const diced = subCam && drawn && !m.subdivCage.Empty() && RtDiceMeshForCamera(m, *subCam);
+        bool diced = false;
+        if (subCam && drawn && !m.subdivCage.Empty()) {
+            auto td0 = std::chrono::steady_clock::now();
+            diced = RtDiceMeshForCamera(m, *subCam);
+            _lastDicingMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        } else if (preserveDiced && !subCam && drawn && !m.subdivCage.Empty() && m.subdivDiced.Valid() &&
+                   m.subdivDiced.geomVersion == m.geomVersion) {
+            diced = true;
+        }
         uint32_t const dicedVersion = diced ? m.subdivDiced.version : 0u;
         auto dIt = _meshDicedVersions.find(path);
         bool const dicedSynced = (dIt == _meshDicedVersions.end()) ? (dicedVersion == 0u) : (dIt->second == dicedVersion);
@@ -1880,11 +1935,25 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         // The 8-bit ray mask (RT_RAY_*) rides in bits 16..23 (RT_MESH_RAYMASK8); a holdout tags its object id.
         int32_t opaqueMask = RT_MESH_RAYMASK8 | (opaque ? 1 : 0) | (int32_t(m.rayMask) << 16) |
                              (m.isHair ? 0x200 : 0) | (m.isShadowCatcher ? 0x400 : 0) |
-                             (m.isHoldout ? RT_MESH_HOLDOUT : 0);
+                             (m.isHoldout ? RT_MESH_HOLDOUT : 0) |
+                             (m.hasPrimColor ? RT_MESH_PRIM_COLOR : 0);
         _objMeta[uint32_t(idRef)] = {path, m.material, m.hydraPrimId};
         // 32-byte GPU vertices (octahedral normal / tangent, packed colour): what the engine stores, 1/3 smaller
         std::vector<RtGpuVertex> packed(uploadVerts.size());
         for (size_t i = 0; i < uploadVerts.size(); ++i) packed[i] = RtPackGpuVertex(uploadVerts[i]);
+        // Host slice loop (moving camera + liquid/particles): bake vertex positions at sliceT along velocity.
+        if (sliceT >= 0.0f && !diced && !useDisplaced && !m.isHair &&
+            m.vertexVelocities.size() == uploadVerts.size() && shutterClose > shutterOpen && fps > 0.0f) {
+            float const dtSlice = (shutterOpen + sliceT * (shutterClose - shutterOpen)) / fps;
+            bool const hasAcc = m.vertexAccelerations.size() == uploadVerts.size();
+            for (size_t i = 0; i < uploadVerts.size(); ++i) {
+                GfVec3f const &v = m.vertexVelocities[i];
+                GfVec3f const acc = hasAcc ? m.vertexAccelerations[i] : GfVec3f(0.0f);
+                packed[i].pos[0] += v[0] * dtSlice + 0.5f * acc[0] * dtSlice * dtSlice;
+                packed[i].pos[1] += v[1] * dtSlice + 0.5f * acc[1] * dtSlice * dtSlice;
+                packed[i].pos[2] += v[2] * dtSlice + 0.5f * acc[2] * dtSlice * dtSlice;
+            }
+        }
         rt_set_mesh(
             _rt,
             idRef,
@@ -1904,7 +1973,8 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         // Slice E: shutter motion pair (rt_set_mesh keeps any previous pair only when the instance count matches)
         SyncMeshMotion(_rt, idRef, m);
         // LUNA-NEXT rank 6: deformation blur (rt_set_mesh clears it)
-        SyncMeshDeform(_rt, idRef, m, uploadVerts.size(), !diced && !useDisplaced && !m.isHair);
+        SyncMeshDeform(_rt, idRef, m, uploadVerts.size(), !diced && !useDisplaced && !m.isHair,
+                       shutterOpen, shutterClose, fps, sliceT);
         // M3 light / shadow linking (rt_set_mesh starts every mesh unlinked)
         if (m.lightMask != ~0ULL || m.shadowLightMask != ~0ULL) {
             rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
@@ -1922,6 +1992,36 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam)
         // tracer traces them, the raster view keeps the prisms
         if (!m.curveSegments.empty()) {
             rt_set_mesh_curves(_rt, idRef, m.curveSegments.data(), uint32_t(m.curveSegments.size()));
+        }
+        // Arbitrary custom primvars read by Attribute nodes (ocean foam, point/face/curve attrs).
+        if (!m.customPrimvars.empty()) {
+            std::vector<RtMeshPrimvarDesc> descs;
+            std::vector<float> dataF4;
+            descs.reserve(m.customPrimvars.size());
+            for (auto const &cp : m.customPrimvars) {
+                uint32_t const countF4 = uint32_t(cp.dataF4.size() / 4);
+                if (countF4 == 0) continue;
+                uint64_t h = 0xcbf29ce484222325ULL;
+                for (unsigned char ch : cp.name) {
+                    h ^= uint64_t(ch);
+                    h *= 0x0100000001b3ULL;
+                }
+                RtMeshPrimvarDesc pd{};
+                pd.hash_lo = uint32_t(h);
+                pd.hash_hi = uint32_t(h >> 32);
+                pd.domain = cp.domain;
+                pd.components = cp.components;
+                pd.data_offset = uint32_t(dataF4.size() / 4);
+                pd.data_count = countF4;
+                dataF4.insert(dataF4.end(), cp.dataF4.begin(), cp.dataF4.end());
+                descs.push_back(pd);
+            }
+            if (!descs.empty()) {
+                rt_set_mesh_primvars(_rt, idRef, descs.data(), uint32_t(descs.size()),
+                                     dataF4.data(), uint32_t(dataF4.size() / 4));
+            } else {
+                rt_set_mesh_primvars(_rt, idRef, nullptr, 0, nullptr, 0);
+            }
         }
         // Clay mask for Luna Raster's solid view (rt_set_mesh starts every mesh unmasked).
         if (!uploadMask.empty() && uploadMask.size() == uploadVerts.size()) {
@@ -2486,8 +2586,10 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     // the plain triangulation (re-dicing every orbit step would stall it), as Cycles' viewport does.
     // rostrum:rt:adaptive_subdiv = false turns it off; rostrum:rt:dicing_rate = target edge length in pixels (1).
     RtSubdivCamera subCam;
-    bool const wantDice = !_delegate->SettingBool("rostrum:rt:interactive", false) &&
-                          _delegate->SettingBool("rostrum:rt:adaptive_subdiv", true) && color->GetHeight() > 0;
+    bool const isInteractive = _delegate->SettingBool("rostrum:rt:interactive", false);
+    bool const isMetering = _delegate->SettingBool("rostrum:rt:metering", false);
+    bool const wantDice = !isInteractive && !isMetering &&
+                          _delegate->SettingBool("rostrum:rt:adaptive_subdiv", true) && color->GetHeight() > 240;
     if (wantDice) {
         GfMatrix4d const worldToView = state->GetWorldToViewMatrix();
         GfMatrix4d const proj = state->GetProjectionMatrix();
@@ -2519,12 +2621,25 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     }
 
     // Wave 24: a final render that will be denoised: OIDN's DLL load + device init run on a worker thread meanwhile
-    if (!_delegate->SettingBool("rostrum:rt:interactive", false) && _delegate->SettingBool("rostrum:rt:denoise", true)) {
+    if (!isInteractive && !isMetering && _delegate->SettingBool("rostrum:rt:denoise", true)) {
         rt_oidn_prewarm(_rt);
     }
     auto t0 = std::chrono::steady_clock::now();
-    _SyncScene(wantDice && subCam.Valid() ? &subCam : nullptr);
+    _SyncScene(wantDice && subCam.Valid() ? &subCam : nullptr, isMetering);
     auto t1 = std::chrono::steady_clock::now();
+    auto publishTimings = [&]() {
+        RtFrameTimings ft{};
+        rt_get_frame_timings(_rt, &ft);
+        double const syncTotalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        HdRostrumRTDelegate::RtTimings td;
+        td.syncMs = std::max(0.0, syncTotalMs - _lastDicingMs);
+        td.dicingMs = _lastDicingMs;
+        td.shaderMs = ft.shader_ms;
+        td.bvhMs = ft.bvh_ms;
+        td.traceMs = ft.trace_ms;
+        td.denoiseMs = ft.denoise_ms;
+        _delegate->SetTimings(td);
+    };
 
     uint32_t const w = color->GetWidth();
     uint32_t const h = color->GetHeight();
@@ -2699,7 +2814,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     // density 1 and flame 1 when it glows). Exact for a box ("haze in a box"); other shapes fill their bounding box.
     std::vector<float> meshVolMeta;
     std::vector<uint32_t> meshVolVox;
-    {
+    if (_anyVolumeMaterial) {
         RtScene &volScene = _delegate->Scene();
         std::lock_guard<std::mutex> volLock(volScene.lock);
         for (auto const &[path, mesh] : volScene.meshes) {
@@ -2709,11 +2824,18 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
             RtMaterialData const &md = mit->second;
             if (!(md.volDensity > 0.0f) && !(md.volEmissionStrength > 0.0f)) continue;
             GfVec3d lo(1e300), hi(-1e300);
-            for (RtHostVertex const &v : mesh.vertices) {
-                for (int c = 0; c < 3; ++c) {
-                    lo[c] = std::min(lo[c], double(v.pos[c]));
-                    hi[c] = std::max(hi[c], double(v.pos[c]));
+            auto bIt = _volMeshBounds.find(path);
+            if (bIt != _volMeshBounds.end() && bIt->second.first == mesh.geomVersion) {
+                lo = bIt->second.second.first;
+                hi = bIt->second.second.second;
+            } else {
+                for (RtHostVertex const &v : mesh.vertices) {
+                    for (int c = 0; c < 3; ++c) {
+                        lo[c] = std::min(lo[c], double(v.pos[c]));
+                        hi[c] = std::max(hi[c], double(v.pos[c]));
+                    }
                 }
+                _volMeshBounds[path] = {mesh.geomVersion, {lo, hi}};
             }
             bool const glows = md.volEmissionStrength > 0.0f;
             for (GfMatrix4d const &xf : mesh.Matrices()) {
@@ -2887,6 +3009,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     // The window's native Qt RHI view (Vulkan / Metal, no OpenGL): Luna's picture handed over as it is (_ExecuteRhi)
     if (interactive && _delegate->SettingBool("rostrum:rt:direct_rhi", false)) {
         _ExecuteRhi(w, h, viewF, projF, enableGi, enableSvgf, resetAccum);
+        publishTimings();
         color->SetConverged(true);
         if (depth) depth->SetConverged(true);
         return;
@@ -2898,6 +3021,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         int ok = rt_render_frame(_rt, w, h, viewF.GetArray(), projF.GetArray(),
                                  uint32_t(spp), uint32_t(bounces), 0, resetAccum ? 1 : 0,
                                  nullptr, nullptr);
+        publishTimings();
         if (!ok) TF_RUNTIME_ERROR("Rostrum Fast RT: motion-blur slice dispatch failed");
         color->SetConverged(true);
         if (depth) depth->SetConverged(true);
@@ -2925,6 +3049,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                              colorDst, depthDst);
         _delegate->SetProgress(double(rt_get_progress(_rt)));
     }
+    publishTimings();
     auto t2 = std::chrono::steady_clock::now();
     static bool const kProf = [] {
         char *buf = nullptr;

@@ -94,10 +94,11 @@ pub fn eval(s: &GpuCurveSegment, u: f32) -> V4 {
 }
 
 /// Conservative object-space box of a segment: the Bezier hull grown by its largest radius (curves.slang
-/// `curveSegmentBounds`), as `VkAabbPositionsKHR`.
+/// `curveSegmentBounds`), as `VkAabbPositionsKHR`. Padded by at least `1e-7` so an axis-aligned zero-radius tip
+/// never produces a degenerate zero-thickness BVH box.
 pub fn segment_aabb(s: &GpuCurveSegment) -> vk::AabbPositionsKHR {
     let c = to_bezier(s);
-    let r = c.iter().fold(0.0f32, |m, p| m.max(p[3]));
+    let r = c.iter().fold(0.0f32, |m, p| m.max(p[3])).max(1e-7);
     let lo = |k: usize| c.iter().fold(f32::INFINITY, |m, p| m.min(p[k])) - r;
     let hi = |k: usize| c.iter().fold(f32::NEG_INFINITY, |m, p| m.max(p[k])) + r;
     vk::AabbPositionsKHR { min_x: lo(0), min_y: lo(1), min_z: lo(2), max_x: hi(0), max_y: hi(1), max_z: hi(2) }
@@ -432,5 +433,24 @@ mod tests {
         assert_eq!(std::mem::offset_of!(LssGeometryDataNv, vertex_format), 2 * ptr);
         assert_eq!(std::mem::offset_of!(LssGeometryDataNv, vertex_data), 2 * ptr + 8);
         assert_eq!(std::mem::offset_of!(LssGeometryDataNv, end_caps_mode), std::mem::size_of::<LssGeometryDataNv>() - 4);
+    }
+
+    #[test]
+    fn zero_radius_axis_aligned_tip_keeps_non_degenerate_aabb() {
+        let tip = seg(
+            BASIS_CATMULL_ROM,
+            [
+                [0.0, 0.0, 0.0, 0.00003],
+                [0.0, 0.0, 0.01, 0.000015],
+                [0.0, 0.0, 0.02, 0.0],
+                [0.0, 0.0, 0.03, 0.0],
+            ],
+        );
+        let b = segment_aabb(&tip);
+        assert!(b.max_x - b.min_x >= 1e-7);
+        assert!(b.max_y - b.min_y >= 1e-7);
+        assert!(b.max_z - b.min_z >= 0.01);
+        let end = eval(&tip, 1.0);
+        assert_eq!(end[3], 0.0);
     }
 }

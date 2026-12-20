@@ -242,6 +242,9 @@ static const uint WF_SM_GUIDE_PROP = 0x2000u;
 // LUNA-NEXT rank 8: an MNEE-queue ray toward a point-like light (distant, or a spot / sphere of radius <= 1 mm: the
 // photon map's lights, renderer.rs photon_light_cdf): its SMS walks smooth mirrors too (caustics_vcm.slang A2)
 static const uint WF_SM_PHOTON_LIGHT = 0x4000u;
+// Dome shadow ray from a first rough surface seen inside / behind smooth solid glass (bounce >= 1, !seenRough):
+// csWfShadow passes glassRng = -2.0 so smooth glass attenuates by Fresnel instead of blocking 100% black.
+static const uint WF_SM_NESTED_DOME = 0x8000u;
 // bits 16..31: M4 guiding training weight (f16: luma of the light's radiance / its sampling pdf)
 static const uint WF_SR_LINK_MASK = 0x0FFFFFFFu;  // radAB.w bits 0..27: shadow-link tag; bits 28..31: light group
 static const uint WF_P2_SVM_ON = 512u;
@@ -2621,9 +2624,10 @@ void wfIntersectOne(uint i) {
         if (intersectAnalyticLightsVis(rayOrigin, rayDir, tHit, hideFlags, lightRad, lightPdf, hitLightIdx)
             && lightReachesInstance(gLights[hitLightIdx], gWfHits[slot].instIdx)) {
             wfIsectCold(slot, st, coldLoaded);
-            // Wave 12 WF_MNEE_CULL: receiver (bounce 0) -> >= 1 smooth-glass refraction -> this light is the path
-            // bounce 0's MNEE already counted (it ends here, as every light hit does, adding nothing)
-            if (wfMneeCull(st) && bounce >= 2u && lightShadowLinkTag(hitLightIdx) == 0u) {
+            // Wave 12 WF_MNEE_CULL: receiver -> >= 1 smooth-glass refraction (seenRough + bit 0x2000u) -> this light
+            // is the path the receiver's MNEE already counted (it ends here, adding nothing).
+            bool mneeCrossedHit = wfMneeCull(st) && ((flags & 0x8000u) != 0u) && ((flags & 0x2000u) != 0u);
+            if (mneeCrossedHit && lightShadowLinkTag(hitLightIdx) == 0u) {
                 wfExitPath(slot, st);
                 return;
             }
@@ -2815,7 +2819,8 @@ void wfIntersectOne(uint i) {
         // Glass that casts no shadow (visibleShadow=False panes) counts both, the shadow ray and this path, as Cycles.
         // A ray from a volume scatter left no surface (its NEE, wfVolumeNee, ignores light links and glass alike).
         uint prevInst = gWfHits[slot].instIdx;  // the surface this ray left (the hit record is still its own)
-        if (bounce > 0u && hitPrimary && firstLocal > 0u && !(wfMneeCull(st) && bounce >= 2u) && !lastWasFogInd
+        bool mneeCrossedSun = wfMneeCull(st) && ((flags & 0x8000u) != 0u) && ((flags & 0x2000u) != 0u);
+        if (bounce > 0u && hitPrimary && firstLocal > 0u && !mneeCrossedSun && !lastWasFogInd
             && (lastWasVolume || !shadowRayPassesInstanceGlass(prevInst))) {
             uint sunHide = lastWasSpecular ? LIGHTF_HIDE_GLOSSY : 0u;
             bool sunB0 = (bounce == 1u) && !lastWasVolume;
@@ -2864,10 +2869,12 @@ void wfIntersectOne(uint i) {
                 gSvgfScratchA[px] = float4(0.0, 0.0, 0.0, 0.0);
                 gSpecularHist[px] = float4(0.0, 0.0, 0.0, 0.0);
             }
-        } else if (hasDome && !lastWasFogInd) {
+        } else if (hasDome && !lastWasFogInd
+                   && !(wfMneeCull(st) && ((flags & 0x8000u) != 0u) && ((flags & 0x2000u) != 0u) && ((flags & 0x4000u) != 0u))) {
             // (a fog scatter's continuation adds no sun / dome: the fog NEE sampled them, WF_FOG_IND_PDF)
+            // (a rough receiver behind smooth glass already sampled Fresnel-transmitted dome NEE: WF_SM_NESTED_DOME)
             float3 domeRad = evalDome(rayDir);
-            if (!dlssRr && bounce == 1u && ((flags & 0x2000u) != 0u)) {
+            if (!dlssRr && bounce == 1u && ((flags & 0x8000u) == 0u) && ((flags & 0x2000u) != 0u)) {
                 wfSetGuide(st, domeRad, -rayDir);
             }
             // M3 portals: NEE at bounces 0..1 samples the dome through its portals (mixture pdf)
@@ -3256,7 +3263,8 @@ bool wfIsMneeCausticGlass(uint instIdx) {
     if (inst.normalRow0.w <= 0.5) return false;
     GpuMaterial gm = gMaterials[inst.materialIndex];
     return (saturate(gm.coatParams.w) >= 0.95) && ((gm.texIds1.z & 0x40u) == 0u)
-        && (gm.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && (gm.roughMetalIorSpec.y <= 0.5);
+        && (gm.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && (gm.roughMetalIorSpec.y <= 0.5)
+        && (gm.baseColorAlpha.a >= 0.999) && (gm.texIds1.y == TEX_NONE);
 }
 
 void wfEmitNeeShadow(
@@ -3283,7 +3291,8 @@ void wfEmitNeeShadow(
     float gBeta,
     uint trainBin,
     WfGuideProp gp,
-    bool mneeCullNee,        // Wave 12: a glass vertex of a bounce-0 MNEE receiver's refraction chain (WF_MNEE_CULL)
+    bool mneeCullNee,        // Wave 12: a glass vertex of an MNEE receiver's refraction chain (WF_MNEE_CULL)
+    bool isMneeReceiver,     // First rough surface seen through 0..4 smooth specular/glass bounces (!seenRough)
     bool noBsdfRay,          // Wave 12: no BSDF ray will leave this vertex (bounce / diffuse / glossy limit): NEE MIS = 1
     bool neeOne,             // Wave 23: one NEE pick among the analytic lights and the dome (WF_P2_NEE_ONE)
     inout uint rng,
@@ -3473,9 +3482,13 @@ void wfEmitNeeShadow(
             if (bounce == 0u) wfAovAddColor(WF_AOV_DIFF_DIRECT, fullPx, wfSanitize(contrib * df) * fs);
 #endif
         } else {
-            bool toMnee = mneeQ && (bounce == 0u) && (li != 0xFFFFFFFFu);
+            bool toMnee = mneeQ && isMneeReceiver && (li != 0xFFFFFFFFu);
             uint linkTag = (li == 0xFFFFFFFFu) ? 0u : lightShadowLinkTag(li);
             uint meta = shadowMeta;
+            if (li == 0xFFFFFFFFu && isMneeReceiver && bounce >= 1u && ((gCam.aovFlags.x & (1u | 4u | 128u)) == 1u)) {
+                // First rough surface behind/inside smooth solid glass (e.g. iris under cornea): Fresnel dome pass-through
+                meta |= WF_SM_NESTED_DOME;
+            }
             if (toMnee) {
                 uint pty = asuint(gLights[li].posType.w);
                 if (pty == LIGHT_DISTANT || ((pty == LIGHT_SPOT || pty == LIGHT_SPHERE) && gLights[li].tangentWidth.w <= 1e-3)) {
@@ -3933,11 +3946,13 @@ void wfShadeOne(uint i) {
     if (coneW > 0.0 && fullDetailHit) hitUvJacobian(hr.instIdx, hr.primIdx, hit.dUdP, hit.dVdP);
     EvalMaterial mat = evaluateMaterial(hit, fullDetailHit, rng);
 
-    // Wave 12 MNEE partition (WF_MNEE_CULL): an emissive-mesh light reached after >= 1 glass interface of the chain
-    // is MNEE's (cullLightHit); a vertex stays in the chain only on smooth caustic glass within MNEE's interface
-    // budget (mneeGlass: its transmission NEE is culled, a refraction keeps the bit below), anything else ends it.
-    bool cullLightHit = wfMneeCull(st) && (bounce >= 2u);
-    bool mneeGlass = wfMneeCull(st) && (bounce <= WF_MNEE_MAX_IFACES) && wfIsMneeCausticGlass(hr.instIdx);
+    // Wave 12 MNEE partition (WF_MNEE_CULL): when seenRough is set, bit 0x2000u is WF_MNEE_CROSSED (crossed >= 1
+    // caustic glass interface after the receiver) and bit 0x4000u is WF_DOME_GLASS_CULL (receiver at bounce >= 1
+    // already sampled Fresnel-transmitted dome NEE through glass).
+    bool mneeCrossed = wfMneeCull(st) && seenRough && ((flags & 0x2000u) != 0u);
+    bool domeGlassCull = wfMneeCull(st) && seenRough && ((flags & 0x4000u) != 0u);
+    bool cullLightHit = mneeCrossed;
+    bool mneeGlass = wfMneeCull(st) && (bounce <= 8u) && wfIsMneeCausticGlass(hr.instIdx);
     if (!mneeGlass) wfSetMneeCull(st, false);
 
     // M3 / Wave 18 Beer-Lambert: the segment of length hr.t just travelled inside an absorbing solid dielectric loses
@@ -3983,14 +3998,23 @@ void wfShadeOne(uint i) {
         mat.coatAlpha = max(mat.coatRoughness * mat.coatRoughness, 1e-4);
     }
 
+    bool dlssRr = (gCam.aovFlags.x & 16u) != 0u;
     // Stochastic opacity pass-through (up to 16 stacked semi-transparent layers)
     // Preserve direct-camera chain (0x4000) & delta flag (0x1000) across transparent passes so emissives
     // and lit surfaces behind semi-transparent panes (e.g. streetlamp lantern glass) stay unclamped like Cycles!
     uint opSteps = (flags >> 4u) & 0x1Fu;
     if (mat.opacity < 0.999 && mat.alphaThreshold <= 0.0 && opSteps < 16u) {
-        if (rand01(rng) > mat.opacity) {
-            bool stayDirect = (bounce == 0u) || ((flags & 0x4000u) != 0u);
-            uint nextOpFlags = (flags & ~0x1F0u) | ((opSteps + 1u) << 4u) | (stayDirect ? (0x4000u | 0x1000u) : 0u);
+        // Stratified Owen-scrambled Sobol QMC avoids high-variance speckle on semi-transparent glass shells / corneas.
+        float uOp = sobolBurley1D(qmcSample, qmcDimSeed(px, 2u + (bounce + opSteps) * 16u + 15u, 0xA1FAu));
+        if (uOp > mat.opacity) {
+            bool stayDirect = !seenRough && ((bounce == 0u) || ((flags & 0x4000u) != 0u));
+            bool keepOpGuide = !dlssRr && !seenRough && (bounce <= 4u) && ((bounce == 0u) || ((flags & 0x2000u) != 0u));
+            uint nextOpFlags = (flags & ~0x1F0u) | ((opSteps + 1u) << 4u);
+            if (!seenRough) {
+                nextOpFlags = (nextOpFlags & ~(0x1000u | 0x2000u | 0x4000u))
+                    | (stayDirect ? (0x4000u | 0x1000u) : 0u)
+                    | (keepOpGuide ? 0x2000u : 0u);
+            }
             st.originRng = float4(offsetRay(hit.pos, -hit.geomNormal), asfloat(rng));
             st.dirPdfTpFlags.w = nextOpFlags;
             st.slotPx.z = packRayCone(propagateRayCone(cone, hr.t, 0.0));
@@ -3999,8 +4023,7 @@ void wfShadeOne(uint i) {
         }
     }
 
-    bool isFirstRealSurface = (bounce == 0u) || (((flags & 4u) == 0u) && ((flags & 0x4000u) != 0u));
-    bool dlssRr = (gCam.aovFlags.x & 16u) != 0u;
+    bool isFirstRealSurface = (bounce == 0u) || (!seenRough && ((flags & 4u) == 0u) && ((flags & 0x4000u) != 0u));
     if (isFirstRealSurface) {
         if (dlssRr) {
             // the guides are the pixel's sample 0 (one writer per pixel; resolve reads them)
@@ -4043,7 +4066,7 @@ void wfShadeOne(uint i) {
             }
             flags |= 8u; // gotFirst
         }
-    } else if (!dlssRr && bounce <= 4u && ((flags & 0x2000u) != 0u)) {
+    } else if (!dlssRr && bounce <= 4u && !seenRough && ((flags & 0x2000u) != 0u)) {
         // Cycles-grade OIDN specular-chain guide following: trace through 2-sided lenses/corneas & mirrors
         // until hitting the underlying opaque iris/surface so OIDN keeps refracted eyes & crystal razor-sharp.
         wfSetGuide(st, mat.baseColor, mat.normal);
@@ -4228,7 +4251,9 @@ void wfShadeOne(uint i) {
     } else {
         gWfHairFiber = false;
     }
-    wfEmitNeeShadow(px, qmcSample, fullPx, bounce, hit.pos, hit.geomNormal, wo, mat, bview, hit.frontFace, shadowMeta, hit.instanceIdx, firstLocal, numLocal, hasDome, useRestirDi, throughput, cl, hit.isShadowCatcher, gq, gBeta, trainBin, gProp, mneeGlass, noBsdfRay, neeOne, rng, st);
+    bool isMneeReceiver = !seenRough && !lastWasVolume && (bounce <= 4u)
+        && !(mat.transmission >= 0.95 && mat.roughness < 0.08);
+    wfEmitNeeShadow(px, qmcSample, fullPx, bounce, hit.pos, hit.geomNormal, wo, mat, bview, hit.frontFace, shadowMeta, hit.instanceIdx, firstLocal, numLocal, hasDome, useRestirDi, throughput, cl, hit.isShadowCatcher, gq, gBeta, trainBin, gProp, mneeGlass, isMneeReceiver, noBsdfRay, neeOne, rng, st);
 
     // Sample next bounce direction
     if (bounce >= maxBounces) {
@@ -4368,14 +4393,22 @@ void wfShadeOne(uint i) {
     bool nextDelta = (bs.isTransmission || mat.transmission >= 0.95) && (mat.roughness < 0.08);
     // Preserve direct-camera chain (0x4000) across thin-walled sheets & transparent opacity passes
     // (solid thick glass follows Cycles's sample_clamp_indirect on bounce >= 2 using exact (R+G+B)/3 clamping)
-    bool nextThinTrans = bs.isTransmission && mat.isThinWalled && (isFirstRealSurface || ((flags & 0x4000u) != 0u));
-    // hair samples are glossy (bsdf.slang sampleHairBsdf) but still rough for filter_glossy
     bool nextSeenRough = seenRough || !bs.isSpecular || mat.isHair;
-    bool keepGuide = (!dlssRr && bounce <= 3u && nextSpec && (mat.roughness < 0.08 || mat.transmission >= 0.95))
+    bool nextThinTrans = !nextSeenRough && bs.isTransmission && mat.isThinWalled && (isFirstRealSurface || ((flags & 0x4000u) != 0u));
+    bool keepGuide = (!dlssRr && !nextSeenRough && bounce <= 3u && nextSpec && (mat.roughness < 0.08 || mat.transmission >= 0.95))
         && ((bounce == 0u) || ((flags & 0x2000u) != 0u));
     uint outActiveIor = (isSolidDielectric && bs.isTransmission) ? nextActiveIor : activeIorCode;
     uint outBgIor = (isSolidDielectric && bs.isTransmission) ? nextBgIor : bgIorCode;
-    flags = (flags & 0x000001FDu) | ((dgBounces & 7u) << 9u) | (nextSpec ? 2u : 0u) | (nextDelta ? 0x1000u : 0u) | (keepGuide ? 0x2000u : 0u) | (nextThinTrans ? 0x4000u : 0u) | (nextSeenRough ? 0x8000u : 0u)
+    bool nestedDomeOn = (bounce >= 1u && hasDome && ((gCam.aovFlags.x & (1u | 4u | 128u)) == 1u));
+    bool startMneeCull = isMneeReceiver && !bs.isSpecular && !bs.isTransmission
+        && ((wfMneeReceiverActive() && (firstLocal + numLocal) > 0u) || nestedDomeOn);
+    bool contMneeCull = mneeGlass && bs.isTransmission;
+    bool mneeNext = startMneeCull || contMneeCull;
+    bool nextMneeCrossed = contMneeCull;
+    bool nextDomeGlassCull = startMneeCull ? nestedDomeOn : (contMneeCull && domeGlassCull);
+    uint bit2000 = nextSeenRough ? (nextMneeCrossed ? 0x2000u : 0u) : (keepGuide ? 0x2000u : 0u);
+    uint bit4000 = nextSeenRough ? (nextDomeGlassCull ? 0x4000u : 0u) : (nextThinTrans ? 0x4000u : 0u);
+    flags = (flags & 0x000001FDu) | ((dgBounces & 7u) << 9u) | (nextSpec ? 2u : 0u) | (nextDelta ? 0x1000u : 0u) | bit2000 | bit4000 | (nextSeenRough ? 0x8000u : 0u)
         | ((heroWlCode & 0x3Fu) << 16u) | ((outActiveIor & 0x1Fu) << 22u) | ((outBgIor & 0x1Fu) << 27u);
     float3 nextOrig = offsetRay(hit.pos, (bs.isTransmission || mat.isHair) ? ((dot(bs.wi, hit.geomNormal) < 0.0) ? -hit.geomNormal : hit.geomNormal) : hit.geomNormal);
     if (mat.isHair) {
@@ -4389,10 +4422,6 @@ void wfShadeOne(uint i) {
     // mirror's or glossy floor's specular bounce through the glass (a light seen through glass in a mirror) stays
     // the BSDF's. A chain glass vertex keeps the bit only by refracting (MNEE's chains are refraction-only: a
     // reflection inside the glass is a path MNEE never finds, so the BSDF keeps it).
-    bool mneeNext = (bounce == 0u)
-        ? (wfMneeReceiverActive() && (firstLocal + numLocal) > 0u && !(mat.transmission >= 0.95 && mat.roughness < 0.08)
-            && !bs.isSpecular && !bs.isTransmission)
-        : (mneeGlass && bs.isTransmission);
     wfSetMneeCull(st, mneeNext);
 
     st.originRng = float4(nextOrig, asfloat(rng));
@@ -4585,6 +4614,8 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
         ? float(pcgHash(sr.dirRngPxMeta.y ^ (fullPx * 0x9E3779B9u) ^ 0x6A09E667u) >> 8u) * (1.0 / 16777216.0)
         : asfloat(sr.dirRngPxMeta.y);
     bool isBounce0 = (meta & WF_SM_BOUNCE0) != 0u;
+    bool nestedDome = (meta & WF_SM_NESTED_DOME) != 0u;
+    float traceGlassRng = nestedDome ? -2.0 : glassRng;
     uint linkTag = sr.radAB.w & WF_SR_LINK_MASK;
     float3 radDiff, radSpec;
     wfUnpackRadAB(sr.radAB, radDiff, radSpec);
@@ -4606,15 +4637,15 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
     uint4 spRec = gWfShadowSpec[(mneeQ ? gPush.shadowCapU : 0u) + tid.x];
     specBeginU(asfloat(spRec.z));
     float4 radSp = float4(unpackHalf2(spRec.x), unpackHalf2(spRec.y));
-    float4 visSp = traceVisibilitySpectral4(sr.originTmax.xyz, sDir, 1e-4, sr.originTmax.w, glassRng, linkTag, visCode, visWeight);
+    float4 visSp = traceVisibilitySpectral4(sr.originTmax.xyz, sDir, 1e-4, sr.originTmax.w, traceGlassRng, linkTag, visCode, visWeight);
     float3 spTot = wfSpRgb(radSp * visSp);
 #else
-    visWeight = traceVisibilitySpectral(sr.originTmax.xyz, sDir, 1e-4, sr.originTmax.w, glassRng, linkTag, visCode);
+    visWeight = traceVisibilitySpectral(sr.originTmax.xyz, sDir, 1e-4, sr.originTmax.w, traceGlassRng, linkTag, visCode);
 #endif
     // LUNA-NEXT rank 8: with SMS the light sample's weight already carries each part's fog (direct and chains differ)
     bool smsFogged = false;
 #if WF_MNEE_CHAIN
-    if (mneeQ && isBounce0 && (gCam.aovFlags.x & 4u) == 0u && any(radDiff + radSpec > 0.0) && cvSmsOn()) {
+    if (mneeQ && (gCam.aovFlags.x & 4u) == 0u && any(radDiff + radSpec > 0.0) && cvSmsOn()) {
         // Specular manifold sampling (caustics_vcm.slang A2): the light as the straight ray sees it plus every
         // receiver -> caustic glass -> light chain to the same light point, on the line or off it (the path tracer
         // culls them all: WF_MNEE_CULL). A straight ray blocked by the glass adds no direct light: its chain is SMS's.
@@ -4650,7 +4681,7 @@ void csWfShadow(uint3 tid : SV_DispatchThreadID) {
     if (visCode != 0u) {
         // MNEE (Hanika 2015): ONLY fire when the shadow ray actually hit smooth solid glass (visCode == 2u),
         // for bounce-0 analytic lights (the only rays the MNEE queue holds)
-        if (visCode == 2u && mneeQ && isBounce0 && (gCam.aovFlags.x & 4u) == 0u && any(radDiff + radSpec > 0.0)) {
+        if (visCode == 2u && mneeQ && (gCam.aovFlags.x & 4u) == 0u && any(radDiff + radSpec > 0.0)) {
 #if WF_MNEE_CHAIN
             // up to 4 specular interfaces (nested glass, liquid in glass) solved as one manifold chain
             CvMneeResult mneeRes;

@@ -133,7 +133,8 @@ struct GpuMaterial {
                                    // w = diffuse roughness [0, 1] (Wave 12; 0 = Lambert, > 0 = EON Oren-Nayar)
     uint4 texIds2;                 // x = specular tint texture, y = coat normal / height texture (TEX_NONE = none),
                                    // z = flags (bit0 full_indirect_detail, bits1..2 coat normal kind: 1 tangent normal map,
-                                   //     2 bump height; bit3 bump program is analytic (one dual-number pass)),
+                                   //     2 bump height; bit3 bump program is analytic (one dual-number pass);
+                                   //     bit4 base colour explicitly wired via tex/proc/SVM/melanin),
                                    // w = fused bump height register + 1 (0 = none; the surface program's register that
                                    //     holds the bump program's tap-0 height)
     uint4 udimTables;              // UDIM tile tables of the slots (gSvmData float4 offset + 1; 0 = a plain texture):
@@ -317,6 +318,8 @@ static const uint WF_SUM_STRIDE = 18u;
 [[vk::binding(1, 0)]] StructuredBuffer<GpuInstance> gInstances;
 [[vk::binding(2, 0)]] StructuredBuffer<GpuVertex> gVertices;
 [[vk::binding(50, 0)]] StructuredBuffer<float2> gUv1;
+[[vk::binding(82, 0)]] StructuredBuffer<uint4> gAttrTable;
+[[vk::binding(83, 0)]] StructuredBuffer<float4> gAttrData;
 [[vk::binding(3, 0)]] StructuredBuffer<uint> gIndices;
 [[vk::binding(4, 0)]] StructuredBuffer<GpuMaterial> gMaterials;
 [[vk::binding(5, 0)]] StructuredBuffer<GpuLight> gLights;
@@ -750,6 +753,44 @@ float2 vertexUv1(GpuInstance inst, uint localVertIdx, float2 fallbackUv0) {
     return gUv1[(basePlus1 - 1u) + localVertIdx];
 }
 
+// Generic custom primvar lookup (bindings 82 / 83, FNV-1a-64 hash of name).
+// Domains: 0=Constant, 1=PerVertex (welded gVertices order), 2=PerTriangle, 3=PerCurveSegVertex, 4=PerCurveSegUniform.
+bool sampleMeshAttribute(HitSurface hit, uint hashLo, uint hashHi, out float4 val, out uint comps) {
+    val = float4(0.0, 0.0, 0.0, 1.0);
+    comps = 0u;
+    uint nInst = gAttrTable[0].x;
+    if (hit.instanceIdx >= nInst) return false;
+    uint4 entry = gAttrTable[1u + hit.instanceIdx];
+    uint descStart = entry.x;
+    uint descCount = entry.y;
+    if (descCount == 0u) return false;
+    for (uint k = 0u; k < descCount; ++k) {
+        uint4 r0 = gAttrTable[descStart + k * 2u];
+        if (r0.x != hashLo || r0.y != hashHi) continue;
+        uint domain = r0.z;
+        uint off = r0.w;
+        comps = gAttrTable[descStart + k * 2u + 1u].x;
+        if (domain == 0u) {
+            val = gAttrData[off];
+        } else if (domain == 1u) {
+            GpuInstance inst = gInstances[hit.instanceIdx];
+            uint i0 = gIndices[inst.indexOffset + hit.primIdx * 3u + 0u];
+            uint i1 = gIndices[inst.indexOffset + hit.primIdx * 3u + 1u];
+            uint i2 = gIndices[inst.indexOffset + hit.primIdx * 3u + 2u];
+            float w0 = 1.0 - hit.bary.x - hit.bary.y;
+            val = gAttrData[off + i0] * w0 + gAttrData[off + i1] * hit.bary.x + gAttrData[off + i2] * hit.bary.y;
+        } else if (domain == 2u) {
+            val = gAttrData[off + hit.primIdx];
+        } else if (domain == 3u) {
+            val = lerp(gAttrData[off + hit.primIdx * 2u], gAttrData[off + hit.primIdx * 2u + 1u], saturate(hit.bary.x));
+        } else {
+            val = gAttrData[off + hit.primIdx];
+        }
+        return true;
+    }
+    return false;
+}
+
 struct HitSurface {
     float3 pos;
     float3 prevPos;
@@ -760,6 +801,7 @@ struct HitSurface {
     float3 tangent;
     float2 uv;
     float2 uv1;
+    float2 bary;  // in-register only: triangle bary (b1, b2) or curve (u, h) for generic primvar interpolation
     float4 vertexColor;
     float t;
     uint instanceIdx;
@@ -977,9 +1019,14 @@ float3 ensureValidReflection(float3 Ng, float3 I, float3 N) {
 // first segment in gCvSegments as displayColor.w's bits (renderer.rs build_instance_lists). A curve hit's "barycentrics"
 // are (u, h * 0.5 + 0.5): the curve parameter and the signed offset across the strand (curves.slang CurveHit.u / v).
 static const uint INST_FLAG_CURVES = 2u;
+static const uint INST_FLAG_PRIM_COLOR = 4u;
 
 bool instIsCurves(GpuInstance inst) {
     return (uint(inst.normalRow1.w + 0.5) & INST_FLAG_CURVES) != 0u;
+}
+
+bool instHasPrimColor(GpuInstance inst) {
+    return (uint(inst.normalRow1.w + 0.5) & INST_FLAG_PRIM_COLOR) != 0u;
 }
 
 uint instCurveBase(GpuInstance inst) {
@@ -1079,6 +1126,7 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     // as the prism tubes' UVs: x around the strand, y from root (0) to tip (1)
     h.uv = float2(hh * 0.5 + 0.5, lerp(range.x, range.y, u));
     h.uv1 = h.uv;
+    h.bary = float2(u, hh);
     float4 vcol = lerp(unpackVertexColor(s.color0), unpackVertexColor(s.color1), u);
     h.vertexColor = vcol;
     h.t = rayT;
@@ -1188,6 +1236,7 @@ HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, f
 
     h.uv = uv;
     h.uv1 = uv1;
+    h.bary = bary;
     h.vertexColor = vcol;
     h.t = rayT;
     h.instanceIdx = instIdx;
@@ -1597,7 +1646,7 @@ float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, flo
     bool isThinWall = (mat.texIds1.z & 0x40u) != 0u;
     // camera aov_flags bit 128: the shot's caustics are off (no MNEE): smooth glass transmits as rough glass does
     bool causticsOff = (gCam.aovFlags.x & 128u) != 0u;
-    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff;
+    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff && (alpha >= 0.999);
     bool glassy = smoothCaustic || (trans > 0.01);
     if (!glassy && thresh > 0.0) {
         if (alpha >= thresh) {
@@ -1623,15 +1672,15 @@ float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, flo
     }
 
     if (smoothCaustic) {
-        // Solid glass: no glass random number = transparent to shadows (as shadowCandidateBlocks)
-        if (glassRng < 0.0) return float3(1.0);
-        // Wave 12: smooth solid glass always blocks a shadow ray (hitKind 2 = MNEE's cue). It used to let a random
-        // 0.5..4 % of shadow rays through unrefracted and unweighted (a "lens shadow"): straight light under the glass
-        // on top of the caustic that MNEE (bounce 0) and the path tracer's filter_glossy chains (deeper bounces)
-        // already estimate, and it scaled MNEE's own estimate by that pass probability. Caustics on = the refracted
-        // light reaches the receiver through those two estimators only, once (Cycles: glass shadows are opaque).
-        hitKind = 2u;
-        return float3(0.0);
+        // Nested-cornea dome shadow ray sentinel (-2.0): fall through to exact Fresnel transmittance (1 - F) * sqrt(T * tint)
+        // instead of blocking 100% black so an iris inside smooth solid glass gets clean dome light (still blocked by opaque lids).
+        if (glassRng >= -1.5) {
+            // Solid glass: -1.0 = transparent to shadows (as shadowCandidateBlocks)
+            if (glassRng < 0.0) return float3(1.0);
+            // Wave 12: smooth solid glass always blocks a shadow ray (hitKind 2 = MNEE's cue).
+            hitKind = 2u;
+            return float3(0.0);
+        }
     }
 
     float3 coveredT = float3(0.0);
@@ -1669,7 +1718,8 @@ bool shadowRayPassesInstanceGlass(uint instIdx) {
     if (trans <= 0.01) return false;
     bool isThinWall = (mat.texIds1.z & 0x40u) != 0u;
     bool causticsOff = (gCam.aovFlags.x & 128u) != 0u;
-    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff;
+    bool fullAlpha = (mat.baseColorAlpha.a >= 0.999) && (mat.texIds1.y == TEX_NONE);
+    bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff && fullAlpha;
     return !smoothCaustic;
 }
 
