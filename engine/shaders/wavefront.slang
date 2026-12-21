@@ -3428,7 +3428,8 @@ void wfEmitNeeShadow(
         // is evaluated, with the cosine evalHairBsdf divided out (hairCosFactor) so f * absNoL is Chiang's f*|cos|.
         if (mat.isHair) validRefl = true;
 #endif
-        bool validTrans = (!validRefl && BSDF_TRANSMISSION(mat) && mat.roughness >= 0.08 && NoL < -1e-5 && gNoL < 0.0);
+        // the far side: rough glass, or a Translucent BSDF's diffuse light through the surface
+        bool validTrans = (!validRefl && (BSDF_TRANSLUCENT(mat) || (BSDF_TRANSMISSION(mat) && mat.roughness >= 0.08)) && NoL < -1e-5 && gNoL < 0.0);
         if (!validRefl && !validTrans) continue;
         // Wave 12: refracting out of a bounce-0 MNEE receiver's glass chain toward a light MNEE connects (analytic /
         // emissive-mesh light, not shadow-linked): MNEE already counted receiver -> glass chain -> this light.
@@ -3780,6 +3781,7 @@ GuideQuery wfGuideNone() {
 // It counts as glossy (bounce budget, next ray's mask) when the BSDF's specular part outweighs its diffuse part.
 BsdfSample wfGuidedBsdfSample(EvalMaterial mat, BsdfViewData bview, float3 wo, float3 geomN, float3 wi, GuideQuery gq, float beta) {
     BsdfSample s;
+    s.isDiffuseTrans = false;
     s.wi = wi;
     s.weight = float3(0.0);
     s.pdf = 0.0;
@@ -4327,7 +4329,7 @@ void wfShadeOne(uint i) {
         } else {
             bs = sampleBsdfV(mat, bview, wo, hit.frontFace, rng, uSel, uBsdfDir, etaIOverride, etaTOverride);
             unguidedPdf = bs.pdf;
-            if (bs.pdf > 1e-7 && !bs.isTransmission) {
+            if (bs.pdf > 1e-7 && !bs.isTransmission && !bs.isDiffuseTrans) {
                 float pMix = guideMixPdf(bs.pdf, pdfVmfGuide(gq, bs.wi), gBeta);
                 bs.weight *= bs.pdf / max(pMix, 1e-12);
                 bs.pdf = pMix;
@@ -4339,7 +4341,7 @@ void wfShadeOne(uint i) {
     }
     // A reflection never leaves through the geometric back side (Cycles: bsdf_sample zeroes a reflection with
     // dot(Ng, wi) <= 0), whatever lobe or the guide sampled it: on a single-sided wall it would reach the sky behind.
-    bool wfReflBelowNg = !bs.isTransmission && !mat.isHair && dot(bs.wi, hit.geomNormal) <= 0.0;
+    bool wfReflBelowNg = !bs.isTransmission && !bs.isDiffuseTrans && !mat.isHair && dot(bs.wi, hit.geomNormal) <= 0.0;
     if (bs.pdf <= 1e-7 || all(bs.weight <= 0.0) || wfReflBelowNg) {
         st.originRng.w = asfloat(rng);
         st.dirPdfTpFlags.w = flags;
@@ -4410,7 +4412,7 @@ void wfShadeOne(uint i) {
     uint bit4000 = nextSeenRough ? (nextDomeGlassCull ? 0x4000u : 0u) : (nextThinTrans ? 0x4000u : 0u);
     flags = (flags & 0x000001FDu) | ((dgBounces & 7u) << 9u) | (nextSpec ? 2u : 0u) | (nextDelta ? 0x1000u : 0u) | bit2000 | bit4000 | (nextSeenRough ? 0x8000u : 0u)
         | ((heroWlCode & 0x3Fu) << 16u) | ((outActiveIor & 0x1Fu) << 22u) | ((outBgIor & 0x1Fu) << 27u);
-    float3 nextOrig = offsetRay(hit.pos, (bs.isTransmission || mat.isHair) ? ((dot(bs.wi, hit.geomNormal) < 0.0) ? -hit.geomNormal : hit.geomNormal) : hit.geomNormal);
+    float3 nextOrig = offsetRay(hit.pos, (bs.isTransmission || bs.isDiffuseTrans || mat.isHair) ? ((dot(bs.wi, hit.geomNormal) < 0.0) ? -hit.geomNormal : hit.geomNormal) : hit.geomNormal);
     if (mat.isHair) {
         // Wave 15: a hair bounce into its own fibre (TT) leaves from the far side of the fibre (wfHairFiberSetup)
         float tEx = wfHairExitT(hit.pos, bs.wi);

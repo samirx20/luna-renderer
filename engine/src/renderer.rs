@@ -2338,6 +2338,9 @@ pub struct RtRenderer {
     pub raster_opts: RasterOptions,
     raster: Option<RasterState>,
     raster_failed: bool,
+    /// The next raster frame is the window's shared picture with smooth edges on: (the mean starts over, its frames).
+    /// Set by render_raster, taken by render_raster_once.
+    raster_live: Option<(bool, u32)>,
     raster_draws: Vec<RasterDraw>,
     /// The camera and size of the last raster frame (its pick target's picture): a pick through the same one
     /// reads it as it is (raster::pick_frame_plan).
@@ -2902,6 +2905,7 @@ impl RtRenderer {
             raster_opts: RasterOptions::default(),
             raster: None,
             raster_failed: false,
+            raster_live: None,
             raster_draws: Vec::new(),
             last_raster: None,
             pick_hidden: Vec::new(),
@@ -10161,7 +10165,60 @@ impl RtRenderer {
         }
     }
 
+    /// One Luna Raster picture. Read back (`direct_gl` false: a look, a still, the processor copy) with smooth edges
+    /// on (raster_opts.samples > 1, the view's `taa`), it is that many frames drawn a sub-pixel apart (Halton) and
+    /// averaged in the readback; the last frame is the camera's own, so the depth read back and the pick ids that
+    /// stay in the targets are the picture's (a click or the selection outline lines up). Luna Raster draws one
+    /// sample a pixel: a single frame's edges are stair-steps (round 25: a cube's silhouette in a look).
     pub fn render_raster(
+        &mut self,
+        width: u32,
+        height: u32,
+        view_mat: Mat4,
+        proj_mat: Mat4,
+        direct_gl: bool,
+    ) -> Result<(), String> {
+        let o = self.raster_opts;
+        let moving = o.picture == crate::raster::PICTURE_MOVING;
+        // the window's shared picture: its smooth edges gather over the pictures the window asks of a still camera
+        // (Blender's viewport samples), one frame a picture, on the GPU (AccumGpu); a moving camera's starts over
+        self.raster_live = (direct_gl && !self.pick_frame && o.samples > 1).then_some((o.picture <= 0, o.samples));
+        let n = if moving { 1 } else { crate::raster::still_samples(o.samples, direct_gl, self.pick_frame) };
+        if n <= 1 {
+            return self.render_raster_once(width, height, view_mat, proj_mat, direct_gl);
+        }
+        let first_frame = self.frame_index;
+        let mut sum: Vec<f32> = Vec::new();
+        let mut timings = RtFrameTimings::default();
+        for k in 0..n {
+            let jitter = crate::raster::still_jitter(k, n);
+            let proj = crate::raster::jittered_proj(proj_mat, jitter, width, height);
+            self.render_raster_once(width, height, view_mat, proj, false)?;
+            timings.shader_ms += self.last_timings.shader_ms;
+            timings.trace_ms += self.last_timings.trace_ms;
+            let t = self.targets.as_ref().ok_or("No frame targets")?;
+            let len = (t.width as usize) * (t.height as usize) * 4;
+            // the readback is host-mapped and the frame's one-shot submit has finished (not async: direct_gl false)
+            let frame = unsafe { std::slice::from_raw_parts(t.readback_color.mapped as *const f32, len) };
+            if sum.is_empty() {
+                sum.extend_from_slice(frame);
+            } else {
+                crate::raster::accumulate(&mut sum, frame);
+            }
+        }
+        let scale = 1.0 / n as f32;
+        for v in &mut sum {
+            *v *= scale;
+        }
+        let t = self.targets.as_ref().ok_or("No frame targets")?;
+        t.readback_color.write_mapped(bytemuck::cast_slice(&sum));
+        self.last_timings = timings;
+        // one picture: the path tracer's history and the TAA flags count it once
+        self.frame_index = first_frame.wrapping_add(1);
+        Ok(())
+    }
+
+    fn render_raster_once(
         &mut self,
         width: u32,
         height: u32,
@@ -10289,7 +10346,19 @@ impl RtRenderer {
         let line_targets = self.line_style.draws();
         let ctx = &self.ctx;
         let raster = self.raster.as_mut().ok_or("raster state missing")?;
-        raster.ensure_targets(ctx, w, h, line_targets)?;
+        // storage use while smooth edges are on at all (as the Line Style's): a pick or read-back frame between two
+        // shared ones must not remake the targets
+        raster.ensure_targets(ctx, w, h, line_targets, o.samples > 1)?;
+        let live = self.raster_live.take();
+        let accum = live.and_then(|(restart, n)| raster.prepare_accum(ctx, restart, n));
+        // a frame of the mean is drawn a sub-pixel apart (its first and a held one: the camera's own)
+        let view_proj = match accum {
+            Some(step) => {
+                let jitter = crate::raster::live_jitter(step);
+                gl_to_vk_depth_remap() * crate::raster::jittered_proj(proj_mat, jitter, w, h) * view_mat
+            }
+            None => view_proj,
+        };
         if line_push.is_some() {
             raster.prepare_line(ctx);
         }
@@ -10347,6 +10416,7 @@ impl RtRenderer {
             // it was given
             present: if self.pick_frame { None } else { Some((dst_color, dst_depth)) },
             line: line_push,
+            accum,
         };
         let mut rec_err: Option<String> = None;
         let record = |cmd: vk::CommandBuffer| {

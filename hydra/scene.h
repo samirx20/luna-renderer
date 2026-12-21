@@ -457,6 +457,10 @@ struct RtMaterialData {
     float thinFilmIor = 1.33f;
     float dispersionScale = 0.0f;    // [0, 1] Cycles Principled v2 transmission_dispersion_scale
     float dispersionAbbe = 20.0f;    // Abbe number Vd (1..200)
+    // Blender's Translucent BSDF (diffuse light through to the far side): its share of the diffuse lobe [0, 1] (Mix
+    // Shader's factor; 1 = the Translucent BSDF alone) and its colour (bsdf.slang's back-side Lambert lobe)
+    float translucency = 0.0f;
+    GfVec3f translucentColor{0.8f, 0.8f, 0.8f};
 
     std::string baseColorTex;
     std::string roughnessTex;

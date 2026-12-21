@@ -86,6 +86,8 @@ EvalMaterial gbufMaterial(uint2 px, out float3 pos, out float3 wo, out float lin
     m.coatTint = clamp(gm.coatTintSubsurf.rgb, float3(0.0), float3(1.0));
     m.coatDarkening = saturate(gm.coatExtra.x);
     m.coatAnisotropy = saturate(gm.coatExtra.y);
+    m.translucency = saturate(gm.coatExtra.z);
+    m.translucentColor = m.translucency > 0.0 ? unpackTranslucentColor(gm.coatExtra.w) : float3(0.0);
     m.coatNormal = octUnpack12(ex.y);
     m.transmission = clamp(emTrans.a, 0.0, 1.0);
     m.sheenWeight = clamp(gm.sheenParams.x, 0.0, 1.0);

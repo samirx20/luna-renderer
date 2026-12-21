@@ -100,7 +100,7 @@ impl LinePush {
     }
 }
 
-fn build_pipe(
+pub(crate) fn build_pipe(
     ctx: &VkContext,
     layout: vk::PipelineLayout,
     spv: &[u8],

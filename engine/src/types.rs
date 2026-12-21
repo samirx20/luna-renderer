@@ -277,7 +277,9 @@ pub struct GpuMaterial {
     /// y = specular tint, z = coat normal / height, w = base colour. The slot keeps the first tile for readers without them.
     pub udim_tables: [u32; 4],
     /// OpenPBR 1.1: x = coat_darkening [0, 1] (1 = full: the default, every Cycles material), y =
-    /// coat_roughness_anisotropy [0, 1], zw = 0.
+    /// coat_roughness_anisotropy [0, 1]; z = translucency [0, 1] (Blender's Translucent BSDF: the share of the diffuse
+    /// lobe that goes through to the far side, bsdf.slang evalTranslucentV), w = its colour packed in the float's bits
+    /// (`pack_translucent_color`).
     pub coat_extra: [f32; 4],
     /// rgb = scattering coefficient inside a solid dielectric (1 / scene unit; OpenPBR transmission_scatter /
     /// transmission_depth, 0 = clear), w = its Henyey-Greenstein g ([-0.95, 0.95]).
@@ -366,10 +368,25 @@ pub fn material_needs_ext_bsdf(m: &GpuMaterial) -> bool {
     // the coat's OpenPBR roughness anisotropy (bsdf.slang's anisotropic coat lives in the extended BSDF too)
     let aniso = m.sheen_tint_aniso[3] > 1e-3 || (m.tex_ids1[2] >> 4) & 3 != 0 || m.coat_extra[1] > 1e-3;
     let hair = m.tex_ids1[2] & 8 != 0;
+    let translucent = m.coat_extra[2] > 1e-4; // bsdf.slang BSDF_TRANSLUCENT: the core BSDF has no far-side lobe
     let dispersion = (m.tex_ids1[3] >> 8) & 0xFF != 0;
     let proc_albedo = m.tex_ids1[3] & 0xFF != 0;
     let proc_bump = m.proc_params[2] > 0.5 && m.proc_bump2[0] > 1e-4;
-    transmission || thin_film || sheen || aniso || hair || dispersion || proc_albedo || proc_bump
+    transmission || thin_film || sheen || aniso || hair || dispersion || proc_albedo || proc_bump || translucent
+}
+
+/// GpuMaterial.coat_extra[3]: a translucent colour (linear, 0..1 each) packed in one float's bits, 8 bits a channel
+/// under a 0x3F high byte so the float is always a normal number (hydra renderPass.cpp writes it the same way;
+/// bsdf.slang unpackTranslucentColor reads it).
+pub fn pack_translucent_color(c: [f32; 3]) -> f32 {
+    let q = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u32;
+    f32::from_bits(0x3F00_0000 | (q(c[0]) << 16) | (q(c[1]) << 8) | q(c[2]))
+}
+
+/// The colour `pack_translucent_color` packed (bsdf.slang unpackTranslucentColor).
+pub fn unpack_translucent_color(f: f32) -> [f32; 3] {
+    let b = f.to_bits();
+    [((b >> 16) & 0xFF) as f32 / 255.0, ((b >> 8) & 0xFF) as f32 / 255.0, (b & 0xFF) as f32 / 255.0]
 }
 
 /// Whether an SVM program can switch on a non-core lobe at run time: SET_BSDF writes of transmission (11), sheen
@@ -685,6 +702,18 @@ mod tests {
     }
 
     #[test]
+    fn a_translucent_colour_packs_into_a_normal_float_and_back() {
+        for c in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.3, 0.8, 0.1]] {
+            let f = pack_translucent_color(c);
+            assert!(f.is_normal(), "{c:?} packs to a normal float ({f})");
+            let back = unpack_translucent_color(f);
+            for k in 0..3 {
+                assert!((back[k] - c[k]).abs() <= 0.5 / 255.0 + 1e-6, "{k}: {back:?}");
+            }
+        }
+    }
+
+    #[test]
     fn core_bsdf_eligibility() {
         let plain = GpuMaterial::default();
         assert!(!material_needs_ext_bsdf(&plain));
@@ -695,6 +724,11 @@ mod tests {
         let mut brushed_coat = GpuMaterial::default();
         brushed_coat.coat_extra[1] = 0.5;
         assert!(material_needs_ext_bsdf(&brushed_coat));
+        // a Translucent BSDF's far-side lobe is the extended BSDF's
+        let mut leaf = GpuMaterial::default();
+        leaf.coat_extra[2] = 0.4;
+        leaf.coat_extra[3] = pack_translucent_color([0.3, 0.8, 0.1]);
+        assert!(material_needs_ext_bsdf(&leaf));
         let set = |sub: u32| SvmNode { op: [25, 0xFF | (sub << 16), 0, 0], p0: [0.0; 4], p1: [0.0; 4] };
         assert!(!svm_needs_ext_bsdf(&[set(0), set(7)]));
         assert!(svm_needs_ext_bsdf(&[set(0), set(12)]));

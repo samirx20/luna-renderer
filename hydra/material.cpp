@@ -1643,6 +1643,23 @@ struct SvmCompiler {
             HdMaterialRelationship const *c2 = FindRelAny(net, n.path, {"closure2"});
             HdMaterialNode const *n1 = c1 ? FindNode(net, c1->inputId) : nullptr;
             HdMaterialNode const *n2 = c2 ? FindNode(net, c2->inputId) : nullptr;
+            // Blender's Translucent BSDF mixed in (a leaf, paper, a lampshade: Mix Shader of the surface and Translucent):
+            // its share of the diffuse lobe (bsdf.slang's back-side Lambert), Factor for closure 2, 1 - Factor for
+            // closure 1; Add Shader: half each (Luna's lobe splits the diffuse, it never adds energy). A wired Factor
+            // takes its constant.
+            auto translucentOf = [](HdMaterialNode const *t) {
+                return t && Lower(t->identifier.GetString()).find("translucent") != std::string::npos;
+            };
+            if (translucentOf(n1) || translucentOf(n2)) {
+                HdMaterialNode const *tn = translucentOf(n2) ? n2 : n1;
+                HdMaterialNode const *other = translucentOf(n2) ? n1 : n2;
+                float const share = isAdd ? 0.5f : (translucentOf(n2) ? fac : 1.0f - fac);
+                if (other && !translucentOf(other)) CompileSurfaceTerminal(*other, depth + 1);
+                NodeParams pt{tn->parameters};
+                mat.translucentColor = pt.Color("color", GfVec3f(0.8f));
+                mat.translucency = std::clamp(other ? share : 1.0f, 0.0f, 1.0f);
+                return;
+            }
             if (n1) CompileSurfaceTerminal(*n1, depth + 1);
             if (n2) {
                 std::string id2 = Lower(n2->identifier.GetString());
@@ -1680,6 +1697,18 @@ struct SvmCompiler {
             }
             if (Reg r = CompileSocket(n, {"roughness"}, false, depth); r != kNoReg)
                 Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(1), GfVec4f(0));
+            return;
+        }
+        if (id.find("translucent_bsdf") != std::string::npos) {
+            // Blender's Translucent BSDF alone: all its light goes through to the far side (bsdf.slang's back-side
+            // Lambert lobe), none reflects
+            NodeParams p{n.parameters};
+            mat.translucentColor = p.Color("color", GfVec3f(0.8f));
+            mat.baseColor = mat.translucentColor;
+            mat.metallic = 0.0f;
+            mat.transmission = 0.0f;
+            mat.specularLevel = 0.0f;   // no reflection at all (Cycles' Translucent BSDF has no specular)
+            mat.translucency = 1.0f;
             return;
         }
         if (id.find("glass_bsdf") != std::string::npos) {
@@ -2361,7 +2390,8 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                     if ((idLow.find("mix_closure") != std::string::npos ||
                          idLow.find("add_closure") != std::string::npos ||
                          idLow.find("principled_bsdf") != std::string::npos ||
-                         idLow.find("glass_bsdf") != std::string::npos) &&
+                         idLow.find("glass_bsdf") != std::string::npos ||
+                         idLow.find("translucent_bsdf") != std::string::npos) &&
                         !hasOutgoing(n.path)) {
                         cyclesTerm = &n;
                         break;

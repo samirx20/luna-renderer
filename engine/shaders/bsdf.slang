@@ -34,10 +34,13 @@
 #define BSDF_THIN_FILM(m) false
 #define BSDF_TRANSMISSION(m) false
 #define BSDF_SHEEN(m) false
+#define BSDF_TRANSLUCENT(m) false
 #else
 #define BSDF_THIN_FILM(m) ((m).thinFilmThickness > 1.0)
 #define BSDF_TRANSMISSION(m) ((m).transmission > 1e-4)
 #define BSDF_SHEEN(m) ((m).sheenWeight > 1e-4)
+// Blender's Translucent BSDF: a share of the diffuse lobe scattered to the far side (types.rs material_needs_ext_bsdf)
+#define BSDF_TRANSLUCENT(m) ((m).translucency > 1e-4)
 #endif
 
 #if RT_ENABLE_SVM
@@ -168,7 +171,17 @@ struct EvalMaterial {
     float sssG;               // Henyey-Greenstein g of the subsurface random walk [-0.9, 0.9]
     float3 sigmaA;            // Beer-Lambert absorption per scene unit inside a solid dielectric (0 = surface tint only)
     bool fullDetail;          // rostrum:rt:full_indirect_detail (material flag or the scene setting)
+    // Blender's Translucent BSDF (GpuMaterial.coatExtra.zw): the share of the diffuse lobe that goes through to the far
+    // side as a Lambert lobe on the back hemisphere (Cycles bsdf_translucent: f = colour / pi there), and its colour
+    float translucency;
+    float3 translucentColor;
 };
+
+// GpuMaterial.coatExtra.w: the translucent colour packed in a float's bits (renderPass.cpp: 0x3F | r8 | g8 | b8)
+float3 unpackTranslucentColor(float packed) {
+    uint b = asuint(packed);
+    return float3(float((b >> 16) & 0xFFu), float((b >> 8) & 0xFFu), float(b & 0xFFu)) * (1.0 / 255.0);
+}
 
 // ---- Cycles bump (svm_node_set_bump), Wave 13 ----
 // Cycles bends the normal by the height's WORLD-space surface gradient: with the surface derivatives Rx = cross(dPdy, N),
@@ -586,6 +599,8 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     m.coatTint = clamp(coatTint, float3(0.0), float3(1.0));
     m.coatDarkening = saturate(gm.coatExtra.x);
     m.coatAnisotropy = saturate(gm.coatExtra.y);
+    m.translucency = saturate(gm.coatExtra.z);
+    m.translucentColor = m.translucency > 0.0 ? unpackTranslucentColor(gm.coatExtra.w) : float3(0.0);
     m.transmission = clamp(trans, 0.0, 1.0);
     m.sheenWeight = clamp(sheenWeight, 0.0, 1.0);
     m.sheenRoughness = clamp(sheenRough, 0.05, 1.0);
@@ -762,6 +777,7 @@ BsdfEval evalHairBsdf(EvalMaterial m, float3 wo, float3 wi) {
 
 BsdfSample sampleHairBsdf(EvalMaterial m, float3 wo, inout uint rng) {
     BsdfSample s;
+    s.isDiffuseTrans = false;
     s.wi = float3(0, 1, 0);
     s.weight = float3(0.0);
     s.pdf = 0.0;
@@ -980,6 +996,9 @@ struct BsdfSample {
     // hair's TT, LABEL_TRANSMIT | LABEL_GLOSSY) against max_transmission_bounce, not max_glossy_bounce. Luna's
     // transmission has no budget of its own (maxBounces ends it), as isTransmission samples.
     bool noDgBudget;
+    // a Translucent BSDF bounce: diffuse light through to the far side (no medium entered, never delta-like: the
+    // integrators treat it as a diffuse bounce leaving from the back of the surface)
+    bool isDiffuseTrans = false;
 };
 
 float3 dielectricF0(EvalMaterial m) {
@@ -1698,6 +1717,7 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     // Diffuse lobe: OpenPBR EON rough diffuse + exact dielectric specular albedo coupling -> White Furnace = 1.000
     float rSpec = v.rSpec;
     float kD = (1.0 - m.metallic) * (1.0 - m.transmission) * (1.0 - rSpec) * (1.0 - m.sssSuppress);
+    if (BSDF_TRANSLUCENT(m)) kD *= 1.0 - m.translucency;  // that share goes through to the far side (evalTransmissionBsdfV)
     // Wave 12: the diffuse lobe's own roughness, not the specular one (Cycles / OpenPBR: diffuse_roughness, default 0 =
     // Lambert). Feeding m.roughness made every rough dielectric (roughness 0.9 walls) an Oren-Nayar surface, 12-15 %
     // darker than Cycles' Lambert.
@@ -1733,7 +1753,23 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
         ? pdfEon(float3(dot(wo, v.T), dot(wo, v.B), NoV), float3(dot(wi, v.T), dot(wi, v.B), NoL), m.diffuseRoughness)
         : NoL * INV_PI;
     float pdfSpec = (G1_v * D) / max(4.0 * NoV, 1e-6);
-    res.pdf = pDiff * pdfDiff + (pSpec + pTrans * v.fTransV) * pdfSpec + pCoat * pdfCoat;
+    float pDiffRefl = BSDF_TRANSLUCENT(m) ? pDiff * (1.0 - m.translucency) : pDiff;  // sampleBsdfV's diffuse split
+    res.pdf = pDiffRefl * pdfDiff + (pSpec + pTrans * v.fTransV) * pdfSpec + pCoat * pdfCoat;
+    return res;
+}
+
+// Blender's Translucent BSDF on the far side (wi below the shading normal): colour / pi times its share of the diffuse
+// lobe, cosine-sampled from the diffuse lobe's pick (sampleBsdfV); 0 elsewhere.
+BsdfEval evalTranslucentV(EvalMaterial m, BsdfViewData v, float3 wi) {
+    BsdfEval res;
+    res.diffuse = float3(0.0);
+    res.specular = float3(0.0);
+    res.pdf = 0.0;
+    float NoLt = -dot(m.normal, wi);
+    if (!BSDF_TRANSLUCENT(m) || !v.valid || NoLt <= 1e-5) return res;
+    float kT = (1.0 - m.metallic) * (1.0 - m.transmission) * (1.0 - m.sssSuppress) * m.translucency;
+    res.diffuse = m.translucentColor * (kT * INV_PI);
+    res.pdf = v.pDiff * m.translucency * NoLt * INV_PI;
     return res;
 }
 
@@ -1746,13 +1782,11 @@ BsdfEval evalBsdf(EvalMaterial m, float3 wo, float3 wi) {
 
 // Walter et al. (2007) Microfacet GGX Transmission BSDF evaluation + PDF for opposite-hemisphere NEE & MIS
 // Enables unbiased caustic convergence through rough frosted glass and filter_glossy-regularized windows/bottles.
-BsdfEval evalTransmissionBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi, bool frontFace) {
+BsdfEval evalGlassTransmissionV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi, bool frontFace) {
     BsdfEval res;
     res.diffuse = float3(0.0);
     res.specular = float3(0.0);
     res.pdf = 0.0;
-
-    if (m.transmission <= 1e-4 || m.roughness < 0.08) return res;
     float3 N = m.normal;
     float NoV = v.NoV;
     float NoL_t = -dot(N, wi);
@@ -1813,8 +1847,18 @@ BsdfEval evalTransmissionBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3
     return res;
 }
 
+// The far side's BSDF (opposite-hemisphere NEE and MIS): the Translucent BSDF's lobe, plus rough glass transmission
+BsdfEval evalTransmissionBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi, bool frontFace) {
+    BsdfEval res = evalTranslucentV(m, v, wi);
+    if (m.transmission <= 1e-4 || m.roughness < 0.08) return res;
+    BsdfEval glass = evalGlassTransmissionV(m, v, wo, wi, frontFace);
+    glass.diffuse += res.diffuse;
+    glass.pdf += res.pdf;
+    return glass;
+}
+
 BsdfEval evalTransmissionBsdf(EvalMaterial m, float3 wo, float3 wi, bool frontFace) {
-    if (m.transmission <= 1e-4 || m.roughness < 0.08) {
+    if ((m.transmission <= 1e-4 || m.roughness < 0.08) && !BSDF_TRANSLUCENT(m)) {
         BsdfEval res;
         res.diffuse = float3(0.0);
         res.specular = float3(0.0);
@@ -1831,6 +1875,7 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
 #endif
 
     BsdfSample s;
+    s.isDiffuseTrans = false;
     s.wi = float3(0, 1, 0);
     s.weight = float3(0.0);
     s.pdf = 0.0;
@@ -2061,6 +2106,29 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
         s.isSpecular = (m.roughness < 0.25) || (m.metallic > 0.5 && m.roughness < 0.55);
         s.diffFrac = ev.diffuse / max(ev.diffuse + ev.specular, float3(1e-7));
         return s;
+    }
+
+    // 4b. Translucent BSDF: its share of the diffuse pick, cosine-sampled on the far side (Cycles bsdf_translucent_sample).
+    // The rest of the lobe-selection number picks it, remapped as the glass events do, so the direction keeps u.
+    if (BSDF_TRANSLUCENT(m)) {
+        float accDiff = pTrans + pCoat + pSpec;
+        float uDiff = saturate((uSelect - accDiff) / max(pDiff, 1e-6));
+        if (uDiff < m.translucency) {
+            float3 wl = sampleCosineHemisphere(u);
+            float3 wiT = normalize(T * wl.x + B * wl.y - N * wl.z);
+            // leaves through the geometric back side (a translucent sample above Ng is no transmission: none)
+            if (dot(wiT, m.geomNormal) >= 0.0 || wl.z <= 1e-5) return s;
+            BsdfEval et = evalTranslucentV(m, v, wiT);
+            if (et.pdf <= 1e-6) return s;
+            s.wi = wiT;
+            s.weight = et.diffuse * wl.z / et.pdf;
+            s.pdf = et.pdf;
+            s.isSpecular = false;
+            s.isTransmission = false;
+            s.isDiffuseTrans = true;
+            s.diffFrac = float3(1.0);
+            return s;
+        }
     }
 
     // 4. Diffuse lobe: EON's CLTC + uniform sampling (sampleEon; the cosine lobe at diffuse roughness 0)

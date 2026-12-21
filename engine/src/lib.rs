@@ -2236,6 +2236,23 @@ pub unsafe extern "C" fn rt_set_raster_options(
     })
 }
 
+/// Luna Raster's smooth edges (the view's `taa`; renderPass rostrum:rt:raster_samples / raster_picture). `samples`
+/// (1 = off; clamped to 1..=64): a picture read back (a look, a still, the processor copy) is that many frames drawn a
+/// sub-pixel apart and averaged at once; the window's shared picture gathers that many over the pictures the window
+/// asks of one still camera (raster.rs AccumGpu, Blender's viewport samples). `picture`: the host's count of those
+/// pictures (0 the first: the mean starts over; -1 a moving camera's: one frame). A pick-only frame is one frame.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_samples(ptr: *mut RtRenderer, samples: u32, picture: i32) {
+    ffi_guard("rt_set_raster_samples", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let o = &mut (*ptr).raster_opts;
+        o.samples = samples.clamp(1, crate::raster::MAX_STILL_SAMPLES);
+        o.picture = picture.max(crate::raster::PICTURE_MOVING);
+    })
+}
+
 /// Raster look beyond rt_set_raster_options: material mode's dome IBL strength (1 = the path tracer's dome), hair
 /// ribbons' width against the curves' own `widths` (1 = as authored), VDB proxies' bounds-grid opacity (0 = none).
 #[no_mangle]

@@ -1562,6 +1562,17 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             g.svm_span[1] = surfCount;
             g.svm_span[2] = bumpStart;
             g.svm_span[3] = bumpCount;
+            // Blender's Translucent BSDF (bsdf.slang's back-side Lambert lobe): its share of the diffuse lobe, and its colour
+            // packed in one float's bits (0x3F high byte: always a normal float; bsdf.slang unpackTranslucentColor)
+            {
+                auto q = [](float x) { return uint32_t(std::lround(std::clamp(x, 0.0f, 1.0f) * 255.0f)); };
+                uint32_t const bits = 0x3F000000u | (q(m.translucentColor[0]) << 16) | (q(m.translucentColor[1]) << 8) |
+                                      q(m.translucentColor[2]);
+                float packed = 0.0f;
+                std::memcpy(&packed, &bits, sizeof packed);
+                g.coat_extra[2] = std::clamp(m.translucency, 0.0f, 1.0f);
+                g.coat_extra[3] = packed;
+            }
 
             // M3 look-dev: specular tint (dielectric tint / conductor F82), SSS anisotropy, Beer-Lambert absorption,
             // coat normal, full indirect detail, fused bump height register
@@ -3002,6 +3013,11 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                            _delegate->SettingFloat("rostrum:rt:ibl_strength", 1.0f),
                            _delegate->SettingFloat("rostrum:rt:hair_width", 1.0f),
                            _delegate->SettingFloat("rostrum:rt:volume_grid", 0.35f));
+        // smooth edges (the view's `taa`, Core: 8 on, 1 off): a picture read back is that many frames a sub-pixel
+        // apart, averaged; the window's shared picture gathers them over the pictures of a still camera, counted by
+        // Core (rostrum:rt:raster_picture: 0 the first, -1 moving). Absent: one frame
+        rt_set_raster_samples(_rt, uint32_t(std::max(1, _delegate->SettingInt("rostrum:rt:raster_samples", 1))),
+                              int32_t(_delegate->SettingInt("rostrum:rt:raster_picture", 0)));
     }
     // the decals in every view: Raster's deferred pass and the path tracer's (decal_pt.slang) read the same set
     _SyncRasterDecals();

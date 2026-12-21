@@ -542,6 +542,8 @@ fn main() {
     }
     // ... and over the live Rendered view: the path tracer's passes packed into the pick texel it reads (LinePtGpu).
     compile_graphics_shader(&slangc, &shader_dir, &out_dir, "line_pack.slang", "csLinePack", "compute", "line_pack_cs.spv");
+    // Luna Raster's smooth edges in the live view (raster.rs AccumGpu): a still camera's frames folded into a mean.
+    compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster_accum.slang", "csRasterAccum", "compute", "raster_accum_cs.spv");
 
     // Optional native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction C++ bridge
     println!("cargo::rustc-check-cfg=cfg(have_dlss_rr)");

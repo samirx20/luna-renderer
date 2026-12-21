@@ -63,7 +63,9 @@ struct RtGpuMaterial {
     float coat_bump[4];        // x = coat normal strength, y = coat bump distance, z = 1 inverted, w = diffuse roughness [0, 1]
     uint32_t tex_ids2[4];      // x = specular tint tex, y = coat normal tex, z = RT_MAT2_* flags, w = fused bump reg + 1
     uint32_t udim_tables[4];   // UDIM tile tables (svm data float4 offset + 1, 0 = none): x opacity, y spec tint, z coat normal, w base colour
-    float coat_extra[4];       // OpenPBR: x = coat_darkening [0, 1] (1 = full, the default), y = coat_roughness_anisotropy
+    float coat_extra[4];       // OpenPBR: x = coat_darkening [0, 1] (1 = full, the default), y = coat_roughness_anisotropy,
+                               // z = translucency [0, 1] (Translucent BSDF's share of the diffuse lobe), w = its colour
+                               // packed (rt_pack_translucent_color: 0x3F | r8 | g8 | b8, a normal float's bits)
     float sigma_s[4];          // rgb = scattering coefficient inside a solid dielectric per scene unit (0 = clear), w = HG g
 };
 static_assert(sizeof(RtGpuMaterial) == 368, "RtGpuMaterial must match the engine's GpuMaterial");
@@ -555,6 +557,10 @@ void rt_set_raster_options(
 // Raster look beyond rt_set_raster_options: material mode's dome IBL strength (1 = the path tracer's dome), hair
 // ribbons' width against the curves' own widths (1 = as authored), VDB proxies' bounds-grid opacity (0 = none).
 void rt_set_raster_look(RtRenderer* ptr, float ibl_strength, float hair_width_scale, float volume_grid_alpha);
+// Luna Raster's smooth edges (the view's taa): `samples` (1 = off; 1..64) frames a sub-pixel apart, averaged at once
+// for a picture read back (a look, the processor copy), gathered over the window's pictures of one still camera for its
+// shared picture. `picture`: the host's count of those (0 the first: the mean starts over; -1 a moving camera's).
+void rt_set_raster_samples(RtRenderer* ptr, uint32_t samples, int32_t picture);
 // Projected decals: Luna Raster's material view (deferred, against its depth) and the path tracer (over each surface
 // hit's base colour, before lighting). Per decal: 16 floats world -> unit box (a GfMatrix4f's own memory), a texture
 // id (rt_add_texture_*), opacity 0..1, angle fade in degrees (180 = none), a target count (0 = every surface, at most

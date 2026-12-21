@@ -267,7 +267,7 @@ float3 giSuffixRadiance(HitSurface h2, EvalMaterial m2, float3 wo2, float3 direc
     for (uint k = 0u; k < GI_SUFFIX_BOUNCES; ++k) {
         if (m.transmission >= 0.95) break;
         BsdfSample bs = sampleBsdf(m, wo, true, rng);
-        if (bs.pdf <= 1e-6 || bs.isTransmission || all(bs.weight <= 0.0)) break;
+        if (bs.pdf <= 1e-6 || bs.isTransmission || bs.isDiffuseTrans || all(bs.weight <= 0.0)) break;
         float3 w = bs.weight;
         if (k > 0u) {
             // Russian roulette past the first bounce (throughput-based, unbiased)
@@ -503,7 +503,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
                 BsdfSample bs = sampleBsdf(curMat, -rd, front, rng);
                 if (bs.pdf <= 1e-6 || all(bs.weight <= 0.0)) break;
                 th *= bs.weight;
-                ro = offsetRay(ro, bs.isTransmission ? -curN : curN);
+                ro = offsetRay(ro, (bs.isTransmission || bs.isDiffuseTrans) ? -curN : curN);
                 rd = bs.wi;
 
                 HitSurface hg;

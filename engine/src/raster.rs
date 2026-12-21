@@ -38,6 +38,7 @@ const SPV_DECAL_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_dec
 const SPV_VOLUME_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_volume_vs.spv"));
 const SPV_VOLUME_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_volume_fs.spv"));
 const SPV_GTAO_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_gtao_fs.spv"));
+const SPV_RASTER_ACCUM_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_accum_cs.spv"));
 const SPV_PREFILTER_CS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/raster_prefilter_cs.spv"));
 
@@ -581,7 +582,17 @@ pub struct RasterOptions {
     pub hair_width_scale: f32,
     /// VDB proxies: the bounds' grid opacity (0 = none).
     pub volume_grid_alpha: f32,
+    /// Smooth edges (the view's `taa`, rt_set_raster_samples): a frame read back (a look, a still, the processor
+    /// copy) is this many frames drawn a sub-pixel apart and averaged (`still_jitter`); the window's shared picture
+    /// gathers that many over the pictures of a still camera (AccumGpu). 1 = one frame, as before.
+    pub samples: u32,
+    /// The host's count of the window's pictures of one still camera (Core::view: any change or move starts it over):
+    /// 0 its first, k the (k + 1)-th; PICTURE_MOVING a moving camera's (one frame, the mean starts over).
+    pub picture: i32,
 }
+
+/// RasterOptions.picture of a moving camera's picture.
+pub const PICTURE_MOVING: i32 = -1;
 
 impl Default for RasterOptions {
     fn default() -> Self {
@@ -596,6 +607,218 @@ impl Default for RasterOptions {
             ibl_strength: 1.0,
             hair_width_scale: 1.0,
             volume_grid_alpha: 0.35,
+            samples: 1,
+            picture: 0,
+        }
+    }
+}
+
+/// The view's smooth edges when on: 8 frames a sub-pixel apart (Blender's viewport samples for a still are 8 to 16).
+pub const STILL_SAMPLES: u32 = 8;
+/// The most frames a still averages (rt_set_raster_samples clamps to it).
+pub const MAX_STILL_SAMPLES: u32 = 64;
+
+/// How many frames a raster frame averages: `samples` (the host's) for a frame read back to the host, never for a
+/// frame shared with the window (its picture is not read here) or a pick-only frame (ids and depth, never averaged).
+pub fn still_samples(samples: u32, shared: bool, pick_only: bool) -> u32 {
+    if shared || pick_only {
+        1
+    } else {
+        samples.clamp(1, MAX_STILL_SAMPLES)
+    }
+}
+
+/// Frame `k` of `n`'s offset in pixels, each way in -0.5..0.5: a Halton (2, 3) point for every frame but the last,
+/// which is (0, 0), so the last frame (whose depth and pick ids stay in the targets) is the picture's own camera.
+pub fn still_jitter(k: u32, n: u32) -> [f32; 2] {
+    if n <= 1 || k + 1 >= n {
+        return [0.0, 0.0];
+    }
+    [crate::dlss_rr::halton(k + 1, 2) - 0.5, crate::dlss_rr::halton(k + 1, 3) - 0.5]
+}
+
+/// `proj` moved by `jitter` pixels of a `width` x `height` picture: a shift in NDC after the projection, so it holds
+/// for a perspective and an orthographic camera alike (clip x' = x + dx * w: NDC x' = x / w + dx).
+pub fn jittered_proj(proj: Mat4, jitter: [f32; 2], width: u32, height: u32) -> Mat4 {
+    if jitter == [0.0, 0.0] {
+        return proj;
+    }
+    let dx = 2.0 * jitter[0] / width.max(1) as f32;
+    let dy = 2.0 * jitter[1] / height.max(1) as f32;
+    Mat4::from_translation(Vec3::new(dx, dy, 0.0)) * proj
+}
+
+/// Adds frame `add` into the sum `acc` (premultiplied RGBA: averaging it is right at an edge).
+pub fn accumulate(acc: &mut [f32], add: &[f32]) {
+    for (a, b) in acc.iter_mut().zip(add) {
+        *a += *b;
+    }
+}
+
+/// raster_accum.slang ACCUM_FOLD / ACCUM_HOLD.
+pub const ACCUM_FOLD: u32 = 0;
+pub const ACCUM_HOLD: u32 = 1;
+
+/// One live-view frame's part in the smooth-edges mean (the window's shared picture, `AccumGpu`): it is the
+/// (k + 1)-th frame of the still camera, folded in; or the mean is complete (`hold`): the frame is replaced by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccumStep {
+    pub k: u32,
+    pub hold: bool,
+}
+
+/// The step of the next live frame: the host's `restart` (the window's first picture of a still camera, or a moving
+/// one: Core::view counts them and starts over on any change) begins the mean again; otherwise it goes on from the
+/// frames the mean holds (`filled`, counted here, so a frame the host counted that never reached the mean, a resize
+/// or a pick between, never folds into a mean that isn't there); `n` frames make it complete.
+pub fn accum_step(filled: u32, restart: bool, n: u32) -> AccumStep {
+    let k = if restart { 0 } else { filled };
+    AccumStep { k, hold: k >= n.max(1) }
+}
+
+/// A live frame's offset in pixels: the first frame of a still camera and a held one are the camera's own (the depth
+/// and pick ids the window reads line up), the others a Halton (2, 3) point each, -0.5..0.5.
+pub fn live_jitter(step: AccumStep) -> [f32; 2] {
+    if step.hold || step.k == 0 {
+        return [0.0, 0.0];
+    }
+    [crate::dlss_rr::halton(step.k, 2) - 0.5, crate::dlss_rr::halton(step.k, 3) - 0.5]
+}
+
+/// raster_accum.slang's pass over Luna Raster's colour (the live view's smooth edges): a running mean kept in its own
+/// RGBA32F image, written back into the colour the copy out hands to the window. Made by the first shared frame with
+/// smooth edges on; nothing of it exists while they are off.
+struct AccumGpu {
+    dsl: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    layout: vk::PipelineLayout,
+    pipe: vk::Pipeline,
+    mean: Option<GpuImage>,
+    /// The colour view the set names now.
+    bound: Option<vk::ImageView>,
+    /// Frames the mean holds (0: none; a new image holds none).
+    filled: u32,
+}
+
+impl AccumGpu {
+    fn new(ctx: &VkContext) -> Result<Self, String> {
+        let binding = |b: u32| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        };
+        let bindings = [binding(0), binding(1)];
+        let dsl = unsafe {
+            ctx.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+        }
+        .map_err(|e| format!("smooth edges dsl: {e}"))?;
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(2)];
+        let pool = unsafe {
+            ctx.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),
+                None,
+            )
+        }
+        .map_err(|e| format!("smooth edges pool: {e}"))?;
+        let set = unsafe {
+            ctx.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&[dsl]),
+            )
+        }
+        .map_err(|e| format!("smooth edges set: {e}"))?[0];
+        let push = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(16)];
+        let layout = unsafe {
+            ctx.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[dsl])
+                    .push_constant_ranges(&push),
+                None,
+            )
+        }
+        .map_err(|e| format!("smooth edges layout: {e}"))?;
+        let pipe = crate::line_gpu::build_pipe(ctx, layout, SPV_RASTER_ACCUM_CS, "csRasterAccum")?;
+        Ok(Self { dsl, pool, set, layout, pipe, mean: None, bound: None, filled: 0 })
+    }
+
+    /// Points the pass at `color` (RGBA32F storage, `w` x `h`) and makes the mean at that size (holding nothing).
+    /// The caller has no frame using it in flight (render_raster: after the renderer's wait_async).
+    fn bind(&mut self, ctx: &VkContext, color: vk::ImageView, w: u32, h: u32) -> Result<(), String> {
+        if self.mean.as_ref().map_or(true, |m| m.width != w || m.height != h) {
+            if let Some(old) = self.mean.take() {
+                old.destroy(ctx);
+            }
+            self.bound = None;
+            self.filled = 0;
+            let mean = GpuImage::new_2d(ctx, w, h, COLOR_FORMAT, vk::ImageUsageFlags::STORAGE, false)?;
+            ctx.submit_one_shot(|cmd| {
+                GpuImage::transition(ctx, cmd, mean.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
+            })?;
+            self.mean = Some(mean);
+        }
+        if self.bound == Some(color) {
+            return Ok(());
+        }
+        let mean_view = self.mean.as_ref().unwrap().view;
+        let infos: Vec<[vk::DescriptorImageInfo; 1]> = [color, mean_view]
+            .iter()
+            .map(|&v| [vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL)])
+            .collect();
+        let writes: Vec<vk::WriteDescriptorSet> = infos
+            .iter()
+            .enumerate()
+            .map(|(b, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set)
+                    .dst_binding(b as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(info)
+            })
+            .collect();
+        unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        // a colour image made again (new targets): the mean is of frames no longer drawn into it, so it starts over
+        self.filled = 0;
+        self.bound = Some(color);
+        Ok(())
+    }
+
+    /// The dispatch, colour in GENERAL; the mean's last frame's writes (an earlier submit) made visible first.
+    unsafe fn record(&self, ctx: &VkContext, cmd: vk::CommandBuffer, step: AccumStep, w: u32, h: u32) {
+        let dev = &ctx.device;
+        let mb = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+        dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+        dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[self.set], &[]);
+        let push = [w, h, step.k, if step.hold { ACCUM_HOLD } else { ACCUM_FOLD }];
+        dev.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+        dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe);
+        dev.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
+    }
+
+    fn destroy(mut self, ctx: &VkContext) {
+        if let Some(m) = self.mean.take() {
+            m.destroy(ctx);
+        }
+        unsafe {
+            ctx.device.destroy_pipeline(self.pipe, None);
+            ctx.device.destroy_pipeline_layout(self.layout, None);
+            ctx.device.destroy_descriptor_pool(self.pool, None);
+            ctx.device.destroy_descriptor_set_layout(self.dsl, None);
         }
     }
 }
@@ -674,6 +897,8 @@ pub struct RasterFrame<'a> {
     /// The Line Style's pass over this frame's targets (line_gpu.rs), drawn before the copies out; None = off (the
     /// targets were made without storage use and nothing of the pass runs).
     pub line: Option<LinePush>,
+    /// The live view's smooth edges (a shared picture with them on): this frame's part in the mean.
+    pub accum: Option<AccumStep>,
 }
 
 struct RasterTargets {
@@ -747,6 +972,9 @@ pub struct RasterState {
     /// The Line Style's pass, made by the first frame that draws lines.
     line: Option<LineGpu>,
     line_failed: bool,
+    /// The live view's smooth edges (AccumGpu), made by the first shared frame with them on.
+    accum: Option<AccumGpu>,
+    accum_failed: bool,
 }
 
 fn shader_module(ctx: &VkContext, spv: &[u8], what: &str) -> Result<vk::ShaderModule, String> {
@@ -1329,6 +1557,8 @@ impl RasterState {
             pick_rb: None,
             line: None,
             line_failed: false,
+            accum: None,
+            accum_failed: false,
         })
     }
 
@@ -1359,6 +1589,9 @@ impl RasterState {
         if let Some(l) = self.line.take() {
             l.destroy(ctx);
         }
+        if let Some(a) = self.accum.take() {
+            a.destroy(ctx);
+        }
         self.frame_valid = false;
     }
 
@@ -1367,16 +1600,25 @@ impl RasterState {
     }
 
     /// (Re)makes the attachments at `width` x `height` (with storage use while `line`: the Line Style's pass reads
-    /// and writes them) and points the input attachments at them. The caller has the device idle for a resize.
+    /// and writes them, or `accum`: the live view's smooth edges write the mean into colour) and points the input
+    /// attachments at them. The caller has the device idle for a resize.
     pub fn ensure_targets(
         &mut self,
         ctx: &VkContext,
         width: u32,
         height: u32,
         line: bool,
+        accum: bool,
     ) -> Result<(), String> {
+        // smooth edges turned off: their pass and mean go (made again by the next shared frame with them on)
+        if !accum {
+            if let Some(a) = self.accum.take() {
+                a.destroy(ctx);
+            }
+        }
+        let storage = line || accum;
         if self.targets.as_ref().map_or(false, |t| {
-            t.width == width && t.height == height && t.storage == line
+            t.width == width && t.height == height && t.storage == storage
         }) {
             return Ok(());
         }
@@ -1395,7 +1637,7 @@ impl RasterState {
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::INPUT_ATTACHMENT;
-        if line {
+        if storage {
             usage |= vk::ImageUsageFlags::STORAGE;
         }
         let sampled_usage = usage | vk::ImageUsageFlags::SAMPLED;
@@ -1458,7 +1700,7 @@ impl RasterState {
         self.targets = Some(RasterTargets {
             width: w,
             height: h,
-            storage: line,
+            storage,
             color,
             depth_out,
             pick,
@@ -1858,6 +2100,11 @@ impl RasterState {
                 self.record_line(ctx, cmd, push);
             }
 
+            // the live view's smooth edges: after the lines (they are smoothed too), before the copy out
+            if let Some(step) = frame.accum {
+                self.record_accum(ctx, cmd, step);
+            }
+
             if let Some((dst_color, dst_depth)) = frame.present {
                 // (exported presentation images: their ownership transfers wrap the whole command buffer, vk_ctx.rs)
                 let to_xfer = [
@@ -2096,6 +2343,80 @@ impl RasterState {
         );
     }
 
+    /// Makes the live view's smooth-edges pass (the first time) and points it at the current targets, then says this
+    /// frame's part in the mean (`accum_step`) and counts it. None: the targets have no storage use, or the GPU can't
+    /// make the pass (said once; the picture is then one frame, as before). The caller has no frame in flight.
+    pub fn prepare_accum(&mut self, ctx: &VkContext, restart: bool, n: u32) -> Option<AccumStep> {
+        if self.accum_failed || !self.targets.as_ref().map_or(false, |t| t.storage) {
+            return None;
+        }
+        if self.accum.is_none() {
+            match AccumGpu::new(ctx) {
+                Ok(a) => self.accum = Some(a),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] Luna Raster smooth edges unavailable: {e}");
+                    self.accum_failed = true;
+                    return None;
+                }
+            }
+        }
+        let (Some(t), Some(acc)) = (self.targets.as_ref(), self.accum.as_mut()) else {
+            return None;
+        };
+        if let Err(e) = acc.bind(ctx, t.color.view, t.width, t.height) {
+            eprintln!("[rostrum-rt] Luna Raster smooth edges: {e}");
+            return None;
+        }
+        let step = accum_step(acc.filled, restart, n);
+        if !step.hold {
+            acc.filled = step.k + 1;
+        }
+        Some(step)
+    }
+
+    /// The smooth-edges pass over the finished colour (TRANSFER_SRC after the render pass, GTAO and the lines): to
+    /// GENERAL for the compute pass, then back for the copy out. Nothing unless prepare_accum made it ready.
+    unsafe fn record_accum(&self, ctx: &VkContext, cmd: vk::CommandBuffer, step: AccumStep) {
+        let (Some(t), Some(acc)) = (self.targets.as_ref(), self.accum.as_ref()) else {
+            return;
+        };
+        if !t.storage || acc.bound != Some(t.color.view) {
+            return;
+        }
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let to_compute = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(
+                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            )
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(t.color.image)
+            .subresource_range(range)];
+        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_compute));
+        acc.record(ctx, cmd, step, t.width, t.height);
+        let back = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(t.color.image)
+            .subresource_range(range)];
+        ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&back));
+    }
+
     /// Records copies of the whole colour / depth-out attachments into host buffers (the non-GL readback path).
     pub fn record_readback(
         &self,
@@ -2247,6 +2568,9 @@ impl RasterState {
         }
         if let Some(l) = self.line.take() {
             l.destroy(ctx);
+        }
+        if let Some(a) = self.accum.take() {
+            a.destroy(ctx);
         }
         unsafe {
             for p in self
@@ -2540,6 +2864,70 @@ unsafe fn create_depth_image(
 mod tests {
     use super::*;
     use crate::types::MAX_BINDLESS_TEXTURES;
+
+    #[test]
+    fn the_live_view_gathers_its_mean_over_pictures_and_holds_it_once_full() {
+        let n = STILL_SAMPLES;
+        // the host's first picture of a still camera starts over, whatever the mean held
+        assert_eq!(accum_step(5, true, n), AccumStep { k: 0, hold: false });
+        assert_eq!(live_jitter(accum_step(5, true, n)), [0.0, 0.0], "the first frame is the camera's own");
+        // then one more frame each picture, each a sub-pixel elsewhere, until n
+        let mut filled = 1;
+        let mut seen = vec![[0.0f32, 0.0]];
+        while filled < n {
+            let s = accum_step(filled, false, n);
+            assert_eq!(s, AccumStep { k: filled, hold: false });
+            let j = live_jitter(s);
+            assert!(j[0].abs() <= 0.5 && j[1].abs() <= 0.5);
+            assert!(!seen.contains(&j), "frame {filled} repeats an offset");
+            seen.push(j);
+            filled = s.k + 1;
+        }
+        // full: held (a hover or selection redraw adds nothing), drawn on the camera's own
+        let s = accum_step(filled, false, n);
+        assert!(s.hold);
+        assert_eq!(live_jitter(s), [0.0, 0.0]);
+        assert!(accum_step(filled + 3, false, n).hold);
+        assert!(accum_step(0, false, 1).hold == false && accum_step(1, false, 1).hold);
+    }
+
+    #[test]
+    fn a_still_averages_frames_a_sub_pixel_apart_ending_on_its_own_camera() {
+        assert_eq!(still_samples(8, false, false), 8);
+        assert_eq!(still_samples(8, true, false), 1, "a frame shared with the window is never averaged here");
+        assert_eq!(still_samples(8, false, true), 1, "a pick-only frame is ids and depth");
+        assert_eq!(still_samples(0, false, false), 1);
+        assert_eq!(still_samples(1000, false, false), MAX_STILL_SAMPLES);
+        let n = STILL_SAMPLES;
+        let js: Vec<[f32; 2]> = (0..n).map(|k| still_jitter(k, n)).collect();
+        assert_eq!(js[n as usize - 1], [0.0, 0.0], "the last frame is the camera's own");
+        assert!(js.iter().all(|j| j[0].abs() <= 0.5 && j[1].abs() <= 0.5));
+        for a in 0..n as usize {
+            for b in a + 1..n as usize {
+                assert_ne!(js[a], js[b], "frames {a} and {b} share an offset");
+            }
+        }
+        assert_eq!(still_jitter(0, 1), [0.0, 0.0]);
+        // the offset moves a point by exactly that many pixels, in perspective and orthographic alike
+        let persp = Mat4::perspective_rh_gl(0.8, 16.0 / 9.0, 0.1, 100.0);
+        let ortho = Mat4::orthographic_rh_gl(-2.0, 2.0, -1.0, 1.0, 0.1, 100.0);
+        for proj in [persp, ortho] {
+            let p = Vec4::new(0.3, -0.2, -5.0, 1.0);
+            let ndc = |m: Mat4| {
+                let c = m * p;
+                (c.x / c.w, c.y / c.w, c.z / c.w)
+            };
+            let (x0, y0, z0) = ndc(proj);
+            let (x1, y1, z1) = ndc(jittered_proj(proj, [0.25, -0.5], 640, 360));
+            assert!(((x1 - x0) * 640.0 / 2.0 - 0.25).abs() < 1e-4, "{x0} {x1}");
+            assert!(((y1 - y0) * 360.0 / 2.0 + 0.5).abs() < 1e-4, "{y0} {y1}");
+            assert!((z1 - z0).abs() < 1e-6, "depth unchanged");
+            assert_eq!(jittered_proj(proj, [0.0, 0.0], 640, 360), proj);
+        }
+        let mut acc = vec![1.0, 0.0, 0.5, 1.0];
+        accumulate(&mut acc, &[0.0, 1.0, 0.5, 1.0]);
+        assert_eq!(acc, vec![1.0, 1.0, 1.0, 2.0]);
+    }
 
     #[test]
     fn view_mode_parses_names_and_aliases() {
