@@ -509,23 +509,37 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
 
     float3 Lo = m.emission;
 
-    // Direct: every analytic light's representative sample (the solid-angle centre for area lights), shadowed by its
-    // shadow map where it has one (raster_shadow.slang: PCSS, the light's size sets the softness, as in Luna Path).
+    // Direct: every analytic light, shadowed by its shadow map where it has one (raster_shadow.slang: PCSS, the light's
+    // size sets the softness, as in Luna Path). An area light (rect, strip, disk, sphere, a sun with an angle) is
+    // sampled where Luna Path samples it: 4 points in a 2 x 2 grid of its own sampler's square, the grid shifted per
+    // pixel and per frame (the live view's and a still's mean turn them into the light's whole). One fixed point (its
+    // centre) drew the edge where a one-sided strip stops lighting a wall as a curve, where Path's is straight (round
+    // 28, the rim light past the box). A delta light takes its one sample.
     uint nl = min(gRU.counts.x, 256u);
+    float2 lightJit = frac(float2(ign(i.pos.xy), ign(i.pos.xy + float2(23.0, 47.0)))
+                           + float(gRU.line.y) * float2(0.75487767, 0.56984029));
     for (uint li = 0u; li < nl; ++li) {
         if (asuint(gLights[li].posType.w) == LIGHT_EMISSIVE_MESH) continue;
-        LightSample ls;
-        if (!sampleAnalyticLight(li, hit.pos, float2(0.5, 0.5), ls)) continue;
-        float NoL = dot(N, ls.dir);
-        if (NoL <= 0.0 && m.transmission <= 0.0) continue;
-        float vis = 1.0;
-        if (ls.castShadow && shadowsOn()) {
-            vis = shadowVisibility(li, hit.pos, hit.geomNormal, ls.dir, i.pos.xy);
-            if (vis <= 0.0) continue;
+        float3 sum = float3(0.0);
+        float taken = 4.0;
+        float vis = -1.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            float2 u = frac(lightJit + float2(float(k & 1u), float(k >> 1u)) * 0.5);
+            LightSample ls;
+            if (!sampleAnalyticLight(li, hit.pos, u, ls)) continue;
+            if (ls.isDelta) taken = 1.0;
+            float NoL = dot(N, ls.dir);
+            if (NoL > 0.0 || m.transmission > 0.0) {
+                if (vis < 0.0) vis = ls.castShadow && shadowsOn()
+                                     ? shadowVisibility(li, hit.pos, hit.geomNormal, hit.shadeNormal, ls.dir, i.pos.xy) : 1.0;
+                if (vis <= 0.0) break;
+                BsdfEval e = evalBsdf(m, Vw, ls.dir);
+                float w = ls.isDelta ? 1.0 : 1.0 / max(ls.pdf, 1e-8);
+                sum += (e.diffuse + e.specular) * ls.radiance * (abs(NoL) * w);
+            }
+            if (ls.isDelta) break;
         }
-        BsdfEval e = evalBsdf(m, Vw, ls.dir);
-        float w = ls.isDelta ? 1.0 : 1.0 / max(ls.pdf, 1e-8);
-        Lo += (e.diffuse + e.specular) * ls.radiance * (abs(NoL) * w * vis);
+        if (vis > 0.0) Lo += sum * (vis / taken);
     }
 
     // Dome: split-sum (prefiltered radiance x the GGX environment BRDF) and cosine irradiance.

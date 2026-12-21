@@ -40,7 +40,10 @@ pub const SPOT_SINGLE_MAX_HALF: f32 = std::f32::consts::FRAC_PI_3;
 pub const SHADOW_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// Rasterizer depth bias while drawing a map (D32: the constant is in units of 2^-23 at the depth's exponent).
 pub const DEPTH_BIAS_CONSTANT: f32 = 2.0;
-pub const DEPTH_BIAS_SLOPE: f32 = 2.5;
+/// Kept small, unclamped (the device's depthBiasClamp feature isn't asked for): a coarse sphere's rings seen edge-on
+/// from the light got a bias that grows without bound, pushed back past the ground at its contact (striped acne under
+/// the ball, round 28); the normal offset and the receiver-plane depth per tap (raster_shadow.slang) do the rest.
+pub const DEPTH_BIAS_SLOPE: f32 = 1.0;
 
 /// GpuShadowLight.head.x
 pub const KIND_NONE: u32 = 0;

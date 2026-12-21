@@ -5,13 +5,19 @@
 // with the rasterizer's slope-scaled depth bias; shadowVisibility reads them back in fsMaterial's light loop:
 //   - the layer: a sun's cascade by the camera's view depth (each cascade's last tenth dithered into the next, so the
 //     frames' mean blends the seam), a cube face by the major axis of the light-to-point offset;
-//   - normal offset (the receiver moved off its surface by about a texel, more at grazing light);
+//   - normal offset (the receiver moved off its surface by about a texel, more at grazing light), along the smooth
+//     shading normal: a coarse sphere's facets near the terminator face away from the light while their shading
+//     still lights them, and the facet's own normal pushed them into the sphere (stepped arcs, round 28);
 //   - PCSS (Fernando 2005): a 16-tap blocker search over a region sized by the light (sun: its angle; local lights:
-//     the emitter's diameter), the penumbra from the blockers' mean distance, then PCF over a Poisson disk rotated by
+//     the emitter's diameter), each found blocker kept only inside its own cone towards the light (one farther out
+//     hides none of the light from this point: the ball's far side darkened the ground in front of its contact),
+//     the penumbra from the kept blockers' mean distance, then PCF over a Poisson disk rotated by
 //     interleaved gradient noise and the frame (the live view's and a still's mean turn the taps into a smooth
 //     penumbra);
-//   - receiver-plane depth: each tap compares the depth of the receiver's own plane under that tap, not the centre's,
-//     so a wide filter on a slope never shadows its own surface.
+//   - receiver-plane depth: each tap compares the depth of the receiver's own plane under that tap where that plane
+//     comes nearer the light than the receiver, else the receiver's own: a wide filter on a slope never shadows its own
+//     surface, a curved one's (below its tangent plane) never shadows its lit side, and nothing beyond the receiver
+//     counts at a grazing tap (the plane's far side runs off deep there).
 
 // raster_shadow.rs GpuShadowLight (std430, 112 bytes), one per analytic light, gLights order.
 struct GpuShadowLight {
@@ -113,25 +119,29 @@ float shadowLinearDepth(GpuShadowLayer L, float d) {
     return f * n / max(f - d * (f - n), 1e-6);
 }
 
-// The receiver's distance along the light's view under a tap `dndc` (NDC) from its own position: on the plane through
-// `vp` (light view space) with normal `vn`, solved exactly (receiver-plane depth). Falls back to the receiver's own
-// distance where the plane is edge-on to the light.
+// The receiver's distance along the light's view under a tap `dndc` (NDC) from its own position: the nearer of its
+// own distance and the plane through `vp` (light view space) with normal `vn` (towards the light) under that tap.
+// Under the plane's near side a blocker must be above the receiver's tangent plane (a convex surface lies below it, so
+// it never shadows its own lit side, however grazing); on the far side the receiver's own depth (the plane runs off
+// deep there and would count the ground behind it).
 float shadowReceiverDistance(GpuShadowLayer L, float3 vp, float3 vn, float2 ndc, float2 dndc) {
     float s0 = -vp.z;
     if (L.proj.x > 0.5) {
-        if (abs(vn.z) < 0.05) return s0;
         float2 dxy = dndc * L.proj.w;
-        return s0 + (vn.x * dxy.x + vn.y * dxy.y) / vn.z;
+        float lift = vn.x * dxy.x + vn.y * dxy.y;
+        if (lift >= 0.0) return s0;
+        return s0 + lift / max(vn.z, 1e-3);
     }
-    float3 ray = float3((ndc + dndc) / L.proj.w, -1.0);
+    float3 ray = float3((ndc + dndc) / L.proj.w, -1.0);   // the tap's line: ray * s at axis depth s
+    float above = dot(vn, ray * s0 - vp);
+    if (above >= 0.0) return s0;                          // at the receiver's depth it is still on the lit side
     float den = dot(vn, ray);
-    if (abs(den) < 1e-4) return s0;
-    float s = dot(vn, vp) / den;
-    return (s > 0.5 * s0 && s < 2.0 * s0) ? s : s0;
+    if (abs(den) < 1e-6) return 0.0;
+    return clamp(dot(vn, vp) / den, 0.0, s0);
 }
 
 // One map's visibility of the light from world point P (the shading point), PCSS + PCF.
-float shadowLayerVisibility(GpuShadowLight sl, uint layer, float3 P, float3 Ng, float3 Ldir, float2 px) {
+float shadowLayerVisibility(GpuShadowLight sl, uint layer, float3 P, float3 Nl, float3 Ldir, float2 px) {
     GpuShadowLayer L = gShadowLayers[layer];
     bool ortho = L.proj.x > 0.5;
     float side = sl.params.x;
@@ -139,12 +149,11 @@ float shadowLayerVisibility(GpuShadowLight sl, uint layer, float3 P, float3 Ng, 
     float lightSize = sl.posSize.w;
 
     // normal offset: off the surface by about a texel at the receiver, more as the light grazes it
-    float3 Nl = dot(Ng, Ldir) < 0.0 ? -Ng : Ng;
     float cosT = saturate(dot(Nl, Ldir));
     float sinT = sqrt(saturate(1.0 - cosT * cosT));
     float sGuess = -(dot(L.view2.xyz, P) + L.view2.w);
     float texelWorld = ortho ? L.texel.x : L.texel.x * max(sGuess, 1e-4);
-    float4 wp = float4(P + Nl * (texelWorld * (1.0 + 1.5 * sinT)), 1.0);
+    float4 wp = float4(P + Nl * (texelWorld * (1.0 + 2.0 * sinT)), 1.0);
 
     float4 clip = float4(dot(L.vp0, wp), dot(L.vp1, wp), dot(L.vp2, wp), dot(L.vp3, wp));
     if (clip.w <= 1e-6) return 1.0;
@@ -187,8 +196,13 @@ float shadowLayerVisibility(GpuShadowLight sl, uint layer, float3 P, float3 Ng, 
             float sB = shadowLinearDepth(L, raw);
             float sRecv = shadowReceiverDistance(L, vp, vn, ndc.xy, (tuv - uv) * 2.0);
             if (raw < 1.0 && sB < sRecv - eps) {
-                sum += sB;
-                cnt += 1.0;
+                // its own cone: the light seen from here through a blocker that far covers this much of the map
+                float reach = ortho ? (sR - sB) * lightSize * 0.5 * uvPerM
+                                    : (sR - sB) * lightSize * L.proj.w / (4.0 * max(sB, 1e-4) * sR);
+                if (length(tuv - uv) <= reach + 1.5 * texelUv) {
+                    sum += sB;
+                    cnt += 1.0;
+                }
             }
         }
         if (cnt < 0.5) return 1.0;
@@ -212,10 +226,12 @@ float shadowLayerVisibility(GpuShadowLight sl, uint layer, float3 P, float3 Ng, 
     return vis * (1.0 / 16.0);
 }
 
-// How much of analytic light `li` reaches world point P (1 = all; lights without a map: 1). Ng: the surface's
-// geometric normal (either side), Ldir: towards the light, px: the pixel (the taps' rotation).
-float shadowVisibility(uint li, float3 P, float3 Ng, float3 Ldir, float2 px) {
+// How much of analytic light `li` reaches world point P (1 = all; lights without a map: 1). Ng / Ns: the surface's
+// geometric and smooth shading normals (either side), Ldir: towards the light, px: the pixel (the taps' rotation).
+float shadowVisibility(uint li, float3 P, float3 Ng, float3 Ns, float3 Ldir, float2 px) {
     GpuShadowLight sl = gShadowLights[li];
+    // the side facing the light, by the smooth normal where it is lit (the curved surface the facets stand for)
+    float3 Nl = dot(Ns, Ldir) > 0.0 ? Ns : (dot(Ng, Ldir) < 0.0 ? -Ng : Ng);
     uint kind = sl.head.x;
     if (kind == SHADOW_KIND_NONE || sl.head.z == 0u) return 1.0;
     if (kind == SHADOW_KIND_SUN) {
@@ -232,9 +248,9 @@ float shadowVisibility(uint li, float3 P, float3 Ng, float3 Ldir, float2 px) {
             float t = (zv - (sl.splits[c] - band)) / max(band, 1e-6);
             if (t > frac(ign(px + float2(17.0, 31.0)) + float(gRU.line.y) * 0.75487767)) c += 1u;
         }
-        return shadowLayerVisibility(sl, sl.head.y + c, P, Ng, Ldir, px);
+        return shadowLayerVisibility(sl, sl.head.y + c, P, Nl, Ldir, px);
     }
-    if (kind == SHADOW_KIND_SPOT) return shadowLayerVisibility(sl, sl.head.y, P, Ng, Ldir, px);
+    if (kind == SHADOW_KIND_SPOT) return shadowLayerVisibility(sl, sl.head.y, P, Nl, Ldir, px);
     // cube: the face of the offset's major axis (+A -A +B -B +F -F)
     float3 d = P - sl.posSize.xyz;
     float3 a = float3(dot(d, sl.axisA.xyz), dot(d, sl.axisB.xyz), dot(d, sl.axisF.xyz));
@@ -249,7 +265,7 @@ float shadowVisibility(uint li, float3 P, float3 Ng, float3 Ldir, float2 px) {
     }
     uint slot = (sl.head.w >> (4u * face)) & 0xFu;
     if (slot == 0xFu) return 1.0;
-    return shadowLayerVisibility(sl, sl.head.y + slot, P, Ng, Ldir, px);
+    return shadowLayerVisibility(sl, sl.head.y + slot, P, Nl, Ldir, px);
 }
 
 // The frame draws shadows (Material with the maps prepared, the scene's cast-shadows on: raster.rs line.z).
