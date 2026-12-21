@@ -648,11 +648,44 @@ pub fn jittered_proj(proj: Mat4, jitter: [f32; 2], width: u32, height: u32) -> M
     Mat4::from_translation(Vec3::new(dx, dy, 0.0)) * proj
 }
 
-/// Adds frame `add` into the sum `acc` (premultiplied RGBA: averaging it is right at an edge).
+/// Adds frame `add` (RGBA, scene-linear) into the sum `acc`, its colour weighted down by its own brightness
+/// (`compress`): a tonemap-weighted mean (Karis' resolve, as MSAA and TAA resolve HDR). A plain mean of scene light
+/// keeps a hard edge where one side is far past white: a pixel an eighth on a lamp-lit ball (linear 8) and the
+/// rest on a backdrop (0.1) averages to 1.1, white again on the screen (round 26: a sphere's silhouette in a quick
+/// look had no mixed pixels). Alpha is averaged as it is.
 pub fn accumulate(acc: &mut [f32], add: &[f32]) {
-    for (a, b) in acc.iter_mut().zip(add) {
-        *a += *b;
+    for (a, b) in acc.chunks_exact_mut(4).zip(add.chunks_exact(4)) {
+        let c = compress([b[0], b[1], b[2]]);
+        a[0] += c[0];
+        a[1] += c[1];
+        a[2] += c[2];
+        a[3] += b[3];
     }
+}
+
+/// The sum of `n` frames (`accumulate`) as their mean, the colour brought back out of its weighting (`expand`).
+pub fn resolve(acc: &mut [f32], n: u32) {
+    let s = 1.0 / n.max(1) as f32;
+    for a in acc.chunks_exact_mut(4) {
+        let c = expand([a[0] * s, a[1] * s, a[2] * s]);
+        a[0] = c[0];
+        a[1] = c[1];
+        a[2] = c[2];
+        a[3] *= s;
+    }
+}
+
+/// c / (1 + max(c)): every colour below 1 each way, a bright one weighted no more than a dim one (raster_accum.slang
+/// compress, the same).
+pub fn compress(c: [f32; 3]) -> [f32; 3] {
+    let k = 1.0 / (1.0 + c[0].max(c[1]).max(c[2]).max(0.0));
+    [c[0] * k, c[1] * k, c[2] * k]
+}
+
+/// `compress` undone: t / (1 - max(t)).
+pub fn expand(t: [f32; 3]) -> [f32; 3] {
+    let k = 1.0 / (1.0 - t[0].max(t[1]).max(t[2]).clamp(0.0, 0.999_999));
+    [t[0] * k, t[1] * k, t[2] * k]
 }
 
 /// raster_accum.slang ACCUM_FOLD / ACCUM_HOLD.
@@ -2924,9 +2957,42 @@ mod tests {
             assert!((z1 - z0).abs() < 1e-6, "depth unchanged");
             assert_eq!(jittered_proj(proj, [0.0, 0.0], 640, 360), proj);
         }
-        let mut acc = vec![1.0, 0.0, 0.5, 1.0];
-        accumulate(&mut acc, &[0.0, 1.0, 0.5, 1.0]);
-        assert_eq!(acc, vec![1.0, 1.0, 1.0, 2.0]);
+        // one frame comes back as it was
+        let mut acc = vec![0.0; 4];
+        accumulate(&mut acc, &[3.0, 0.5, 0.25, 1.0]);
+        resolve(&mut acc, 1);
+        for (a, b) in acc.iter().zip([3.0, 0.5, 0.25, 1.0]) {
+            assert!((a - b).abs() < 1e-5, "{acc:?}");
+        }
+    }
+
+    #[test]
+    fn an_edge_against_a_light_far_past_white_keeps_its_mixed_pixels() {
+        // a ball lit to 8 against a backdrop at 0.1: a pixel half on each is a mid grey, not white (a plain mean, 4.05)
+        let (ball, back) = ([8.0f32, 8.0, 8.0, 1.0], [0.1f32, 0.1, 0.1, 1.0]);
+        let mut acc = vec![0.0; 4];
+        for k in 0..8 {
+            accumulate(&mut acc, if k < 4 { &ball } else { &back });
+        }
+        resolve(&mut acc, 8);
+        assert!(acc[0] > 0.5 && acc[0] < 1.5, "half and half: {acc:?}");
+        assert!((acc[3] - 1.0).abs() < 1e-6);
+        // a pixel an eighth on the ball stays darker than one seven eighths on it, and both between the two sides
+        let part = |on: usize| {
+            let mut a = vec![0.0; 4];
+            for k in 0..8 {
+                accumulate(&mut a, if k < on { &ball } else { &back });
+            }
+            resolve(&mut a, 8);
+            a[0]
+        };
+        let v: Vec<f32> = (0..=8).map(part).collect();
+        assert!((v[0] - 0.1).abs() < 1e-5 && (v[8] - 8.0).abs() < 1e-3, "{v:?}");
+        assert!(v.windows(2).all(|w| w[1] > w[0]), "coverage orders the mean: {v:?}");
+        assert!(v[1] < 0.25 && v[7] > 2.0, "an eighth is near the backdrop, seven eighths near the ball: {v:?}");
+        // a colour keeps its hue
+        let c = expand(compress([4.0, 2.0, 1.0]));
+        assert!((c[0] - 4.0).abs() < 1e-4 && (c[1] - 2.0).abs() < 1e-4 && (c[2] - 1.0).abs() < 1e-4);
     }
 
     #[test]

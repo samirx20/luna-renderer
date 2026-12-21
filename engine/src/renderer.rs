@@ -10201,15 +10201,12 @@ impl RtRenderer {
             // the readback is host-mapped and the frame's one-shot submit has finished (not async: direct_gl false)
             let frame = unsafe { std::slice::from_raw_parts(t.readback_color.mapped as *const f32, len) };
             if sum.is_empty() {
-                sum.extend_from_slice(frame);
-            } else {
-                crate::raster::accumulate(&mut sum, frame);
+                sum.resize(len, 0.0);
             }
+            crate::raster::accumulate(&mut sum, frame);
         }
-        let scale = 1.0 / n as f32;
-        for v in &mut sum {
-            *v *= scale;
-        }
+        // a tonemap-weighted mean: a plain one of light past white keeps its edges hard (raster.rs accumulate)
+        crate::raster::resolve(&mut sum, n);
         let t = self.targets.as_ref().ok_or("No frame targets")?;
         t.readback_color.write_mapped(bytemuck::cast_slice(&sum));
         self.last_timings = timings;
