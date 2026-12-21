@@ -46,7 +46,8 @@ struct RasterUniforms {
     float4 clayColor;      // rgb = single clay colour (flag SINGLE_COLOR), a unused
     uint4 counts;          // x = analytic lights, y = decals, z = volumes, w = ENV_* bits
     float4 look;           // x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity
-    uint4 line;            // x = 1: the Line Style's pass runs on this frame (pick z = material + 1); yzw unused
+    uint4 line;            // x = 1: the Line Style's pass runs on this frame (pick z = material + 1); y = frame index
+                           // (the shadow filter's rotation), z = 1: the lights' shadow maps are drawn (raster_shadow.slang)
 };
 
 static const uint SHADE_SOLID = 0u;
@@ -96,8 +97,8 @@ struct GpuRasterDecal {
 
 struct RasterPush {
     uint firstInstance;  // this draw's first gInstances index (draw's own firstInstance is 0); deferred: item index
-    uint pad0;
-    uint pad1;
+    uint shadowLayer;    // vsShadow: the shadow map layer drawn
+    uint shadowLight;    // vsShadow: its light (gLights index)
     uint pad2;
 };
 [[vk::push_constant]] ConstantBuffer<RasterPush> gPush;
@@ -434,6 +435,8 @@ float ign(float2 p) {
     return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
+#include "raster_shadow.slang"
+
 // The raster fragment as the path tracer's HitSurface (reconstructHit's conventions: incoming = towards the eye,
 // geomNormal / shadeNormal on the eye's side, frontFace = the triangle faces the eye).
 HitSurface rasterHit(VsOut i, GpuInstance inst, float3 Vw, bool isFront) {
@@ -506,7 +509,8 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
 
     float3 Lo = m.emission;
 
-    // Direct: every analytic light's representative sample (the solid-angle centre for area lights), unshadowed.
+    // Direct: every analytic light's representative sample (the solid-angle centre for area lights), shadowed by its
+    // shadow map where it has one (raster_shadow.slang: PCSS, the light's size sets the softness, as in Luna Path).
     uint nl = min(gRU.counts.x, 256u);
     for (uint li = 0u; li < nl; ++li) {
         if (asuint(gLights[li].posType.w) == LIGHT_EMISSIVE_MESH) continue;
@@ -514,9 +518,14 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
         if (!sampleAnalyticLight(li, hit.pos, float2(0.5, 0.5), ls)) continue;
         float NoL = dot(N, ls.dir);
         if (NoL <= 0.0 && m.transmission <= 0.0) continue;
+        float vis = 1.0;
+        if (ls.castShadow && shadowsOn()) {
+            vis = shadowVisibility(li, hit.pos, hit.geomNormal, ls.dir, i.pos.xy);
+            if (vis <= 0.0) continue;
+        }
         BsdfEval e = evalBsdf(m, Vw, ls.dir);
         float w = ls.isDelta ? 1.0 : 1.0 / max(ls.pdf, 1e-8);
-        Lo += (e.diffuse + e.specular) * ls.radiance * (abs(NoL) * w);
+        Lo += (e.diffuse + e.specular) * ls.radiance * (abs(NoL) * w * vis);
     }
 
     // Dome: split-sum (prefiltered radiance x the GGX environment BRDF) and cosine irradiance.

@@ -1743,8 +1743,8 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     }
 
     // DreamWorks MoonRay Shadow Terminator Smoothing (diffuse shadow bands only; never darken grazing mirror specular!)
-    // It answers a traced shadow ray's self-hit on a coarse mesh. Luna Raster casts none (its lights are unshadowed),
-    // and there the factor, nearly constant over each facet (its Ng) and exactly 1 at each facet's middle, cut the
+    // It answers a traced shadow ray's self-hit on a coarse mesh. Luna Raster traces none (its shadow maps are biased
+    // against self-shadowing instead, raster_shadow.slang), and there the factor, nearly constant over each facet (its Ng) and exactly 1 at each facet's middle, cut the
     // light in facet-sized steps with a round blob in each (round 26: a sphere's terminator in a quick look).
 #if !defined(LUNA_RASTER)
     if ((gCam.sceneParams.z & 1u) == 0u) {

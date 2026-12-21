@@ -2359,6 +2359,11 @@ pub struct RtRenderer {
     /// meshes included, and is only built when it traces).
     raster_light_buf: Option<GpuBuffer>,
     raster_lights_dirty: bool,
+    /// Bumped when what casts shadows changed (geometry, instances, materials' cut-outs, a sculpt step): Luna
+    /// Raster's shadow maps are drawn again (raster_shadow.rs keys).
+    shadow_casters_serial: u64,
+    /// The scene box the shadow maps were fitted to, and the casters serial it was measured at.
+    shadow_bounds: Option<(u64, [f32; 6])>,
     /// Deferred depth decals (rt_set_raster_decals), uploaded into the raster state when dirty.
     raster_decals: Vec<GpuRasterDecal>,
     raster_decals_dirty: bool,
@@ -2914,6 +2919,8 @@ impl RtRenderer {
             raster_mask_dirty: true,
             raster_light_buf: None,
             raster_lights_dirty: true,
+            shadow_casters_serial: 0,
+            shadow_bounds: None,
             raster_decals: Vec::new(),
             raster_decals_dirty: false,
             pt_decal_buf: None,
@@ -5413,9 +5420,14 @@ impl RtRenderer {
             }
             // Raster draws camera-visible meshes; the empty scene's placeholder is not drawn. Hair / curves: their
             // segments as camera-facing ribbons (raster.slang vsRibbon), 6 vertices a segment.
-            if !self.has_placeholder_mesh && (r.ray_mask & 1) != 0 {
+            // A mesh no camera sees that still casts (rostrumRayVisibility: shadow without camera) is drawn into
+            // Luna Raster's shadow maps alone (DrawKind::ShadowOnly), as Luna Path's shadow rays still meet it.
+            let shadow_only = !r.hair && (r.ray_mask & 1) == 0 && (r.ray_mask & 2) != 0;
+            if !self.has_placeholder_mesh && ((r.ray_mask & 1) != 0 || shadow_only) {
                 let (kind, vertex_count) = if r.hair {
                     (DrawKind::Ribbon, ribbon_vertex_count(r.tri_cnt))
+                } else if shadow_only {
+                    (DrawKind::ShadowOnly, r.tri_cnt * 3)
                 } else {
                     (DrawKind::Mesh, r.tri_cnt * 3)
                 };
@@ -5794,6 +5806,7 @@ impl RtRenderer {
     /// never a BLAS / TLAS (accel_policy: deferred until the path tracer runs). What it consumes, the path
     /// tracer's derived data (emissive light tree, hash cache) learns of through `rt_derived_stale`.
     fn sync_raster_scene(&mut self) -> Result<(), String> {
+        self.note_shadow_casters();
         // sculpt steps' vertex runs into vertex_buf (the BLAS refit waits for the path tracer)
         self.flush_vert_patches()?;
         if self.materials_dirty {
@@ -5877,7 +5890,16 @@ impl RtRenderer {
         Ok(())
     }
 
+    /// Luna Raster's shadow maps learn that what casts changed, before the dirty flags are consumed (by either
+    /// renderer: a change the path tracer took in still redraws the maps when the view goes back to Material).
+    fn note_shadow_casters(&mut self) {
+        if self.scene_dirty || self.instances_dirty || self.materials_dirty || !self.vert_patches.is_empty() {
+            self.shadow_casters_serial = self.shadow_casters_serial.wrapping_add(1);
+        }
+    }
+
     pub fn rebuild_scene_if_dirty(&mut self) -> Result<(), String> {
+        self.note_shadow_casters();
         self.require_rt()?;
         self.sparse_tex_sync()?;
         // sculpt steps' vertex runs into vertex_buf first (it may mark the light tree stale)
@@ -7586,6 +7608,26 @@ impl RtRenderer {
     /// while the same number of meshes renders (an animated shot keeps one grid); a new mesh set starts it over.
     /// Mesh bounds come from object-space vertices, cached by vertex count.
     fn update_scene_aabb(&mut self) -> [f32; 6] {
+        let (lo, hi) = self.scene_bounds_now();
+        let n = self.meshes.len();
+        let merged = match self.scene_aabb {
+            Some((m, b)) if m == n => [
+                lo.x.min(b[0]),
+                lo.y.min(b[1]),
+                lo.z.min(b[2]),
+                hi.x.max(b[3]),
+                hi.y.max(b[4]),
+                hi.z.max(b[5]),
+            ],
+            _ => [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z],
+        };
+        self.scene_aabb = Some((n, merged));
+        merged
+    }
+
+    /// The scene's world box as it stands (meshes x instances + volume grids), padded 1 % (min 1 cm): the M4 grid's
+    /// (update_scene_aabb grows it) and Luna Raster's shadow maps' (fitted to it).
+    fn scene_bounds_now(&mut self) -> (Vec3, Vec3) {
         let mut lo = Vec3::splat(f32::MAX);
         let mut hi = Vec3::splat(f32::MIN);
         let cache = &mut self.mesh_local_aabb;
@@ -7633,20 +7675,7 @@ impl RtRenderer {
         let pad = ((hi - lo) * 0.01).max(Vec3::splat(0.01));
         lo -= pad;
         hi += pad;
-        let n = self.meshes.len();
-        let merged = match self.scene_aabb {
-            Some((m, b)) if m == n => [
-                lo.x.min(b[0]),
-                lo.y.min(b[1]),
-                lo.z.min(b[2]),
-                hi.x.max(b[3]),
-                hi.y.max(b[4]),
-                hi.z.max(b[5]),
-            ],
-            _ => [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z],
-        };
-        self.scene_aabb = Some((n, merged));
-        merged
+        (lo, hi)
     }
 
     fn render_wavefront_impl(
@@ -10185,7 +10214,7 @@ impl RtRenderer {
         self.raster_live = (direct_gl && !self.pick_frame && o.samples > 1).then_some((o.picture <= 0, o.samples));
         let n = if moving { 1 } else { crate::raster::still_samples(o.samples, direct_gl, self.pick_frame) };
         if n <= 1 {
-            return self.render_raster_once(width, height, view_mat, proj_mat, direct_gl);
+            return self.render_raster_once(width, height, view_mat, proj_mat, proj_mat, direct_gl);
         }
         let first_frame = self.frame_index;
         let mut sum: Vec<f32> = Vec::new();
@@ -10193,7 +10222,8 @@ impl RtRenderer {
         for k in 0..n {
             let jitter = crate::raster::still_jitter(k, n);
             let proj = crate::raster::jittered_proj(proj_mat, jitter, width, height);
-            self.render_raster_once(width, height, view_mat, proj, false)?;
+            // the shadow cascades fit the camera's own projection: the frames a sub-pixel apart share their maps
+            self.render_raster_once(width, height, view_mat, proj, proj_mat, false)?;
             timings.shader_ms += self.last_timings.shader_ms;
             timings.trace_ms += self.last_timings.trace_ms;
             let t = self.targets.as_ref().ok_or("No frame targets")?;
@@ -10221,6 +10251,7 @@ impl RtRenderer {
         height: u32,
         view_mat: Mat4,
         proj_mat: Mat4,
+        fit_proj: Mat4,
         direct_gl: bool,
     ) -> Result<(), String> {
         self.last_timings = RtFrameTimings::default();
@@ -10242,7 +10273,14 @@ impl RtRenderer {
                 }
             }
         }
-        self.ensure_targets(width, height)?;
+        // A pick-only frame (pick_prepare: a click, the hover under the pointer, the selection ring of a Rendered view)
+        // draws into Luna Raster's own targets alone (read_region reads them): the presentation targets, the path
+        // tracer's, stay as they are. Resized to a pick of another size they freed the path tracer's buffers and
+        // started its accumulation over, so a Rendered view with the pointer over an item showed its first raw
+        // samples again on every hover pick (L300, round 27: the hovered ball covered in grain).
+        if !self.pick_frame {
+            self.ensure_targets(width, height)?;
+        }
         self.sync_raster_scene()?;
         if self.attr_bufs_dirty {
             self.rebuild_attr_buffers()?;
@@ -10259,20 +10297,34 @@ impl RtRenderer {
 
         // The path tracer's camera uniforms (gCam): material mode's dome colour / rotation / flags read them, and
         // the path tracer is not running while raster is, so its buffer is free to take this frame's camera.
+        // (the path tracer's accumulation is its own: a raster frame's camera, a pick's above all, never moves its
+        // camera signature or starts its samples over; the path tracer writes cam_buf again on its next frame)
+        let (keep_accum, keep_sig) = (self.accum_index, self.last_camera_sig);
         let cam =
             self.build_camera_uniforms(width, height, view_mat, proj_mat, 1, 1, false, true, false);
+        self.accum_index = keep_accum;
+        self.last_camera_sig = keep_sig;
         self.cam_buf.write_mapped(bytemuck::bytes_of(&cam));
 
-        let (w, h, dst_color, dst_depth, rb_color, rb_depth) = {
-            let t = self.targets.as_ref().ok_or("No frame targets")?;
-            (
+        let (w, h, dst_color, dst_depth, rb_color, rb_depth) = match self.targets.as_ref() {
+            Some(t) if !self.pick_frame => (
                 t.width,
                 t.height,
                 t.out_color.image,
                 t.out_depth.image,
                 t.readback_color.buffer,
                 t.readback_depth.buffer,
-            )
+            ),
+            // a pick-only frame: its own size, nothing presented or read back (present None, record_readback skipped)
+            _ if self.pick_frame => (
+                width.max(1),
+                height.max(1),
+                vk::Image::null(),
+                vk::Image::null(),
+                vk::Buffer::null(),
+                vk::Buffer::null(),
+            ),
+            _ => return Err("No frame targets".into()),
         };
         let buf_or_dummy =
             |b: &Option<GpuBuffer>| b.as_ref().map_or(self.dummy_buf.buffer, |b| b.buffer);
@@ -10308,6 +10360,37 @@ impl RtRenderer {
         let mode = raster_mode_for(self.view_mode);
         let use_async = direct_gl && self.sem_ready.is_some();
         let ready_sig = if use_async { self.ready_sem_for_signal()? } else { None };
+        // The lights' shadow maps (raster_shadow.rs): Material (the quick look, the window's Material on a GPU
+        // without RT, the engine's own views), never a pick-only frame (its picture is not shown), and only while the
+        // scene casts shadows at all (Luna Path's castShadows). Fitted to the camera's unjittered projection.
+        let shadow_lights = self.analytic_lights.len().min(MAX_RASTER_LIGHTS as usize);
+        let shadow_size = crate::raster_shadow::shadow_map_size(self.ctx.total_vram_bytes);
+        let shadow_setup = if mode.raster_shading() == crate::raster::SHADE_MATERIAL
+            && !self.pick_frame
+            && self.cast_shadows
+            && shadow_lights > 0
+        {
+            let serial = self.shadow_casters_serial;
+            let bounds = match self.shadow_bounds {
+                Some((s, b)) if s == serial => b,
+                _ => {
+                    let (lo, hi) = self.scene_bounds_now();
+                    let b = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+                    self.shadow_bounds = Some((serial, b));
+                    b
+                }
+            };
+            Some(crate::raster_shadow::build_shadows(&crate::raster_shadow::ShadowInputs {
+                lights: &self.analytic_lights[..shadow_lights],
+                view: view_mat,
+                proj_gl: fit_proj,
+                scene: bounds,
+                size: shadow_size,
+                casters_serial: serial,
+            }))
+        } else {
+            None
+        };
         // A hiding pick frame (pick_prepare_hiding) draws every mesh but the hidden objects.
         let kept_draws: Option<Vec<RasterDraw>> = if self.pick_hidden.is_empty() {
             None
@@ -10346,7 +10429,23 @@ impl RtRenderer {
         // storage use while smooth edges are on at all (as the Line Style's): a pick or read-back frame between two
         // shared ones must not remake the targets
         raster.ensure_targets(ctx, w, h, line_targets, o.samples > 1)?;
-        let live = self.raster_live.take();
+        // the maps whose casters, light or matrix changed (before bind: a remade atlas is a new view)
+        let mut shadow_redraw: Vec<u32> = Vec::new();
+        let shadows_ready = match shadow_setup.as_ref() {
+            Some(setup) => match raster.prepare_shadows(ctx, setup, shadow_size) {
+                Ok(list) => {
+                    shadow_redraw = list;
+                    true
+                }
+                Err(e) => {
+                    eprintln!("[rostrum-rt] Luna Raster shadows: {e}");
+                    false
+                }
+            },
+            None => false,
+        };
+        // a shadow drawn again is a new picture: the live view's mean starts over
+        let live = self.raster_live.take().map(|(restart, n)| (restart || !shadow_redraw.is_empty(), n));
         let accum = live.and_then(|(restart, n)| raster.prepare_accum(ctx, restart, n));
         // a frame of the mean is drawn a sub-pixel apart (its first and a held one: the camera's own)
         let view_proj = match accum {
@@ -10401,7 +10500,7 @@ impl RtRenderer {
                 o.hair_width_scale,
                 o.volume_grid_alpha,
             ],
-            line: [line_push.is_some() as u32, 0, 0, 0],
+            line: [line_push.is_some() as u32, self.frame_index, shadows_ready as u32, 0],
         });
 
         let frame = RasterFrame {
@@ -10414,23 +10513,37 @@ impl RtRenderer {
             present: if self.pick_frame { None } else { Some((dst_color, dst_depth)) },
             line: line_push,
             accum,
+            shadows: shadow_setup.as_ref().filter(|_| shadows_ready).map(|s| crate::raster::ShadowDraw {
+                layers: &shadow_redraw,
+                layer_light: &s.layer_light,
+            }),
         };
         let mut rec_err: Option<String> = None;
+        let pick_only = self.pick_frame;
         let record = |cmd: vk::CommandBuffer| {
             if let Err(e) = raster.record(ctx, cmd, &frame) {
                 rec_err = Some(e);
                 return;
             }
-            if !use_async {
+            if !use_async && !pick_only {
                 raster.record_readback(ctx, cmd, rb_color, rb_depth);
             }
         };
         let t_trace = std::time::Instant::now();
-        if use_async {
-            ctx.submit_async(None, ready_sig, record)?;
-            self.sem_ready_out = ready_sig.is_some();
+        let submitted = if use_async {
+            ctx.submit_async(None, ready_sig, record)
         } else {
-            ctx.submit_one_shot(record)?;
+            ctx.submit_one_shot(record)
+        };
+        if submitted.is_err() || rec_err.is_some() {
+            // the maps this frame was to draw may not be there: all drawn again next time
+            if let Some(r) = self.raster.as_mut() {
+                r.invalidate_shadows();
+            }
+        }
+        submitted?;
+        if use_async {
+            self.sem_ready_out = ready_sig.is_some();
         }
         self.last_timings.trace_ms += t_trace.elapsed().as_secs_f64() * 1000.0;
         if let Some(e) = rec_err {

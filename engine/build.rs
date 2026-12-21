@@ -172,7 +172,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
-    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang"] {
+    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang", "raster_shadow.slang"] {
         let p = shader_dir.join(shared);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
@@ -533,6 +533,9 @@ fn main() {
         ("fsVolume", "fragment", "raster_volume_fs.spv"),
         ("fsGtao", "fragment", "raster_gtao_fs.spv"),
         ("csPrefilterEnv", "compute", "raster_prefilter_cs.spv"),
+        // the lights' shadow maps (raster_shadow.rs / raster_shadow.slang, included by raster.slang)
+        ("vsShadow", "vertex", "raster_shadow_vs.spv"),
+        ("fsShadow", "fragment", "raster_shadow_fs.spv"),
     ] {
         compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster.slang", entry, stage, out_name);
     }

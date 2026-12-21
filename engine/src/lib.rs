@@ -12,6 +12,7 @@ pub mod oidn;
 pub mod omm;
 pub mod pipeline_cache;
 pub mod raster;
+pub mod raster_shadow;
 pub mod renderer;
 pub mod ser;
 pub mod sms;

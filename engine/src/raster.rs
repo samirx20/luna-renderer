@@ -23,6 +23,7 @@ use std::ffi::CString;
 
 use crate::line_gpu::{LineGpu, LinePush};
 use crate::mem::{GpuBuffer, GpuImage};
+use crate::raster_shadow::{ShadowGpu, ShadowSetup};
 use crate::vk_ctx::VkContext;
 
 const SPV_RASTER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_vs.spv"));
@@ -113,6 +114,12 @@ pub const B_IN_COLOR: u32 = 49;
 pub const B_UV1: u32 = 50;
 pub const B_SAMPLED_DEPTH: u32 = 58;
 pub const B_SAMPLED_PICK: u32 = 59;
+/// The lights' shadow maps (raster_shadow.slang): the D32 array, its comparison sampler, the per-light and per-layer
+/// buffers.
+pub const B_SHADOW_MAP: u32 = 60;
+pub const B_SHADOW_CMP: u32 = 61;
+pub const B_SHADOW_LIGHTS: u32 = 62;
+pub const B_SHADOW_LAYERS: u32 = 63;
 pub const B_ATTR_TABLE: u32 = 82;
 pub const B_ATTR_DATA: u32 = 83;
 
@@ -183,6 +190,11 @@ pub fn descriptor_layout(textures: u32) -> Vec<LayoutEntry> {
         // Sampled depth & pick for the Material-mode GTAO + contact-shadow pass (fsGtao, Texture2D::Load).
         e(B_SAMPLED_DEPTH, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
         e(B_SAMPLED_PICK, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
+        // fsMaterial's shadow lookups (raster_shadow.slang); vsShadow reads the layers and lights
+        e(B_SHADOW_MAP, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
+        e(B_SHADOW_CMP, vk::DescriptorType::SAMPLER, 1, frag),
+        e(B_SHADOW_LIGHTS, sb, 1, all),
+        e(B_SHADOW_LAYERS, sb, 1, all),
         e(B_ATTR_TABLE, sb, 1, all),
         e(B_ATTR_DATA, sb, 1, all),
     ]
@@ -426,7 +438,8 @@ pub struct RasterUniforms {
     pub look: [f32; 4],
     /// x = 1 while the Line Style's pass runs on this frame: the pick target's z then carries the material + 1
     /// instead of the triangle, and Solid writes w (the decals' own 16:16 normal) for the pass's creases, which
-    /// Solid's decals then don't read (line_pick.slang). yzw unused.
+    /// Solid's decals then don't read (line_pick.slang). y = the frame's index (the shadow filter's rotation), z = 1
+    /// while the lights' shadow maps are drawn for this frame (raster_shadow.slang). w unused.
     pub line: [u32; 4],
 }
 
@@ -863,6 +876,8 @@ pub enum DrawKind {
     Mesh,
     /// A hair / curves mesh's segments as camera-facing ribbons (vsRibbon).
     Ribbon,
+    /// Triangles no camera sees that still cast: drawn into the shadow maps only (raster_shadow.rs).
+    ShadowOnly,
 }
 
 /// One mesh's draw: `instance_count` instances from gInstances[first_instance]; `vertex_count` = triangles * 3
@@ -932,6 +947,15 @@ pub struct RasterFrame<'a> {
     pub line: Option<LinePush>,
     /// The live view's smooth edges (a shared picture with them on): this frame's part in the mean.
     pub accum: Option<AccumStep>,
+    /// The shadow map layers to draw before the surfaces (`prepare_shadows`' list; None or empty: none changed).
+    pub shadows: Option<ShadowDraw<'a>>,
+}
+
+/// The shadow layers a frame draws again, and the light each layer of the atlas belongs to.
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowDraw<'a> {
+    pub layers: &'a [u32],
+    pub layer_light: &'a [u32],
 }
 
 struct RasterTargets {
@@ -1008,6 +1032,8 @@ pub struct RasterState {
     /// The live view's smooth edges (AccumGpu), made by the first shared frame with them on.
     accum: Option<AccumGpu>,
     accum_failed: bool,
+    /// The lights' shadow maps (raster_shadow.rs): always made (the set names its atlas); drawn only for Material.
+    shadow: ShadowGpu,
 }
 
 fn shader_module(ctx: &VkContext, spv: &[u8], what: &str) -> Result<vk::ShaderModule, String> {
@@ -1403,6 +1429,7 @@ impl RasterState {
             .push_constant_ranges(&pc);
         let pipe_layout = unsafe { dev.create_pipeline_layout(&pl_ci, None) }
             .map_err(|e| format!("raster create_pipeline_layout: {e}"))?;
+        let shadow = ShadowGpu::new(ctx, pipe_layout)?;
 
         let sizes = pool_sizes(&entries);
         let pool_ci = vk::DescriptorPoolCreateInfo::default()
@@ -1592,6 +1619,7 @@ impl RasterState {
             line_failed: false,
             accum: None,
             accum_failed: false,
+            shadow,
         })
     }
 
@@ -1818,6 +1846,8 @@ impl RasterState {
             (B_DECALS, sb(self.decal_buf.buffer)),
             (B_ATTR_TABLE, sb(b.attr_table)),
             (B_ATTR_DATA, sb(b.attr_data)),
+            (B_SHADOW_LIGHTS, sb(self.shadow.lights_buffer())),
+            (B_SHADOW_LAYERS, sb(self.shadow.layers_buffer())),
         ];
         let uniform = [(B_CAMERA, sb(b.camera)), (B_UNIFORMS, sb(self.ubo.buffer))];
         let sampled = |view: vk::ImageView, layout: vk::ImageLayout| {
@@ -1895,6 +1925,24 @@ impl RasterState {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&tex_infos),
         );
+        let shadow_map = [vk::DescriptorImageInfo::default()
+            .image_view(self.shadow.atlas_view())
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let shadow_cmp = [vk::DescriptorImageInfo::default().sampler(self.shadow.sampler)];
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(B_SHADOW_MAP)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&shadow_map),
+        );
+        writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.desc_set)
+                .dst_binding(B_SHADOW_CMP)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&shadow_cmp),
+        );
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
         if crate::vk_ctx::share_trace() {
             eprintln!(
@@ -1912,6 +1960,18 @@ impl RasterState {
 
     pub fn write_uniforms(&self, u: &RasterUniforms) {
         self.ubo.write_mapped(bytemuck::bytes_of(u));
+    }
+
+    /// This frame's shadow maps (raster_shadow.rs): writes the lights' and layers' buffers, (re)makes the atlas when
+    /// it is too small or of another side, and returns the layers to draw again. Before `bind` (a new atlas is a new
+    /// view), with no frame in flight.
+    pub fn prepare_shadows(&mut self, ctx: &VkContext, setup: &ShadowSetup, size: u32) -> Result<Vec<u32>, String> {
+        self.shadow.prepare(ctx, setup, size)
+    }
+
+    /// The shadow maps hold nothing trustworthy (a frame that was to draw them failed): all drawn again next time.
+    pub fn invalidate_shadows(&mut self) {
+        self.shadow.invalidate();
     }
 
     /// The prefiltered dome atlas (csPrefilterEnv): GGX bands + cosine irradiance of the current dome, recorded
@@ -1990,6 +2050,19 @@ impl RasterState {
                     self.record_prefilter(ctx, cmd);
                     self.env_key = Some(key);
                 }
+            }
+        }
+        // the lights' shadow maps whose casters, light or matrix changed, before the surfaces read them
+        if let Some(sd) = frame.shadows.filter(|s| !s.layers.is_empty()) {
+            let casters: Vec<(u32, u32, u32)> = frame
+                .draws
+                .iter()
+                .filter(|d| matches!(d.kind, DrawKind::Mesh | DrawKind::ShadowOnly))
+                .filter(|d| d.vertex_count > 0 && d.instance_count > 0)
+                .map(|d| (d.first_instance, d.instance_count, d.vertex_count))
+                .collect();
+            unsafe {
+                self.shadow.record(ctx, cmd, self.pipe_layout, self.desc_set, &casters, sd.layers, sd.layer_light);
             }
         }
         let t = self.targets.as_ref().unwrap();
@@ -2596,6 +2669,7 @@ impl RasterState {
         if let Some(t) = self.targets.take() {
             t.destroy(ctx);
         }
+        self.shadow.destroy(ctx);
         if let Some(b) = self.pick_rb.take() {
             b.destroy(ctx);
         }
@@ -3287,9 +3361,10 @@ mod tests {
     /// Every binding raster.slang's entry points reference (slangc -target spirv-asm, `Decorate .. Binding`):
     /// vsRaster 1 2 3 42 43, fsRaster 1 4 9 43, vsRibbon 1 2 3 43, fsMaterial 1 2 3 4 5 6 8 9 30 31 41 43 45,
     /// csPrefilterEnv 6 8 46, fsBackground 6 8 43 47, vsDecal 43 44, fsDecal 9 43 44 47 48 49, vsVolume 32 43,
-    /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59.
-    const SHADER_BINDINGS: [u32; 25] = [
-        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59, 82, 83,
+    /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59; the shadow maps (raster_shadow.slang): fsMaterial also
+    /// 60 61 62 63, vsShadow 1 2 3 5 63, fsShadow 4 9 31.
+    const SHADER_BINDINGS: [u32; 29] = [
+        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 58, 59, 60, 61, 62, 63, 82, 83,
     ];
 
     #[test]
@@ -3346,6 +3421,7 @@ mod tests {
         for e in descriptor_layout(MAX_BINDLESS_TEXTURES) {
             if e.ty == vk::DescriptorType::INPUT_ATTACHMENT
                 || e.ty == vk::DescriptorType::SAMPLED_IMAGE
+                || e.ty == vk::DescriptorType::SAMPLER
             {
                 assert_eq!(
                     e.stages,
@@ -3372,7 +3448,13 @@ mod tests {
             .filter(|e| e.ty == vk::DescriptorType::SAMPLED_IMAGE)
             .map(|e| e.binding)
             .collect();
-        assert_eq!(sampled, vec![B_SAMPLED_DEPTH, B_SAMPLED_PICK]);
+        assert_eq!(sampled, vec![B_SAMPLED_DEPTH, B_SAMPLED_PICK, B_SHADOW_MAP]);
+        let samplers: Vec<u32> = descriptor_layout(MAX_BINDLESS_TEXTURES)
+            .iter()
+            .filter(|e| e.ty == vk::DescriptorType::SAMPLER)
+            .map(|e| e.binding)
+            .collect();
+        assert_eq!(samplers, vec![B_SHADOW_CMP]);
     }
 
     #[test]
@@ -3384,7 +3466,7 @@ mod tests {
                 .find(|s| s.ty == t)
                 .map_or(0, |s| s.descriptor_count)
         };
-        assert_eq!(count(vk::DescriptorType::STORAGE_BUFFER), 15);
+        assert_eq!(count(vk::DescriptorType::STORAGE_BUFFER), 17);
         assert_eq!(count(vk::DescriptorType::UNIFORM_BUFFER), 2);
         assert_eq!(
             count(vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
@@ -3392,7 +3474,8 @@ mod tests {
         );
         assert_eq!(count(vk::DescriptorType::STORAGE_IMAGE), 1);
         assert_eq!(count(vk::DescriptorType::INPUT_ATTACHMENT), 3);
-        assert_eq!(count(vk::DescriptorType::SAMPLED_IMAGE), 2);
+        assert_eq!(count(vk::DescriptorType::SAMPLED_IMAGE), 3);
+        assert_eq!(count(vk::DescriptorType::SAMPLER), 1);
         let total: u32 = p.iter().map(|s| s.descriptor_count).sum();
         let want: u32 = l.iter().map(|e| e.count).sum();
         assert_eq!(total, want);
