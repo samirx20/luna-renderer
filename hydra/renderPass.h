@@ -89,6 +89,7 @@ private:
     std::vector<float> _rhiColor, _rhiDepth;
     std::vector<uint8_t> _rhiMask;
     std::vector<uint32_t> _rhiIds;
+    std::vector<uint32_t> _rhiAlone;  // the same with only the selected and hovered items drawn (rhi_mask.h)
     int64_t _rhiSerial = 0;
     bool _rhiShareFailed = false;  // Luna's images can't be shared here: every picture is the processor copy
     // The shared picture out (its serial; 0 none): Luna signalled its semReady once, and exactly one wait follows --

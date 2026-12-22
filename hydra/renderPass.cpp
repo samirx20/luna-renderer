@@ -2525,8 +2525,9 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
         f["colorPtr"] = VtValue(AsInt64(_rhiColor.data()));
         f["depthPtr"] = VtValue(AsInt64(_rhiDepth.data()));
     }
-    // the selection ring and the hover outline (Blender's outline: an id picture, then an edge detect in the view's
-    // pass): each pixel's item from Luna's pick target, flagged when it is under a selected or hovered path
+    // the selection ring and the hover outline (Blender's outline: an id picture of the picked items alone, then an edge
+    // detect in the view's pass): each pixel's item from Luna's pick target, once as the picture shows it and once with
+    // everything not selected or hovered left out, so an edge is the item's own and not that of what stands before it
     SdfPathVector const sel = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_selected"));
     SdfPathVector const hov = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_hovered"));
     int64_t maskPtr = 0;
@@ -2535,6 +2536,7 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
                      "frame only)\n", (long long)_rhiOut);
     if ((!sel.empty() || !hov.empty()) && rt_pick_prepare(_rt, w, h, viewF.GetArray(), projF.GetArray())) {
         r3d_rt::MaskFlags flags;
+        std::vector<uint32_t> others;
         for (auto const &[oid, meta] : _objMeta) {
             uint8_t fl = 0;
             for (SdfPath const &p : sel)
@@ -2542,13 +2544,27 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             for (SdfPath const &p : hov)
                 if (meta.meshPath.HasPrefix(p)) fl |= 2;
             if (fl) flags[oid] = fl;
+            else others.push_back(oid);
         }
         if (!flags.empty()) {
             _rhiIds.resize(size_t(w) * h * 4);
-            if (rt_pick_region(_rt, 0, 0, w, h, _rhiIds.data(), nullptr) &&
-                r3d_rt::build_outline_mask(_rhiIds.data(), size_t(w) * h, RT_PICK_NONE, RT_PICK_ID_MASK, flags,
-                                           _rhiMask))
-                maskPtr = AsInt64(_rhiMask.data());
+            if (rt_pick_region(_rt, 0, 0, w, h, _rhiIds.data(), nullptr)) {
+                // the second picture only when a flagged item shows at all, and something else could hide it
+                bool shows = false;
+                for (size_t i = 0; i < size_t(w) * h && !shows; ++i)
+                    shows = _rhiIds[i * 4] != RT_PICK_NONE && flags.count(_rhiIds[i * 4] & RT_PICK_ID_MASK) != 0;
+                uint32_t const *alone = _rhiIds.data();
+                if (shows && !others.empty()) {
+                    _rhiAlone.resize(size_t(w) * h * 4);
+                    if (rt_pick_prepare_hiding(_rt, w, h, viewF.GetArray(), projF.GetArray(), others.data(),
+                                               uint32_t(others.size())) &&
+                        rt_pick_region(_rt, 0, 0, w, h, _rhiAlone.data(), nullptr))
+                        alone = _rhiAlone.data();
+                }
+                if (shows && r3d_rt::build_outline_mask(alone, _rhiIds.data(), size_t(w) * h, RT_PICK_NONE,
+                                                        RT_PICK_ID_MASK, flags, _rhiMask))
+                    maskPtr = AsInt64(_rhiMask.data());
+            }
         }
     }
     f["maskPtr"] = VtValue(maskPtr);
