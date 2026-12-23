@@ -116,7 +116,7 @@ ShadowVsOut vsShadowRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanIns
     uint widen = max(gPush.every, 1u);
     // one of each `widen` segments, not always the same: strands of 7 segments, every 7th drawn, would be all roots
     uint run = vid / 6u;
-    GpuCurveSegment s = gCvSegments[instCurveBase(inst) + run * widen + ((run * 2654435769u) >> 16u) % widen];
+    GpuCurveSegment s = cvLoad(gCvSegments, instCurveBase(inst), run * widen + ((run * 2654435769u) >> 16u) % widen);
     float4 p0 = s.p[0], p1 = s.p[1], p2 = s.p[2], p3 = s.p[3];
     cvToBezier(cvSegBasis(s), p0, p1, p2, p3);
     float3 a = xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, p0.xyz);

@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::env;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -18,34 +20,39 @@ fn find_slangc() -> PathBuf {
     PathBuf::from("slangc")
 }
 
-/// One slangc run: a kernel's file, entry, stage, output name and defines. `ray_query`: the hardware RayQuery
-/// capability (off for the soft kernels, LUNA_SOFT_RT: soft_rt.slang walks the CWBVH buffer instead).
+/// One slangc run: its source, the folder its `#include`s are also looked for in, its arguments and the file it makes.
 struct Job {
-    file: String,
-    entry: String,
-    stage: String,
+    src: PathBuf,
+    include: PathBuf,
+    args: Vec<String>,
     out_name: String,
-    defines: Vec<String>,
-    ray_query: bool,
 }
 
-fn job(file: &str, entry: &str, stage: &str, out_name: &str, defines: &[&str], ray_query: bool) -> Job {
-    Job {
-        file: file.to_string(),
-        entry: entry.to_string(),
-        stage: stage.to_string(),
-        out_name: out_name.to_string(),
-        defines: defines.iter().map(|d| d.to_string()).collect(),
-        ray_query,
+/// slangc's arguments for a stage of a Slang file. `ray_query`: the hardware RayQuery capability (off for what also runs on
+/// a GPU without ray tracing: the soft kernels, LUNA_SOFT_RT, whose soft_rt.slang walks the CWBVH buffer instead, and every
+/// raster stage).
+fn job(shader_dir: &Path, file: &str, entry: &str, stage: &str, out_name: &str, defines: &[&str], ray_query: bool) -> Job {
+    let src = shader_dir.join(file);
+    println!("cargo:rerun-if-changed={}", src.display());
+    let mut args: Vec<String> = ["-target", "spirv", "-profile", "spirv_1_6"].map(String::from).to_vec();
+    if ray_query {
+        args.extend(["-capability", "spvRayQueryKHR"].map(String::from));
     }
+    args.extend(["-capability", "spvShaderNonUniformEXT", "-capability", "spvGroupNonUniformBallot"].map(String::from));
+    args.extend(["-entry", entry, "-stage", stage, "-fvk-use-entrypoint-name", "-matrix-layout-column-major", "-O3"].map(String::from));
+    args.extend(keep_calls().map(String::from));
+    args.extend(defines.iter().map(|d| format!("-D{d}")));
+    Job { src, include: shader_dir.to_path_buf(), args, out_name: out_name.to_string() }
 }
 
 /// Every job, several slangc runs side by side (the soft kernels doubled the count): the cores, at most 6 (a wavefront
 /// kernel's compile is large; a 16 GB machine builds other crates beside it), or LUNA_SLANG_JOBS.
-fn run_jobs(slangc: &Path, shader_dir: &Path, out_dir: &Path, jobs: Vec<Job>) {
+fn run_jobs(slangc: &Path, out_dir: &Path, jobs: Vec<Job>) {
     println!("cargo:rerun-if-env-changed=LUNA_SLANG_JOBS");
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let width = env::var("LUNA_SLANG_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(cores.min(6)).max(1);
+    let compiler = compiler_mark(slangc);
+    let (all, made) = (jobs.len(), std::sync::atomic::AtomicUsize::new(0));
     let queue = std::sync::Mutex::new(jobs.into_iter());
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..width)
@@ -53,8 +60,9 @@ fn run_jobs(slangc: &Path, shader_dir: &Path, out_dir: &Path, jobs: Vec<Job>) {
                 s.spawn(|| loop {
                     let next = queue.lock().unwrap().next();
                     let Some(j) = next else { break };
-                    let d: Vec<&str> = j.defines.iter().map(String::as_str).collect();
-                    compile_shader_stage(slangc, shader_dir, out_dir, &j.file, &j.entry, &j.stage, &j.out_name, &d, j.ray_query);
+                    if compile(slangc, compiler, out_dir, &j) {
+                        made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 })
             })
             .collect();
@@ -64,86 +72,92 @@ fn run_jobs(slangc: &Path, shader_dir: &Path, out_dir: &Path, jobs: Vec<Job>) {
             }
         }
     });
+    eprintln!("shaders: {} of {all} compiled, the rest as they were", made.into_inner());
 }
 
-/// A compute or raygen kernel (the SER shade kernels are `raygeneration`).
-#[allow(clippy::too_many_arguments)]
-fn compile_shader_stage(
-    slangc: &Path,
-    shader_dir: &Path,
-    out_dir: &Path,
-    file: &str,
-    entry: &str,
-    stage: &str,
-    out_name: &str,
-    defines: &[&str],
-    ray_query: bool,
-) {
-    let src = shader_dir.join(file);
-    let dst = out_dir.join(out_name);
-    println!("cargo:rerun-if-changed={}", src.display());
-    let mut cmd = Command::new(slangc);
-    cmd.arg(&src).arg("-I").arg(shader_dir).arg("-target").arg("spirv").arg("-profile").arg("spirv_1_6");
-    if ray_query {
-        cmd.arg("-capability").arg("spvRayQueryKHR");
+/// Makes the job's file, unless the one in OUT_DIR was made of the same (`key_of`, kept beside it). True: slangc ran.
+fn compile(slangc: &Path, compiler: Option<u64>, out_dir: &Path, j: &Job) -> bool {
+    let dst = out_dir.join(&j.out_name);
+    let kept = out_dir.join(format!("{}.key", j.out_name));
+    let key = key_of(compiler, j);
+    if key.is_some() && dst.is_file() && std::fs::read_to_string(&kept).ok() == key {
+        return false;
     }
-    cmd.arg("-capability")
-        .arg("spvShaderNonUniformEXT")
-        .arg("-capability")
-        .arg("spvGroupNonUniformBallot")
-        .arg("-entry")
-        .arg(entry)
-        .arg("-stage")
-        .arg(stage)
-        .arg("-fvk-use-entrypoint-name")
-        .arg("-matrix-layout-column-major")
-        .arg("-O3");
-    for d in defines {
-        cmd.arg(format!("-D{d}"));
-    }
-    let status = cmd
-        .arg("-o")
-        .arg(&dst)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run slangc ({}): {e}", slangc.display()));
-    assert!(
-        status.success(),
-        "slangc failed compiling {} ({})",
-        src.display(),
-        entry
-    );
-}
-
-/// A raster.slang stage (vertex / fragment / its prefilter compute): no ray-query capability, so it also runs on GPUs
-/// without hardware RT.
-fn compile_graphics_shader(slangc: &Path, shader_dir: &Path, out_dir: &Path, file: &str, entry: &str, stage: &str, out_name: &str) {
-    let src = shader_dir.join(file);
-    let dst = out_dir.join(out_name);
-    println!("cargo:rerun-if-changed={}", src.display());
+    // (a run that is stopped halfway leaves no key)
+    let _ = std::fs::remove_file(&kept);
     let status = Command::new(slangc)
-        .arg(&src)
+        .arg(&j.src)
         .arg("-I")
-        .arg(shader_dir)
-        .arg("-target")
-        .arg("spirv")
-        .arg("-profile")
-        .arg("spirv_1_6")
-        .arg("-capability")
-        .arg("spvShaderNonUniformEXT")
-        .arg("-capability")
-        .arg("spvGroupNonUniformBallot")
-        .arg("-entry")
-        .arg(entry)
-        .arg("-stage")
-        .arg(stage)
-        .arg("-fvk-use-entrypoint-name")
-        .arg("-matrix-layout-column-major")
-        .arg("-O3")
+        .arg(&j.include)
+        .args(&j.args)
         .arg("-o")
         .arg(&dst)
         .status()
         .unwrap_or_else(|e| panic!("failed to run slangc ({}): {e}", slangc.display()));
-    assert!(status.success(), "slangc failed compiling {} ({entry}, {stage})", src.display());
+    assert!(status.success(), "slangc failed compiling {} ({})", j.src.display(), j.args.join(" "));
+    // (not kept when a source was saved meanwhile)
+    if let Some(k) = key.filter(|k| key_of(compiler, j).as_ref() == Some(k)) {
+        let _ = std::fs::write(&kept, k);
+    }
+    true
+}
+
+/// Which slangc this is: every file beside it, with its size and time. None: one found on the PATH, which is not known.
+fn compiler_mark(slangc: &Path) -> Option<u64> {
+    let mut files: Vec<_> = std::fs::read_dir(slangc.parent().filter(|p| p.is_dir() && slangc.is_file())?)
+        .ok()?
+        .flatten()
+        .filter_map(|f| f.metadata().ok().filter(|m| m.is_file()).map(|m| (f.file_name(), m.len(), m.modified().ok())))
+        .collect();
+    files.sort();
+    let mut h = DefaultHasher::new();
+    files.hash(&mut h);
+    Some(h.finish())
+}
+
+/// What a job's file is made of: the compiler, the arguments, and its source with all it includes. None: not to be known
+/// (a file that can't be read, or a module, which is not looked into): such a job always runs.
+fn key_of(compiler: Option<u64>, j: &Job) -> Option<String> {
+    let mut h = DefaultHasher::new();
+    (compiler?, &j.args).hash(&mut h);
+    let (mut todo, mut seen) = (vec![j.src.clone()], HashSet::new());
+    while let Some(f) = todo.pop() {
+        if !seen.insert(f.canonicalize().ok()?) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&f).ok()?;
+        text.hash(&mut h);
+        for line in text.lines().map(str::trim_start) {
+            if ["import ", "__include ", "implementing ", "__exported "].iter().any(|w| line.starts_with(w)) {
+                return None;
+            }
+            let Some(rest) = line.strip_prefix('#').map(str::trim_start).and_then(|l| l.strip_prefix("include")) else { continue };
+            let name = rest.trim_start().strip_prefix('"')?.split('"').next()?;
+            todo.push([f.parent()?.join(name), j.include.join(name)].into_iter().find(|p| p.is_file())?);
+        }
+    }
+    Some(format!("{:016x}", h.finish()))
+}
+
+/// `ROSTRUM_RT_KEEP_CALLS=1`: common.slang's RT_CALL functions stay functions (a build to measure compile times with).
+fn keep_calls() -> Option<&'static str> {
+    println!("cargo:rerun-if-env-changed=ROSTRUM_RT_KEEP_CALLS");
+    env::var("ROSTRUM_RT_KEEP_CALLS").is_ok_and(|v| v == "1").then_some("-DRT_KEEP_CALLS=1")
+}
+
+/// A clay's sculpt kernels, the core's own files (core/shaders/sculpt, GLSL): one source for both.
+fn clay_jobs(manifest: &Path) -> Vec<Job> {
+    let dir = manifest.join("../../core/shaders/sculpt");
+    for shared in ["clay_common.glsl", "clay_field.glsl"] {
+        println!("cargo:rerun-if-changed={}", dir.join(shared).display());
+    }
+    let one = |name: &str| {
+        let src = dir.join(format!("{name}.comp"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        let args = ["-lang", "glsl", "-target", "spirv", "-profile", "spirv_1_3", "-stage", "compute", "-entry", "main"].map(String::from).to_vec();
+        Job { src, include: dir.clone(), args, out_name: format!("clay_{name}.spv") }
+    };
+    ["brick_dab", "brick_commit", "brick_extract", "brick_draw"].map(one).into_iter().collect()
 }
 
 /// The shade kernels built a second time as SER raygen kernels (ser.rs SER_SHADE_SPV lists the same).
@@ -188,7 +202,10 @@ fn main() {
         "GUIDE_BIND_SAMPLES=47",
         "GUIDE_BIND_SAMPLE_COUNT=48",
     ];
-    let shaders: [(&str, &str, &str, &[&str]); 104] = [
+    let shaders: [(&str, &str, &str, &[&str]); 109] = [
+        // the first Rendered pictures of a new machine, while its driver compiles the rest (first_light.rs)
+        ("first_light.slang", "csFirstLight", "first_light.spv", &[]),
+        ("first_light.slang", "csFirstLight", "first_light_strands.spv", &["FL_STRANDS=1"]),
         ("gbuffer.slang", "csGBuffer", "gbuffer.spv", &["RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiInitial", "restir_di_initial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiTemporal", "restir_di_temporal.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
@@ -493,17 +510,21 @@ fn main() {
         ("subdiv_dice.slang", "csSdDispApply", "sd_disp_apply.spv", &[]),
         ("subdiv_dice.slang", "csSdDispNormalAccum", "sd_disp_normal_accum.spv", &[]),
         ("subdiv_dice.slang", "csSdDispNormalFinal", "sd_disp_normal_final.spv", &[]),
+        // hair on skin that moves, posed on the card (strand_ride.rs, its own set)
+        ("strand_ride.slang", "csStrandRide", "strand_ride.spv", &[]),
+        ("strand_ride.slang", "csStrandBoxes", "strand_boxes.spv", &[]),
+        ("strand_ride.slang", "csStrandRest", "strand_rest.spv", &[]),
     ];
 
-    let mut jobs: Vec<Job> = Vec::new();
+    let mut jobs = clay_jobs(&manifest);
     for (file, entry, out_name, defines) in shaders {
         if shader_dir.join(file).exists() {
-            jobs.push(job(file, entry, "compute", out_name, defines, true));
+            jobs.push(job(&shader_dir, file, entry, "compute", out_name, defines, true));
             // LUNA-NEXT rank 9: the same kernel for a GPU without hardware ray tracing, `soft_<name>.spv`: RayQuery is
             // soft_rt.slang's walk of the CWBVH buffer at binding 0 (renderer.rs picks these when the device has no RT)
             let mut d: Vec<&str> = defines.to_vec();
             d.push("LUNA_SOFT_RT=1");
-            jobs.push(job(file, entry, "compute", &format!("soft_{out_name}"), &d, false));
+            jobs.push(job(&shader_dir, file, entry, "compute", &format!("soft_{out_name}"), &d, false));
         }
     }
 
@@ -514,12 +535,11 @@ fn main() {
         let mut d: Vec<&str> = defines.to_vec();
         d.push("WF_SER=1");
         let ser_name = out_name.replace(".spv", "_ser.spv");
-        jobs.push(job(file, "rgWfShade", "raygeneration", &ser_name, &d, true));
+        jobs.push(job(&shader_dir, file, "rgWfShade", "raygeneration", &ser_name, &d, true));
     }
-    run_jobs(&slangc, &shader_dir, &out_dir, jobs);
 
     // Luna Raster (raster.rs): the viewport's solid / wireframe / material / pick pass, hair ribbons, and the
-    // deferred subpass (dome behind, depth decals, VDB proxies). All made into pipelines once at startup.
+    // deferred subpass (dome behind, depth decals, VDB proxies). Each made into a pipeline when first drawn with.
     for (entry, stage, out_name) in [
         ("vsRaster", "vertex", "raster_vs.spv"),
         ("fsRaster", "fragment", "raster_fs.spv"),
@@ -539,16 +559,57 @@ fn main() {
         ("vsShadowRibbon", "vertex", "raster_shadow_ribbon_vs.spv"),
         ("fsShadow", "fragment", "raster_shadow_fs.spv"),
     ] {
-        compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster.slang", entry, stage, out_name);
+        jobs.push(job(&shader_dir, "raster.slang", entry, stage, out_name, &[], false));
+    }
+    // Material's small shader (raster_pipes.rs MeshCore): the core shade kernels' switches, no node graphs. It is all a scene
+    // of plain materials needs, and what a new machine shows while the whole one compiles.
+    let core = ["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=0", "RT_BSDF_CORE=1", "RT_ENABLE_HAIR=0"];
+    jobs.push(job(&shader_dir, "raster.slang", "fsMaterial", "fragment", "raster_material_core_fs.spv", &core, false));
+    // Skinned meshes bent on Luna's card (deform_gpu.rs): the core's own kernels in the layout they keep for Luna, then the
+    // pack into the vertex buffer. Compute only, no ray query.
+    let deform = "../../../core/shaders/deform";
+    println!("cargo:rerun-if-changed={}", shader_dir.join(deform).join("deform_common.slang").display());
+    for (file, entry, out_name) in [
+        ("deform_skin", "skinMain", "rig_skin.spv"),
+        ("deform_mush", "mushCopy", "rig_mush_copy.spv"),
+        ("deform_mush", "mushSmooth", "rig_mush_smooth.spv"),
+        ("deform_mush", "mushApply", "rig_mush_apply.spv"),
+        ("deform_jiggle", "jiggleMain", "rig_jiggle.spv"),
+        ("deform_normals", "normalsMain", "rig_normals.spv"),
+    ] {
+        jobs.push(job(&shader_dir, &format!("{deform}/{file}.slang"), entry, "compute", out_name, &[], false));
+    }
+    jobs.push(job(&shader_dir, "rig_pack.slang", "csRigPack", "compute", "rig_pack.spv", &[], false));
+    // a drag of a mesh's own points, edges and faces (grab.rs)
+    for (entry, out_name) in [
+        ("csGrabPoints", "grab_points.spv"),
+        ("csGrabFaces", "grab_faces.spv"),
+        ("csGrabPlaces", "grab_places.spv"),
+        ("csGrabTangents", "grab_tangents.spv"),
+    ] {
+        jobs.push(job(&shader_dir, "grab.slang", entry, "compute", out_name, &[], false));
+    }
+    // a deforming mesh at a time of the shutter (shutter.rs)
+    jobs.push(job(&shader_dir, "shutter.slang", "csShutter", "compute", "shutter.spv", &[], false));
+    // and what those points do to the hair on them (groom_frames.rs)
+    jobs.push(job(&shader_dir, "groom_frames.slang", "csGroomFrames", "compute", "groom_frames.spv", &[], false));
+    // The selection's and the hover's mask (outline.rs), by raster.slang's own vertex code.
+    for (entry, stage, out_name) in [
+        ("vsOutline", "vertex", "outline_vs.spv"),
+        ("vsOutlineRibbon", "vertex", "outline_ribbon_vs.spv"),
+        ("fsOutline", "fragment", "outline_fs.spv"),
+    ] {
+        jobs.push(job(&shader_dir, "outline.slang", entry, stage, out_name, &[], false));
     }
     // The Line Style's viewport pass (line_gpu.rs) over Luna Raster's targets: compute only, no ray query.
     for (entry, out_name) in [("csLineEdges", "line_edges_cs.spv"), ("csLineComposite", "line_composite_cs.spv")] {
-        compile_graphics_shader(&slangc, &shader_dir, &out_dir, "line_style.slang", entry, "compute", out_name);
+        jobs.push(job(&shader_dir, "line_style.slang", entry, "compute", out_name, &[], false));
     }
     // ... and over the live Rendered view: the path tracer's passes packed into the pick texel it reads (LinePtGpu).
-    compile_graphics_shader(&slangc, &shader_dir, &out_dir, "line_pack.slang", "csLinePack", "compute", "line_pack_cs.spv");
+    jobs.push(job(&shader_dir, "line_pack.slang", "csLinePack", "compute", "line_pack_cs.spv", &[], false));
     // Luna Raster's smooth edges in the live view (raster.rs AccumGpu): a still camera's frames folded into a mean.
-    compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster_accum.slang", "csRasterAccum", "compute", "raster_accum_cs.spv");
+    jobs.push(job(&shader_dir, "raster_accum.slang", "csRasterAccum", "compute", "raster_accum_cs.spv", &[], false));
+    run_jobs(&slangc, &out_dir, jobs);
 
     // Optional native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction C++ bridge
     println!("cargo::rustc-check-cfg=cfg(have_dlss_rr)");

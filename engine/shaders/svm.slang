@@ -394,6 +394,92 @@ float svmWave(float3 p, uint mode, float scale, float distortion, float detail, 
     return 0.5 + 0.5 * sin(n - PI * 0.5);
 }
 
+// ---- a groom's strand data (core stage_items.cpp strand_info), worked out where it is read ----
+// A groom that carries `rostrumStrandSeed` has no arrays of it: its strands say how long, how thick and where they are, its
+// seed gives each strand its random number. Names as FNV-1a-64, low word first.
+static const uint2 STRAND_SEED = uint2(0x8847A726u, 0xCDF682F7u);
+static const uint2 STRAND_ALONG = uint2(0xEA1BA250u, 0x3CCA96F3u);
+static const uint2 STRAND_RANDOM = uint2(0xE8B75724u, 0xBF6FF11Eu);
+static const uint2 STRAND_ROOT = uint2(0x5F88053Fu, 0x22DF5FA3u);
+static const uint2 STRAND_LENGTH = uint2(0x469B882Bu, 0x48D5AE03u);
+static const uint2 STRAND_WIDTH = uint2(0xA5487F15u, 0xE3B87997u);
+static const uint STRAND_MOST = 64u;  // the points of the longest strand without arrays (stage_items.cpp kFewPoints)
+
+// h * 1099511628211 (FNV's prime, 2^40 + 435), 64 bits as (low, high)
+uint2 strandFnv(uint2 h) {
+    uint a = (h.x & 0xFFFFu) * 435u;
+    uint b = (h.x >> 16u) * 435u + (a >> 16u);
+    return uint2((b << 16u) | (a & 0xFFFFu), h.y * 435u + (b >> 16u) + (h.x << 8u));
+}
+
+// Segment i's length from control point to control point, between its two ends.
+float strandChord(uint base, uint i) {
+    GpuCurveSegment s = cvLoad(gCvSegments, base, i);
+    uint basis = cvSegBasis(s);
+    if (basis == CV_BASIS_LINEAR) return distance(s.p[0].xyz, s.p[1].xyz);
+    if (basis != CV_BASIS_BEZIER) return distance(s.p[1].xyz, s.p[2].xyz);
+    return distance(s.p[0].xyz, s.p[1].xyz) + distance(s.p[1].xyz, s.p[2].xyz) + distance(s.p[2].xyz, s.p[3].xyz);
+}
+
+bool strandAttribute(HitSurface hit, uint hashLo, uint hashHi, out float4 val, out uint comps) {
+    val = float4(0.0, 0.0, 0.0, 1.0);
+    comps = 0u;
+    if (!hit.isHair) return false;
+    uint2 name = uint2(hashLo, hashHi);
+    bool random = all(name == STRAND_RANDOM), root = all(name == STRAND_ROOT), width = all(name == STRAND_WIDTH);
+    bool along = all(name == STRAND_ALONG), len = all(name == STRAND_LENGTH);
+    if (!(random || root || width || along || len)) return false;
+    float4 seed;
+    uint four;
+    if (!sampleMeshAttribute(hit, STRAND_SEED.x, STRAND_SEED.y, seed, four)) return false;
+    comps = root ? 3u : 1u;
+    float v = 0.0;
+    if (random) {
+        uint4 s = uint4(seed + 0.5);  // 16 bits each, the lowest first
+        uint2 h = uint2(s.x | (s.y << 16u), s.z | (s.w << 16u));
+        for (uint b = 0u; b < 8u; ++b) {
+            h.x ^= b < 4u ? (hit.strand >> (8u * b)) & 0xFFu : 0u;
+            h = strandFnv(h);
+        }
+        h.x ^= h.y >> 1u;
+        v = float(h.y) * (1.0 / 4294967296.0) + float(h.x >> 11u) * (1.0 / 9007199254740992.0);
+    } else {
+        uint base = instCurveBase(gInstances[hit.instanceIdx]);
+        if (width) {
+            GpuCurveSegment s = cvLoad(gCvSegments, base, hit.strandSeg);
+            uint basis = cvSegBasis(s);
+            bool window = basis == CV_BASIS_BSPLINE || basis == CV_BASIS_CATMULL_ROM;
+            float2 ends = window ? float2(s.p[1].w, s.p[2].w) : float2(s.p[0].w, s.p[3].w);
+            v = 2.0 * lerp(ends.x, ends.y, saturate(hit.strandU));
+        } else {
+            uint first = hit.strandSeg;
+            for (uint k = 0u; k < STRAND_MOST && first > 0u; ++k) {
+                if ((cvLoadBasisStrand(gCvSegments, base, first - 1u) >> 2u) != hit.strand) break;
+                --first;
+            }
+            if (root) {
+                GpuCurveSegment s = cvLoad(gCvSegments, base, first);
+                uint basis = cvSegBasis(s);
+                bool window = basis == CV_BASIS_BSPLINE || basis == CV_BASIS_CATMULL_ROM;
+                val = float4(window ? s.p[1].xyz : s.p[0].xyz, 1.0);
+                return true;
+            }
+            // (a mesh's first control point lies right after its last segment: strand_rows.rs)
+            uint end = min(gCvSegments[base].x, first + STRAND_MOST);
+            float before = 0.0, whole = 0.0;
+            for (uint i = first; i < end; ++i) {
+                if ((cvLoadBasisStrand(gCvSegments, base, i) >> 2u) != hit.strand) break;
+                float c = strandChord(base, i);
+                before += i < hit.strandSeg ? c : (i == hit.strandSeg ? c * saturate(hit.strandU) : 0.0);
+                whole += c;
+            }
+            v = len ? whole : (whole > 0.0 ? before / whole : 0.0);
+        }
+    }
+    val = float4(v, v, v, 1.0);
+    return true;
+}
+
 float4 svmSampleImage(float2 uv, uint subOp, uint dataOff, HitSurface hit) {
     uint texId = dataOff;
     float2 sampUv = uv;
@@ -599,8 +685,9 @@ float4 svmRunGraph(
                 float h = clamp(svmHash31(float3(colIdx, row, 17.3)) + bias * 0.5, 0.0, 1.0);
                 float mFac = isMortar ? 1.0 : 0.0;
                 // The mortar's share of the pixel (the ray cone's width), not a hard line hit or missed; courses and
-                // bricks fade to the wall's mean before they are finer than the pixels (rayConeOctaveWeight, as the
-                // noise's octaves): a far wall drew a plaid of beats (2026-12-23). The Quick view's Brick does the same.
+                // bricks fade to the wall's mean before they are finer than the cone (rayConeOctaveWeight, as the noise's
+                // octaves). It acts where few samples or a wide cone read the wall: a first pass, a wall seen after a rough
+                // bounce. A final's camera cone is 1 / sqrt(samples) of a pixel (tex_cone_pixel_scale): its samples average.
                 float2 foot = gRcFootprint * sc * perMetre;
                 if (foot.x > 0.0 && foot.y > 0.0) {
                     float wy = rayConeOctaveWeight(foot.y, 1.0 / rowH);
@@ -892,6 +979,7 @@ float4 svmRunGraph(
                 float4 val = ins.p1;
                 uint comps = 4u;
                 bool found = sampleMeshAttribute(hit, hashLo, hashHi, val, comps);
+                if (!found) found = strandAttribute(hit, hashLo, hashHi, val, comps);
                 if (!found && ins.p0.y > 0.5) {
                     val = float4(hit.displayColor, hit.vertexColor.a);
                     comps = 3u;

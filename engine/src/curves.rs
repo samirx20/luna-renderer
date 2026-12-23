@@ -11,6 +11,8 @@
 //!   - `Tubes`: 3-sided prism tubes, made from the segments (`tubes`) when the path tracer first needs them: no ray
 //!     tracing hardware, `ROSTRUM_RT_CURVES=tubes`, or strands that glow (the light sampler picks triangles). They
 //!     take 264 bytes a segment in RAM and again on the card, so nothing else makes them.
+//!
+//! The card holds them packed (strand_rows.rs), and is the only one that does once they are uploaded.
 
 use crate::mem::GpuBuffer;
 use crate::types::{pack_vertex_color, unpack_vertex_color, GpuVertex};
@@ -66,51 +68,6 @@ pub fn strand_range(flags: u32) -> (f32, f32) {
 
 pub fn is_ribbon(s: &GpuCurveSegment) -> bool {
     (s.flags & 1) == SHAPE_RIBBON
-}
-
-/// A mesh's segments where Hydra laid them, given back when the last device lets go of them (`rt_set_mesh_curves`).
-pub struct SharedSegments {
-    at: *const GpuCurveSegment,
-    count: usize,
-    owner: *mut std::ffi::c_void,
-    release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
-}
-
-// SAFETY: only read, and the host keeps them unchanged until `release`, which it takes from any thread.
-unsafe impl Send for SharedSegments {}
-unsafe impl Sync for SharedSegments {}
-
-impl SharedSegments {
-    /// # Safety
-    /// `at` holds `count` segments (or is null: none) that stay there, unchanged, until `release(owner)`.
-    pub unsafe fn new(
-        at: *const GpuCurveSegment,
-        count: usize,
-        owner: *mut std::ffi::c_void,
-        release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
-    ) -> Self {
-        SharedSegments { at, count: if at.is_null() { 0 } else { count }, owner, release }
-    }
-}
-
-impl std::ops::Deref for SharedSegments {
-    type Target = [GpuCurveSegment];
-    fn deref(&self) -> &[GpuCurveSegment] {
-        if self.count == 0 {
-            return &[];
-        }
-        // SAFETY: `new`'s promise
-        unsafe { std::slice::from_raw_parts(self.at, self.count) }
-    }
-}
-
-impl Drop for SharedSegments {
-    fn drop(&mut self) {
-        if let Some(release) = self.release {
-            // SAFETY: once, and nothing reads them any more
-            unsafe { release(self.owner) }
-        }
-    }
 }
 
 type V4 = [f32; 4];
@@ -257,11 +214,11 @@ pub fn curve_path_from_env(v: Option<&str>) -> Option<CurvePath> {
 
 /// A mesh's curve path: no segments or no ray tracing = its tubes; the hardware path where the device has it (and it
 /// is wanted) and no segment is a ribbon (swept spheres are round); else the analytic segments.
-pub fn choose_curve_path(segs: &[GpuCurveSegment], caps: CurveCaps, forced: Option<CurvePath>) -> CurvePath {
-    if segs.is_empty() || !caps.ray_tracing {
+pub fn choose_curve_path(segs: u32, ribbon: bool, caps: CurveCaps, forced: Option<CurvePath>) -> CurvePath {
+    if segs == 0 || !caps.ray_tracing {
         return CurvePath::Tubes;
     }
-    let lss_ok = caps.lss && !segs.iter().any(is_ribbon);
+    let lss_ok = caps.lss && !ribbon;
     match forced {
         Some(CurvePath::Tubes) => CurvePath::Tubes,
         Some(CurvePath::Analytic) => CurvePath::Analytic,
@@ -334,6 +291,92 @@ pub fn build_input(ctx: &crate::vk_ctx::VkContext, traced: &[GpuCurveSegment], p
 /// basis the same way): a Bezier span is three control points long, every other segment one.
 pub fn ribbon_steps(segs: &[GpuCurveSegment]) -> u32 {
     if segs.first().is_some_and(|s| s.basis() == BASIS_BEZIER) { 3 } else { 1 }
+}
+
+/// What a view that draws strands small needs to know of a groom.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StrandShape {
+    /// Segments a strand, when every strand has as many (0: not so, and the view draws every one).
+    pub per: u32,
+    /// How long the longest strand is, from segment end to segment end.
+    pub length: f32,
+    /// The box of all of them, their thickness with them (min, max).
+    pub bounds: [f32; 6],
+}
+
+/// A coat cut between its strands into parts of `each` segments or a few more, and what `work` makes of each part (the
+/// place of its first segment, its segments), in their order: side by side once there is more than one.
+pub fn by_strands<T: Send>(segs: &[GpuCurveSegment], each: usize, work: impl Fn(usize, &[GpuCurveSegment]) -> T + Sync) -> Vec<T> {
+    let mut parts = vec![];
+    let mut from = 0;
+    while from < segs.len() {
+        let mut to = from.saturating_add(each.max(1)).min(segs.len());
+        while to < segs.len() && segs[to].basis_strand >> 2 == segs[to - 1].basis_strand >> 2 {
+            to += 1;
+        }
+        parts.push((from, &segs[from..to]));
+        from = to;
+    }
+    if parts.len() < 2 {
+        return parts.into_iter().map(|(at, part)| work(at, part)).collect();
+    }
+    let work = &work;
+    std::thread::scope(|s| {
+        let made: Vec<_> = parts.into_iter().map(|(at, part)| s.spawn(move || work(at, part))).collect();
+        made.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
+/// How many of `n` segments a thread takes: fewer than this are not worth one.
+pub fn segs_a_thread(n: usize) -> usize {
+    n.div_ceil(crate::tex_cache::worker_threads()).max(16384)
+}
+
+pub fn strand_shape(segs: &[GpuCurveSegment]) -> StrandShape {
+    strand_shape_in(segs, segs_a_thread(segs.len()))
+}
+
+/// `strand_shape`, in parts of `each` segments: the same whatever they are.
+fn strand_shape_in(segs: &[GpuCurveSegment], each: usize) -> StrandShape {
+    let Some(last) = segs.last() else { return StrandShape::default() };
+    let strands = (last.basis_strand >> 2) as usize + 1;
+    let per = segs.len() / strands;
+    let whole = per * strands == segs.len();
+    let parts = by_strands(segs, each, |at, part| {
+        let even = whole && part.iter().enumerate().all(|(i, s)| (s.basis_strand >> 2) as usize == (at + i) / per);
+        (even, extent(part))
+    });
+    let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+    let (mut even, mut longest) = (true, 0.0f32);
+    for (e, (length, bounds)) in parts {
+        even &= e;
+        longest = longest.max(length);
+        for k in 0..3 {
+            b[k] = b[k].min(bounds[k]);
+            b[3 + k] = b[3 + k].max(bounds[3 + k]);
+        }
+    }
+    StrandShape { per: if even { per as u32 } else { 0 }, length: longest, bounds: b }
+}
+
+/// The longest strand's length, and the box of all.
+fn extent(segs: &[GpuCurveSegment]) -> (f32, [f32; 6]) {
+    let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
+    let (mut longest, mut now, mut of) = (0.0f32, 0.0f32, u32::MAX);
+    for s in segs {
+        let [c0, .., c3] = to_bezier(s);
+        if of != s.basis_strand >> 2 {
+            (of, now) = (s.basis_strand >> 2, 0.0);
+        }
+        now += dist3(c0, c3);
+        longest = longest.max(now);
+        let a = segment_aabb(s);
+        for (k, (lo, hi)) in [(a.min_x, a.max_x), (a.min_y, a.max_y), (a.min_z, a.max_z)].into_iter().enumerate() {
+            b[k] = b[k].min(lo);
+            b[3 + k] = b[3 + k].max(hi);
+        }
+    }
+    (longest, b)
 }
 
 /// The strands as 3-sided prism tubes: 6 vertices a segment (k = 0..2 around it, each its start then its end, radial
@@ -454,20 +497,35 @@ mod tests {
     const CAPS: CurveCaps = CurveCaps { ray_tracing: true, lss: true };
 
     #[test]
+    fn a_grooms_shape_is_its_longest_strand_and_whether_all_have_as_many_segments() {
+        let line = |strand: u32, from: f32, to: f32| GpuCurveSegment {
+            basis_strand: BASIS_LINEAR | strand << 2,
+            ..seg(BASIS_LINEAR, [[0.0, from, 0.0, 0.1], [0.0, to, 0.0, 0.1], [0.0, to, 0.0, 0.1], [0.0, to, 0.0, 0.1]])
+        };
+        let even = [line(0, 0.0, 1.0), line(0, 1.0, 2.0), line(1, 0.0, 1.0), line(1, 1.0, 4.0)];
+        let s = strand_shape(&even);
+        assert_eq!((s.per, s.length), (2, 4.0));
+        assert_eq!((s.bounds[1], s.bounds[4]), (-0.1, 4.1));
+        assert_eq!(strand_shape(&even[..3]).per, 0, "one strand shorter: every segment is drawn");
+        assert_eq!(strand_shape(&[]), StrandShape::default());
+        for each in [1, 5, 7, 100] {
+            assert_eq!((strand_shape_in(&even, each), strand_shape_in(&even[..3], each)), (s, strand_shape(&even[..3])), "in parts of {each}");
+        }
+    }
+
+    #[test]
     fn the_path_follows_the_device_and_the_strands() {
-        let s = [bent()];
-        assert_eq!(choose_curve_path(&[], CAPS, None), CurvePath::Tubes);
-        assert_eq!(choose_curve_path(&s, CurveCaps { ray_tracing: false, lss: true }, None), CurvePath::Tubes);
-        assert_eq!(choose_curve_path(&s, CurveCaps { ray_tracing: true, lss: false }, None), CurvePath::Analytic);
+        let path = |caps, forced| choose_curve_path(1, false, caps, forced);
+        assert_eq!(choose_curve_path(0, false, CAPS, None), CurvePath::Tubes);
+        assert_eq!(path(CurveCaps { ray_tracing: false, lss: true }, None), CurvePath::Tubes);
+        assert_eq!(path(CurveCaps { ray_tracing: true, lss: false }, None), CurvePath::Analytic);
         let by_default = if LSS_BY_DEFAULT { CurvePath::Lss } else { CurvePath::Analytic };
-        assert_eq!(choose_curve_path(&s, CAPS, None), by_default);
-        assert_eq!(choose_curve_path(&s, CAPS, Some(CurvePath::Lss)), CurvePath::Lss);
-        assert_eq!(choose_curve_path(&s, CurveCaps { ray_tracing: true, lss: false }, Some(CurvePath::Lss)), CurvePath::Analytic);
-        assert_eq!(choose_curve_path(&s, CAPS, Some(CurvePath::Tubes)), CurvePath::Tubes);
+        assert_eq!(path(CAPS, None), by_default);
+        assert_eq!(path(CAPS, Some(CurvePath::Lss)), CurvePath::Lss);
+        assert_eq!(path(CurveCaps { ray_tracing: true, lss: false }, Some(CurvePath::Lss)), CurvePath::Analytic);
+        assert_eq!(path(CAPS, Some(CurvePath::Tubes)), CurvePath::Tubes);
         // a ribbon can't be a swept sphere
-        let mut r = bent();
-        r.flags |= SHAPE_RIBBON;
-        assert_eq!(choose_curve_path(&[bent(), r], CAPS, Some(CurvePath::Lss)), CurvePath::Analytic);
+        assert_eq!(choose_curve_path(2, true, CAPS, Some(CurvePath::Lss)), CurvePath::Analytic);
         assert_eq!(curve_path_from_env(Some(" LSS ")), Some(CurvePath::Lss));
         assert_eq!(curve_path_from_env(Some("tubes")), Some(CurvePath::Tubes));
         assert_eq!(curve_path_from_env(Some("x")), None);
@@ -521,24 +579,6 @@ mod tests {
         // a straight segment stays one piece
         let straight = seg(BASIS_LINEAR, [[0.0; 4], [1.0, 0.0, 0.0, 0.01], [1.0, 0.0, 0.0, 0.01], [1.0, 0.0, 0.0, 0.01]]);
         assert_eq!(linear_pieces(&straight).len(), 1);
-    }
-
-    #[test]
-    fn shared_segments_are_given_back_once() {
-        unsafe extern "C" fn give_back(owner: *mut std::ffi::c_void) {
-            unsafe { *owner.cast::<u32>() += 1 };
-        }
-        let (segs, mut given) = ([bent(), bent()], 0u32);
-        let owner = std::ptr::addr_of_mut!(given).cast();
-        let a = std::sync::Arc::new(unsafe { SharedSegments::new(segs.as_ptr(), 2, owner, Some(give_back)) });
-        let b = a.clone();
-        drop(a);
-        assert_eq!((b.len(), b[1]), (2, segs[1]));
-        assert_eq!(unsafe { *owner.cast::<u32>() }, 0);
-        drop(b);
-        assert_eq!(unsafe { *owner.cast::<u32>() }, 1);
-        let none = unsafe { SharedSegments::new(std::ptr::null(), 5, owner, None) };
-        assert!(none.is_empty());
     }
 
     #[test]

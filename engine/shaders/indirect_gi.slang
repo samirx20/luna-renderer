@@ -327,6 +327,50 @@ uint giSeed(GiReservoir r) {
     return r.pad >> 1u;
 }
 
+// gGiRes holds two frames (ping-pong halves). In half `cur` csIndirectGi leaves this frame's samples, which the temporal
+// pass replaces, each pixel its own, by their reuse with the other half (the previous frame's); the spatial pass reads
+// half `cur`.
+uint giCurBase(uint W, uint H) {
+    return ((gCam.orthoParams.x >= 0.5) ? 1u : 0u) * (W * H);
+}
+
+uint giPackNormal(float3 n) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 o = (n.z >= 0.0) ? n.xy : ((1.0 - abs(n.yx)) * select(n.xy >= 0.0, float2(1.0), float2(-1.0)));
+    int2 s = int2(round(clamp(o, float2(-1.0), float2(1.0)) * 32767.0));
+    return (uint(s.x) & 0xFFFFu) | ((uint(s.y) & 0xFFFFu) << 16u);
+}
+
+void giStore(uint at, GiReservoir r) {
+    float3 L = clamp(r.sampleRadiance, float3(0.0), float3(65000.0));
+    GiStored s;
+    s.visiblePos = r.visiblePos;
+    s.visibleNormal = giPackNormal(r.visibleNormal);
+    s.samplePos = r.samplePos;
+    s.sampleNormal = giPackNormal(r.sampleNormal);
+    s.W = r.W;
+    s.radianceRG = (f32tof16(L.r) & 0xFFFFu) | ((f32tof16(L.g) & 0xFFFFu) << 16u);
+    s.radianceBM = (f32tof16(L.b) & 0xFFFFu) | (min(r.M, 0xFFFFu) << 16u);
+    s.pad = r.pad;
+    gGiRes[at] = s;
+}
+
+GiReservoir giLoad(uint at) {
+    GiStored s = gGiRes[at];
+    GiReservoir r;
+    r.visiblePos = s.visiblePos;
+    r.weightSum = 0.0;
+    r.visibleNormal = unpackVertexNormal(s.visibleNormal);
+    r.W = s.W;
+    r.samplePos = s.samplePos;
+    r.M = s.radianceBM >> 16u;
+    r.sampleNormal = unpackVertexNormal(s.sampleNormal);
+    r.targetPdf = 0.0;
+    r.sampleRadiance = float3(f16tof32(s.radianceRG & 0xFFFFu), f16tof32(s.radianceRG >> 16u), f16tof32(s.radianceBM & 0xFFFFu));
+    r.pad = s.pad;
+    return r;
+}
+
 uint giPathRng(uint seed) {
     return max(hash32(seed ^ 0x9E3779B9u), 1u);
 }
@@ -410,7 +454,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
     giRes.pad = 0u;
 
     if (gOutDepth[px] >= 0.9999) {
-        gGiResA[idx] = giRes;
+        giStore(giCurBase(W, H) + idx, giRes);
         return;
     }
 
@@ -481,7 +525,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
         giRes.M = 1u;
         giRes.pad = (reconnect ? GI_RECONNECTABLE : 0u) | (pathSeed << 1u);
     }
-    gGiResA[idx] = giRes;
+    giStore(giCurBase(W, H) + idx, giRes);
 
     // 2) Glossy Specular / Metallic / Glass Transmission ray
     bool needSpecRay = (metallic > 0.05) || (roughness < 0.65) || (mat.coatWeight > 0.05) || (transmission > 0.05);
@@ -699,13 +743,7 @@ GiPixel giPixel(uint2 px) {
     return g;
 }
 
-// gGiResB holds two frames (ping-pong halves): the temporal pass writes half `cur` and reads the other half,
-// which the previous frame wrote; the spatial pass reads half `cur` (this frame's temporal result).
-uint giCurBase(uint W, uint H) {
-    return ((gCam.orthoParams.x >= 0.5) ? 1u : 0u) * (W * H);
-}
-
-// Stage 3B: temporal reuse, gGiResA (this frame's sample) + previous frame's temporal result -> gGiResB[cur]
+// Stage 3B: temporal reuse, gGiRes[cur] (this frame's sample) + previous frame's temporal result -> gGiRes[cur]
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csRestirGiTemporal(uint3 tid : SV_DispatchThreadID) {
@@ -719,15 +757,13 @@ void csRestirGiTemporal(uint3 tid : SV_DispatchThreadID) {
 
     uint frameIdx = gCam.frameParams.z;
     uint rng = initRng(px, frameIdx, 0x31415926u);
-    GiReservoir curr = gGiResA[idx];
     GiPixel g = giPixel(px);
     uint curBase = giCurBase(W, H);
     uint prevBase = (W * H) - curBase;
 
-    if (g.metallic >= 0.99 || g.transmission >= 0.95 || frameIdx == 0u) {
-        gGiResB[curBase + idx] = curr;
-        return;
-    }
+    // (this frame's sample stays as it is)
+    if (g.metallic >= 0.99 || g.transmission >= 0.95 || frameIdx == 0u) return;
+    GiReservoir curr = giLoad(curBase + idx);
 
     GiReservoir prev = curr;
     prev.M = 0u;
@@ -735,9 +771,9 @@ void csRestirGiTemporal(uint3 tid : SV_DispatchThreadID) {
     float2 prevUv = (float2(px) + 0.5) / float2(W, H) + motion;
     int2 prevPx = int2(floor(prevUv * float2(W, H)));
     if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(W) && prevPx.y < int(H)) {
-        float4 prevND = gGbufPrevNormDepth[uint2(prevPx)];
+        float4 prevND = lastSurface(uint2(prevPx));
         if (prevND.w > 0.0 && abs(g.linDepth - prevND.w) / max(g.linDepth, 1e-3) < 0.08 && dot(g.N, prevND.xyz) > 0.85) {
-            GiReservoir p = gGiResB[prevBase + uint(prevPx.y) * W + uint(prevPx.x)];
+            GiReservoir p = giLoad(prevBase + uint(prevPx.y) * W + uint(prevPx.x));
             // The reservoir's shading point must be this one: on a moved / rotated object the reprojected
             // reservoir sits at the surface's OLD world position, and its sample (world space) is stale.
             float3 dVis = p.visiblePos - g.pos;
@@ -786,10 +822,10 @@ void csRestirGiTemporal(uint3 tid : SV_DispatchThreadID) {
             combined.W = 0.0;
         }
     }
-    gGiResB[curBase + idx] = combined;
+    giStore(curBase + idx, combined);
 }
 
-// Stage 3C: spatial reuse of this frame's temporal results (gGiResB[cur]) with pairwise MIS, then shading:
+// Stage 3C: spatial reuse of this frame's temporal results (gGiRes[cur]) with pairwise MIS, then shading:
 // adds demodulated indirect irradiance L_i * W * (NoS / PI) to gDiffuseRaw. Writes no reservoir (the next frame's
 // temporal pass reuses temporal results only, so spatial reuse does not feed back into history).
 [shader("compute")]
@@ -807,7 +843,7 @@ void csRestirGiSpatial(uint3 tid : SV_DispatchThreadID) {
 
     uint rng = initRng(px, gCam.frameParams.z, 0x27182818u);
     uint curBase = giCurBase(W, H);
-    GiReservoir center = gGiResB[curBase + idx];
+    GiReservoir center = giLoad(curBase + idx);
     bool centerValid = center.M > 0u && center.W > 0.0;
 
     // Neighbours whose shading point lies on our surface (plane distance and world distance both small vs. depth)
@@ -825,7 +861,7 @@ void csRestirGiSpatial(uint3 tid : SV_DispatchThreadID) {
         float3 nNorm = normalize(gOutNormal[uint2(nPx)].xyz);
         if (abs(g.linDepth - nDepth) / max(g.linDepth, 1e-3) > 0.08 || dot(g.N, nNorm) < 0.88) continue;
         uint ni = curBase + uint(nPx.y) * W + uint(nPx.x);
-        GiReservoir nb = gGiResB[ni];
+        GiReservoir nb = giLoad(ni);
         if (nb.M == 0u) continue;
         float3 dv = nb.visiblePos - g.pos;
         if (abs(dot(dv, g.N)) > 0.02 * max(g.linDepth, 0.05) || length(dv) > 0.25 * max(g.linDepth, 0.05)) continue;
@@ -853,7 +889,7 @@ void csRestirGiSpatial(uint3 tid : SV_DispatchThreadID) {
     float mc = (k == 0u) ? 1.0 : 0.0;
     float a = float(center.M) / float(max(k, 1u));
     for (uint i = 0u; i < k; ++i) {
-        GiReservoir nb = gGiResB[nbIdx[i]];
+        GiReservoir nb = giLoad(nbIdx[i]);
         bool replayPair = (i == 0u);
         float b = float(min(nb.M, 16u));
         float share = (a + b) / max(T, 1.0);

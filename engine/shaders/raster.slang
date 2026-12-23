@@ -29,6 +29,9 @@
 // stands in the way.
 
 #define LUNA_RASTER 1
+#ifndef LUNA_OUTLINE
+#define LUNA_OUTLINE 0  // 1: outline.slang, which draws the flagged items by the vertex code below
+#endif
 // Luna M5 Slice B: the raster pipeline has its own descriptor layout (no 52 / 53) and samples ordinary textures
 #define RT_SPARSE_TEX 0
 // Luna M5 Slice C: no NanoVDB buffer in the raster layout (its VDB proxies read dense grids only)
@@ -75,11 +78,13 @@ static const uint ENV_PREFILTERED = 1u;    // gEnvPre holds the prefiltered dome
 static const uint ENV_SHOW_DOME = 2u;      // material mode: the dome drawn behind (the dome light's camera visibility)
 
 // Prefiltered dome atlas (csPrefilterEnv): ENV_LEVELS bands of ENV_W x ENV_H, equirect as gDomeTex (dirToDomeUv).
-// Bands 0..4 = GGX roughness 0.2, 0.4, 0.6, 0.8, 1.0 (roughness 0 reads gDomeTex itself); band 5 = cosine irradiance / PI.
+// Bands 0..4 = GGX roughness 0.2, 0.4, 0.6, 0.8, 1.0 (roughness 0 reads gDomeTex itself); band 5 = cosine irradiance / PI;
+// band 6 = the dome itself, each texel the mean of what it covers (made first; bands 1..5 are summed from it).
 static const uint ENV_W = 128u;
 static const uint ENV_H = 64u;
-static const uint ENV_LEVELS = 6u;
+static const uint ENV_LEVELS = 7u;
 static const uint ENV_DIFFUSE_BAND = 5u;
+static const uint ENV_MEAN_BAND = 6u;
 
 // GpuInstance.normalRow1.w bit flags (renderer.rs INSTANCE_FLAG_*; the path tracer ignores the w components)
 
@@ -107,15 +112,21 @@ struct GpuRasterDecal {
                                                           // fsMaterial's glass: the picture behind it (GLASS_BIT)
 [[vk::binding(58, 0)]] Texture2D<float> gSampledDepth;
 [[vk::binding(59, 0)]] Texture2D<uint4> gSampledPick;
-[[vk::binding(CV_BIND_SEGMENTS, 0)]] StructuredBuffer<GpuCurveSegment> gCvSegments;  // the strands vsRibbon draws
+[[vk::binding(CV_BIND_SEGMENTS, 0)]] StructuredBuffer<uint4> gCvSegments;  // the strands vsRibbon draws
 
 struct RasterPush {
     uint firstInstance;  // this draw's first gInstances index (draw's own firstInstance is 0); deferred: item index
     uint shadowLayer;    // vsShadow: the shadow map layer drawn; vsRaster and vsDecal: 1 = the glass over the finished picture;
                          // vsRaster and vsRibbon: 2 = In front (FRONT_BIT)
-    uint shadowLight;    // vsShadow: its light (gLights index)
+    uint shadowLight;    // vsShadow: its light (gLights index); vsRibbon: segments a strand | << 16 how many of them make
+                         // one straight piece (raster.rs StrandLod), 0 = every segment drawn
     uint every;          // vsShadowRibbon: one of so many segments is drawn, that much wider; vsRaster: one of so many
-                         // instances (raster.rs instance_step), 0 = every one
+                         // instances (raster.rs instance_step), 0 = every one; vsRibbon: one of so many strands
+#if LUNA_OUTLINE
+    float2 steady;       // added to NDC x, y: takes a smooth-edges frame's sub-pixel offset off, so the outline stands still
+    uint mark;           // outline.rs MARK_*
+    uint pad;
+#endif
 };
 [[vk::push_constant]] ConstantBuffer<RasterPush> gPush;
 
@@ -145,6 +156,9 @@ struct VsOut {
     nointerpolation uint prim : TEXCOORD10;
     float4 vcolor : TEXCOORD11;  // vertex displayColor (linear RGB, A = displayOpacity), white when unauthored
     float2 uv1 : TEXCOORD12;     // the secondary UV set (st1), = uv when the mesh has none
+#if LUNA_OUTLINE
+    nointerpolation uint mark : TEXCOORD13;
+#endif
 };
 
 // OBJ_TAG_HOLDOUT and OBJ_ID_MASK come from common.slang.
@@ -183,8 +197,7 @@ uint instanceFlags(GpuInstance inst) {
 // Non-indexed draw (firstVertex = firstInstance = 0, so the raw Vulkan indices need no draw-parameters feature)
 // of triangleCount * 3 vertices: vertex k is corner k % 3 of triangle k / 3, pulled through
 // gIndices exactly as the path tracer's reconstructHit does (so triIdx == the RT primitive index).
-[shader("vertex")]
-VsOut vsRaster(uint vid : SV_VulkanVertexID, uint drawn : SV_VulkanInstanceID) {
+VsOut meshVertex(uint vid, uint drawn) {
     // thinned: one of each `step`, not always the same, so copies laid in rows are never left out by the row
     uint iid = gPush.every > 1u ? drawn * gPush.every + ((drawn * 2654435769u) >> 16u) % gPush.every : drawn;
     uint instIdx = gPush.firstInstance + iid;
@@ -211,7 +224,15 @@ VsOut vsRaster(uint vid : SV_VulkanVertexID, uint drawn : SV_VulkanInstanceID) {
     o.localPos = v.pos;
     o.worldTangent = xformDir(inst.modelRow0, inst.modelRow1, inst.modelRow2, unpackVertexTangent(v.tangentOctSign).xyz);
     o.prim = 0u;
+#if LUNA_OUTLINE
+    o.mark = gPush.mark;
+#endif
     return o;
+}
+
+[shader("vertex")]
+VsOut vsRaster(uint vid : SV_VulkanVertexID, uint drawn : SV_VulkanInstanceID) {
+    return meshVertex(vid, drawn);
 }
 
 // The eye's direction from a world point (towards the eye), perspective or orthographic.
@@ -233,27 +254,51 @@ float worldPixel(float dist) {
 // BasisCurves hair / fur as camera-facing ribbons, read from the segments the path tracer traces (gCvSegments, from
 // the instance's instCurveBase): no triangles are made for them. A Bezier span is drawn as 3 straight pieces, any other
 // segment as one (curves.rs ribbon_steps). Draw: segments * pieces * 6 vertices (2 triangles a piece); pick element =
-// 6 x the segment.
-[shader("vertex")]
-VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
+// 6 x the segment. A live view that shows them small draws several segments as one piece, and where many lie over each
+// pixel one strand of several (raster.rs strand_lod).
+VsOut ribbonVertex(uint vid, uint iid) {
     uint instIdx = gPush.firstInstance + iid;
     GpuInstance inst = gInstances[instIdx];
     uint segBase = instCurveBase(inst);
-    uint steps = (cvSegBasis(gCvSegments[segBase]) == CV_BASIS_BEZIER) ? 3u : 1u;
+    uint steps = ((cvLoadBasisStrand(gCvSegments, segBase, 0u) & 3u) == CV_BASIS_BEZIER) ? 3u : 1u;
     uint piece = vid / 6u;
     uint seg = piece / steps;
+    uint segEnd = seg;
+    uint per = gPush.shadowLight & 0xFFFFu;
+    uint skip = gPush.shadowLight >> 16u;
+    uint every = max(gPush.every, 1u);
+    if (per != 0u && (skip > 1u || every > 1u)) {
+        if (skip > 1u) steps = 1u;
+        uint pieces = skip > 1u ? (per + skip - 1u) / skip : per * steps;
+        uint run = piece / pieces;
+        // not always the same of `every`, so strands laid in rows are never left out by the row
+        uint first = (run * every + (every > 1u ? ((run * 2654435769u) >> 16u) % every : 0u)) * per;
+        piece = piece % pieces;
+        seg = first + (piece / steps) * max(skip, 1u);
+        segEnd = min(seg + max(skip, 1u), first + per) - 1u;
+    }
     uint c = vid % 6u;
     // quad corners (end, side): (0,-) (1,-) (0,+) | (0,+) (1,-) (1,+)
     uint endSel = (c == 1u || c == 4u || c == 5u) ? 1u : 0u;
     float side = (c == 2u || c == 3u || c == 5u) ? 1.0 : -1.0;
 
-    GpuCurveSegment sgm = gCvSegments[segBase + seg];
+    GpuCurveSegment sgm = cvLoad(gCvSegments, segBase, seg);
     float4 p0 = sgm.p[0], p1 = sgm.p[1], p2 = sgm.p[2], p3 = sgm.p[3];
     cvToBezier(cvSegBasis(sgm), p0, p1, p2, p3);
     float u0 = float(piece % steps) / float(steps);
     float u1 = float(piece % steps + 1u) / float(steps);
     float4 e0 = cvBezier(p0, p1, p2, p3, u0);
     float4 e1 = cvBezier(p0, p1, p2, p3, u1);
+    uint flagsEnd = sgm.flags, colorEnd = sgm.color1;
+    if (segEnd != seg) {
+        // the last of the segments this piece stands for ends it (u0 = 0, u1 = 1)
+        GpuCurveSegment z = cvLoad(gCvSegments, segBase, segEnd);
+        p0 = z.p[0]; p1 = z.p[1]; p2 = z.p[2]; p3 = z.p[3];
+        cvToBezier(cvSegBasis(z), p0, p1, p2, p3);
+        e1 = p3;
+        flagsEnd = z.flags;
+        colorEnd = z.color1;
+    }
     float3 l0 = e0.xyz;
     float3 l1 = e1.xyz;
     float3 w0 = xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, l0);
@@ -267,7 +312,7 @@ VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     float r0 = max(e0.w, 0.0) * scale;
     float r1 = max(e1.w, 0.0) * scale;
     // the strand parameter at the segment's ends (common.slang cvStrandRange)
-    float2 range = float2(float((sgm.flags >> 2u) & 0x7FFFu), float((sgm.flags >> 17u) & 0x7FFFu)) * (1.0 / 32767.0);
+    float2 range = float2(float((sgm.flags >> 2u) & 0x7FFFu), float((flagsEnd >> 17u) & 0x7FFFu)) * (1.0 / 32767.0);
     float uEnd = endSel == 0u ? u0 : u1;
 
     float3 wc = endSel == 0u ? w0 : w1;
@@ -295,7 +340,7 @@ VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     o.worldPos = wp;
     o.worldNormal = s * side;  // interpolates to s * across; fsRaster rounds it into a cylinder's normal
     o.uv = float2(0.5, lerp(range.x, range.y, uEnd));
-    o.vcolor = lerp(unpackVertexColor(sgm.color0), unpackVertexColor(sgm.color1), uEnd);
+    o.vcolor = lerp(unpackVertexColor(sgm.color0), unpackVertexColor(colorEnd), uEnd);
     o.uv1 = o.uv;
     o.bary = float3(1.0 - uEnd, uEnd, 0.0);  // (.y = the segment's parameter, as a curve hit's bary.x)
     o.mask = 1.0;
@@ -305,7 +350,15 @@ VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     o.localPos = endSel == 0u ? l0 : l1;
     o.worldTangent = d;
     o.prim = PRIM_RIBBON;
+#if LUNA_OUTLINE
+    o.mark = gPush.mark;
+#endif
     return o;
+}
+
+[shader("vertex")]
+VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
+    return ribbonVertex(vid, iid);
 }
 
 // The shading normal: a ribbon's rounded across its width, else the interpolated vertex normal (flat if none).
@@ -388,6 +441,10 @@ bool clippedAway(float3 P) {
     }
     return false;
 }
+
+// How much of a clear surface Solid draws over what stands behind it: seen straight on, and at its rim.
+static const float CLEAR_FILM = 0.12;
+static const float CLEAR_RIM = 0.7;
 
 // The Line Style's pass reads this frame's pick (line_pick.slang): z = material + 1, w = the normal in Solid too.
 bool lineOn() {
@@ -476,7 +533,17 @@ FsOut fsRaster(VsOut i) {
     }
     o.pick.w = packDecalNormal(Nw * side);  // toward the eye, as Material's: the decals' angle fade and the Line Style's creases
     if (lineOn()) o.pick.z = inst.materialIndex + 1u;
-    o.color = float4(max(lit, float3(0.0)), 1.0);
+    float alpha = 1.0;
+    if ((i.localInst & GLASS_BIT) != 0u) {
+        // a clear material (a cornea, a lamp's glass, a bottle) shows what stands behind it, straight through: a film
+        // of its own shaded colour, thicker toward the rim so its shape still reads. Opaque, it hid the thing inside.
+        float turned = 1.0 - saturate(dot(Nv, Vv));
+        float film = lerp(CLEAR_FILM, CLEAR_RIM, turned * turned);
+        float4 behind = gSampledColor.Load(int3(int2(i.pos.xy), 0));
+        lit = lerp(behind.rgb, lit, film);
+        alpha = lerp(behind.a, 1.0, film);
+    }
+    o.color = float4(max(lit, float3(0.0)), alpha);
     return o;
 }
 
@@ -578,7 +645,7 @@ HitSurface rasterHit(VsOut i, GpuInstance inst, float3 Vw, bool isFront) {
     h.instanceIdx = i.instIdx;
     h.primIdx = (i.prim == PRIM_RIBBON) ? (i.triIdx / 6u) : i.triIdx;
     h.strandSeg = h.primIdx;
-    h.strand = (i.prim == PRIM_RIBBON) ? cvSegStrand(gCvSegments[instCurveBase(inst) + h.primIdx]) : 0u;
+    h.strand = (i.prim == PRIM_RIBBON) ? cvLoadBasisStrand(gCvSegments, instCurveBase(inst), h.primIdx) >> 2u : 0u;
     h.strandU = h.bary.x;
     h.materialIdx = inst.materialIndex;
     h.objectId = inst.objectId & OBJ_ID_MASK;
@@ -763,11 +830,23 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Prefiltered dome (compute, once per dome change): GGX-weighted bands + cosine irradiance into gEnvPreOut.
+// Prefiltered dome (compute, once per dome change): GGX-weighted bands + cosine irradiance into gEnvPreOut. Two
+// dispatches (raster.rs record_prefilter): the mean band's rows, then the rest, which read it.
 // ---------------------------------------------------------------------------------------------------------------
 
 float2 hammersley(uint i, uint n) {
     return float2((float(i) + 0.5) / float(n), float(reversebits(i)) * 2.3283064365386963e-10);
+}
+
+// The dome's mean over atlas cell `cell`: bilinear reads two texels apart, so every texel of a 2:1 dome counts once.
+float3 domeCellMean(uint2 cell) {
+    float perCell = gCam.domeParams.w / float(ENV_H);
+    uint taps = uint(clamp(perCell * 0.5, 1.0, 64.0));
+    float3 sum = float3(0.0);
+    for (uint y = 0u; y < taps; ++y)
+        for (uint x = 0u; x < taps; ++x)
+            sum += evalDomeUv((float2(cell) + (float2(float(x), float(y)) + 0.5) / float(taps)) / float2(float(ENV_W), float(ENV_H)));
+    return sum / float(taps * taps);
 }
 
 [shader("compute")]
@@ -780,34 +859,39 @@ void csPrefilterEnv(uint3 tid : SV_DispatchThreadID) {
     float3 N = domeUvToDir(uv);
     float3 T, B;
     buildOnb(N, T, B);
-    const uint SAMPLES = 192u;
     float3 sum = float3(0.0);
     float wsum = 0.0;
-    if (band == ENV_DIFFUSE_BAND) {
-        // Cosine irradiance / PI over ONE fixed set of world directions (a DIFFUSE_GW x DIFFUSE_GH lat-long grid, each
-        // weighted by cos x its cell's solid angle, sin(theta)): every texel sums the same directions, so its value
-        // changes with N only through the smooth cosine. 192 cosine samples laid in each texel's own frame (T, B, N)
-        // caught a studio sky's small bright softboxes in some texels and missed them in the next, and the 128 x 64
-        // map came out blotchy: light speckles over every surface in the quick look, at any roughness (trials r3
-        // 2026-12-17: a sculpted head, and a plain sphere beside it). Once per dome change: 8192 reads a texel.
-        const uint DIFFUSE_GW = 128u;
-        const uint DIFFUSE_GH = 64u;
-        for (uint gy = 0u; gy < DIFFUSE_GH; ++gy) {
-            float v = (float(gy) + 0.5) / float(DIFFUSE_GH);
+    float rough = 0.2 * float(band + 1u);
+    float a = rough * rough;
+    if (band == ENV_MEAN_BAND) {
+        sum = domeCellMean(uint2(tid.x, row));
+        wsum = 1.0;
+    } else if (band > 0u) {
+        // Every wide lobe over ONE fixed set of world directions (the mean band's cells, each weighted by the lobe x its
+        // solid angle, sin(theta)): every texel sums the same directions, so its value changes with N only through the
+        // smooth lobe. 192 samples laid in each texel's own frame caught a studio sky's small bright softboxes in some
+        // texels and missed them in the next, and the 128 x 64 map came out blotchy: the cosine band first (trials r3
+        // 2026-12-17), then the GGX bands, white patches on a matte floor in Material (2026-12-23: 37 to 67 % off the
+        // true mean, now about 2). Once per dome change: 8192 reads a texel.
+        for (uint gy = 0u; gy < ENV_H; ++gy) {
+            float v = (float(gy) + 0.5) / float(ENV_H);
             float cell = sin(v * PI);
-            for (uint gx = 0u; gx < DIFFUSE_GW; ++gx) {
-                float2 g = float2((float(gx) + 0.5) / float(DIFFUSE_GW), v);
-                float c = dot(N, domeUvToDir(g));
+            for (uint gx = 0u; gx < ENV_W; ++gx) {
+                float c = dot(N, domeUvToDir(float2((float(gx) + 0.5) / float(ENV_W), v)));
                 if (c > 0.0) {
                     float w = c * cell;
-                    sum += evalDomeUv(g) * w;
+                    if (band != ENV_DIFFUSE_BAND) {  // GGX D at the half vector (V = N): NoH^2 = (1 + NoL) / 2
+                        float d = 0.5 * (1.0 + c) * (a * a - 1.0) + 1.0;
+                        w /= d * d;
+                    }
+                    sum += gEnvPreOut[uint2(gx, ENV_MEAN_BAND * ENV_H + gy)].rgb * w;
                     wsum += w;
                 }
             }
         }
     } else {
-        float rough = 0.2 * float(band + 1u);
-        float a = rough * rough;
+        // the narrow lobe (a few cells wide): sampled in the dome itself, finely enough to find its small lights
+        const uint SAMPLES = 1024u;
         for (uint s = 0u; s < SAMPLES; ++s) {
             float2 u = hammersley(s, SAMPLES);
             float cosT = sqrt((1.0 - u.x) / (1.0 + (a * a - 1.0) * u.x));
@@ -822,7 +906,7 @@ void csPrefilterEnv(uint3 tid : SV_DispatchThreadID) {
             }
         }
     }
-    gEnvPreOut[tid.xy] = float4(sum / max(wsum, 1e-6), 1.0);
+    gEnvPreOut[tid.xy] = float4(min(sum / max(wsum, 1e-6), float3(65000.0)), 1.0);  // (RGBA16F's top: a sun is never infinite)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

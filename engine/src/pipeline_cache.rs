@@ -30,6 +30,11 @@ impl KernelFiles {
         Some(self.dir.as_ref()?.join(format!("{}-k-{kernel}.bin", self.key_prefix)))
     }
 
+    /// Whether anything is kept on disk at all (`ROSTRUM_RT_NO_PIPELINE_CACHE`: nothing).
+    pub fn keeps(&self) -> bool {
+        self.dir.is_some()
+    }
+
     pub fn has(&self, kernel: &str) -> bool {
         self.path(kernel).is_some_and(|p| p.exists())
     }

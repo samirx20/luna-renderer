@@ -967,7 +967,7 @@ impl XpuScheduler {
 //     deepInsertSample, ported below), so the merged list obeys the same rules: sorted, never more than 8 samples,
 //     nothing dropped.
 
-/// wavefront.slang WF_AOV_PDS: sample 0's object id, material index, hit distance; w = the shadow-catcher mean.
+/// wavefront.slang WF_AOV_PDS: sample 0's shown id (scene_geometry.rs number_ids), material index, hit distance; w = the shadow-catcher mean.
 pub const AOV_PRIM_DEPTH_SC: u32 = 8;
 /// wavefront.slang WF_AOV_CRYPTO0: the first of the three cryptomatte slots (two ranks each).
 pub const AOV_CRYPTO0: u32 = 10;

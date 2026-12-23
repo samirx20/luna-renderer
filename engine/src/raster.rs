@@ -20,31 +20,17 @@ use ash::vk;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 use std::borrow::Cow;
-use std::ffi::CString;
 
 use crate::line_gpu::{LineGpu, LinePush};
 use crate::mem::{GpuBuffer, GpuImage};
+use crate::outline::{Outline, OutlineAsk, Shown};
+use crate::pipeline_cache::KernelFiles;
+use crate::raster_pipes::{surface_pipes, RasterMaker, RasterPipe, RasterPipes};
 use crate::raster_shadow::{ShadowGpu, ShadowSetup};
 use crate::scene_geometry::{mask_changes, MaskRun};
 use crate::vk_ctx::VkContext;
 
-const SPV_RASTER_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_vs.spv"));
-const SPV_RASTER_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_fs.spv"));
-const SPV_RIBBON_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_ribbon_vs.spv"));
-const SPV_MATERIAL_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_material_fs.spv"));
-const SPV_FULLSCREEN_VS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/raster_fullscreen_vs.spv"));
-const SPV_BACKGROUND_FS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/raster_background_fs.spv"));
-const SPV_DECAL_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_decal_vs.spv"));
-const SPV_DECAL_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_decal_fs.spv"));
-const SPV_VOLUME_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_volume_vs.spv"));
-const SPV_VOLUME_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_volume_fs.spv"));
-const SPV_GTAO_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_gtao_fs.spv"));
-const SPV_REFLECT_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_reflect_fs.spv"));
 const SPV_RASTER_ACCUM_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_accum_cs.spv"));
-const SPV_PREFILTER_CS: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/raster_prefilter_cs.spv"));
 
 /// The renderer's presentation colour (FrameTargets.out_color, imported by GL as GL_RGBA32F).
 pub const COLOR_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
@@ -90,7 +76,9 @@ pub const ENV_SHOW_DOME: u32 = 2;
 /// raster.slang ENV_W / ENV_H / ENV_LEVELS: the prefiltered dome atlas is ENV_W x (ENV_H * ENV_LEVELS).
 pub const ENV_W: u32 = 128;
 pub const ENV_H: u32 = 64;
-pub const ENV_LEVELS: u32 = 6;
+pub const ENV_LEVELS: u32 = 7;
+/// raster.slang ENV_MEAN_BAND, the atlas's last band: the dome's own means, which the other bands are summed from.
+pub const ENV_MEAN_BAND: u32 = 6;
 
 /// Object-id tag of a hair / curves mesh (rt_set_mesh), drawn as ribbons in raster.
 pub const OBJECT_TAG_HAIR: u32 = 0x8000_0000;
@@ -100,7 +88,7 @@ pub const MAX_RASTER_LIGHTS: u32 = 256;
 /// Decal target ids per decal (raster.slang GpuRasterDecal.targets).
 pub const MAX_DECAL_TARGETS: usize = 4;
 
-// Descriptor bindings (set 0). 1..41: common.slang's own numbers (the path tracer's set); 42..: raster's own.
+// Descriptor bindings (set 0). 1..33: common.slang's own numbers (the path tracer's set); 42..: raster's own.
 pub const B_INSTANCES: u32 = 1;
 pub const B_VERTICES: u32 = 2;
 pub const B_INDICES: u32 = 3;
@@ -109,11 +97,11 @@ pub const B_LIGHTS: u32 = 5;
 pub const B_DOME_TEX: u32 = 6;
 pub const B_CAMERA: u32 = 8;
 pub const B_TEXTURES: u32 = 9;
+pub const B_LIGHT_TABLES: u32 = 19;
 pub const B_SVM_NODES: u32 = 30;
 pub const B_SVM_DATA: u32 = 31;
 pub const B_VOLUMES: u32 = 32;
 pub const B_VOLUME_VOXELS: u32 = 33;
-pub const B_LIGHT_GRID: u32 = 41;
 pub const B_MASK: u32 = 42;
 pub const B_UNIFORMS: u32 = 43;
 pub const B_DECALS: u32 = 44;
@@ -184,11 +172,11 @@ pub fn descriptor_layout(textures: u32) -> Vec<LayoutEntry> {
             textures.max(1),
             all,
         ),
+        e(B_LIGHT_TABLES, sb, 1, all),
         e(B_SVM_NODES, sb, 1, all),
         e(B_SVM_DATA, sb, 1, all),
         e(B_VOLUMES, sb, 1, all),
         e(B_VOLUME_VOXELS, sb, 1, all),
-        e(B_LIGHT_GRID, sb, 1, all),
         e(B_MASK, sb, 1, all),
         e(B_UNIFORMS, vk::DescriptorType::UNIFORM_BUFFER, 1, all),
         e(B_DECALS, sb, 1, all),
@@ -1031,6 +1019,80 @@ pub fn draws_front(draws: &[RasterDraw], front: &[u32], places: &[HiddenPlace]) 
     out
 }
 
+/// How a live view draws a groom's strands at the size they have on screen (raster.slang vsRibbon): `per` segments a
+/// strand, `skip` of them one straight piece, one strand of `every`. The default draws every segment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrandLod {
+    pub per: u32,
+    pub skip: u32,
+    pub every: u32,
+}
+
+impl Default for StrandLod {
+    fn default() -> Self {
+        StrandLod { per: 0, skip: 1, every: 1 }
+    }
+}
+
+/// A straight piece of a strand is at least this long on screen, before a strand is drawn in fewer of them: the bend
+/// left out is under half a pixel for any hair that turns less than a right angle over its length.
+pub const STRAND_PIECE_PX: f32 = 4.0;
+/// Strands are left out only where this many lie over each pixel (each is drawn a pixel wide at least).
+pub const STRANDS_DEEP: f32 = 16.0;
+
+/// `strands` strands of `per` segments, `length_px` long on screen where they are nearest, over `area_px` of it.
+pub fn strand_lod(per: u32, strands: u32, length_px: f32, area_px: f32) -> StrandLod {
+    // (a word holds both; NaN: all of them)
+    if per == 0 || per > 0x7FFF || strands == 0 || !(length_px >= 0.0) || !(area_px >= 0.0) {
+        return StrandLod::default();
+    }
+    let pieces = ((length_px / STRAND_PIECE_PX).ceil() as u32).clamp(1, per);
+    let deep = strands as f32 * length_px.max(1.0) / (area_px.max(1.0) * STRANDS_DEEP);
+    StrandLod { per, skip: per / pieces, every: (deep as u32).clamp(1, strands) }
+}
+
+impl StrandLod {
+    /// The vertices `segments` take, `steps` straight pieces each where all are drawn (`ribbon_vertex_count`).
+    pub fn vertices(&self, segments: u32, steps: u32) -> u32 {
+        if self.per == 0 || (self.skip <= 1 && self.every <= 1) {
+            return ribbon_vertex_count(segments, steps);
+        }
+        let pieces = if self.skip > 1 { self.per.div_ceil(self.skip) } else { self.per * steps };
+        segments / self.per / self.every * pieces * 6
+    }
+
+    /// RasterPush.shadowLight and .every.
+    pub(crate) fn push(&self) -> [u32; 2] {
+        [self.per | self.skip << 16, self.every]
+    }
+}
+
+/// How large a box is through a camera: pixels a unit of length at its nearest, and the pixels of the picture its outline
+/// covers at most. None: the eye is in it, or as good as.
+pub fn box_on_screen(b: &[f32; 6], to_world: &Mat4, view: &Mat4, proj_gl: &Mat4, w: u32, h: u32) -> Option<(f32, f32)> {
+    let m = *view * *to_world;
+    let (mut near, mut lo, mut hi) = (f32::MAX, [f32::MAX; 2], [f32::MIN; 2]);
+    let ortho = (proj_gl.w_axis.w - 1.0).abs() < 1e-4;
+    for c in 0..8 {
+        let at = |k: usize| if c >> k & 1 == 1 { b[3 + k] } else { b[k] };
+        let p = m.transform_point3(Vec3::new(at(0), at(1), at(2)));
+        near = near.min(-p.z);
+        let q = *proj_gl * p.extend(1.0);
+        for k in 0..2 {
+            let x = q[k] / if ortho { 1.0 } else { q.w };
+            (lo[k], hi[k]) = (lo[k].min(x), hi[k].max(x));
+        }
+    }
+    if !(near > 1e-4) && !ortho {
+        return None;
+    }
+    // the longest a unit of the box's own space is in the world
+    let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+    let px = proj_gl.y_axis.y.abs() * 0.5 * h as f32 / if ortho { 1.0 } else { near } * scale;
+    let side = |k: usize, n: u32| (hi[k].min(1.0) - lo[k].max(-1.0)).max(0.0) * 0.5 * n as f32;
+    Some((px, side(0, w) * side(1, h)))
+}
+
 /// The triangles of repeated things (a scatter's copies) a moving view's picture draws at most.
 const MOVING_TRIANGLES: u64 = 400_000;
 /// Of a mesh drawn this many times or more a moving view may leave some out, never leaving fewer than this.
@@ -1069,8 +1131,8 @@ pub struct RasterBindings {
     pub svm_data: vk::Buffer,
     pub volumes: vk::Buffer,
     pub volume_voxels: vk::Buffer,
-    /// Any storage buffer: the emissive-mesh CDF the material code names but raster never reads.
-    pub light_grid: vk::Buffer,
+    /// Any storage buffer: the light tables the material code names but raster never reads.
+    pub light_tables: vk::Buffer,
     pub dome_view: vk::ImageView,
     pub textures: Vec<vk::ImageView>,
     /// The strands' segments (gCvSegments), or any storage buffer when the scene has none.
@@ -1101,11 +1163,16 @@ pub struct RasterFrame<'a> {
     pub draws: &'a [RasterDraw],
     /// A moving view's picture: things repeated many times are drawn evenly thinned (`instance_step`).
     pub thin: bool,
-    /// Material mode: whether a material lets light through (types.rs material_is_clear). Its meshes are drawn over the
-    /// finished picture of the others, a copy of which they show, bent and tinted (raster.slang pictureThrough).
+    /// By object id: how a live view draws its strands (`strand_lod`); one not named, and any other picture: all of them.
+    pub strands: &'a std::collections::HashMap<u32, (StrandLod, u32)>,
+    /// Material and Solid: whether a material lets light through (types.rs material_is_clear). Its meshes are drawn over the
+    /// finished picture of the others, a copy of which they show, bent and tinted (raster.slang pictureThrough), in Solid
+    /// through a film of their own colour.
     /// None = all in one pass, a clear thing then shows the dome or the backdrop alone (a pick-only frame).
     pub clear: Option<&'a dyn Fn(u32) -> bool>,
     pub plan: PassPlan,
+    /// Material drawn by its small shader (raster_pipes.rs surface_pipes).
+    pub core: bool,
     pub volume_count: u32,
     /// The dome the prefilter must match (material mode); `None` = leave it.
     pub env: Option<EnvKey>,
@@ -1166,12 +1233,6 @@ impl RasterTargets {
     }
 }
 
-/// Subpass 0's surface pipelines, indexed by SurfacePipe.
-struct SurfacePipes {
-    mesh: [vk::Pipeline; 3],
-    ribbon: [vk::Pipeline; 3],
-}
-
 pub struct RasterState {
     render_pass: vk::RenderPass,
     /// The same pass over what the first one left (its attachments kept, not cleared): the clear things' turn.
@@ -1181,18 +1242,8 @@ pub struct RasterState {
     pipe_layout: vk::PipelineLayout,
     desc_pool: vk::DescriptorPool,
     desc_set: vk::DescriptorSet,
-    modules: Vec<vk::ShaderModule>,
-    surface: SurfacePipes,
-    /// Subpass 1: the dome behind, depth decals, VDB proxies.
-    pipe_background: vk::Pipeline,
-    pipe_decal: vk::Pipeline,
-    pipe_volume: vk::Pipeline,
-    /// Post-subpass Material-mode GTAO + screen-space contact shadows (fsGtao).
-    pipe_gtao: vk::Pipeline,
-    /// Before it: reflections in the picture (fsReflect), added to the colour through the same render pass.
-    pipe_reflect: vk::Pipeline,
-    /// csPrefilterEnv.
-    pipe_prefilter: vk::Pipeline,
+    /// Its pipelines, each made when a frame first draws with it (raster_pipes.rs).
+    pub pipes: RasterPipes,
     ubo: GpuBuffer,
     mask_buf: GpuBuffer,
     pub has_mask: bool,
@@ -1217,190 +1268,8 @@ pub struct RasterState {
     accum_failed: bool,
     /// The lights' shadow maps (raster_shadow.rs): always made (the set names its atlas); drawn only for Material.
     shadow: ShadowGpu,
-}
-
-fn shader_module(ctx: &VkContext, spv: &[u8], what: &str) -> Result<vk::ShaderModule, String> {
-    if spv.len() % 4 != 0 {
-        return Err(format!(
-            "{what}: SPIR-V length {} not a multiple of 4",
-            spv.len()
-        ));
-    }
-    let words: Vec<u32> = spv
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect();
-    let ci = vk::ShaderModuleCreateInfo::default().code(&words);
-    unsafe { ctx.device.create_shader_module(&ci, None) }
-        .map_err(|e| format!("create_shader_module({what}): {e}"))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DepthMode {
-    /// Depth-tested and written (LESS_OR_EQUAL).
-    TestWrite,
-    /// No depth test or write (X-ray; subpass 1 has no depth attachment).
-    Off,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum BlendMode {
-    Off,
-    /// Premultiplied over: ONE, ONE_MINUS_SRC_ALPHA.
-    Premultiplied,
-    /// Multiplicative AO / contact shadow: dst.rgb *= src.rgb, dst.a unchanged.
-    Multiply,
-    /// dst.rgb += src.rgb, dst.a unchanged.
-    Add,
-}
-
-struct PipeDesc<'a> {
-    vs: vk::ShaderModule,
-    vs_name: &'a CString,
-    fs: vk::ShaderModule,
-    fs_name: &'a CString,
-    subpass: u32,
-    color_attachments: usize,
-    depth: DepthMode,
-    blend: BlendMode,
-}
-
-/// Subpass 0: colour, depth-out, pick and reflect written, opaque.
-fn surface_desc<'a>(
-    vs: vk::ShaderModule,
-    vs_name: &'a CString,
-    fs: vk::ShaderModule,
-    fs_name: &'a CString,
-    depth: DepthMode,
-) -> PipeDesc<'a> {
-    PipeDesc {
-        vs,
-        vs_name,
-        fs,
-        fs_name,
-        subpass: 0,
-        color_attachments: 4,
-        depth,
-        blend: BlendMode::Off,
-    }
-}
-
-/// Subpass 1: colour only, no depth attachment.
-fn deferred<'a>(
-    vs: vk::ShaderModule,
-    vs_name: &'a CString,
-    fs: vk::ShaderModule,
-    fs_name: &'a CString,
-    blend: BlendMode,
-) -> PipeDesc<'a> {
-    PipeDesc {
-        vs,
-        vs_name,
-        fs,
-        fs_name,
-        subpass: 1,
-        color_attachments: 1,
-        depth: DepthMode::Off,
-        blend,
-    }
-}
-
-fn create_graphics_pipe(
-    ctx: &VkContext,
-    layout: vk::PipelineLayout,
-    render_pass: vk::RenderPass,
-    d: &PipeDesc,
-    what: &str,
-) -> Result<vk::Pipeline, String> {
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(d.vs)
-            .name(d.vs_name),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(d.fs)
-            .name(d.fs_name),
-    ];
-    let vi = vk::PipelineVertexInputStateCreateInfo::default(); // vertex pulling
-    let ia = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let vp = vk::PipelineViewportStateCreateInfo::default()
-        .viewport_count(1)
-        .scissor_count(1);
-    // Double-sided (the path tracer is): no culling, so winding conventions never hide a surface.
-    let rs = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .line_width(1.0);
-    let ms = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let one = match d.blend {
-        BlendMode::Off => vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(false)
-            .color_write_mask(vk::ColorComponentFlags::RGBA),
-        BlendMode::Premultiplied => vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA),
-        BlendMode::Multiply => vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::DST_COLOR)
-            .dst_color_blend_factor(vk::BlendFactor::ZERO)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA),
-        BlendMode::Add => vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(true)
-            .src_color_blend_factor(vk::BlendFactor::ONE)
-            .dst_color_blend_factor(vk::BlendFactor::ONE)
-            .color_blend_op(vk::BlendOp::ADD)
-            .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-            .alpha_blend_op(vk::BlendOp::ADD)
-            .color_write_mask(vk::ColorComponentFlags::RGBA),
-    };
-    let blends = vec![one; d.color_attachments];
-    let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blends);
-    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-    let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
-    let ds = match d.depth {
-        DepthMode::TestWrite => vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(true)
-            .depth_write_enable(true)
-            .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL),
-        DepthMode::Off => vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(false)
-            .depth_write_enable(false)
-            .depth_compare_op(vk::CompareOp::ALWAYS),
-    };
-    let ci = [vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vi)
-        .input_assembly_state(&ia)
-        .viewport_state(&vp)
-        .rasterization_state(&rs)
-        .multisample_state(&ms)
-        .depth_stencil_state(&ds)
-        .color_blend_state(&cb)
-        .dynamic_state(&dy)
-        .layout(layout)
-        .render_pass(render_pass)
-        .subpass(d.subpass)];
-    let pipes = unsafe {
-        ctx.device
-            .create_graphics_pipelines(ctx.pipeline_cache, &ci, None)
-    }
-    .map_err(|(_, e)| format!("raster create_graphics_pipelines({what}): {e}"))?;
-    Ok(pipes[0])
+    /// The selection's and the hover's mask (outline.rs), over this state's frames and the path tracer's.
+    pub outline: Outline,
 }
 
 /// Colour-attachment-written image ready for the copies out (attachment description shared by colour / depth-out /
@@ -1418,7 +1287,8 @@ fn color_attachment(format: vk::Format) -> vk::AttachmentDescription {
 }
 
 impl RasterState {
-    pub fn new(ctx: &VkContext) -> Result<Self, String> {
+    /// `files`: where its pipelines are kept on disk, a file each.
+    pub fn new(ctx: &VkContext, files: KernelFiles) -> Result<Self, String> {
         if !ctx.supports_graphics {
             return Err("the GPU's queue has no graphics: Luna raster unavailable".into());
         }
@@ -1659,142 +1529,15 @@ impl RasterState {
         let desc_set = unsafe { dev.allocate_descriptor_sets(&alloc_ci) }
             .map_err(|e| format!("raster allocate_descriptor_sets: {e}"))?[0];
 
-        // --- Shaders: every pipeline made once here; no shader is ever compiled per material ---
-        let vs_raster = shader_module(ctx, SPV_RASTER_VS, "vsRaster")?;
-        let fs_raster = shader_module(ctx, SPV_RASTER_FS, "fsRaster")?;
-        let vs_ribbon = shader_module(ctx, SPV_RIBBON_VS, "vsRibbon")?;
-        let fs_material = shader_module(ctx, SPV_MATERIAL_FS, "fsMaterial")?;
-        let vs_full = shader_module(ctx, SPV_FULLSCREEN_VS, "vsFullscreen")?;
-        let fs_background = shader_module(ctx, SPV_BACKGROUND_FS, "fsBackground")?;
-        let vs_decal = shader_module(ctx, SPV_DECAL_VS, "vsDecal")?;
-        let fs_decal = shader_module(ctx, SPV_DECAL_FS, "fsDecal")?;
-        let vs_volume = shader_module(ctx, SPV_VOLUME_VS, "vsVolume")?;
-        let fs_volume = shader_module(ctx, SPV_VOLUME_FS, "fsVolume")?;
-        let fs_gtao = shader_module(ctx, SPV_GTAO_FS, "fsGtao")?;
-        let fs_reflect = shader_module(ctx, SPV_REFLECT_FS, "fsReflect")?;
-        let cs_prefilter = shader_module(ctx, SPV_PREFILTER_CS, "csPrefilterEnv")?;
-        let modules = vec![
-            vs_raster,
-            fs_raster,
-            vs_ribbon,
-            fs_material,
-            vs_full,
-            fs_background,
-            vs_decal,
-            fs_decal,
-            vs_volume,
-            fs_volume,
-            fs_gtao,
-            fs_reflect,
-            cs_prefilter,
-        ];
-        let n = |s: &str| CString::new(s).unwrap();
-        let (n_vs, n_fs, n_rib, n_mat) =
-            (n("vsRaster"), n("fsRaster"), n("vsRibbon"), n("fsMaterial"));
-        let (n_full, n_bg, n_dvs, n_dfs, n_vvs, n_vfs, n_gtao) = (
-            n("vsFullscreen"),
-            n("fsBackground"),
-            n("vsDecal"),
-            n("fsDecal"),
-            n("vsVolume"),
-            n("fsVolume"),
-            n("fsGtao"),
-        );
-        let mk =
-            |d: &PipeDesc, what: &str| create_graphics_pipe(ctx, pipe_layout, render_pass, d, what);
-        let surface = SurfacePipes {
-            mesh: [
-                mk(
-                    &surface_desc(vs_raster, &n_vs, fs_raster, &n_fs, DepthMode::TestWrite),
-                    "mesh opaque",
-                )?,
-                mk(
-                    &surface_desc(vs_raster, &n_vs, fs_raster, &n_fs, DepthMode::Off),
-                    "mesh x-ray",
-                )?,
-                mk(
-                    &surface_desc(vs_raster, &n_vs, fs_material, &n_mat, DepthMode::TestWrite),
-                    "mesh material",
-                )?,
-            ],
-            ribbon: [
-                mk(
-                    &surface_desc(vs_ribbon, &n_rib, fs_raster, &n_fs, DepthMode::TestWrite),
-                    "ribbon opaque",
-                )?,
-                mk(
-                    &surface_desc(vs_ribbon, &n_rib, fs_raster, &n_fs, DepthMode::Off),
-                    "ribbon x-ray",
-                )?,
-                mk(
-                    &surface_desc(vs_ribbon, &n_rib, fs_material, &n_mat, DepthMode::TestWrite),
-                    "ribbon material",
-                )?,
-            ],
-        };
-        let pipe_background = mk(
-            &deferred(vs_full, &n_full, fs_background, &n_bg, BlendMode::Off),
-            "background",
-        )?;
-        let pipe_decal = mk(
-            &deferred(vs_decal, &n_dvs, fs_decal, &n_dfs, BlendMode::Off),
-            "decal",
-        )?;
-        let pipe_volume = mk(
-            &deferred(
-                vs_volume,
-                &n_vvs,
-                fs_volume,
-                &n_vfs,
-                BlendMode::Premultiplied,
-            ),
-            "volume",
-        )?;
-        let pipe_gtao = create_graphics_pipe(
-            ctx,
-            pipe_layout,
-            gtao_pass,
-            &PipeDesc {
-                vs: vs_full,
-                vs_name: &n_full,
-                fs: fs_gtao,
-                fs_name: &n_gtao,
-                subpass: 0,
-                color_attachments: 1,
-                depth: DepthMode::Off,
-                blend: BlendMode::Multiply,
-            },
-            "gtao",
-        )?;
-        let n_reflect = n("fsReflect");
-        let pipe_reflect = create_graphics_pipe(
-            ctx,
-            pipe_layout,
-            gtao_pass,
-            &PipeDesc {
-                vs: vs_full,
-                vs_name: &n_full,
-                fs: fs_reflect,
-                fs_name: &n_reflect,
-                subpass: 0,
-                color_attachments: 1,
-                depth: DepthMode::Off,
-                blend: BlendMode::Add,
-            },
-            "reflect",
-        )?;
-        let cs_name = n("csPrefilterEnv");
-        let cs_ci = [vk::ComputePipelineCreateInfo::default()
-            .stage(
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(cs_prefilter)
-                    .name(&cs_name),
-            )
-            .layout(pipe_layout)];
-        let pipe_prefilter =
-            unsafe { dev.create_compute_pipelines(ctx.pipeline_cache, &cs_ci, None) }
-                .map_err(|(_, e)| format!("raster create_compute_pipelines(prefilter): {e}"))?[0];
+        let outline = Outline::new(ctx, desc_layout, files.clone())?;
+        // No pipeline is made here: each when a frame first draws with it, or ahead (raster_pipes.rs).
+        let pipes = RasterPipes::new(RasterMaker {
+            device: dev.clone(),
+            layout: pipe_layout,
+            surface_pass: render_pass,
+            over_pass: gtao_pass,
+            files,
+        });
 
         let ubo = GpuBuffer::new(
             ctx,
@@ -1832,14 +1575,7 @@ impl RasterState {
             pipe_layout,
             desc_pool,
             desc_set,
-            modules,
-            surface,
-            pipe_background,
-            pipe_decal,
-            pipe_volume,
-            pipe_gtao,
-            pipe_reflect,
-            pipe_prefilter,
+            pipes,
             ubo,
             mask_buf,
             has_mask: false,
@@ -1858,6 +1594,7 @@ impl RasterState {
             accum: None,
             accum_failed: false,
             shadow,
+            outline,
         })
     }
 
@@ -1891,6 +1628,7 @@ impl RasterState {
         if let Some(a) = self.accum.take() {
             a.destroy(ctx);
         }
+        self.outline.free(ctx);
         self.frame_valid = false;
     }
 
@@ -2066,6 +1804,17 @@ impl RasterState {
         Ok(())
     }
 
+    /// A mesh's changed shades, queued ahead of the next frame, where set_mask put the rest of them (`run`, with the
+    /// number of what it holds after). False: they aren't there (then set_mask).
+    pub fn patch_mask(&mut self, ctx: &VkContext, run: MaskRun, shades: &[(u64, &[u8])]) -> bool {
+        let Some(held) = self.mask_held.iter_mut().find(|h| h.off == run.off && h.len == run.len) else { return false };
+        if self.mask_buf.write_runs_queued(ctx, shades).is_err() {
+            return false;
+        }
+        held.stamp = run.stamp;
+        true
+    }
+
     /// The deferred depth decals (material mode). The caller has the device idle.
     pub fn set_decals(&mut self, ctx: &VkContext, decals: &[GpuRasterDecal]) -> Result<(), String> {
         let one = [GpuRasterDecal::default()];
@@ -2113,7 +1862,7 @@ impl RasterState {
             (B_SVM_DATA, sb(b.svm_data)),
             (B_VOLUMES, sb(b.volumes)),
             (B_VOLUME_VOXELS, sb(b.volume_voxels)),
-            (B_LIGHT_GRID, sb(b.light_grid)),
+            (B_LIGHT_TABLES, sb(b.light_tables)),
             (B_MASK, sb(self.mask_buf.buffer)),
             (B_DECALS, sb(self.decal_buf.buffer)),
             (B_CURVES, sb(b.curves)),
@@ -2242,6 +1991,22 @@ impl RasterState {
         self.shadow.prepare(ctx, setup, size)
     }
 
+    /// The shadow maps' memory given back (raster_shadow.rs release).
+    pub fn release_shadows(&mut self, ctx: &VkContext) -> Result<(), String> {
+        self.shadow.release(ctx)
+    }
+
+    /// Bytes on the card: (the view's own images, the shadow maps).
+    pub fn held_bytes(&self) -> (u64, u64) {
+        let view = self.targets.as_ref().map_or(0, |t| {
+            let made = [Some(&t.color), Some(&t.depth_out), Some(&t.pick), Some(&t.reflect), t.color_copy.as_ref()];
+            // (and the depth buffer, D32)
+            made.into_iter().flatten().map(|i| i.alloc_size).sum::<u64>() + t.width as u64 * t.height as u64 * 4
+        });
+        let mean = self.accum.as_ref().and_then(|a| a.mean.as_ref()).map_or(0, |m| m.alloc_size);
+        (view + mean, self.shadow.bytes())
+    }
+
     /// The shadow maps hold nothing trustworthy (a frame that was to draw them failed): all drawn again next time.
     pub fn invalidate_shadows(&mut self) {
         self.shadow.invalidate();
@@ -2272,6 +2037,15 @@ impl RasterState {
             .new_layout(vk::ImageLayout::GENERAL)
             .image(self.env_image.image)
             .subresource_range(range)];
+        let between = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
+            .old_layout(vk::ImageLayout::GENERAL)
+            .new_layout(vk::ImageLayout::GENERAL)
+            .image(self.env_image.image)
+            .subresource_range(range)];
         let after = [vk::ImageMemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
             .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
@@ -2286,7 +2060,7 @@ impl RasterState {
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&before),
             );
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipe_prefilter);
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipes.get(RasterPipe::Prefilter));
             dev.cmd_bind_descriptor_sets(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2295,7 +2069,14 @@ impl RasterState {
                 &[self.desc_set],
                 &[],
             );
-            dev.cmd_dispatch(cmd, ENV_W.div_ceil(8), (ENV_H * ENV_LEVELS).div_ceil(8), 1);
+            // the mean band, then the bands that read it
+            let mean_row = ENV_H * ENV_MEAN_BAND / 8;
+            dev.cmd_dispatch_base(cmd, 0, mean_row, 0, ENV_W.div_ceil(8), ENV_H.div_ceil(8), 1);
+            dev.cmd_pipeline_barrier2(
+                cmd,
+                &vk::DependencyInfo::default().image_memory_barriers(&between),
+            );
+            dev.cmd_dispatch(cmd, ENV_W.div_ceil(8), mean_row, 1);
             dev.cmd_pipeline_barrier2(
                 cmd,
                 &vk::DependencyInfo::default().image_memory_barriers(&after),
@@ -2325,7 +2106,7 @@ impl RasterState {
             }
         }
         let drawn = |d: &&RasterDraw| d.kind == DrawKind::Mesh && d.vertex_count > 0 && d.instance_count > 0;
-        let clear = frame.clear.filter(|_| plan.surface == SurfacePipe::Material);
+        let clear = frame.clear.filter(|_| plan.surface != SurfacePipe::Xray);
         let is_clear = |d: &RasterDraw| clear.is_some_and(|c| c(d.material));
         let mut glass: Vec<&RasterDraw> = frame.draws.iter().filter(drawn).filter(|d| is_clear(d)).collect();
         if !glass.is_empty() {
@@ -2431,7 +2212,19 @@ impl RasterState {
                 dev.cmd_draw(cmd, d.vertex_count, d.instance_count / step, 0, d.from);
             }
         };
-        let si = plan.surface as usize;
+        // a groom's: at the size it has on screen
+        let groom = |d: &RasterDraw| {
+            let (lod, steps) = frame.strands.get(&d.object_id).copied().unwrap_or_default();
+            let count = if lod.per == 0 { d.vertex_count } else { lod.vertices(d.segments, steps) };
+            let [shape, every] = lod.push();
+            let p = [d.first_instance, u32::from(d.front) << 1, shape, every];
+            unsafe {
+                dev.cmd_push_constants(cmd, self.pipe_layout, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&p));
+                dev.cmd_set_viewport(cmd, 0, if d.front { &before } else { &viewport });
+                dev.cmd_draw(cmd, count, d.instance_count, 0, d.from);
+            }
+        };
+        let [mesh_pipe, ribbon_pipe] = surface_pipes(plan.surface, frame.core).map(|p| self.pipes.get(p));
         unsafe {
             dev.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
             dev.cmd_set_viewport(cmd, 0, &viewport);
@@ -2446,7 +2239,7 @@ impl RasterState {
             );
 
             // --- Subpass 0: surfaces ---
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.surface.mesh[si]);
+            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, mesh_pipe);
             for d in frame.draws.iter().filter(drawn).filter(|d| !last || !is_clear(d)) {
                 let step = if frame.thin && d.from == 0 { instance_step(frame.draws, d) } else { 1 };
                 surface(d, false, step);
@@ -2455,13 +2248,13 @@ impl RasterState {
                 dev.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.surface.ribbon[si],
+                    ribbon_pipe,
                 );
                 for d in frame.draws.iter().filter(|d| d.kind == DrawKind::Ribbon) {
                     if d.vertex_count == 0 || d.instance_count == 0 {
                         continue;
                     }
-                    surface(d, false, 1);
+                    groom(d);
                 }
             }
             dev.cmd_set_viewport(cmd, 0, &viewport);
@@ -2470,12 +2263,12 @@ impl RasterState {
             dev.cmd_next_subpass(cmd, vk::SubpassContents::INLINE);
             let mut wrote_color = false;
             if plan.background {
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_background);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipes.get(RasterPipe::Background));
                 dev.cmd_draw(cmd, 3, 1, 0, 0);
                 wrote_color = true;
             }
             if plan.decals && self.decal_count > 0 {
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_decal);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipes.get(RasterPipe::Decal));
                 for di in 0..self.decal_count {
                     // Each decal reads the colour the one before wrote (subpass self-dependency).
                     if wrote_color {
@@ -2487,7 +2280,7 @@ impl RasterState {
                 }
             }
             if plan.volumes && frame.volume_count > 0 {
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_volume);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipes.get(RasterPipe::Volume));
                 push(0, 0);
                 dev.cmd_draw(cmd, 6, frame.volume_count, 0, 0);
             }
@@ -2501,7 +2294,7 @@ impl RasterState {
                     .framebuffer(t.framebuffer)
                     .render_area(area);
                 dev.cmd_begin_render_pass(cmd, &more, vk::SubpassContents::INLINE);
-                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.surface.mesh[si]);
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, mesh_pipe);
                 for d in &glass {
                     let step = if frame.thin && d.from == 0 { instance_step(frame.draws, d) } else { 1 };
                     surface(d, true, step);
@@ -2509,7 +2302,7 @@ impl RasterState {
                 dev.cmd_set_viewport(cmd, 0, &viewport);
                 dev.cmd_next_subpass(cmd, vk::SubpassContents::INLINE);
                 if plan.decals && self.decal_count > 0 {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe_decal);
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipes.get(RasterPipe::Decal));
                     for di in 0..self.decal_count {
                         if di > 0 {
                             self.decal_barrier(ctx, cmd);
@@ -2533,6 +2326,8 @@ impl RasterState {
             if let Some(step) = frame.accum {
                 self.record_accum(ctx, cmd, step);
             }
+
+            self.record_outline(ctx, cmd, t);
 
             if let Some((dst_color, dst_depth)) = frame.present {
                 // (exported presentation images: their ownership transfers wrap the whole command buffer, vk_ctx.rs)
@@ -2590,6 +2385,57 @@ impl RasterState {
         self.frame_valid = true;
         self.lined = frame.line.is_some();
         Ok(())
+    }
+
+    /// The mask this frame's `outline.prepare` made ready, against the ids and the depth the frame left.
+    unsafe fn record_outline(&self, ctx: &VkContext, cmd: vk::CommandBuffer, t: &RasterTargets) {
+        let read = |to_read: bool| {
+            let (left, sampled) = (
+                (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_WRITE),
+                (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::PipelineStageFlags2::FRAGMENT_SHADER, vk::AccessFlags2::SHADER_READ),
+            );
+            let after = (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::PipelineStageFlags2::ALL_COMMANDS, vk::AccessFlags2::MEMORY_READ);
+            let (from, to) = if to_read { (left, sampled) } else { (sampled, after) };
+            let one = |image: vk::Image| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(from.1)
+                    .src_access_mask(from.2)
+                    .dst_stage_mask(to.1)
+                    .dst_access_mask(to.2)
+                    .old_layout(from.0)
+                    .new_layout(to.0)
+                    .image(image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+            };
+            let both = [one(t.depth_out.image), one(t.pick.image)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&both));
+        };
+        let draws = self.outline.draws();
+        if draws {
+            read(true);
+        }
+        self.outline.record(ctx, cmd, self.desc_set);
+        if draws {
+            read(false);
+        }
+    }
+
+    /// The same over a frame of the path tracer's (`Shown::Traced`): nothing of this state's own targets is read.
+    pub fn record_outline_traced(&self, ctx: &VkContext, cmd: vk::CommandBuffer) {
+        self.outline.record(ctx, cmd, self.desc_set);
+    }
+
+    /// This frame's outline over the picture `record` draws, before it is recorded.
+    pub fn prepare_outline(&mut self, ctx: &VkContext, ask: OutlineAsk) {
+        if let Some(t) = self.targets.as_ref() {
+            self.outline.prepare(ctx, ask, Shown::Raster { depth: &t.depth_out, pick: &t.pick });
+        }
     }
 
     /// Makes the Line Style's pass (the first time) and points it at the current targets, before a frame that draws
@@ -2798,10 +2644,10 @@ impl RasterState {
         };
         if let Some(copy) = t.color_copy.as_ref().filter(|_| plan.reflect) {
             self.record_color_copy(ctx, cmd, t, copy);
-            over(self.pipe_reflect);
+            over(self.pipes.get(RasterPipe::Reflect));
         }
         if plan.gtao {
-            over(self.pipe_gtao);
+            over(self.pipes.get(RasterPipe::Gtao));
         }
         let back = [
             barrier(t.depth_out.image, false),
@@ -3094,10 +2940,12 @@ impl RasterState {
     }
 
     pub fn destroy(mut self, ctx: &VkContext) {
+        self.pipes.destroy(); // (before the layout and the passes its workers make them with)
         if let Some(t) = self.targets.take() {
             t.destroy(ctx);
         }
         self.shadow.destroy(ctx);
+        self.outline.destroy(ctx);
         if let Some(b) = self.pick_rb.take() {
             b.destroy(ctx);
         }
@@ -3108,28 +2956,6 @@ impl RasterState {
             a.destroy(ctx);
         }
         unsafe {
-            for p in self
-                .surface
-                .mesh
-                .iter()
-                .chain(self.surface.ribbon.iter())
-                .chain(
-                    [
-                        &self.pipe_background,
-                        &self.pipe_decal,
-                        &self.pipe_volume,
-                        &self.pipe_gtao,
-                        &self.pipe_reflect,
-                        &self.pipe_prefilter,
-                    ]
-                    .into_iter(),
-                )
-            {
-                ctx.device.destroy_pipeline(*p, None);
-            }
-            for m in &self.modules {
-                ctx.device.destroy_shader_module(*m, None);
-            }
             ctx.device.destroy_descriptor_pool(self.desc_pool, None);
             ctx.device.destroy_pipeline_layout(self.pipe_layout, None);
             ctx.device
@@ -3328,7 +3154,7 @@ fn general_barrier(image: vk::Image, before_copy: bool) -> vk::ImageMemoryBarrie
         })
 }
 
-unsafe fn create_depth_image(
+pub(crate) unsafe fn create_depth_image(
     ctx: &VkContext,
     w: u32,
     h: u32,
@@ -4070,6 +3896,38 @@ mod tests {
     }
 
     #[test]
+    fn strands_are_drawn_at_the_size_they_have_on_screen() {
+        // the finish line's coat, 285,000 strands of 7 segments, 10 px long over 900 x 600 px: two million pieces before
+        let coat = strand_lod(7, 285_000, 10.0, 540_000.0);
+        assert_eq!(coat, StrandLod { per: 7, skip: 2, every: 1 });
+        assert_eq!(coat.vertices(285_000 * 7, 1), 285_000 * 4 * 6);
+        // far off, 3 px long over 100 x 60: one piece a strand, seven of eight left out, 16 deep still
+        let far = strand_lod(7, 285_000, 3.0, 6_000.0);
+        assert_eq!((far.skip, far.every), (7, 8));
+        assert!(far.vertices(285_000 * 7, 1) < 220_000);
+        // near: every segment, and lashes are never left out however small
+        assert_eq!(strand_lod(7, 285_000, 60.0, 2.0e6), StrandLod { per: 7, skip: 1, every: 1 });
+        assert_eq!(strand_lod(7, 200, 2.0, 400.0).every, 1);
+        // strands that differ, or a size that can't be told: every segment
+        for full in [strand_lod(0, 10, 1.0, 1.0), strand_lod(7, 10, f32::NAN, 1.0)] {
+            assert_eq!((full, full.vertices(70, 3)), (StrandLod::default(), 70 * 3 * 6));
+        }
+    }
+
+    #[test]
+    fn a_box_is_as_large_as_the_camera_sees_it() {
+        let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_2, 2.0, 0.1, 100.0);
+        let b = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
+        let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -11.0));
+        let (px, area) = box_on_screen(&b, &Mat4::IDENTITY, &view, &proj, 2000, 1000).unwrap();
+        assert!((px - 50.0).abs() < 1e-3, "1000 px over 20 units at 10 away");
+        assert!((area - 100.0 * 100.0).abs() < 1.0);
+        let twice = box_on_screen(&b, &Mat4::from_scale(Vec3::splat(2.0)), &view, &proj, 2000, 1000).unwrap();
+        assert!(twice.0 > 2.0 * px, "larger, and nearer");
+        assert!(box_on_screen(&b, &Mat4::IDENTITY, &Mat4::IDENTITY, &proj, 2000, 1000).is_none(), "the eye is in it");
+    }
+
+    #[test]
     fn ribbons_draw_two_triangles_a_piece() {
         assert_eq!(ribbon_vertex_count(1, 1), 6);
         assert_eq!(ribbon_vertex_count(10, 3), 180); // Bezier spans: three pieces each
@@ -4283,7 +4141,12 @@ mod tests {
     #[test]
     fn env_atlas_bands_match_the_shader() {
         // raster.slang ENV_W / ENV_H / ENV_LEVELS, csPrefilterEnv's numthreads(8, 8)
-        assert_eq!((ENV_W, ENV_H, ENV_LEVELS), (128, 64, 6));
+        assert_eq!((ENV_W, ENV_H, ENV_LEVELS), (128, 64, 7));
+        assert_eq!(ENV_MEAN_BAND, ENV_LEVELS - 1, "made first, by a dispatch of its own rows");
+        let src = include_str!("../shaders/raster.slang");
+        for line in ["ENV_LEVELS = 7u;", "ENV_MEAN_BAND = 6u;"] {
+            assert!(src.contains(line), "{line}");
+        }
         assert_eq!(ENV_W % 8, 0);
         assert_eq!((ENV_H * ENV_LEVELS) % 8, 0);
     }

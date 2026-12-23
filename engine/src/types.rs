@@ -519,7 +519,7 @@ pub struct GpuLight {
     /// Luna v3 M3: [0], [1] = light-link mask (low, high; 0 = lights everything), [2], [3] = shadow-link mask (low,
     /// high; 0 = every instance shadows it).
     pub link: [u32; 4],
-    /// [0] = emission / gobo texture (TEX_NONE = none), [1] = its importance table offset in the light grid (written
+    /// [0] = emission / gobo texture (TEX_NONE = none), [1] = where its importance table lies in the light tables (written
     /// by the engine; 0 = none), [2] = IES profile texture (TEX_NONE = none), [3] = `LIGHTF_*` flags.
     pub tex_ies: [u32; 4],
     /// [0] = IES multiplier (1 / profile mean when normalised, else 1), [1] = IES angle scale, [2] = the colour
@@ -569,6 +569,8 @@ pub struct GpuPortal {
 const _: () = assert!(std::mem::size_of::<GpuLight>() == 144);
 const _: () = assert!(std::mem::size_of::<GpuMaterial>() == 368);
 const _: () = assert!(std::mem::size_of::<GpuInstance>() == 192);
+const _: () = assert!(std::mem::size_of::<DiReservoir>() == 48);
+const _: () = assert!(std::mem::size_of::<GiStored>() == 48);
 const _: () = assert!(std::mem::size_of::<GpuPortal>() == 48);
 
 #[repr(C)]
@@ -631,16 +633,15 @@ pub struct DiReservoir {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct GiReservoir {
+/// common.slang GiStored: a ReSTIR GI reservoir as it is kept between passes and frames.
+pub struct GiStored {
     pub visible_pos: [f32; 3],
-    pub weight_sum: f32,
-    pub visible_normal: [f32; 3],
-    pub w: f32,
+    pub visible_normal: u32,
     pub sample_pos: [f32; 3],
-    pub m: u32,
-    pub sample_normal: [f32; 3],
-    pub target_pdf: f32,
-    pub sample_radiance: [f32; 3],
+    pub sample_normal: u32,
+    pub w: f32,
+    pub radiance_rg: u32,
+    pub radiance_bm: u32,
     pub pad: u32,
 }
 

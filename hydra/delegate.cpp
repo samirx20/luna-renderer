@@ -8,8 +8,10 @@
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/base/vt/types.h>
 
+#include <atomic>
 #include <cmath>
 #include <sstream>
+#include <type_traits>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -253,12 +255,14 @@ bool HdRostrumRTDelegate::_WriteRows(HdCommandArgs const &args)
     if (!current) {
         live.version = m.geomVersion;
         live.pending = true;
+        m.keep = true;  // (the stage is set whole now: from the Sync that brings on, its arrays stay for the strokes)
         return false;
     }
     if (!RtWriteMeshRows(m, size_t(rows->UncheckedGet<uint64_t>()), spans.cdata(), spans.size() / 2, P.cdata(),
                          N.cdata(), P.size())) {
         live.version = m.geomVersion;
         live.pending = true;
+        m.keep = true;  // (the stage is set whole now: from the Sync that brings on, its arrays stay for the strokes)
         return false;
     }
     live.version = m.geomVersion;
@@ -266,8 +270,135 @@ bool HdRostrumRTDelegate::_WriteRows(HdCommandArgs const &args)
     return true;
 }
 
+bool HdRostrumRTDelegate::_Ride(HdCommandArgs const &args)
+{
+    SdfPath path;
+    RtRide r;
+    VtVec3fArray box;
+    auto take = [&](char const *key, auto *out) {
+        using T = std::decay_t<decltype(*out)>;
+        auto it = args.find(key);
+        if (it == args.end() || !it->second.template IsHolding<T>()) return false;
+        *out = it->second.template UncheckedGet<T>();
+        return true;
+    };
+    if (!take("path", &path) || !take("key", &r.key) || !take("of", &r.of) || !take("by", &r.by) || !take("rest", &r.rest) ||
+        !take("turns", &r.turns) || !take("surface", &r.surface) || !take("skin_key", &r.skinKey) || !take("skin", &r.skin) || !take("box", &box) || path.IsEmpty())
+        return false;
+    if (r.Lays()) {
+        if (r.of.empty() || r.of.size() % 3 || r.by.size() != r.of.size() || box.size() != 2 || r.rest.empty() ||
+            (r.surface.IsEmpty() ? r.turns.size() != r.rest.size() * 12 : !r.skin || !r.turns.empty()))
+            return false;
+        VtVec3fArray const &b = box;
+        for (int k = 0; k < 3; ++k) r.box[k] = b[0][k], r.box[3 + k] = b[1][k];
+    }
+    static std::atomic<uint32_t> version{0};
+    r.version = ++version;
+    std::lock_guard<std::mutex> g(_scene.lock);
+    _scene.rides[path] = std::move(r);
+    return true;
+}
+
+bool HdRostrumRTDelegate::_Rig(HdCommandArgs const &args)
+{
+    SdfPath path;
+    RtRig r;
+    VtVec3fArray box;
+    auto take = [&](char const *key, auto *out) {
+        using T = std::decay_t<decltype(*out)>;
+        auto it = args.find(key);
+        if (it == args.end() || !it->second.template IsHolding<T>()) return false;
+        *out = it->second.template UncheckedGet<T>();
+        return true;
+    };
+    if (!take("path", &path) || path.IsEmpty() || !take("steps", &r.steps)) return false;
+    if (!r.steps.empty()) {
+        if (!take("key", &r.key) || !take("sizes", &r.sizes) || !take("words", &r.words) || !take("lists", &r.lists) ||
+            !take("numbers", &r.numbers) || !take("palette", &r.palette) || !take("shapes", &r.shapes) ||
+            !take("capsules", &r.capsules) || !take("base_key", &r.baseKey) || !take("base", &r.base) ||
+            !take("base_normals", &r.baseNormals) || !take("box", &box))
+            return false;
+        // every list as long as the counts say: the engine is given bare pointers into them
+        if (!r.words || r.sizes.size() != 8 || r.numbers.size() != 6 || r.lists.size() != 2 * RT_RIG_SLOTS || box.size() != 2 || r.steps.size() % 2)
+            return false;
+        size_t const steps = r.steps.size() / 2, points = r.sizes.cdata()[0], joints = r.sizes.cdata()[2], shapes = r.sizes.cdata()[3];
+        size_t capsules = 0;
+        for (size_t s = 0; s < steps; ++s) capsules += r.steps.cdata()[s * 2 + 1];
+        if (r.palette.size() != steps * joints * 16 || r.shapes.size() != steps * shapes || r.capsules.size() != capsules * 8 ||
+            (!r.base.empty() && r.base.size() != points) || (!r.baseNormals.empty() && r.baseNormals.size() != points))
+            return false;
+        for (int k = 0; k < 3; ++k) r.box[k] = box.cdata()[0][k], r.box[3 + k] = box.cdata()[1][k];
+    }
+    static std::atomic<uint64_t> number{0};
+    static std::atomic<uint32_t> version{0};
+    r.version = ++version;
+    std::lock_guard<std::mutex> g(_scene.lock);
+    auto const at = _scene.rigs.find(path);
+    if (at == _scene.rigs.end()) {
+        if (r.steps.empty()) return true;  // (none to end)
+        r.number = ++number;
+        _scene.rigs[path] = std::move(r);
+        return true;
+    }
+    r.number = at->second.number;
+    r.refused = at->second.refused && at->second.key == r.key && !r.steps.empty() && !at->second.steps.empty();
+    at->second = std::move(r);
+    return true;
+}
+
+bool HdRostrumRTDelegate::_Grab(HdCommandArgs const &args)
+{
+    SdfPath path;
+    RtGrab r;
+    VtVec3fArray box;
+    auto take = [&](char const *key, auto *out) {
+        using T = std::decay_t<decltype(*out)>;
+        auto it = args.find(key);
+        if (it == args.end() || !it->second.template IsHolding<T>()) return false;
+        *out = it->second.template UncheckedGet<T>();
+        return true;
+    };
+    if (!take("path", &path) || path.IsEmpty() || !take("by", &r.by)) return false;
+    std::lock_guard<std::mutex> g(_scene.lock);
+    if (r.by.empty()) {
+        _scene.grabs.erase(path);
+        return true;
+    }
+    if (!take("key", &r.key) || !take("sizes", &r.sizes) || !take("words", &r.words) || !take("box", &box) || r.sizes.size() != 9 ||
+        box.size() != 2 || r.by.size() != size_t(r.sizes.cdata()[7]) * 12)
+        return false;
+    auto const at = _scene.grabs.find(path);
+    if (at != _scene.grabs.end() && at->second.refused && at->second.key == r.key) return false;
+    // Luna holds the mesh the drag began on, corner for corner, each with a normal of its own
+    auto const mesh = _scene.meshes.find(path);
+    if (mesh == _scene.meshes.end()) return false;
+    RtMeshData const &m = mesh->second;
+    if (!m.normalByPoint || m.IsCurves() || m.clay || m.pointCount != r.sizes.cdata()[0] ||
+        (!m.gone && m.vertexPoint.size() != m.vertices.size()) ||
+        !m.vertexVelocities.empty() || !m.pointsT0.empty())
+        return false;
+    for (int k = 0; k < 3; ++k) r.box[k] = box.cdata()[0][k], r.box[3 + k] = box.cdata()[1][k];
+    static std::atomic<uint32_t> version{0};
+    r.version = ++version;
+    _scene.grabs[path] = std::move(r);
+    return true;
+}
+
+bool HdRostrumRTDelegate::_RigRefused(HdCommandArgs const &args)
+{
+    auto const it = args.find("path");
+    if (it == args.end() || !it->second.IsHolding<SdfPath>()) return false;
+    std::lock_guard<std::mutex> g(_scene.lock);
+    auto const at = _scene.rigs.find(it->second.UncheckedGet<SdfPath>());
+    return at != _scene.rigs.end() && at->second.refused;
+}
+
 bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs const &args)
 {
+    if (command == TfToken("rostrum:rt:rig")) return _Rig(args);
+    if (command == TfToken("rostrum:rt:rig_refused")) return _RigRefused(args);
+    if (command == TfToken("rostrum:rt:ride")) return _Ride(args);
+    if (command == TfToken("rostrum:rt:grab")) return _Grab(args);
     if (command == TfToken("rostrum:rt:rhi_take")) {
         auto const it = args.find("serial");
         if (!_livePass || it == args.end() || !it->second.IsHolding<int64_t>()) return false;
@@ -279,6 +410,10 @@ bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs co
         return _livePass->RhiCopied(it->second.UncheckedGet<int64_t>());
     }
     if (command == TfToken("rostrum:rt:rest")) return _livePass && _livePass->Rest();
+    if (command == TfToken("rostrum:rt:say_memory")) {
+        auto const it = args.find("at");
+        return _livePass && it != args.end() && it->second.IsHolding<std::string>() && _livePass->SayMemory(it->second.UncheckedGet<std::string>());
+    }
     if (command == TfToken("rostrum:rt:write_rows")) return _WriteRows(args);
     if (command != TfToken("rostrum:rt:pick")) return false;
     _pickResult.clear();

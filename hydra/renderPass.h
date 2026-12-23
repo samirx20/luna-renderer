@@ -28,6 +28,7 @@ struct RtTexPrefetch;
 struct RtSubdivCamera;
 struct RtMeshData;
 struct RtMaterialData;
+struct RtScene;
 
 // A picture file as the texture caches know it: last write time and size (-1 / 0 when it can't be read, e.g. a path
 // inside a package), so a picture overwritten at the same path loads again instead of the stale copy.
@@ -49,6 +50,23 @@ struct MeshRowsSync {
     size_t cursor = 0;
     size_t vertexCount = 0;
     bool plain = false;
+    bool displaced = false;  // ... and displaced: another look may be another surface
+};
+// A clay as the engine holds it (clay_pool.h): the pool and its version, and all else it was sent with. The same but
+// for the version: only the pool's changed runs go (rt_patch_mesh).
+struct ClaySync {
+    uint64_t surface = 0;
+    uint32_t version = 0;
+    bool masked = false;
+    uint32_t material = 0;
+    int32_t flags = 0;
+    GfVec3f color{0.0f};
+    size_t primvars = 0;  // a hash of the constant ones
+    bool SameLook(ClaySync const &o) const
+    {
+        return surface == o.surface && material == o.material && flags == o.flags && color == o.color &&
+               primvars == o.primvars;
+    }
 };
 // What the engine holds of each mesh of the scene: its id, and the versions it was last sent with (none: not sent,
 // or to be sent again). One entry a mesh, in RtScene::meshes' order, so _SyncScene walks the two side by side: a
@@ -56,22 +74,25 @@ struct MeshRowsSync {
 struct MeshSync {
     uint64_t id = 0;
     std::optional<uint32_t> geom, xform;
+    bool look = false;   // its material's slot or class changed, and nothing else: rt_set_mesh_look
     uint32_t diced = 0;  // M5-B §3: RtSubdivDiced::version (0 = its plain triangulation)
     std::optional<MeshRowsSync> rows;
+    std::optional<ClaySync> clay;
+    uint32_t strands = 0;  // RtStrands::version the engine holds (0: none)
+    uint32_t ride = 0;  // RtRide::version the engine lays its strands at (0: as sent)
+    uint64_t rig = 0;   // RtRig::key of the rig it is drawn from (0: as sent)
+    uint64_t grab = 0;  // RtGrab::key of the drag it was given (0: none), and whether any of its vertices moves with it
+    bool grabbed = false;
     void Resend() { geom.reset(); xform.reset(); }
 };
 
-// What _rhiMask was made from. The same again (a refining still, a light or a colour being changed): the mask stays,
-// no id picture is drawn or read back. `scene` is rt_pick_scene_key.
-struct MaskKey {
-    uint32_t w = 0, h = 0;
-    uint64_t scene = 0;
-    GfMatrix4f view{1.0f}, proj{1.0f};
+// What the items the window outlines were last sent for (rt_set_outline): the same again, and nothing is sent.
+struct OutlineSent {
     SdfPathVector selected, hovered;
-    bool operator==(MaskKey const &o) const
+    uint64_t objects = 0;  // _objMetaVersion
+    bool operator==(OutlineSent const &o) const
     {
-        return w == o.w && h == o.h && scene == o.scene && view == o.view && proj == o.proj &&
-               selected == o.selected && hovered == o.hovered;
+        return objects == o.objects && selected == o.selected && hovered == o.hovered;
     }
 };
 
@@ -85,26 +106,34 @@ public:
     // (the live picture is another size) -- the host picks another way.
     bool Pick(VtDictionary const &args, VtDictionary *out);
     // core's rostrum:rt:rhi_take (delegate.cpp InvokeCommand), asked by the window's Qt RHI view just before it submits
-    // its copy of shared picture `serial` (wait semReady, copy, its fence waited on the processor). True only for the
-    // shared picture that is out now (_rhiOut), once Luna's frame for it is done (rt_notify_gl_done); the view must then
+    // its copy of shared picture `serial` (wait semReady, copy, signal semTaken). True only for the
+    // shared picture that is out now (_rhiOut), whose frame may still be drawing (rt_notify_gl_done); the view must then
     // submit. False for any other (an older picture, one already taken or dropped, none out): the view doesn't copy it,
-    // so nothing waits on a semReady that was already waited on. (Luna never waits on the view.)
+    // so nothing waits on a semReady that was already waited on.
     bool RhiTake(int64_t serial);
-    // core's rostrum:rt:rhi_copied, sent by the view once the copy of the picture it took (`serial`) has run (its fence
-    // waited): that picture's semReady signal is consumed, and Luna may signal it again. False for any other serial.
+    // core's rostrum:rt:rhi_copied, sent by the view once the copy of the picture it took (`serial`) is submitted: Luna's
+    // next work waits for it on the card (semTaken), and may signal semReady again. False for any other serial.
     bool RhiCopied(int64_t serial);
     // core's rostrum:rt:rest: nobody looks at the view, so Luna's working pictures go (rt_rest) with the shared one no
     // view took. False: no engine yet, or Luna couldn't.
     bool Rest();
+    // core's rostrum:rt:say_memory: what is held of the scene here, and by the engine, in the log (MEMORY.md)
+    bool SayMemory(std::string const &at);
+    // False while strands or triangles this engine needs are to be read again (_Sync): the host draws once more.
+    bool IsConverged() const override { return !_arraysMissing; }
 
 protected:
+    // Before the prims are synced: those whose strands or triangles the engine hasn't got and nobody holds here any more
+    // (RtMeshData::curveSegments, gone) are synced again.
+    void _Sync() override;
     void _Execute(HdRenderPassStateSharedPtr const &state, TfTokenVector const &tags) override;
 
 private:
     void _EnsureEngine();
     // rostrum:rt:direct_rhi (core hydra.cpp, the window's native Vulkan / Metal view): the live picture rendered into
     // Luna's exported images, no OpenGL, no read back, and published for the window (delegate SetRhiFrame); a copy
-    // through the processor where the images can't be shared. With the selection / hover mask (rhi_mask.h).
+    // through the processor where the images can't be shared. With the selection / hover mask (engine outline.rs).
+    void _SendOutline();  // the selected and the hovered items to the engine, when they changed
     void _DropShared();  // the shared picture out, if any, that no view will take: Luna waits on its semReady itself
     void _ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const &viewF, GfMatrix4f const &projF, bool gi, bool svgf,
                      bool reset);
@@ -124,14 +153,10 @@ private:
 
     HdRostrumRTDelegate *_delegate = nullptr;
     RtRenderer *_rt = nullptr;
-    // _ExecuteRhi: the processor copy (when Luna's images can't be shared: no export, another GPU), the mask and the
-    // pick ids it is made from, and the published pictures' count
+    // _ExecuteRhi: the processor copy (when Luna's images can't be shared: no export, another GPU), and
+    // the published pictures' count
     std::vector<float> _rhiColor, _rhiDepth;
-    std::vector<uint8_t> _rhiMask;
-    std::vector<uint32_t> _rhiIds;
-    std::vector<uint32_t> _rhiAlone;  // the same with only the selected and hovered items drawn (rhi_mask.h)
-    std::optional<MaskKey> _rhiMaskKey;  // none: not made, or a part of it failed
-    bool _rhiMaskShows = false;          // whether _rhiMask has an item in it
+    std::optional<OutlineSent> _outlineSent;  // none: this engine outlines nothing
     int64_t _rhiSerial = 0;
     bool _rhiShareFailed = false;  // Luna's images can't be shared here: every picture is the processor copy
     // The shared picture out (its serial; 0 none): Luna signalled its semReady once, and exactly one wait follows --
@@ -152,6 +177,20 @@ private:
     bool _Drawn(RtMeshData const &m) const;
 
     std::map<SdfPath, MeshSync> _meshSync;
+    // The rigs the engine holds (RtScene::rigs), by prim: which, and the pose it was last given.
+    struct RigSync {
+        uint64_t number = 0, key = 0;
+        uint32_t version = 0;
+    };
+    std::map<SdfPath, RigSync> _rigSync;
+    void _SyncRigs(RtScene &scene);
+    std::map<SdfPath, uint32_t> _grabSync;  // the drags the engine was given (RtScene::grabs), and the version of each one's move
+    void _SyncGrabs(RtScene &scene);
+    bool _arraysMissing = false;
+    // Whether this render dices Catmull-Clark meshes by its settings, and whether the last one that did had a camera and a
+    // size to dice for: the cages let go (RtMeshData::goneCage) are read again before the next.
+    bool _MayDice() const;
+    bool _dices = true;
     // Each material as the engine holds it: made again only when its RtMaterialData::version is another
     struct MatSlot {
         uint32_t version = 0;
@@ -197,6 +236,7 @@ private:
         SdfPathVector places;  // RtMeshData::places: items drawn as one mesh, each an instance
     };
     std::map<uint32_t, ObjMeta> _objMeta;
+    uint64_t _objMetaVersion = 0;  // one more when an object's path or places change (_SendOutline)
     std::map<std::string, uint32_t> _lightGroupSlots;
     uint64_t _nextMeshId = 1;
     uint32_t _syncedMatVer = 0;

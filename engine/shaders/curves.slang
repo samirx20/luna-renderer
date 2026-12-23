@@ -948,6 +948,7 @@ HairChiangSample sampleHairChiangWorld(HairChiangParams hp, float3 tangent, floa
 // ---------------------------------------------------------------------------------------------------------------
 // GPU curve segment buffer + procedural-AABB curve BLAS helper
 // ---------------------------------------------------------------------------------------------------------------
+// One segment by itself, as cvLoad gives it.
 struct GpuCurveSegment {
     float4 p[4];     // control points, w = radius (Bezier / B-spline / Catmull-Rom / linear per `basis`)
     uint basisStrand;  // CV_BASIS_* in bits 0..1 (cvSegBasis), the segment's strand in the rest (cvSegStrand)
@@ -960,6 +961,38 @@ uint cvSegBasis(GpuCurveSegment s) { return s.basisStrand & 3u; }
 
 // Which of its mesh's strands the segment is of, counting those with a segment (scene.h RtCurveSegment::basisStrand).
 uint cvSegStrand(GpuCurveSegment s) { return s.basisStrand >> 2u; }
+
+// gCvSegments holds rows of 16 bytes (engine strand_rows.rs): a mesh's segments (first control point's row, basisStrand,
+// flags, colour), then its control points, each once, then its colours, all counted from the mesh's first row, `base`.
+static const uint CV_FLAG_COLOURS_VARY = 2u;  // the colour word is the place of two colours, not one
+
+// A segment's basis and strand (GpuCurveSegment.basisStrand) alone.
+uint cvLoadBasisStrand(StructuredBuffer<uint4> rows, uint base, uint i) { return rows[base + i].y; }
+
+GpuCurveSegment cvLoad(StructuredBuffer<uint4> rows, uint base, uint i) {
+    uint4 r = rows[base + i];
+    GpuCurveSegment s;
+    s.basisStrand = r.y;
+    s.flags = r.z & ~CV_FLAG_COLOURS_VARY;
+    uint at = base + r.x;
+    s.p[0] = asfloat(rows[at]);
+    s.p[1] = asfloat(rows[at + 1u]);
+    if ((r.y & 3u) == CV_BASIS_LINEAR) {
+        s.p[2] = s.p[1];
+        s.p[3] = s.p[1];
+    } else {
+        s.p[2] = asfloat(rows[at + 2u]);
+        s.p[3] = asfloat(rows[at + 3u]);
+    }
+    s.color0 = r.w;
+    s.color1 = r.w;
+    if ((r.z & CV_FLAG_COLOURS_VARY) != 0u) {
+        uint c = r.w + 1u;
+        s.color0 = rows[base + (r.w >> 2u)][r.w & 3u];
+        s.color1 = rows[base + (c >> 2u)][c & 3u];
+    }
+    return s;
+}
 
 CurveHit intersectCurveSegment(GpuCurveSegment sgm, float3 ro, float3 rd, float tMin, float tMax) {
     if ((sgm.flags & CV_FLAG_SHAPE_MASK) == CV_SHAPE_RIBBON) {
@@ -990,10 +1023,11 @@ void curveSegmentBounds(GpuCurveSegment sgm, out float3 lo, out float3 hi) {
 #define CV_ENABLE_TRACE 1 // 0: no gCvSegments binding and no cvTraceCurvesInline (BSDF-only users, e.g. bsdf.slang)
 #endif
 #if CV_ENABLE_TRACE
-[[vk::binding(CV_BIND_SEGMENTS, CV_SET)]] StructuredBuffer<GpuCurveSegment> gCvSegments;
+[[vk::binding(CV_BIND_SEGMENTS, CV_SET)]] StructuredBuffer<uint4> gCvSegments;  // rows: cvLoad
 
 // Inline RayQuery over a TLAS whose curve instances point at a procedural-AABB BLAS (one AABB per segment, built
-// from curveSegmentBounds). The instance's custom index (InstanceID) is its first segment in gCvSegments.
+// from curveSegmentBounds). The instance's custom index (InstanceID) is its first row in gCvSegments; segmentIndex counts
+// from there.
 // Triangles are committed as opaque. Returns the closest curve hit (hit.hit false if the closest is not a curve).
 CurveHit cvTraceCurvesInline(RaytracingAccelerationStructure scene, float3 ro, float3 rd, float tMin, float tMax,
                              uint mask, out uint segmentIndex) {
@@ -1008,12 +1042,12 @@ CurveHit cvTraceCurvesInline(RaytracingAccelerationStructure scene, float3 ro, f
     q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
-            uint si = q.CandidateInstanceID() + q.CandidatePrimitiveIndex();
+            uint si = q.CandidatePrimitiveIndex();
             // object-space ray, so instanced fur grooms work
             float3 oro = q.CandidateObjectRayOrigin();
             float3 ord = q.CandidateObjectRayDirection();
             float tCur = (q.CommittedStatus() != COMMITTED_NOTHING) ? q.CommittedRayT() : tMax;
-            CurveHit h = intersectCurveSegment(gCvSegments[si], oro, ord, tMin, tCur);
+            CurveHit h = intersectCurveSegment(cvLoad(gCvSegments, q.CandidateInstanceID(), si), oro, ord, tMin, tCur);
             if (h.hit && h.t < tCur) {
                 float3x4 o2w = q.CandidateObjectToWorld3x4();
                 h.position = ro + rd * h.t;
@@ -1077,7 +1111,7 @@ void csCurveIntersect(uint3 tid : SV_DispatchThreadID) {
     CurveHit best = cvMiss();
     uint bestSeg = 0xffffffffu;
     for (uint s = 0u; s < gCvParams.segmentCount; ++s) {
-        CurveHit h = intersectCurveSegment(gCvSegments[s], ray.originTMin.xyz, ray.dirTMax.xyz, ray.originTMin.w, tMax);
+        CurveHit h = intersectCurveSegment(cvLoad(gCvSegments, 0u, s), ray.originTMin.xyz, ray.dirTMax.xyz, ray.originTMin.w, tMax);
         if (h.hit && h.t < tMax) {
             tMax = h.t;
             best = h;

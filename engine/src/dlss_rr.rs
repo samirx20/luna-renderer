@@ -530,6 +530,8 @@ pub struct ViewportFrame<'a> {
     /// submitted on the async queue slot signalling this semaphore (GL interop's sem_ready), else one-shot
     pub signal: Option<vk::Semaphore>,
     pub use_async: bool,
+    /// recorded over the finished picture and its depth (GENERAL), before the readback: the selection's outline
+    pub over: &'a dyn Fn(vk::CommandBuffer),
 }
 
 #[allow(dead_code)] // (built without the DLSS SDK only its destroy runs)
@@ -1237,6 +1239,8 @@ impl DlssRrState {
                 ctx.device.cmd_push_constants(cmd, pres_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&ppush));
                 ctx.device.cmd_dispatch(cmd, (out_w + 7) / 8, (out_h + 7) / 8, 1);
                 full_barrier();
+
+                (f.over)(cmd);
 
                 // 7. The non-GL path's readback (copy_mapped_readback reads these after the frame)
                 if let Some((rb_color, rb_depth)) = f.readback {

@@ -206,6 +206,12 @@ std::optional<VtValue> WiredConstant(HdMaterialNetwork const &net, HdMaterialRel
         if (!x || !y || !z) return std::nullopt;
         return VtValue(GfVec3f(*x, *y, *z));
     }
+    if (id == "cycles_combine_color") {   // the Combine block (a vector's x, y, z in its r, g, b)
+        if (Lower(p.String("color_type", "rgb")) != "rgb") return std::nullopt;
+        auto const x = number("r", 0.0f), y = number("g", 0.0f), z = number("b", 0.0f);
+        if (!x || !y || !z) return std::nullopt;
+        return VtValue(GfVec3f(*x, *y, *z));
+    }
     if (id == "cycles_value") {
         auto const v = number("value", 0.0f);
         return v ? std::optional<VtValue>(VtValue(*v)) : std::nullopt;
@@ -997,16 +1003,18 @@ struct SvmCompiler {
         }
         if (id.find("combine") != std::string::npos) {
             GfVec3f r(0);
-            char const *const axes[3] = {"x", "y", "z"};
+            // Combine / Separate XYZ name the axes x, y, z; the Combine and Separate blocks (a colour's) r, g, b
+            std::string const names = id.find("color") != std::string::npos ? "rgb" : "xyz";
             for (int k = 0; k < 3; ++k) {
-                HdMaterialRelationship const *w = FindRel(net, src->path, axes[k]);
+                HdMaterialRelationship const *w = FindRel(net, src->path, std::string(1, names[k]).c_str());
                 if (!w || WiredConstant(net, *w)) continue;    // a fixed number doesn't move
                 HdMaterialNode const *from = FindNode(net, w->inputId);
                 if (!from || Lower(from->identifier.GetString()).find("separate") == std::string::npos) return std::nullopt;
-                auto const of = PlaceRate(net, *from, {"vector"}, depth + 1);
-                std::string const axis = Lower(w->inputName.GetString());
-                if (!of || (axis != "x" && axis != "y" && axis != "z")) return std::nullopt;
-                r[k] = (*of)[axis[0] - 'x'];
+                auto const of = PlaceRate(net, *from, {"vector", "color"}, depth + 1);
+                std::string const out = Lower(w->inputName.GetString());
+                size_t const axis = out.size() == 1 ? std::string("xyzrgb").find(out[0]) : std::string::npos;
+                if (!of || axis == std::string::npos) return std::nullopt;
+                r[k] = (*of)[axis % 3];
             }
             return r;
         }

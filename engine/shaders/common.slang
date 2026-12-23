@@ -16,6 +16,14 @@
 #define WF_NEED_MOTION 1
 #endif
 
+// ROSTRUM_RT_KEEP_CALLS=1 at build time (build.rs): the large functions below stay functions in the SPIR-V instead of a copy
+// at each call (csIndirectGi holds five of traceClosest). Off: for measuring what the driver's compile then costs.
+#ifdef RT_KEEP_CALLS
+#define RT_CALL [noinline]
+#else
+#define RT_CALL
+#endif
+
 // Luna v3 M2 §4: ray-cone texture / procedural LOD (RayCone, packRayCone, computeTriUvAreaRatio, ...).
 #include "ray_cones.slang"
 #include "pixel_filter.slang"
@@ -172,7 +180,7 @@ struct GpuLight {
     uint4 link;                    // xy = light-link mask (lo, hi; 0 = lights every instance), zw = shadow-link mask
                                    // (lo, hi; 0 = every instance blocks it)
     uint4 texIes;                  // x = emission / gobo texture (TEX_NONE = none), y = its importance table offset in
-                                   // gLightGrid (0 = none: uniform area sampling), z = IES profile texture (TEX_NONE =
+                                   // gLightTables (0 = none: uniform area sampling), z = IES profile texture (TEX_NONE =
                                    // none; 181 x 72, rows theta 0..180 deg, columns phi 0..355 deg), w = flags
                                    // (bit0 = the texture is a gobo projected through a spot's cone)
     float4 iesParams;              // x = IES multiplier (1 / profile mean when shaping:ies:normalize, else 1),
@@ -195,7 +203,7 @@ struct CameraUniforms {
     float4 domeParams;             // x = domeRotRad, y = domeVisible (0/1), z = domeWidth, w = domeHeight
     uint4 frameParams;             // x = width, y = height, z = frameIndex, w = accumIndex
     uint4 sceneParams;             // x = numLights, y = maxBounces (bits 0..7 total, 8..15 diffuse, 16..23 glossy, 24..31 maxVolumeBounces + 1, 0 = 4), z = flags (bit0=whiteFurnace, bit1=hasDomeTex, bit2=interactive, bit3=ortho, bit4=ACEScg working space), w = sppPerDispatch
-    float4 orthoParams;            // x = ReSTIR GI ping-pong half (0/1) of gGiResB, y = scene motion (1 = an instance moved since the last frame), z = clampIndirect, w = clampDirect
+    float4 orthoParams;            // x = ReSTIR GI ping-pong half (0/1) of gGiRes, y = scene motion (1 = an instance moved since the last frame), z = clampIndirect, w = clampDirect
     float4 lensParams;             // x = blades, y = rotationRad, z = ratio, w = filterWidth
     float4 panoParams;             // x = panoType (-1=none, 0=equirect, 1=fisheyeEquidist, 2=fisheyeEquisolid), y = fovRad, z = lensMm, w = evGain
     float4 fogParams0;             // rgb = world fog color, w = fog density (extinction per metre, 0=off)
@@ -231,6 +239,20 @@ struct GiReservoir {
     float3 sampleNormal;
     float targetPdf;
     float3 sampleRadiance;
+    uint pad;
+};
+
+// A GiReservoir as it is kept from pass to pass and frame to frame (indirect_gi.slang giStore / giLoad): 48 bytes for
+// 80. The normals are octahedral 16 + 16 bit, the radiance (200 at most) three halves; weightSum and targetPdf are
+// sums of one pass, never read back.
+struct GiStored {
+    float3 visiblePos;
+    uint visibleNormal;
+    float3 samplePos;
+    uint sampleNormal;
+    float W;
+    uint radianceRG;
+    uint radianceBM;    // low half: radiance blue, high half: M
     uint pad;
 };
 
@@ -335,10 +357,33 @@ static const uint WF_SUM_STRIDE = 18u;
 [[vk::binding(14, 0)]] RWTexture2D<float4> gOutNormal;
 [[vk::binding(15, 0)]] RWTexture2D<float4> gGbufPosObj;
 [[vk::binding(16, 0)]] RWTexture2D<float4> gGbufMotion;
-[[vk::binding(17, 0)]] RWTexture2D<float4> gGbufPrevNormDepth;
+[[vk::binding(17, 0)]] RWTexture2D<float4> gGbufPrevNormDepth;  // lastSurface / keepSurface below
 
-[[vk::binding(18, 0)]] RWStructuredBuffer<DiReservoir> gDiResA;
-[[vk::binding(19, 0)]] RWStructuredBuffer<DiReservoir> gDiResB;
+// The surface each pixel showed last frame, kept by the denoiser (svgf.slang): xy = its normal (octahedral), z = its linear
+// depth (0 = sky), w = the spread (standard deviation) of its brightness over the frames.
+void keepSurface(uint2 px, float3 n, float linDepth, float spread) {
+    n /= max(abs(n.x) + abs(n.y) + abs(n.z), 1e-6);
+    float2 o = (n.z >= 0.0) ? n.xy : ((1.0 - abs(n.yx)) * select(n.xy >= 0.0, float2(1.0), float2(-1.0)));
+    gGbufPrevNormDepth[px] = float4(o, linDepth, spread);
+}
+
+// Its normal (xyz) and linear depth (w, 0 = sky)
+float4 lastSurface(uint2 px, out float spread) {
+    float4 s = gGbufPrevNormDepth[px];
+    float3 n = float3(s.xy, 1.0 - abs(s.x) - abs(s.y));
+    float t = saturate(-n.z);
+    n.xy += select(n.xy >= 0.0, float2(-t), float2(t));
+    spread = s.w;
+    return float4(normalize(n), s.z);
+}
+
+float4 lastSurface(uint2 px) {
+    float spread;
+    return lastSurface(px, spread);
+}
+
+[[vk::binding(18, 0)]] RWStructuredBuffer<DiReservoir> gDiRes;  // two frames (restir_di.slang diCurBase)
+[[vk::binding(19, 0)]] StructuredBuffer<uint> gLightTables;     // what stays as it is while a light moves (light_tables.rs)
 
 [[vk::binding(20, 0)]] RWTexture2D<float4> gDiffuseRaw;
 [[vk::binding(21, 0)]] RWTexture2D<float4> gSpecularRaw;
@@ -349,8 +394,7 @@ static const uint WF_SUM_STRIDE = 18u;
 [[vk::binding(26, 0)]] RWTexture2D<float4> gSvgfScratchB;
 
 [[vk::binding(27, 0)]] RWStructuredBuffer<HashCacheCell> gHashCache;
-[[vk::binding(28, 0)]] RWStructuredBuffer<GiReservoir> gGiResA;
-[[vk::binding(29, 0)]] RWStructuredBuffer<GiReservoir> gGiResB;
+[[vk::binding(29, 0)]] RWStructuredBuffer<GiStored> gGiRes;     // two frames (indirect_gi.slang giCurBase)
 [[vk::binding(30, 0)]] StructuredBuffer<SvmNode> gSvmNodes;
 [[vk::binding(31, 0)]] StructuredBuffer<float4> gSvmData;
 [[vk::binding(32, 0)]] StructuredBuffer<GpuVolume> gVolumes;
@@ -1024,14 +1068,24 @@ float3 ensureValidReflection(float3 Ng, float3 I, float3 N) {
 // A hair / fur mesh is analytic segments (rt_set_mesh_curves) and has a BLAS of them, no triangles: hardware linear
 // swept spheres (VK_NV_ray_tracing_linear_swept_spheres; the hit is committed like a triangle) or procedural AABBs
 // whose candidates the ray-query loops intersect (CV_PROCEDURAL). Its GpuInstance carries INST_FLAG_CURVES in
-// normalRow1.w (a float of flag bits, raster.slang instanceFlags) and its first segment in gCvSegments as
+// normalRow1.w (a float of flag bits, raster.slang instanceFlags) and its first row in gCvSegments (cvLoad) as
 // displayColor.w's bits (renderer.rs build_instance_lists). A curve hit's "barycentrics" are (u, h * 0.5 + 0.5): the
 // curve parameter and the signed offset across the strand (curves.slang CurveHit.u / v).
 static const uint INST_FLAG_CURVES = 2u;
 static const uint INST_FLAG_PRIM_COLOR = 4u;
+static const uint INST_FLAG_ITEMS = 8u;  // each instance of this mesh is an item of its own (shownId)
 
 bool instIsCurves(GpuInstance inst) {
     return (uint(inst.normalRow1.w + 0.5) & INST_FLAG_CURVES) != 0u;
+}
+
+// What the id passes (sample 0's, cryptomatte) say a hit is: the instance's slot where each instance is an item of its
+// own (items of one shape share one mesh), else the object with SHOWN_OBJECT set: a scatter's copies are one thing.
+// The slots become numbers when the passes are read back (scene_geometry.rs number_ids).
+static const uint SHOWN_OBJECT = 0x80000000u;
+uint shownId(uint instIdx, uint objectId) {
+    bool items = (uint(gInstances[instIdx].normalRow1.w + 0.5) & INST_FLAG_ITEMS) != 0u;
+    return items ? instIdx : (SHOWN_OBJECT | objectId);
 }
 
 bool instHasPrimColor(GpuInstance inst) {
@@ -1061,7 +1115,7 @@ float2 cvPackHitParams(float u, float h) {
 // miss there (round-off at a silhouette) projects the hit point on the segment's axis.
 float2 cvHitParams(uint instIdx, uint primIdx, float3 worldOrigin, float3 worldDir, float t) {
     GpuInstance inst = gInstances[instIdx];
-    GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+    GpuCurveSegment s = cvLoad(gCvSegments, instCurveBase(inst), primIdx);
     float3 oro = instWorldToObjectPoint(inst, worldOrigin);
     float3 ord = instWorldToObjectDir(inst, worldDir);
     float slack = max(t * 1e-3, 1e-5);
@@ -1094,7 +1148,7 @@ float2 cvStrandRange(uint flags) {
 HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float rayT, float3 rayDir) {
     HitSurface h;
     GpuInstance inst = gInstances[instIdx];
-    GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+    GpuCurveSegment s = cvLoad(gCvSegments, instCurveBase(inst), primIdx);
     float u = saturate(bary.x);
     float hh = clamp(bary.y * 2.0 - 1.0, -1.0, 1.0);
     float4 P;
@@ -1164,7 +1218,7 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     if ((q).CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { \
         float cvTop_ = ((q).CommittedStatus() != COMMITTED_NOTHING) ? (q).CommittedRayT() : (rayTMax); \
         CurveHit cvH_ = intersectCurveSegment( \
-            gCvSegments[instCurveBase(gInstances[(q).CandidateInstanceIndex()]) + (q).CandidatePrimitiveIndex()], \
+            cvLoad(gCvSegments, instCurveBase(gInstances[(q).CandidateInstanceIndex()]), (q).CandidatePrimitiveIndex()), \
             (q).CandidateObjectRayOrigin(), (q).CandidateObjectRayDirection(), (q).RayTMin(), cvTop_); \
         if (cvH_.hit && cvH_.t < cvTop_) { \
             uhOut = cvPackHitParams(cvH_.u, cvH_.v); \
@@ -1266,7 +1320,7 @@ HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, f
         // a strand traced as a tube (curves.rs tubes): 6 triangles a segment, the last corner of each at the segment's
         // end, and the middle one of every other
         h.strandSeg = primIdx / 6u;
-        h.strand = cvSegStrand(gCvSegments[instCurveBase(inst) + h.strandSeg]);
+        h.strand = cvLoadBasisStrand(gCvSegments, instCurveBase(inst), h.strandSeg) >> 2u;
         h.strandU = (primIdx & 1u) == 0u ? bary.y : bary.x + bary.y;
     }
 #endif
@@ -1457,7 +1511,7 @@ float computeWindowDepth(float3 worldPos) {
 
 #ifdef LUNA_RASTER
 // Raster profile: no acceleration structure. Nothing is hit, everything is visible (an AO node reads 1).
-bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
+RT_CALL bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
     hit = (HitSurface)0;
     return false;
 }
@@ -1466,7 +1520,7 @@ bool traceVisibility(float3 origin, float3 dir, float tMin, float tMax, float gl
 }
 #else
 // Inline RayQuery closest hit (with alpha-threshold cutout support)
-bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
+RT_CALL bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
@@ -1584,7 +1638,7 @@ uint traceVisibilityLinked(RayDesc ray, float3 dir, float glassRng, uint linkTag
 // Inline RayQuery shadow / visibility ray: returns 0u if UNOCCLUDED, 1u if blocked by opaque/rough/thin-wall,
 // 2u if blocked by smooth solid glass (eligible for bounce-0 MNEE refractive caustics)
 // linkTag (M3 shadow linking): 0 = every occluder blocks; light index + 1 = only that light's blocker sets block.
-uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float glassRng = -1.0, uint linkTag = 0u) {
+RT_CALL uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float glassRng = -1.0, uint linkTag = 0u) {
     if ((gCam.aovFlags.x & 1u) == 0u) return 0u;
     RayDesc ray;
     ray.Origin = origin;

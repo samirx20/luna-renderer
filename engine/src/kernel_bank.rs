@@ -35,9 +35,22 @@ pub enum Wait {
 
 /// The longest a frame that doesn't wait stays for kernels already on disk (each reads back in a few ms).
 const READ_BACK: Duration = Duration::from_millis(400);
-/// Workers: the first makes what is asked for and, between, the ones ahead; the second only what is asked for, so a
-/// frame never waits behind a long one made ahead.
+/// Workers of a bank with little to make. All but the last make what is asked for and, between, the ones ahead; the last
+/// only what is asked for, so a frame never waits behind long ones made ahead. They run below normal priority but while a
+/// frame waits for them (`Wait::ForAll`): a new build's shade kernels hold a core for minutes each, and the drag or the
+/// play beside them is the person's.
 const WORKERS: usize = 2;
+/// The most of a large one: each may hold some hundred megabytes of the driver's.
+const MOST_WORKERS: usize = 6;
+
+/// Workers for the path tracer's kernels on this machine: half its threads.
+pub fn workers_here() -> usize {
+    workers_for(std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+fn workers_for(threads: usize) -> usize {
+    (threads / 2).clamp(WORKERS, MOST_WORKERS)
+}
 
 struct State<M> {
     asked: VecDeque<String>,
@@ -46,6 +59,8 @@ struct State<M> {
     /// being made ahead when a frame asked for it: kept, not discarded
     keep: HashSet<String>,
     made: HashMap<String, Result<M, String>>,
+    /// a frame stands still until what it asked for is made
+    waited_for: bool,
     stop: bool,
 }
 
@@ -83,6 +98,7 @@ impl<K: Maker> Shared<K> {
                 continue;
             };
             st.making.insert(key.clone());
+            pace::this_thread(wanted && st.waited_for); // (under the lock: `ask` speeds up what it finds in `making`)
             drop(st);
             // one made ahead that is on disk already has nothing to do
             let made = if wanted || !self.maker.on_disk(&key) { Some(self.make(&key)) } else { None };
@@ -111,30 +127,71 @@ impl<K: Maker> Shared<K> {
     }
 }
 
+/// A worker's priority: normal for what a frame waits for, below it for the rest.
+#[cfg(windows)]
+mod pace {
+    use std::os::windows::io::AsRawHandle;
+
+    type Handle = *mut std::ffi::c_void;
+    const BELOW_NORMAL: i32 = -1;
+    const NORMAL: i32 = 0;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThread() -> Handle;
+        fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
+    }
+
+    pub fn this_thread(waited_for: bool) {
+        // SAFETY: this thread's own pseudo handle
+        unsafe { SetThreadPriority(GetCurrentThread(), if waited_for { NORMAL } else { BELOW_NORMAL }) };
+    }
+
+    /// A frame waits for what `worker` is making.
+    pub fn up(worker: &std::thread::JoinHandle<()>) {
+        // SAFETY: the handle is open for as long as `worker` is
+        unsafe { SetThreadPriority(worker.as_raw_handle(), NORMAL) };
+    }
+}
+#[cfg(not(windows))]
+mod pace {
+    pub fn this_thread(_waited_for: bool) {}
+    pub fn up(_worker: &std::thread::JoinHandle<()>) {}
+}
+
 pub struct KernelBank<K: Maker> {
     shared: Arc<Shared<K>>,
     workers: Vec<std::thread::JoinHandle<()>>,
+    /// how many there are to be
+    most: usize,
 }
 
 impl<K: Maker> KernelBank<K> {
     /// No worker runs until something is asked for or made ahead.
     pub fn new(maker: K) -> Self {
+        Self::with_workers(maker, WORKERS)
+    }
+
+    /// As `new`, with `most` workers (two at least).
+    pub fn with_workers(maker: K, most: usize) -> Self {
         let state = State {
             asked: VecDeque::new(),
             ahead: VecDeque::new(),
             making: HashSet::new(),
             keep: HashSet::new(),
             made: HashMap::new(),
+            waited_for: false,
             stop: false,
         };
         let shared = Arc::new(Shared { state: Mutex::new(state), work: Condvar::new(), done: Condvar::new(), maker });
-        Self { shared, workers: vec![] }
+        Self { shared, workers: vec![], most: most.max(WORKERS) }
     }
 
     fn start(&mut self) {
-        while self.workers.len() < WORKERS {
-            let (shared, first) = (Arc::clone(&self.shared), self.workers.is_empty());
-            match std::thread::Builder::new().name("rostrum-rt-kernels".into()).spawn(move || shared.work(first)) {
+        while self.workers.len() < self.most {
+            // (the first is never the last: a thread refused leaves one that makes both)
+            let (shared, ahead) = (Arc::clone(&self.shared), self.workers.len() + 1 < self.most);
+            match std::thread::Builder::new().name("rostrum-rt-kernels".into()).spawn(move || shared.work(ahead)) {
                 Ok(h) => self.workers.push(h),
                 Err(e) => {
                     eprintln!("[rostrum-rt] kernel worker: {e}");
@@ -142,6 +199,11 @@ impl<K: Maker> KernelBank<K> {
                 }
             }
         }
+    }
+
+    /// Whether `key` is compiled already: read back when asked for, not made.
+    pub fn on_disk(&self, key: &str) -> bool {
+        self.shared.maker.on_disk(key)
     }
 
     /// Makes `keys` when nothing is asked for, in this order, so a later frame finds them on disk.
@@ -172,6 +234,7 @@ impl<K: Maker> KernelBank<K> {
             Wait::Never => Some(Instant::now()),
         };
         let mut st = self.shared.lock();
+        st.waited_for = wait == Wait::ForAll;
         for &k in &keys {
             if st.made.contains_key(k) || st.asked.contains(k) {
                 continue;
@@ -182,6 +245,9 @@ impl<K: Maker> KernelBank<K> {
             }
             st.ahead.retain(|a| a != k);
             st.asked.push_back(k.clone());
+        }
+        if st.waited_for && keys.iter().any(|k| st.making.contains(*k)) {
+            self.workers.iter().for_each(pace::up); // (whichever has one of them in hand)
         }
         self.shared.work.notify_all();
         while !keys.iter().all(|k| st.made.contains_key(*k)) {
@@ -195,6 +261,7 @@ impl<K: Maker> KernelBank<K> {
             }
             st = self.shared.done.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+        st.waited_for = false;
         if let Some(k) = keys.iter().find(|k| matches!(st.made.get(**k), Some(Err(_)))) {
             if let Some(Err(e)) = st.made.remove(*k) {
                 return Err(e);
@@ -317,7 +384,21 @@ mod tests {
         bank.ahead(keys(&["slow_far", "later"]));
         fake.started("slow_far");
         assert_eq!(bank.ask(&keys(&["now"]), Wait::ForAll).unwrap().unwrap().len(), 1, "the other worker makes it");
-        assert_eq!(fake.times("later"), 0, "only the first worker makes ahead");
+        assert_eq!(fake.times("later"), 0, "the last worker makes nothing ahead");
+        fake.let_go();
+    }
+
+    #[test]
+    fn half_the_threads_compile_and_one_is_kept_for_a_frame() {
+        assert_eq!([1, 4, 8, 12, 32].map(workers_for), [2, 2, 4, 6, 6]);
+        let fake = Fake::default();
+        let mut bank = KernelBank::with_workers(fake.clone(), 4);
+        bank.ahead(keys(&["slow_a", "slow_b", "slow_c", "slow_d"]));
+        for k in ["slow_a", "slow_b", "slow_c"] {
+            fake.started(k); // (none of them ends before `let_go`: three at a time)
+        }
+        assert_eq!(bank.ask(&keys(&["now"]), Wait::ForAll).unwrap().unwrap().len(), 1, "the fourth makes it");
+        assert_eq!(fake.times("slow_d"), 0, "and nothing made ahead");
         fake.let_go();
     }
 

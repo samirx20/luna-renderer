@@ -135,13 +135,28 @@ int32_t rt_device_lost();
 // budget does not count other programs.
 void rt_set_card_room(uint64_t bytes);
 
-void rt_set_mesh(
+// 1 = taken as told; 0 = with RT_MESH_KEEP_CURVES, it has no strands to keep: they must be sent.
+int32_t rt_set_mesh(
     RtRenderer* ptr,
     uint64_t mesh_id,
     const RtGpuVertex* vertices,
     uint32_t vertex_count,
     const uint32_t* indices,
     uint32_t index_count,
+    uint32_t material_id,
+    uint32_t object_id,
+    float display_r,
+    float display_g,
+    float display_b,
+    int32_t opaque,
+    const float* transforms_col_major_f32,
+    uint32_t transform_count
+);
+// What rt_set_mesh says of a mesh beside its triangles, for one the engine has: another material, class, colour or places.
+// All else that was sent for it stays. 0 = no such mesh: it must be sent.
+int32_t rt_set_mesh_look(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
     uint32_t material_id,
     uint32_t object_id,
     float display_r,
@@ -171,6 +186,61 @@ int32_t rt_update_mesh_verts(
     const RtGpuVertex* vertices,
     uint32_t vertex_count
 );
+// A clay's dab (engine/src/clay_mesh.rs): runs [first, count] of vertices and of indices of a mesh already set, its size
+// kept; shade = one a vertex sent, or null. Copied ahead of the next frame, nothing waits; a turned triangle builds that
+// one BLAS again when the path tracer next traces. 1 = taken; 0 = nothing changed: call rt_set_mesh.
+int32_t rt_patch_mesh(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const uint32_t* vruns,
+    uint32_t vrun_count,
+    const RtGpuVertex* vertices,
+    uint32_t vertex_count,
+    const uint32_t* iruns,
+    uint32_t irun_count,
+    const uint32_t* indices,
+    uint32_t index_count,
+    const float* shade
+);
+// A clay's stroke on the card (engine/src/clay_card.rs). The core lists what the stroke does; it runs in a command buffer
+// ahead of the next frame, nothing waits, and the bricks it leaves are drawn in the clay's own range of its mesh.
+enum RtClayOpKind : uint32_t {
+    RT_CLAY_MAKE = 0,     // buffer `id` of `bytes`; an id is given once
+    RT_CLAY_FREE = 1,
+    RT_CLAY_WRITE = 2,    // `bytes` of the data from `data` on, into `id` at `at` (words)
+    RT_CLAY_DAB = 3,      // the kernels core/shaders/sculpt/brick_*.comp: `groups` workgroups over `bind`, push constants
+    RT_CLAY_COMMIT = 4,   // `bytes` of the data from `data` on
+    RT_CLAY_EXTRACT = 5,
+};
+static constexpr uint32_t RT_CLAY_BINDINGS = 9u;
+struct RtClayOp {
+    uint32_t kind;
+    uint32_t id;
+    uint32_t bind[RT_CLAY_BINDINGS];  // 0: no buffer there
+    uint32_t groups;
+    uint64_t at, bytes, data;
+};
+static_assert(sizeof(RtClayOp) == 72, "RtClayOp must match the engine's ClayOp");
+struct RtClayDraw {
+    uint32_t mesh, list, bricks;                 // the slots of meshes, the slots drawn (uint32 each); 0 bricks: the stroke is over
+    uint32_t v_first, v_room, t_first, t_room;   // the range: the mesh's own vertices and triangles
+    float lo[3], hi[3];                          // round what is drawn
+};
+static_assert(sizeof(RtClayDraw) == 52, "RtClayDraw must match the engine's ClayDraw");
+// 1 = strokes can run on this renderer's card: its free bytes, the largest buffer it takes, a dispatch's workgroups
+int32_t rt_clay_card(RtRenderer* ptr, uint64_t* free_bytes, uint64_t* most_buffer, uint32_t* most_groups);
+// 1 = taken; 0 = it can't be shown so
+int32_t rt_clay_run(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const RtClayOp* ops,
+    uint32_t op_count,
+    const uint8_t* data,
+    uint64_t data_bytes,
+    const RtClayDraw* draw
+);
+// 1 = the last stroke couldn't be shown whole (known a frame or two after it ran)
+int32_t rt_clay_refused(RtRenderer* ptr, uint64_t mesh_id);
 // Luna M5 Slice E: each instance's shutter-open (t0) / shutter-close (t1) transform, 16 column-major floats per
 // instance each; count = the mesh's instance count (0 / null clears). 1 = taken, 0 = no such mesh / wrong count.
 int32_t rt_set_mesh_motion_transforms(
@@ -202,6 +272,7 @@ int32_t rt_set_mesh_deform_motion(
 static constexpr int32_t RT_MESH_RAYMASK8 = 0x1000;  // bits 16..23 hold the 8-bit ray mask (RT_RAY_*)
 static constexpr int32_t RT_MESH_HOLDOUT = 0x2000;   // rostrumMatte = 1: object id tagged RT_PICK_TAG_HOLDOUT
 static constexpr int32_t RT_MESH_PRIM_COLOR = 0x4000; // curves/points with per-prim/point colour (INST_FLAG_PRIM_COLOR)
+static constexpr int32_t RT_MESH_KEEP_CURVES = 0x8000; // the strands it has and the pose they lie in stay
 // Generic custom primvar domains for rt_set_mesh_primvars (common.slang sampleMeshAttribute)
 static constexpr uint32_t RT_PRIMVAR_CONSTANT = 0u;      // 1 float4
 static constexpr uint32_t RT_PRIMVAR_VERTEX = 1u;        // 1 float4 per welded vertex (gVertices order)
@@ -233,11 +304,88 @@ int32_t rt_set_mesh_primvars(
 // 1 = taken.
 int32_t rt_set_mesh_uv1(RtRenderer* ptr, uint64_t mesh_id, const float* uv1, uint32_t count);
 // LUNA-NEXT rank 5: a hair mesh's strands as analytic segments (scene.h RtCurveSegment, 80 bytes each), after its
-// rt_set_mesh (which clears them, and may then have 0 vertices and indices); the path tracer traces them, the raster
-// view draws them as ribbons. null / 0 clears. The engine keeps no copy: it reads `segments` until it calls
-// release(owner), once, from any thread (at once when it doesn't take them); they must not change or move before that.
-int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count, void* owner,
-                           void (*release)(void* owner));
+// rt_set_mesh (which clears them, but with RT_MESH_KEEP_CURVES, and may then have 0 vertices and indices); the path
+// tracer traces them, the raster view draws them as ribbons. null / 0 clears. Also without a new rt_set_mesh, for strands
+// that only moved: the mesh's primvars, links and material stay. `segments` are read in this call alone.
+int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count);
+// Hair on skin that moves: the strands of `mesh_id`, sent at rest (rt_set_mesh_curves), laid on their skin as it is now on
+// the card. `of` / `by`: each strand's three skin points and their weights; `rest`: each skin point at rest (3 floats);
+// `turns`: its turn from rest and its place now (12 floats: a row and a coordinate, x 3); `bounds`: min and max round the
+// strands. `key` names `of`, `by` and `rest`: the same key again and they are not read. All go to the card. `turns` null: the
+// strands as sent. A new rt_set_mesh or rt_set_mesh_curves ends it. 1 = taken, 0 = no strands, or not as many.
+int32_t rt_set_mesh_ride(RtRenderer* ptr, uint64_t mesh_id, uint64_t key, const uint32_t* of, const float* by, uint32_t strands,
+                         const float* rest, const float* turns, uint32_t places, const float* bounds);
+// The same for strands on a mesh the engine bends itself (rt_set_rig below): the rig's points say where the skin is at each
+// pose, and the strands are laid with it; only `bounds` changes with a pose. `skin` (skin_words 4-byte words): each of the
+// `places` skin points' point of the rig; where its triangles start (places + 1) and its neighbours (places + 1); its frame
+// at rest (9 floats); each triangle's other two corners; each neighbour and how far it lies along the rest's tangent (float).
+// `skin_key` names it and `rest`: every coat on the rig with the same number shares one table on the card, read for the first
+// of them alone. `key` names `of` and `by`. Everything goes to the card in the call. The rig gone, or another set as `rig`:
+// the ride ends. 1 = taken, 2 = `skin` is null and the table isn't there yet: nothing done, call again with it.
+int32_t rt_set_mesh_ride_on(RtRenderer* ptr, uint64_t mesh_id, uint64_t key, const uint32_t* of, const float* by, uint32_t strands,
+                            const float* rest, uint32_t places, uint64_t rig, uint64_t skin_key, const uint32_t* skin, uint32_t skin_words,
+                            const float* bounds);
+// Points, edges or faces of a mesh dragged, moved on the card (engine grab.rs Patch): the touched part of the mesh in one
+// block of 4-byte words, list after list (core grab.h CardGrab). `corner`: which of the host's `corners` each vertex stands
+// for (count = its vertex count); flipped: as rt_set_mesh_rig. The same `key` again reads nothing. `desc` null: the drag
+// ends, the mesh is drawn as it was sent. rt_set_mesh ends it too, and rt_update_mesh_verts of the whole mesh, which then
+// writes only what the card has elsewhere. 1 = held, 2 = none of its vertices moves, 0 = the host moves the points.
+typedef struct RtGrabDesc {
+    uint64_t key;
+    uint32_t corners, points, holds, faces, face_corners, ring, rows, sides, smooth, pad;
+    const uint32_t* words;
+    uint64_t word_count;
+} RtGrabDesc;
+static_assert(sizeof(RtGrabDesc) == 64, "RtGrabDesc must match engine lib.rs");
+int32_t rt_set_mesh_grab(RtRenderer* ptr, uint64_t mesh_id, const RtGrabDesc* desc, const uint32_t* corner, uint32_t count,
+                         int32_t flipped);
+// A move of the drag, laid with the next frame: 12 floats a side (three rows: what the map adds to a point from the side's
+// pivot, and the move). `bounds`: min and max round the mesh's points. Copied. 1 = taken.
+int32_t rt_set_grab_step(RtRenderer* ptr, uint64_t mesh_id, const float* by, uint32_t sides, const float* bounds);
+// A skinned mesh's rig, held on the card: the points at rest, their weights, correctives, Delta Mush's neighbours and the
+// jiggle's springs in one block of 4-byte words; `lists`: where each binding of core shaders/deform/deform_common.slang lies
+// in it (its first word, how many). flags: RT_RIG_*. (engine deform_gpu.rs RigDesc)
+#define RT_RIG_SLOTS 25
+#define RT_RIG_SHAPES 1u
+#define RT_RIG_NORMALS 2u
+#define RT_RIG_FACE_NORMALS 16u
+#define RT_RIG_JIGGLE 32u
+typedef struct RtRigDesc {
+    uint64_t key;
+    uint32_t points, influences, joints, shapes, capsules, flags, mush_iterations, substeps;
+    float mush_step, mush_amount, h, gravity[3];
+    const uint32_t* words;
+    uint64_t word_count;
+    uint32_t lists[RT_RIG_SLOTS][2];
+} RtRigDesc;
+static_assert(sizeof(RtRigDesc) == 280, "RtRigDesc must match engine lib.rs");
+// One frame of a rig: 16 floats a joint (core skin.h DeformJoint), a weight a shape, 8 floats a capsule. flags: the
+// springs start at rest on it; they go back to where they were before the last step first (the same frame posed again).
+#define RT_RIG_STEP_START 1u
+#define RT_RIG_STEP_AGAIN 2u
+typedef struct RtRigStep {
+    uint32_t flags, capsule_count;
+    const float *palette, *shapes, *capsules;
+} RtRigStep;
+static_assert(sizeof(RtRigStep) == 32, "RtRigStep must match engine lib.rs");
+// `rig`: the host's number for it, 1 up. The same `key` again reads nothing. 1 = held; 0 = this card can't: the host bends
+// the mesh. `desc` null: the rig goes; its meshes stay as they were last bent until rt_set_mesh sends them again.
+int32_t rt_set_rig(RtRenderer* ptr, uint64_t rig, const RtRigDesc* desc);
+// `mesh_id` is drawn from the rig's points: `point`, one a vertex (count = its vertex count). rig 0: it comes off (as
+// above). A new rt_set_mesh ends it. 1 = taken.
+int32_t rt_set_mesh_rig(RtRenderer* ptr, uint64_t mesh_id, uint64_t rig, uint64_t key, const uint32_t* point, uint32_t count,
+                        int32_t flipped);
+// The rig's pose, laid with the next frame: `steps`, the last one drawn (more than one: springs). `base` / `base_normals`
+// (4 floats a point, may be null): the points before the bones where they aren't the rest's, read only for a new
+// `base_key`. `bounds`: min and max round the posed points. All are copied. 1 = taken.
+int32_t rt_set_rig_pose(RtRenderer* ptr, uint64_t rig, const RtRigStep* steps, uint32_t step_count, uint64_t base_key,
+                        const float* base, const float* base_normals, const float* bounds);
+// The rig's points and normals (3 floats each, either may be null) and a mesh's vertices as the card has them now; waits
+// for the card. 1 = read.
+int32_t rt_read_rig(RtRenderer* ptr, uint64_t rig, float* points, float* normals, uint32_t count);
+int32_t rt_read_mesh_vertices(RtRenderer* ptr, uint64_t mesh_id, RtGpuVertex* out, uint32_t count);
+// The control points of a mesh's strands as they are drawn (3 floats each, strand after strand).
+int32_t rt_read_mesh_strands(RtRenderer* ptr, uint64_t mesh_id, float* out, uint32_t count);
 void rt_remove_mesh(RtRenderer* ptr, uint64_t mesh_id);
 // Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; ~0 = unlinked).
 // rt_set_mesh resets both to ~0; call after each rt_set_mesh. 1 = taken.
@@ -429,18 +577,22 @@ int32_t rt_get_interop_handles(
     uint64_t* out_color_size,
     intptr_t* out_depth_handle,
     uint64_t* out_depth_size,
-    intptr_t* out_sem_ready
+    intptr_t* out_sem_ready,
+    intptr_t* out_sem_taken
 );
 
-// The view takes the shared picture out (its copy waits on semReady; the view waits for the copy's fence before Luna
-// is asked for anything again). 1 = taken, the picture's frame done on the GPU; 0 = no semReady signal is out: the
-// view must not copy.
+// The view takes the shared picture out: 1 = it submits its copy now, waiting on semReady and signalling semTaken; 0 = no
+// semReady signal is out: the view must not copy.
 int32_t rt_notify_gl_done(RtRenderer* ptr);
+// That copy is submitted: Luna's next submission waits for it (semTaken) on the card. 1 = noted; 0 = none was taken.
+int32_t rt_shared_picture_copied(RtRenderer* ptr);
 // The shared picture last given out was never taken by a view (its semReady signal still pending): Luna waits on it
 // itself, so the next shared picture may signal it again (a binary semaphore signalled twice is invalid). 1 = done.
 int32_t rt_drop_shared_picture(RtRenderer* ptr);
 // Nobody looks at the view: what is only there to draw its next picture goes; the scene stays (RtRenderer::rest)
 int32_t rt_rest(RtRenderer* ptr);
+// In the log: what the engine holds of the scene in the processor's memory, and on the card by what it is for. `at`: a word.
+void rt_say_memory(RtRenderer* ptr, const char* at);
 void rt_wait_idle(RtRenderer* ptr);
 void rt_set_idle_refine(RtRenderer* ptr, int32_t enable);
 void rt_set_render_flags(RtRenderer* ptr, int32_t cast_shadows, int32_t transparent_bg);
@@ -486,6 +638,14 @@ struct RtDeepPixel {
 // (dst_bytes >= width * height * sizeof(RtDeepPixel)); out_w / out_h get the size. 1 = copied, 0 = off / none / small.
 int32_t rt_read_deep_samples(const RtRenderer* ptr, void* dst, uint64_t dst_bytes, uint32_t* out_w, uint32_t* out_h);
 int32_t rt_read_aov(const RtRenderer* ptr, uint32_t aov_id, float* dst, uint32_t floats_per_pixel);
+// The id passes (RT_AOV_PRIM_DEPTH_SC x, all bits set = nothing; the cryptomatte ranks' ids + 1, 0 = none) say what a
+// pixel shows: an object id with RT_SHOWN_OBJECT set, or an item's number where the mesh is one that items of one shape
+// share. rt_set_item_meshes names those meshes, all of them, by object id (kept until set again). rt_shown_items: whose
+// each number is, 2 uint32 an item into out (at most cap items), the object id and the place among that mesh's
+// transforms; returns how many (out null: how many there are).
+static constexpr uint32_t RT_SHOWN_OBJECT = 0x80000000u;
+void rt_set_item_meshes(RtRenderer* ptr, const uint32_t* objects, uint32_t count);
+uint32_t rt_shown_items(const RtRenderer* ptr, uint32_t* out, uint32_t cap);
 
 static constexpr uint32_t RT_AOV_TRANS = 0u;
 static constexpr uint32_t RT_AOV_EMIT = 1u;
@@ -635,9 +795,6 @@ int32_t rt_set_mesh_face_map(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* 
 // are shared with another device at another size). 1 = ready for rt_pick_region; 0 = refused or failed.
 int32_t rt_pick_prepare(
     RtRenderer* ptr, uint32_t width, uint32_t height, const float* view_col_major, const float* proj_col_major);
-// What those two answer from besides the camera and the size (meshes, places, cut-outs, the raster look), as one number:
-// while it stays the same, so do the ids. Read it after a frame.
-uint64_t rt_pick_scene_key(const RtRenderer* ptr);
 // As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them; tag bits ignored) left out of
 // the pick frame, and so are single items of a mesh several share (`places`: every instance i of the object with
 // i % of == place). Either count > 0 always draws a pick-only raster frame without them, never kept for a later reuse.
@@ -649,6 +806,17 @@ int32_t rt_pick_prepare_hiding(RtRenderer* ptr, uint32_t width, uint32_t height,
 // rt_pick_prepare_hiding's. Drawn before everything else and picked first. Kept until set again; null when the count is 0.
 void rt_set_raster_front(RtRenderer* ptr, const uint32_t* objects, uint32_t count, const RtHiddenPlace* places,
                          uint32_t place_count);
+// The items the window outlines: object `object` whole (`of` 0), or every instance i of it with i % of == place. flags:
+// bit 0 selected, bit 1 hovered. hash: the byte of the item the object is a piece of (one outline round all its pieces),
+// 0 = its own. Drawn into a mask with every live picture (rt_render_interactive) from the next on, on the card, in the
+// picture's own submission (engine outline.rs). Kept until set again; none = no outline.
+struct RtOutlineMark { uint32_t object, place, of, flags, hash; };
+void rt_set_outline(RtRenderer* ptr, const RtOutlineMark* marks, uint32_t count);
+// The last live picture's mask, width x height x 2 bytes, bottom row first. Byte 0: the flags of the item at the pixel,
+// bit 2 when the picture shows it there (off: something stands before it; its area is its own silhouette all the same).
+// Byte 1: its hash, never 0 where byte 0 is not. 1 = the picture is shared and so is the mask: an RG8 image of its own, by
+// its memory's handle and size; 2 = on the processor, valid until the next picture; 0 = the picture has no outline.
+int32_t rt_get_outline(const RtRenderer* ptr, intptr_t* out_handle, uint64_t* out_size, const uint8_t** out_ptr);
 // World-space unit geometric normal of a picked triangle (object id, instance, triangle = rt_pick_region slots
 // 0, 1, 3). 1 = written.
 int32_t rt_pick_normal(const RtRenderer* ptr, uint32_t object_id, uint32_t instance, uint32_t triangle, float* out_xyz);
@@ -749,7 +917,8 @@ int32_t rt_get_frame_timings(const RtRenderer* ptr, RtFrameTimings* out);
 // written to the disk cache as it is done (engine kernel_bank.rs).
 void rt_prewarm_shaders(RtRenderer* ptr);
 // 1: the next rt_render_interactive never waits for a kernel still to compile (the window's drawing thread): it returns 0
-// with rt_kernels_pending 1, no error, to be asked again. 0: it waits.
+// with rt_kernels_pending 1, no error, to be asked again; or 1 with rt_kernels_pending 1: drawn simpler meanwhile (Solid
+// for Material). 0: it waits.
 void rt_set_no_wait(RtRenderer* ptr, int32_t on);
 int32_t rt_kernels_pending(const RtRenderer* ptr);
 

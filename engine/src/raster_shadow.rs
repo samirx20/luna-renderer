@@ -83,6 +83,11 @@ pub fn shadow_map_size(total_vram: u64) -> u32 {
     }
 }
 
+/// Bytes of an atlas of `layers` maps of `size` texels a side.
+pub fn atlas_bytes(size: u32, layers: u32) -> u64 {
+    size as u64 * size as u64 * layers as u64 * 4
+}
+
 /// raster_shadow.slang GpuShadowLight (std430, 112 bytes), one per analytic light (gLights order).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -917,6 +922,26 @@ impl ShadowGpu {
         Ok(redraw)
     }
 
+    /// Bytes the maps take on the card.
+    pub fn bytes(&self) -> u64 {
+        self.atlas.as_ref().map_or(0, |a| atlas_bytes(a.size, a.layers))
+    }
+
+    /// Gives the maps back for one of a single texel (the set names an atlas always); Material makes and draws them
+    /// again. The caller binds the set before the next frame.
+    pub fn release(&mut self, ctx: &VkContext) -> Result<(), String> {
+        if self.atlas.as_ref().is_some_and(|a| a.size <= 1) {
+            return Ok(());
+        }
+        ctx.wait_in_flight()?;
+        let small = make_atlas(ctx, self.pass, 1, 1)?;
+        if let Some(old) = self.atlas.replace(small) {
+            old.destroy(ctx);
+        }
+        self.drawn = vec![None];
+        Ok(())
+    }
+
     /// Forgets what the layers hold (a frame that was to draw them failed): the next frame draws them all again.
     pub fn invalidate(&mut self) {
         for d in &mut self.drawn {
@@ -1002,6 +1027,13 @@ impl ShadowGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The comment at shadow_map_size, in bytes.
+    #[test]
+    fn a_full_atlas_is_64_mib_on_a_small_card_and_256_on_a_large_one() {
+        assert_eq!(atlas_bytes(shadow_map_size(4 << 30), 16), 64 << 20);
+        assert_eq!(atlas_bytes(shadow_map_size(8 << 30), 16), 256 << 20);
+    }
 
     fn light(ty: u32) -> GpuLight {
         let mut l: GpuLight = Zeroable::zeroed();

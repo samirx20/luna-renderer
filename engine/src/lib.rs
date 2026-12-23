@@ -1,28 +1,44 @@
 pub mod accel;
 pub mod cinema_post;
+pub mod clay_card;
+pub mod clay_mesh;
 pub mod curves;
 pub mod cwbvh;
+pub mod deform_gpu;
 pub mod dlss_rr;
+pub mod first_light;
+pub mod frame_images;
+pub mod glow;
+pub mod grab;
+pub mod groom_frames;
+pub mod held;
 pub mod kernel_bank;
 pub mod level_store;
+pub mod light_tables;
 pub mod line_gpu;
 pub mod line_style;
 pub mod mem;
 pub mod mtlx;
 pub mod oidn;
 pub mod omm;
+pub mod outline;
 pub mod pipeline_cache;
 pub mod raster;
+pub mod raster_pipes;
 pub mod raster_shadow;
 pub mod renderer;
 pub mod scene_geometry;
 pub mod ser;
+pub mod shutter;
 pub mod sms;
 pub mod sparse_tex;
 pub mod spectral;
+pub mod strand_ride;
+pub mod strand_rows;
 pub mod subdiv_gpu;
 pub mod tex_cache;
 pub mod textures;
+pub mod trace_kernels;
 pub mod types;
 pub mod udim;
 pub mod vk_ctx;
@@ -221,13 +237,52 @@ unsafe fn each_device<T>(ptr: *mut RtRenderer, mut f: impl FnMut(&mut RtRenderer
     f(r)
 }
 
+/// `each_device`, each given `list` to keep: a copy for a peer, the list itself for the first card (the only one, nearly
+/// always).
+unsafe fn each_device_given<L: Clone, T>(ptr: *mut RtRenderer, list: L, mut f: impl FnMut(&mut RtRenderer, L) -> T) -> T {
+    let r = &mut *ptr;
+    let _shared_host_chains = tex_cache::FanoutScope::new(!r.xpu_peers.is_empty());
+    for p in r.xpu_peers.iter_mut() {
+        f(p, list.clone());
+    }
+    f(r, list)
+}
+
 /// rt_set_mesh `opaque` flag: bits 16..23 hold the 8-bit ray mask (`types::RAY_*`).
 pub const MESH_FLAG_RAYMASK8: i32 = 0x1000;
 /// rt_set_mesh `opaque` flag: the mesh is a holdout (`rostrumMatte = 1`); its object id gets `OBJECT_TAG_HOLDOUT`.
 pub const MESH_FLAG_HOLDOUT: i32 = 0x2000;
 /// rt_set_mesh `opaque` flag: curves / points carrying per-curve or per-point colour (`INSTANCE_FLAG_PRIM_COLOR`).
 pub const MESH_FLAG_PRIM_COLOR: i32 = 0x4000;
+/// rt_set_mesh `opaque` flag: the strands the mesh has, and the pose they lie in, stay (no rt_set_mesh_curves follows).
+pub const MESH_FLAG_KEEP_CURVES: i32 = 0x8000;
 
+/// What rt_set_mesh's `opaque` says beside its first bit: the object id with its tags, and the ray mask.
+fn mesh_flags(object_id: u32, opaque: i32) -> (u32, u8) {
+    // The TLAS instance mask, 8 bits (types::RAY_*): RT_MESH_RAYMASK8 (0x1000) carries it in bits 16..23; the old
+    // 7-bit form (0x100, bits 1..7) is still read; neither = every ray.
+    let ray_mask: u8 = if (opaque & MESH_FLAG_RAYMASK8) != 0 {
+        ((opaque >> 16) & 0xFF) as u8
+    } else if (opaque & 0x100) != 0 {
+        ((opaque >> 1) & 0x7F) as u8
+    } else {
+        types::RAY_ALL
+    };
+    let mut tagged = object_id & types::OBJECT_ID_MASK;
+    if (opaque & 0x200) != 0 {
+        tagged |= types::OBJECT_TAG_HAIR;
+    }
+    if (opaque & 0x400) != 0 {
+        tagged |= types::OBJECT_TAG_SHADOW_CATCHER;
+    }
+    // A holdout: shaders end camera rays that hit it with colour 0, alpha 0 (the mask keeps RAY_CAMERA).
+    if (opaque & MESH_FLAG_HOLDOUT) != 0 {
+        tagged |= types::OBJECT_TAG_HOLDOUT;
+    }
+    (tagged, ray_mask)
+}
+
+/// 1 = taken as told; 0 = nothing was, or, with MESH_FLAG_KEEP_CURVES, there are no strands to keep: they must be sent.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_mesh(
     ptr: *mut RtRenderer,
@@ -244,15 +299,15 @@ pub unsafe extern "C" fn rt_set_mesh(
     opaque: i32,
     transforms_col_major_f32: *const f32,
     transform_count: u32,
-) {
-    ffi_guard("rt_set_mesh", (), || {
+) -> i32 {
+    ffi_guard("rt_set_mesh", 0, || {
         // strands come without triangles (0 / 0): their segments follow (rt_set_mesh_curves)
         let no_tris = vertex_count == 0 && index_count == 0;
         if ptr.is_null()
             || (!no_tris && (vertices.is_null() || indices.is_null()))
             || transforms_col_major_f32.is_null()
         {
-            return;
+            return 0;
         }
         let r = &mut *ptr;
         let (verts, idxs) = if no_tris {
@@ -279,29 +334,11 @@ pub unsafe extern "C" fn rt_set_mesh(
             .unwrap_or_else(|| transforms.clone());
 
         let is_opaque = (opaque & 1) != 0;
-        // The TLAS instance mask, 8 bits (types::RAY_*): RT_MESH_RAYMASK8 (0x1000) carries it in bits 16..23; the old
-        // 7-bit form (0x100, bits 1..7) is still read; neither = every ray.
-        let ray_mask: u8 = if (opaque & MESH_FLAG_RAYMASK8) != 0 {
-            ((opaque >> 16) & 0xFF) as u8
-        } else if (opaque & 0x100) != 0 {
-            ((opaque >> 1) & 0x7F) as u8
-        } else {
-            types::RAY_ALL
-        };
-        let mut obj_id_tagged = object_id & types::OBJECT_ID_MASK;
-        if (opaque & 0x200) != 0 {
-            obj_id_tagged |= types::OBJECT_TAG_HAIR;
-        }
-        if (opaque & 0x400) != 0 {
-            obj_id_tagged |= types::OBJECT_TAG_SHADOW_CATCHER;
-        }
-        // A holdout: shaders end camera rays that hit it with colour 0, alpha 0 (the mask keeps RAY_CAMERA).
-        if (opaque & MESH_FLAG_HOLDOUT) != 0 {
-            obj_id_tagged |= types::OBJECT_TAG_HOLDOUT;
-        }
+        let (obj_id_tagged, ray_mask) = mesh_flags(object_id, opaque);
         let mesh = MeshCpu {
-            vertices: verts,
-            indices: idxs,
+            vertices: verts.into(),
+            indices: idxs.into(),
+            card: 0,
             material_id,
             object_id: obj_id_tagged,
             display_color: [display_r, display_g, display_b],
@@ -313,16 +350,52 @@ pub unsafe extern "C" fn rt_set_mesh(
             mask_shade: Vec::new(),
         };
         let has_prim_color = (opaque & MESH_FLAG_PRIM_COLOR) != 0;
+        let keep = (opaque & MESH_FLAG_KEEP_CURVES) != 0;
+        let mut taken = true;
         for p in r.xpu_peers.iter_mut() {
-            p.set_mesh(mesh_id, mesh.clone());
+            taken &= p.set_mesh_with(mesh_id, mesh.clone(), keep);
             if has_prim_color {
                 p.set_mesh_prim_color(mesh_id, true);
             }
         }
-        r.set_mesh(mesh_id, mesh);
+        taken &= r.set_mesh_with(mesh_id, mesh, keep);
         if has_prim_color {
             r.set_mesh_prim_color(mesh_id, true);
         }
+        taken as i32
+    })
+}
+
+/// What rt_set_mesh says of a mesh beside its triangles, for one the engine has: those, and all that was sent for it since,
+/// stay (MESH_FLAG_KEEP_CURVES says nothing here). 0: no such mesh, it must be sent.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_look(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    material_id: u32,
+    object_id: u32,
+    display_r: f32,
+    display_g: f32,
+    display_b: f32,
+    opaque: i32,
+    transforms_col_major_f32: *const f32,
+    transform_count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_look", 0, || {
+        if ptr.is_null() || transforms_col_major_f32.is_null() || transform_count == 0 {
+            return 0;
+        }
+        let raw = std::slice::from_raw_parts(transforms_col_major_f32, transform_count as usize * 16);
+        let transforms: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
+        let (object, ray_mask) = mesh_flags(object_id, opaque);
+        let color = [display_r, display_g, display_b];
+        each_device(ptr, |r| {
+            let known = r.set_mesh_look(mesh_id, material_id, object, color, (opaque & 1) != 0, ray_mask, transforms.clone());
+            if known {
+                r.set_mesh_prim_color(mesh_id, (opaque & MESH_FLAG_PRIM_COLOR) != 0);
+            }
+            known
+        }) as i32
     })
 }
 
@@ -392,6 +465,97 @@ pub unsafe extern "C" fn rt_update_mesh_verts(
             0
         }
     })
+}
+
+/// A clay's dab: new vertices, corners and mask shades for runs of a mesh already set, its size kept (clay_mesh.rs).
+/// `vruns` / `iruns` = `vrun_count` / `irun_count` pairs [first, count] of vertices / indices; `vertices` and `indices`
+/// their elements back to back; `shade` = one per vertex sent, or null (a mesh with no mask, or one that keeps it). The
+/// copies run ahead of the next frame and nothing waits. 1 = taken; 0 = nothing changed: send the mesh (rt_set_mesh).
+#[no_mangle]
+pub unsafe extern "C" fn rt_patch_mesh(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    vruns: *const u32,
+    vrun_count: u32,
+    vertices: *const GpuVertex,
+    vertex_count: u32,
+    iruns: *const u32,
+    irun_count: u32,
+    indices: *const u32,
+    index_count: u32,
+    shade: *const f32,
+) -> i32 {
+    ffi_guard("rt_patch_mesh", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        unsafe fn list<'a, T>(p: *const T, n: u32) -> &'a [T] {
+            if p.is_null() || n == 0 { &[] } else { std::slice::from_raw_parts(p, n as usize) }
+        }
+        let pairs = |p: *const u32, n: u32| -> Vec<(u32, u32)> {
+            list(p, n.saturating_mul(2)).chunks_exact(2).map(|c| (c[0], c[1])).collect()
+        };
+        let (vat, iat) = (pairs(vruns, vrun_count), pairs(iruns, irun_count));
+        let patch = clay_mesh::MeshPatch {
+            vertices: clay_mesh::Runs { at: &vat, data: list(vertices, vertex_count) },
+            indices: clay_mesh::Runs { at: &iat, data: list(indices, index_count) },
+            shade: list(shade, vertex_count),
+        };
+        // the mask is the raster's, which draws on the first device alone (rt_set_mesh_mask_shade)
+        let bare = clay_mesh::MeshPatch { shade: &[], ..patch };
+        // every device or none: a peer that refused would hold a different scene than the primary
+        let r = &mut *ptr;
+        let takes = |x: &RtRenderer, p: &clay_mesh::MeshPatch| x.meshes.get(&mesh_id).is_some_and(|m| p.fits(m));
+        if !takes(r, &patch) || !r.xpu_peers.iter().all(|p| takes(p, &bare)) || !r.patch_mesh(mesh_id, &patch) {
+            return 0;
+        }
+        for p in r.xpu_peers.iter_mut() {
+            p.patch_mesh(mesh_id, &bare);
+        }
+        1
+    })
+}
+
+/// Whether a clay's stroke can run on the card this renderer draws with (clay_card.rs): 1, and the bytes free there, the
+/// largest buffer it takes and the workgroups of a dispatch. 0: the host shows it itself.
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_card(ptr: *mut RtRenderer, free_bytes: *mut u64, most_buffer: *mut u64, most_groups: *mut u32) -> i32 {
+    ffi_guard("rt_clay_card", 0, || {
+        if ptr.is_null() || free_bytes.is_null() || most_buffer.is_null() || most_groups.is_null() {
+            return 0;
+        }
+        let Some((free, most)) = (*ptr).clay_card_room() else { return 0 };
+        (*free_bytes, *most_buffer, *most_groups) = (free, most, clay_card::MOST_GROUPS);
+        1
+    })
+}
+
+/// The next lines of a clay's stroke and what is drawn after them, run ahead of the next frame; nothing waits. `data`:
+/// the bytes the lines name. 1 = taken; 0 = it can't be shown so: the host shows it itself.
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_run(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    ops: *const clay_card::ClayOp,
+    op_count: u32,
+    data: *const u8,
+    data_bytes: u64,
+    draw: *const clay_card::ClayDraw,
+) -> i32 {
+    ffi_guard("rt_clay_run", 0, || {
+        if ptr.is_null() || draw.is_null() || (ops.is_null() && op_count > 0) || (data.is_null() && data_bytes > 0) {
+            return 0;
+        }
+        let ops = if op_count == 0 { &[][..] } else { std::slice::from_raw_parts(ops, op_count as usize) };
+        let data = if data_bytes == 0 { &[][..] } else { std::slice::from_raw_parts(data, data_bytes as usize) };
+        i32::from((*ptr).clay_run(mesh_id, ops, data, &*draw))
+    })
+}
+
+/// 1 = the clay's last stroke couldn't be shown whole (known a frame or two after).
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_refused(ptr: *mut RtRenderer, mesh_id: u64) -> i32 {
+    ffi_guard("rt_clay_refused", 0, || if ptr.is_null() { 0 } else { i32::from((*ptr).clay_refused(mesh_id)) })
 }
 
 /// Luna M5 Slice E: each instance's shutter-open (`t0`) and shutter-close (`t1`) transform of a mesh already set,
@@ -475,18 +639,18 @@ pub unsafe extern "C" fn rt_set_mesh_deform_motion(
         if ptr.is_null() {
             return 0;
         }
-        let read = |p: *const f32| -> Vec<[f32; 3]> {
+        let read = |p: *const f32| -> &[[f32; 3]] {
             if p.is_null() || count == 0 {
-                return Vec::new();
+                return &[];
             }
-            std::slice::from_raw_parts(p as *const [f32; 3], count as usize).to_vec()
+            std::slice::from_raw_parts(p as *const [f32; 3], count as usize)
         };
         let (p0, p1) = (read(p0), read(p1));
         let (n0, n1) = (read(n0), read(n1));
         if p0.len() != p1.len() || n0.len() != n1.len() {
             return 0;
         }
-        if each_device(ptr, |x| x.set_mesh_deform_motion(mesh_id, p0.clone(), p1.clone(), n0.clone(), n1.clone())) {
+        if each_device(ptr, |x| x.set_mesh_deform_motion(mesh_id, p0, p1, n0, n1)) {
             1
         } else {
             0
@@ -495,29 +659,440 @@ pub unsafe extern "C" fn rt_set_mesh_deform_motion(
 }
 
 /// LUNA-NEXT rank 5: a hair / curves mesh's strands as analytic segments (hydra/scene.h `RtCurveSegment`, 80 bytes
-/// each, object space; curves.rs `GpuCurveSegment`), sent after its `rt_set_mesh` (which clears them; it needs no
+/// each, object space; curves.rs `GpuCurveSegment`), sent after its `rt_set_mesh` (which clears them, but with
+/// MESH_FLAG_KEEP_CURVES; it needs no
 /// triangles then). The path tracer traces them (hardware swept spheres, exact analytic curves, or tubes the engine
 /// makes from them when it must: curves.rs `choose_curve_path`), raster draws them as ribbons. null / 0 clears.
-/// 1 = taken, 0 = no such mesh. No copy is kept: `segments` are read until `release(owner)`, called once whatever is
-/// answered (curves.rs `SharedSegments`), and must stay as they are until then.
+/// 1 = taken, 0 = no such mesh. `segments` are read in this call alone: the engine keeps them packed (strand_rows.rs)
+/// until the card has them, and then no more.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_mesh_curves(
     ptr: *mut RtRenderer,
     mesh_id: u64,
     segments: *const curves::GpuCurveSegment,
     count: u32,
-    owner: *mut std::ffi::c_void,
-    release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
 ) -> i32 {
     ffi_guard("rt_set_mesh_curves", 0, || {
-        let segs = std::sync::Arc::new(curves::SharedSegments::new(segments, count as usize, owner, release));
         if ptr.is_null() {
             return 0;
         }
-        if each_device(ptr, |x| x.set_mesh_curves(mesh_id, segs.clone())) {
+        let segs: &[curves::GpuCurveSegment] =
+            if segments.is_null() || count == 0 { &[] } else { std::slice::from_raw_parts(segments, count as usize) };
+        let rows = std::sync::Arc::new(strand_rows::pack(segs));
+        if each_device(ptr, |x| x.set_mesh_curves(mesh_id, rows.clone())) {
             1
         } else {
             0
+        }
+    })
+}
+
+/// What the host says strands ride on, where it lies.
+///
+/// # Safety
+/// `of` and `by` hold three values a strand, `rest` three a place, for as long as the lists are used.
+unsafe fn ride_lists<'a>(of: *const u32, by: *const f32, strands: u32, rest: *const f32, places: u32) -> strand_ride::RideLists<'a> {
+    strand_ride::RideLists {
+        of: std::slice::from_raw_parts(of.cast::<[u32; 3]>(), strands as usize),
+        by: std::slice::from_raw_parts(by.cast::<[f32; 3]>(), strands as usize),
+        rest: std::slice::from_raw_parts(rest.cast::<[f32; 3]>(), places as usize),
+    }
+}
+
+/// Hair on skin that moves: the strands of `mesh_id` (rt_set_mesh_curves, at rest) laid on their skin as it is now
+/// (strand_ride.rs). `of` / `by`: each strand's three skin points and their weights; `rest`: each skin point at rest (3
+/// floats); `turns`: each one's turn from rest and its place now (12 floats: a row of the turn and a coordinate, x 3);
+/// `bounds`: the strands' box in this pose. `key` names `of`, `by` and `rest`: the same key again and they are not read.
+/// They go to the card in this call, and none is kept here. `turns` null: the strands as they were sent. A new rt_set_mesh or rt_set_mesh_curves ends the ride.
+/// 1 = taken; 0 = no such strands, or as many roots as it has not got: the host sends the strands where they are.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_ride(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    key: u64,
+    of: *const u32,
+    by: *const f32,
+    strands: u32,
+    rest: *const f32,
+    turns: *const f32,
+    places: u32,
+    bounds: *const f32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_ride", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        if turns.is_null() {
+            return each_device(ptr, |x| x.set_mesh_ride(mesh_id, None, None)) as i32;
+        }
+        if of.is_null() || by.is_null() || rest.is_null() || bounds.is_null() {
+            return 0;
+        }
+        let lists = ride_lists(of, by, strands, rest, places);
+        let ride = std::sync::Arc::new(strand_ride::Ride {
+            bind: strand_ride::RideBind { key, strands, places },
+            turns: std::slice::from_raw_parts(turns.cast::<[f32; 12]>(), places as usize).to_vec(),
+            on: None,
+            bounds: *bounds.cast::<[f32; 6]>(),
+        });
+        if !ride.sound() {
+            return 0;
+        }
+        each_device(ptr, |x| x.set_mesh_ride(mesh_id, Some(ride.clone()), Some((&lists, None)))) as i32
+    })
+}
+
+/// rt_set_mesh_ride for strands on a mesh the card bends itself: `rig` (rt_set_rig) says at each of its poses where the
+/// skin is, and nothing is sent for the strands but their box. `skin`: what the turn of each of the `places` skin points is
+/// worked out from, in one block of 4-byte words (groom_frames.rs RideSkin): the rig's point each is; where each one's
+/// triangles start (places + 1), and its neighbours (places + 1); its frame at rest (9 floats: tangent, third axis,
+/// normal); each triangle's other two corners, in the face's order; each neighbour and how far it lies along the tangent
+/// at rest (float). `skin_key` names it and `rest`: every coat on the rig that gives the same number shares the one table,
+/// and it is read for the first of them alone. `key` names `of` and `by`. `bounds`: the strands' box in the pose given last.
+/// The rig gone or another put in its place, the ride ends. All goes to the card in this call, and none is kept here.
+/// 1 = taken; 2 = `skin` is null and the table is not here: nothing was done, call again with it.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_ride_on(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    key: u64,
+    of: *const u32,
+    by: *const f32,
+    strands: u32,
+    rest: *const f32,
+    places: u32,
+    rig: u64,
+    skin_key: u64,
+    skin: *const u32,
+    skin_words: u32,
+    bounds: *const f32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_ride_on", 0, || {
+        if ptr.is_null() || of.is_null() || by.is_null() || rest.is_null() || bounds.is_null() {
+            return 0;
+        }
+        let held: &RtRenderer = &*ptr;
+        let Some(points) = held.rig_desc(rig).map(|d| d.points) else { return 0 };
+        let on = strand_ride::OnRig { rig, skin: skin_key };
+        let mut wanted = false;
+        each_device(ptr, |x| wanted |= !x.holds_ride_skin(on, places));
+        let table = match (wanted, skin.is_null()) {
+            (false, _) => None,
+            (true, true) => return 2,
+            (true, false) => {
+                let words = std::slice::from_raw_parts(skin, skin_words as usize).to_vec();
+                let read = groom_frames::RideSkin::read(words, places as usize, points);
+                if read.is_none() {
+                    eprintln!("[rostrum-rt] hair {mesh_id} names skin its rig of {points} points hasn't got");
+                    return 0;
+                }
+                read
+            }
+        };
+        let lists = ride_lists(of, by, strands, rest, places);
+        let bind = strand_ride::RideBind { key, strands, places };
+        let ride = std::sync::Arc::new(strand_ride::Ride { bind, turns: Vec::new(), on: Some(on), bounds: *bounds.cast::<[f32; 6]>() });
+        if !ride.sound() {
+            return 0;
+        }
+        each_device(ptr, |x| x.set_mesh_ride(mesh_id, Some(ride.clone()), Some((&lists, table.as_ref())))) as i32
+    })
+}
+
+/// A drag of a mesh's points as rt_set_mesh_grab takes it (grab.rs Patch): every list in one block of 4-byte words.
+#[repr(C)]
+pub struct RtGrabDesc {
+    pub key: u64,
+    pub corners: u32,
+    pub points: u32,
+    pub holds: u32,
+    pub faces: u32,
+    pub face_corners: u32,
+    pub ring: u32,
+    pub rows: u32,
+    pub sides: u32,
+    pub smooth: u32,
+    pub pad: u32,
+    pub words: *const u32,
+    pub word_count: u64,
+}
+const _: () = assert!(std::mem::size_of::<RtGrabDesc>() == 64);
+
+/// `mesh_id`'s points, edges or faces are dragged on the card from now on (grab.rs): `corner` is the host's corner each of
+/// its vertices stands for (`count` = its vertices), `flipped` 1 where the mesh was turned inside out as it was welded.
+/// Copied. The same `desc.key` again reads nothing. `desc` null: the drag ends and the mesh is drawn as it was sent.
+/// rt_set_mesh ends it too, and rt_update_mesh_verts of the whole mesh: that writes only what the card has elsewhere.
+/// 1 = held, 2 = none of its vertices moves (nothing is held), 0 = the host moves the points.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_grab(ptr: *mut RtRenderer, mesh_id: u64, desc: *const RtGrabDesc, corner: *const u32, count: u32, flipped: i32) -> i32 {
+    ffi_guard("rt_set_mesh_grab", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some(d) = desc.as_ref() else {
+            each_device(ptr, |x| x.set_mesh_grab(mesh_id, None, &[], false).is_some());
+            return 1;
+        };
+        let held: &RtRenderer = &*ptr;
+        if held.grab_key(mesh_id) == Some(d.key) {
+            return 1;
+        }
+        if d.words.is_null() || corner.is_null() || d.word_count > u32::MAX as u64 {
+            return 0;
+        }
+        let patch = std::sync::Arc::new(grab::Patch {
+            key: d.key,
+            corners: d.corners,
+            points: d.points,
+            holds: d.holds,
+            faces: d.faces,
+            face_corners: d.face_corners,
+            ring: d.ring,
+            rows: d.rows,
+            sides: d.sides,
+            smooth: d.smooth != 0,
+            words: std::slice::from_raw_parts(d.words, d.word_count as usize).to_vec(),
+        });
+        if !patch.sound() {
+            eprintln!("[rostrum-rt] a drag of {} points names what it hasn't got: moved by the host", d.points);
+            return 0;
+        }
+        let corner = std::slice::from_raw_parts(corner, count as usize);
+        let mut moves = false;
+        if !each_device(ptr, |x| x.set_mesh_grab(mesh_id, Some(patch.clone()), corner, flipped != 0).map(|m| moves |= m).is_some()) {
+            return 0;
+        }
+        if moves { 1 } else { 2 }
+    })
+}
+
+/// A move of the drag, laid with the next frame: 12 floats a side (three rows: what the map adds to a point from the
+/// side's pivot, and the move), `sides` as the drag has. `bounds`: min and max round the mesh's points. Copied. 1 = taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_grab_step(ptr: *mut RtRenderer, mesh_id: u64, by: *const f32, sides: u32, bounds: *const f32) -> i32 {
+    ffi_guard("rt_set_grab_step", 0, || {
+        if ptr.is_null() || by.is_null() || bounds.is_null() {
+            return 0;
+        }
+        let by = std::slice::from_raw_parts(by.cast::<grab::By>(), sides as usize);
+        let bounds = *bounds.cast::<[f32; 6]>();
+        each_device(ptr, |x| x.set_grab_step(mesh_id, by, bounds)) as i32
+    })
+}
+
+/// A rig as rt_set_rig takes it (deform_gpu.rs RigDesc): every list in one block of 4-byte words.
+#[repr(C)]
+pub struct RtRigDesc {
+    pub key: u64,
+    pub points: u32,
+    pub influences: u32,
+    pub joints: u32,
+    pub shapes: u32,
+    pub capsules: u32,
+    pub flags: u32,
+    pub mush_iterations: u32,
+    pub substeps: u32,
+    pub mush_step: f32,
+    pub mush_amount: f32,
+    pub h: f32,
+    pub gravity: [f32; 3],
+    pub words: *const u32,
+    pub word_count: u64,
+    pub lists: [[u32; 2]; deform_gpu::SLOTS],
+}
+
+/// One frame of a rig as rt_set_rig_pose takes it.
+#[repr(C)]
+pub struct RtRigStep {
+    pub flags: u32,
+    pub capsule_count: u32,
+    /// 16 floats a joint
+    pub palette: *const f32,
+    /// a weight a shape
+    pub shapes: *const f32,
+    /// 8 floats a capsule
+    pub capsules: *const f32,
+}
+
+/// A skinned mesh's rig on the card, as `rig` (the host's number, 1 up; the same as before takes its place). Copied.
+/// `desc.key` the same as the one held: nothing is read. 1 = held; 0 = this card can't, or the rig names what it hasn't:
+/// the host bends the mesh and sends its vertices. `desc` null: the rig goes, its meshes are drawn as they were sent.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_rig(ptr: *mut RtRenderer, rig: u64, desc: *const RtRigDesc) -> i32 {
+    ffi_guard("rt_set_rig", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let Some(d) = desc.as_ref() else {
+            each_device(ptr, |x| x.drop_rig(rig));
+            return 1;
+        };
+        let held: &RtRenderer = &*ptr;
+        if held.rig_key(rig) == Some(d.key) {
+            return 1;
+        }
+        if d.words.is_null() || d.word_count > u32::MAX as u64 {
+            return 0;
+        }
+        let made = std::sync::Arc::new(deform_gpu::RigDesc {
+            key: d.key,
+            points: d.points,
+            influences: d.influences,
+            joints: d.joints,
+            shapes: d.shapes,
+            capsules: d.capsules,
+            flags: d.flags,
+            mush_iterations: d.mush_iterations,
+            substeps: d.substeps,
+            mush_step: d.mush_step,
+            mush_amount: d.mush_amount,
+            h: d.h,
+            gravity: d.gravity,
+            words: std::slice::from_raw_parts(d.words, d.word_count as usize).to_vec(),
+            lists: d.lists.map(|[at, len]| (at, len)),
+        });
+        if !made.sound() {
+            eprintln!("[rostrum-rt] a rig of {} points names what it hasn't got: bent by the host", d.points);
+            return 0;
+        }
+        // (a peer card without room keeps the mesh as it was sent: the first card is the view's)
+        each_device(ptr, |x| x.set_rig(rig, made.clone())) as i32
+    })
+}
+
+/// Draws `mesh_id` from the points of `rig`: `point` is the rig's point of each of its vertices (rt_set_mesh's order),
+/// `key` the host's number for that list (the same again and nothing is read), `flipped` 1 where the mesh was turned
+/// inside out as it was welded. `rig` 0: its rig comes off, and it stays as it was last bent until rt_set_mesh sends it
+/// again. After each rt_set_mesh, which ends it. 1 = taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_rig(ptr: *mut RtRenderer, mesh_id: u64, rig: u64, key: u64, point: *const u32, count: u32, flipped: i32) -> i32 {
+    ffi_guard("rt_set_mesh_rig", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        if rig == 0 {
+            return each_device(ptr, |x| x.set_mesh_rig(mesh_id, None, 0, &[], false)) as i32;
+        }
+        if point.is_null() {
+            return 0;
+        }
+        let point = std::slice::from_raw_parts(point, count as usize);
+        each_device(ptr, |x| x.set_mesh_rig(mesh_id, Some(rig), key, point, flipped != 0)) as i32
+    })
+}
+
+/// The rig's pose, laid with the next frame: `steps` frames, the last one drawn (more than one for springs alone).
+/// `base` / `base_normals`: the points before the bones where they are not the rest's (4 floats each; null: the rest's);
+/// they are read only where `base_key` is another than the last pose's. `bounds`: min and max round the posed points.
+/// All are copied. 1 = taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_rig_pose(
+    ptr: *mut RtRenderer,
+    rig: u64,
+    steps: *const RtRigStep,
+    step_count: u32,
+    base_key: u64,
+    base: *const f32,
+    base_normals: *const f32,
+    bounds: *const f32,
+) -> i32 {
+    ffi_guard("rt_set_rig_pose", 0, || {
+        if ptr.is_null() || steps.is_null() || step_count == 0 || bounds.is_null() {
+            return 0;
+        }
+        let held: &RtRenderer = &*ptr;
+        let Some(d) = held.rig_desc(rig) else { return 0 };
+        let list = |p: *const f32, n: usize| if n == 0 || p.is_null() { &[][..] } else { std::slice::from_raw_parts(p, n) };
+        let mut made: Vec<deform_gpu::RigStep> = Vec::with_capacity(step_count as usize);
+        for s in std::slice::from_raw_parts(steps, step_count as usize) {
+            if s.palette.is_null() || s.capsule_count > d.capsules {
+                return 0;
+            }
+            made.push(deform_gpu::RigStep {
+                flags: s.flags,
+                palette: std::slice::from_raw_parts(s.palette.cast::<[f32; 16]>(), d.joints as usize).to_vec(),
+                shapes: list(s.shapes, d.shapes as usize).to_vec(),
+                capsules: list(s.capsules, s.capsule_count as usize * 8).chunks_exact(8).map(|c| std::array::from_fn(|i| c[i])).collect(),
+            });
+        }
+        let n = d.points as usize;
+        let base = if base.is_null() {
+            None
+        } else {
+            Some(held.rig_base(rig, base_key).unwrap_or_else(|| {
+                let four = |p: *const f32| std::slice::from_raw_parts(p.cast::<[f32; 4]>(), n).to_vec();
+                std::sync::Arc::new(deform_gpu::RigBase {
+                    key: base_key,
+                    points: four(base),
+                    normals: if base_normals.is_null() { Vec::new() } else { four(base_normals) },
+                })
+            }))
+        };
+        let pose = std::sync::Arc::new(deform_gpu::RigPose { steps: made, base, bounds: *bounds.cast::<[f32; 6]>() });
+        each_device(ptr, |x| x.set_rig_pose(rig, pose.clone())) as i32
+    })
+}
+
+/// The points and normals of a rig as the card has them in the last pose given (3 floats each, `count` = its points;
+/// either may be null). Waited for: for tests and tools, not for a frame. 1 = read.
+#[no_mangle]
+pub unsafe extern "C" fn rt_read_rig(ptr: *mut RtRenderer, rig: u64, points: *mut f32, normals: *mut f32, count: u32) -> i32 {
+    ffi_guard("rt_read_rig", 0, || {
+        let Some(r) = ptr.as_mut() else { return 0 };
+        match r.read_rig(rig) {
+            Ok((p, n)) if p.len() == count as usize => {
+                for (to, from) in [(points, p), (normals, n)] {
+                    if !to.is_null() {
+                        let to = std::slice::from_raw_parts_mut(to.cast::<[f32; 3]>(), count as usize);
+                        to.iter_mut().zip(from).for_each(|(t, f)| *t = [f[0], f[1], f[2]]);
+                    }
+                }
+                1
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_read_rig: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// A mesh's vertices as they are drawn now, bent where it wears a rig (`count` = its vertices). As rt_read_rig.
+#[no_mangle]
+pub unsafe extern "C" fn rt_read_mesh_vertices(ptr: *mut RtRenderer, mesh_id: u64, out: *mut GpuVertex, count: u32) -> i32 {
+    ffi_guard("rt_read_mesh_vertices", 0, || {
+        let Some(r) = ptr.as_mut().filter(|_| !out.is_null()) else { return 0 };
+        match r.read_mesh_vertices(mesh_id) {
+            Ok(v) if v.len() == count as usize => {
+                std::slice::from_raw_parts_mut(out, count as usize).copy_from_slice(&v);
+                1
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_read_mesh_vertices: {e}");
+                0
+            }
+        }
+    })
+}
+
+/// The control points of a mesh's strands as they are drawn now (3 floats each, strand after strand; `count` = how many
+/// there are). As rt_read_rig.
+#[no_mangle]
+pub unsafe extern "C" fn rt_read_mesh_strands(ptr: *mut RtRenderer, mesh_id: u64, out: *mut f32, count: u32) -> i32 {
+    ffi_guard("rt_read_mesh_strands", 0, || {
+        let Some(r) = ptr.as_mut().filter(|_| !out.is_null()) else { return 0 };
+        match r.read_strands(mesh_id) {
+            Ok(p) if p.len() == count as usize => {
+                std::slice::from_raw_parts_mut(out.cast::<[f32; 3]>(), count as usize).copy_from_slice(&p);
+                1
+            }
+            Ok(_) => 0,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_read_mesh_strands: {e}");
+                0
+            }
         }
     })
 }
@@ -541,7 +1116,7 @@ pub unsafe extern "C" fn rt_set_mesh_uv1(
         } else {
             std::slice::from_raw_parts(uv1 as *const [f32; 2], count as usize).to_vec()
         };
-        if each_device(ptr, |x| x.set_mesh_uv1(mesh_id, uv.clone())) {
+        if each_device_given(ptr, uv, |x, uv| x.set_mesh_uv1(mesh_id, uv)) {
             1
         } else {
             0
@@ -574,7 +1149,7 @@ pub unsafe extern "C" fn rt_set_mesh_primvars(
         } else {
             std::slice::from_raw_parts(data_f4 as *const [f32; 4], data_f4_count as usize).to_vec()
         };
-        if each_device(ptr, |x| x.set_mesh_primvars(mesh_id, d_vec.clone(), f_vec.clone())) {
+        if each_device_given(ptr, (d_vec, f_vec), |x, (descs, data)| x.set_mesh_primvars(mesh_id, descs, data)) {
             1
         } else {
             0
@@ -1651,8 +2226,8 @@ pub unsafe extern "C" fn rt_set_no_wait(ptr: *mut RtRenderer, on: i32) {
     })
 }
 
-/// 1 when the last `rt_render_interactive` drew nothing because kernels it needs are still being compiled aside: no
-/// error, ask again.
+/// 1 when the last `rt_render_interactive` drew nothing (it returned 0: no error), or something simpler than it was asked
+/// (1: Solid for Material), because kernels it needs are still being compiled aside: ask again.
 #[no_mangle]
 pub unsafe extern "C" fn rt_kernels_pending(ptr: *const RtRenderer) -> i32 {
     ffi_guard("rt_kernels_pending", 0, || i32::from(!ptr.is_null() && (*ptr).kernels_pending))
@@ -1830,25 +2405,19 @@ pub unsafe extern "C" fn rt_render_interactive(
     })
 }
 
-/// The view takes the shared picture out: its copy waits on sem_ready (so Luna doesn't), and the view waits for that
-/// copy's fence before it asks Luna for anything again. 1 = taken (the picture's frame is done on the GPU:
-/// RtRenderer::take_shared_picture); 0 = no sem_ready signal is out (none drawn since, or already waited on), or its
-/// frame failed: the view must not copy (its wait would never end).
+/// The view takes the shared picture out (RtRenderer::take_shared_picture). 1 = taken: it submits its copy now, waiting on
+/// sem_ready and signalling sem_taken, and says so (rt_shared_picture_copied); 0 = no sem_ready signal is out (none
+/// drawn since, or already waited on), or the card stopped answering: the view must not copy (its wait would never end).
 #[no_mangle]
 pub unsafe extern "C" fn rt_notify_gl_done(ptr: *mut RtRenderer) -> i32 {
-    ffi_guard("rt_notify_gl_done", 0, || {
-        if ptr.is_null() {
-            return 0;
-        }
-        match (*ptr).take_shared_picture() {
-            Ok(true) => 1,
-            Ok(false) => 0,
-            Err(e) => {
-                eprintln!("[rostrum-rt] shared picture not given to the view: {e}");
-                0
-            }
-        }
-    })
+    ffi_guard("rt_notify_gl_done", 0, || i32::from(!ptr.is_null() && (*ptr).take_shared_picture()))
+}
+
+/// The view's copy of the picture it took is submitted: Luna's next submission waits for it on the card, not the thread
+/// (RtRenderer::shared_picture_copied). 1 = noted; 0 = none was taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_shared_picture_copied(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_shared_picture_copied", 0, || i32::from(!ptr.is_null() && (*ptr).shared_picture_copied()))
 }
 
 /// The shared picture last given out was never taken by a view (its ready signal is still pending): Luna consumes
@@ -1866,6 +2435,17 @@ pub unsafe extern "C" fn rt_drop_shared_picture(ptr: *mut RtRenderer) -> i32 {
                 0
             }
         }
+    })
+}
+
+/// In the log: what is held of the scene here, and on the card by what it is for (RtRenderer::say_memory). `at`: when, a word.
+#[no_mangle]
+pub unsafe extern "C" fn rt_say_memory(ptr: *mut RtRenderer, at: *const c_char) {
+    ffi_guard("rt_say_memory", (), || {
+        if ptr.is_null() || at.is_null() {
+            return;
+        }
+        (*ptr).say_memory(&CStr::from_ptr(at).to_string_lossy());
     })
 }
 
@@ -1914,12 +2494,13 @@ pub unsafe extern "C" fn rt_get_interop_handles(
     out_depth_handle: *mut isize,
     out_depth_size: *mut u64,
     out_sem_ready: *mut isize,
+    out_sem_taken: *mut isize,
 ) -> i32 {
     ffi_guard("rt_get_interop_handles", 0, || {
         if ptr.is_null() {
             return 0;
         }
-        let Some((ch, cs, dh, ds, sr)) = (*ptr).interop_handles() else {
+        let Some((ch, cs, dh, ds, sr, st)) = (*ptr).interop_handles() else {
             return 0;
         };
         if !out_color_handle.is_null() {
@@ -1936,6 +2517,9 @@ pub unsafe extern "C" fn rt_get_interop_handles(
         }
         if !out_sem_ready.is_null() {
             *out_sem_ready = sr;
+        }
+        if !out_sem_taken.is_null() {
+            *out_sem_taken = st;
         }
         1
     })
@@ -2146,6 +2730,42 @@ pub unsafe extern "C" fn rt_read_aov(
             return 0;
         }
         1
+    })
+}
+
+/// The meshes that items of one shape share, all of them, by object id (rt_set_mesh `object_id`): in the id passes each of
+/// their instances is an item of its own. Kept until set again.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_item_meshes(ptr: *mut RtRenderer, objects: *const u32, count: u32) {
+    ffi_guard("rt_set_item_meshes", (), || {
+        if ptr.is_null() || (objects.is_null() && count > 0) {
+            return;
+        }
+        let of: std::collections::HashSet<u32> =
+            if count == 0 { Default::default() } else { std::slice::from_raw_parts(objects, count as usize).iter().copied().collect() };
+        each_device(ptr, |x| x.set_item_meshes(of.clone()));
+    })
+}
+
+/// Whose each item number in the id passes is: 2 u32 an item into `out` (at most `cap` items): the object id and the
+/// place among that mesh's transforms. How many there are.
+#[no_mangle]
+pub unsafe extern "C" fn rt_shown_items(ptr: *const RtRenderer, out: *mut u32, cap: u32) -> u32 {
+    ffi_guard("rt_shown_items", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let all = (*ptr).shown_items();
+        if out.is_null() {
+            return all.count() as u32;
+        }
+        let out = std::slice::from_raw_parts_mut(out, cap as usize * 2);
+        let mut n = 0;
+        for (to, (object, place)) in out.chunks_exact_mut(2).zip(all) {
+            to.copy_from_slice(&[object, place]);
+            n += 1;
+        }
+        n
     })
 }
 
@@ -2653,13 +3273,6 @@ pub unsafe extern "C" fn rt_pick_prepare(
     })
 }
 
-/// What rt_pick_prepare + rt_pick_region answer from besides the camera and the size (RtRenderer::pick_scene_key):
-/// while it stays the same, so do the ids. Read it after a frame. 0 = no renderer.
-#[no_mangle]
-pub unsafe extern "C" fn rt_pick_scene_key(ptr: *const RtRenderer) -> u64 {
-    ffi_guard("rt_pick_scene_key", 0, || if ptr.is_null() { 0 } else { (*ptr).pick_scene_key() })
-}
-
 /// As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them, tag bits ignored: & PICK_ID_MASK)
 /// left out of the pick frame, and single items of a mesh several share (`places`: place_count x {object id, place, of},
 /// every instance i of the object with i % of == place). Either count > 0 always draws a pick-only raster frame without
@@ -2725,6 +3338,48 @@ pub unsafe extern "C" fn rt_set_raster_front(
         let at: &[raster::HiddenPlace] =
             if places.is_null() || place_count == 0 { &[] } else { std::slice::from_raw_parts(places, place_count as usize) };
         (*ptr).set_raster_front(ids, at);
+    })
+}
+
+/// The items the window outlines (outline.rs OutlineMark: objects, and single items of a mesh several share), drawn into
+/// a mask with every live picture (rt_render_interactive) from the next on. Kept until set again; none = no outline.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_outline(ptr: *mut RtRenderer, marks: *const outline::OutlineMark, count: u32) {
+    ffi_guard("rt_set_outline", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let m: &[outline::OutlineMark] =
+            if marks.is_null() || count == 0 { &[] } else { std::slice::from_raw_parts(marks, count as usize) };
+        (*ptr).set_outline(m);
+    })
+}
+
+/// The last live picture's mask: 1 = `out_handle` / `out_size` name its memory (a shared picture: rt_get_interop_handles),
+/// 2 = `out_ptr` is width x height x 2 bytes on the processor, until the next picture; 0 = the picture has no outline.
+#[no_mangle]
+pub unsafe extern "C" fn rt_get_outline(
+    ptr: *const RtRenderer,
+    out_handle: *mut isize,
+    out_size: *mut u64,
+    out_ptr: *mut *const u8,
+) -> i32 {
+    ffi_guard("rt_get_outline", 0, || {
+        if ptr.is_null() || out_handle.is_null() || out_size.is_null() || out_ptr.is_null() {
+            return 0;
+        }
+        match (*ptr).outline_out() {
+            Some(outline::OutlineOut::Shared { handle, bytes }) => {
+                *out_handle = handle;
+                *out_size = bytes;
+                1
+            }
+            Some(outline::OutlineOut::Host(mask)) => {
+                *out_ptr = mask;
+                2
+            }
+            None => 0,
+        }
     })
 }
 

@@ -11,6 +11,16 @@ struct SvgfPush {
 };
 [[vk::push_constant]] ConstantBuffer<SvgfPush> gPush;
 
+// The history: gDiffuseHist (rgb, a = the brightness's mean), gSpecularHist (rgb, a = the frames it holds) and
+// gGbufPrevNormDepth (keepSurface). A pixel reads it wherever its surface was, so the temporal pass writes none of it: what a
+// pixel is to keep waits in gGbufExtra, which the lighting passes are done with and the next G-buffer writes whole, and the
+// first À-Trous pass, each pixel its own, puts it in the history.
+[[vk::binding(69, 0)]] [[vk::image_format("rgba32ui")]] RWTexture2D<uint4> gGbufExtra;
+
+uint halves(float a, float b) {
+    return f32tof16(min(a, 65000.0)) | (f32tof16(min(b, 65000.0)) << 16u);
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
@@ -24,11 +34,7 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
     float4 specNow = gSpecularRaw[px];
 
     if (depth >= 0.9999) {
-        gDiffuseHist[px] = diffNow;
-        gSpecularHist[px] = specNow;
         gSvgfScratchA[px] = diffNow;
-        gSvgfMoments[px] = float4(luma(diffNow.rgb), luma(diffNow.rgb) * luma(diffNow.rgb), 1.0, 0.0);
-        gGbufPrevNormDepth[px] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -84,8 +90,9 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
     int2 prevPx = int2(floor(prevUv * float2(W, H)));
 
     bool valid = false;
+    float prevSpread = 0.0;
     if (frameIdx > 0u && prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(W) && prevPx.y < int(H)) {
-        float4 prevND = gGbufPrevNormDepth[uint2(prevPx)];
+        float4 prevND = lastSurface(uint2(prevPx), prevSpread);
         if (prevND.w > 0.0) {
             float depthDiff = abs(linDepth - prevND.w) / max(linDepth, 1e-3);
             float normDot = dot(N, prevND.xyz);
@@ -101,13 +108,13 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
     if (valid) {
         float4 prevDiff = gDiffuseHist[uint2(prevPx)];
         float4 prevSpec = gSpecularHist[uint2(prevPx)];
-        float4 prevMom = gSvgfMoments[uint2(prevPx)];
+        float prevMean = prevDiff.a;
 
         bool isStill = (abs(mot.x) < 1e-5 && abs(mot.y) < 1e-5) && !objMoving;
         // Short history while anything moves: a moving object's face (5 frames), and static surfaces receiving
         // its moving shadow / bounce light (10 frames); a still scene keeps the long 32-frame history.
         float histCap = objMoving ? 5.0 : (sceneMoving ? 10.0 : 32.0);
-        float histLen = min(prevMom.z + 1.0, histCap);
+        float histLen = min(prevSpec.a + 1.0, histCap);
         float alpha = max(1.0 / histLen, 0.06);
         float alphaSpec = isStill && !sceneMoving
             ? max(1.0 / histLen, 0.04)
@@ -127,8 +134,8 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
         outDiff = float4(lerp(prevDiffUse, diffClean, alpha), 1.0);
         outSpec = float4(lerp(prevSpecUse, min(specClean, max(sSum * invN * 2.5, float3(1.0))), alphaSpec), 1.0);
 
-        float m1 = lerp(prevMom.x, lum, alpha);
-        float m2 = lerp(prevMom.y, lum * lum, alpha);
+        float m1 = lerp(prevMean, lum, alpha);
+        float m2 = lerp(prevMean * prevMean + prevSpread * prevSpread, lum * lum, alpha);
         float var = max(0.0, m2 - m1 * m1);
         outMoments = float4(m1, m2, histLen, var);
     } else {
@@ -141,12 +148,18 @@ void csSvgfTemporal(uint3 tid : SV_DispatchThreadID) {
         outMoments = float4(lum, lum * lum, 1.0, max(m2 - m1 * m1, 0.0) + 0.05);
     }
 
-    gDiffuseHist[px] = outDiff;
-    gSpecularHist[px] = outSpec;
-    gSvgfMoments[px] = outMoments;
     gSvgfScratchA[px] = float4(outDiff.rgb, outMoments.w);
-    // Save current normal + linear depth for next frame's temporal reprojection
-    gGbufPrevNormDepth[px] = float4(N, linDepth);
+    // (outMoments: mean, mean square, frames held, variance for the filter)
+    float spread = sqrt(max(outMoments.y - outMoments.x * outMoments.x, 0.0));
+    gGbufExtra[px] = uint4(halves(outSpec.r, outSpec.g), halves(outSpec.b, outMoments.z), asuint(outMoments.x), asuint(spread));
+}
+
+// What the temporal pass left at this pixel, into the history (diffuse = the first À-Trous pass's, for faster convergence).
+void keepHistory(uint2 px, float3 diffuse) {
+    uint4 k = gGbufExtra[px];
+    gDiffuseHist[px] = float4(diffuse, asfloat(k.z));
+    gSpecularHist[px] = float4(f16tof32(k.x & 0xFFFFu), f16tof32(k.x >> 16u), f16tof32(k.y & 0xFFFFu), f16tof32(k.y >> 16u));
+    keepSurface(px, normalize(gOutNormal[px].xyz), gGbufMotion[px].z, asfloat(k.w));
 }
 
 // Specular's spatial filter (§ 4 item 3: it had the temporal EMA only, so rough / glossy reflections stayed noisy
@@ -233,6 +246,10 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
     if (depth >= 0.9999) {
         if (pp == 0u) gSvgfScratchB[px] = centerVal;
         else gSvgfScratchA[px] = centerVal;
+        if (gPush.passIdx == 0u) {
+            gSpecularHist[px] = gSpecularRaw[px];  // (the specular filter's variance reads it beside an edge)
+            gGbufPrevNormDepth[px] = float4(0.0, 0.0, 0.0, 0.0);
+        }
         return;
     }
 
@@ -298,8 +315,5 @@ void csSvgfAtrous(uint3 tid : SV_DispatchThreadID) {
     } else {
         gSvgfScratchA[px] = result;
     }
-    // Feed first À-Trous pass back into temporal diffuse history for faster convergence
-    if (gPush.passIdx == 0u) {
-        gDiffuseHist[px] = float4(outCol, 1.0);
-    }
+    if (gPush.passIdx == 0u) keepHistory(px, outCol);
 }

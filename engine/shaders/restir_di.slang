@@ -40,6 +40,13 @@ float diGeom(DiReservoir s, float3 pos, out float3 dir, out float dist) {
     return cosL / d2;
 }
 
+// gDiRes holds two frames (ping-pong halves), as gGiRes does. In half `cur` csRestirDiInitial leaves this frame's samples,
+// which the temporal pass replaces, each pixel its own, by their reuse with the other half (the previous frame's, which
+// nothing writes); the spatial pass reads half `cur`.
+uint diCurBase(uint W, uint H) {
+    return ((gCam.orthoParams.x >= 0.5) ? 1u : 0u) * (W * H);
+}
+
 DiReservoir emptyDiRes() {
     DiReservoir r;
     r.lightIdx = RES_INVALID;
@@ -113,10 +120,10 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= W || tid.y >= H) return;
 
     uint2 px = tid.xy;
-    uint idx = px.y * W + px.x;
+    uint idx = diCurBase(W, H) + px.y * W + px.x;
 
     if (gOutDepth[px] >= 0.9999) {
-        gDiResA[idx] = emptyDiRes();
+        gDiRes[idx] = emptyDiRes();
         return;
     }
 
@@ -132,7 +139,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
     bool hasDome = gCam.domeColorIntensity.w > 0.0;
 
     if (numLights == 0u && !hasDome) {
-        gDiResA[idx] = res;
+        gDiRes[idx] = res;
         return;
     }
 
@@ -256,10 +263,10 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
         res.W = 0.0;
     }
 
-    gDiResA[idx] = res;
+    gDiRes[idx] = res;
 }
 
-// --- Stage 2B: Temporal Reservoir Reuse (gDiResA + prev gDiResB -> gDiResB) ---
+// --- Stage 2B: Temporal Reservoir Reuse (this frame's half with the previous one's, in place) ---
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
@@ -268,13 +275,13 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= W || tid.y >= H) return;
 
     uint2 px = tid.xy;
-    uint idx = px.y * W + px.x;
-    DiReservoir curr = gDiResA[idx];
+    uint curBase = diCurBase(W, H);
+    uint prevBase = (W * H) - curBase;
+    uint idx = curBase + px.y * W + px.x;
 
-    if (gOutDepth[px] >= 0.9999 || gCam.frameParams.z == 0u) {
-        gDiResB[idx] = curr;
-        return;
-    }
+    // (this frame's sample stays as it is)
+    if (gOutDepth[px] >= 0.9999 || gCam.frameParams.z == 0u) return;
+    DiReservoir curr = gDiRes[idx];
 
     uint rng = initRng(px, gCam.frameParams.z, 0x55AA55AAu);
     float3 pos, wo;
@@ -293,14 +300,14 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
     DiReservoir prev = emptyDiRes();
     uint clampedM = 0u;
     if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(W) && prevPx.y < int(H)) {
-        float4 prevND = gGbufPrevNormDepth[uint2(prevPx)];
+        float4 prevND = lastSurface(uint2(prevPx));
         float prevDepth = prevND.w;
         float3 prevNorm = prevND.xyz;
         bool valid = (prevDepth > 0.0)
             && (abs(linDepth - prevDepth) / max(linDepth, 1e-3) < 0.08)
             && (dot(mat.normal, prevNorm) > 0.85);
         if (valid) {
-            prev = gDiResB[uint(prevPx.y) * W + uint(prevPx.x)];
+            prev = gDiRes[prevBase + uint(prevPx.y) * W + uint(prevPx.x)];
             // Short history while anything moves (a moving object's shadow): 4 frames instead of 20.
             clampedM = min(prev.M, sceneInMotion() ? 4u : 20u);
         }
@@ -330,7 +337,7 @@ void csRestirDiTemporal(uint3 tid : SV_DispatchThreadID) {
         combined.W = 0.0;
     }
 
-    gDiResB[idx] = combined;
+    gDiRes[idx] = combined;
 }
 
 // --- Stage 2C: Spatial Reuse + Demodulated Direct Diffuse / Specular Output ---
@@ -342,7 +349,7 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
     if (tid.x >= W || tid.y >= H) return;
 
     uint2 px = tid.xy;
-    uint idx = px.y * W + px.x;
+    uint curBase = diCurBase(W, H);
 
     if (gOutDepth[px] >= 0.9999) return;
 
@@ -352,7 +359,7 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
     EvalMaterial mat = gbufMaterial(px, pos, wo, linDepth);
     uint inst = gbufInstance(px);
 
-    DiReservoir center = gDiResB[idx];
+    DiReservoir center = gDiRes[curBase + px.y * W + px.x];
     bool centerValid = center.lightIdx != RES_INVALID && center.W > 0.0;
 
     // Neighbours that pass the geometry test
@@ -371,7 +378,7 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
         float nDepth = gGbufMotion[uint2(nPx)].z;
         float3 nNorm = normalize(gOutNormal[uint2(nPx)].xyz);
         if (abs(linDepth - nDepth) / max(linDepth, 1e-3) > 0.06 || dot(mat.normal, nNorm) < 0.90) continue;
-        uint nM = min(gDiResB[uint(nPx.y) * W + uint(nPx.x)].M, 20u);
+        uint nM = min(gDiRes[curBase + uint(nPx.y) * W + uint(nPx.x)].M, 20u);
         if (nM == 0u) continue;
         nbPx[k] = uint2(nPx);
         T += float(nM);
@@ -389,7 +396,7 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
     float mc = (k == 0u) ? 1.0 : 0.0;
     float a = float(center.M) / float(max(k, 1u));
     for (uint i = 0u; i < k; ++i) {
-        DiReservoir nb = gDiResB[nbPx[i].y * W + nbPx[i].x];
+        DiReservoir nb = gDiRes[curBase + nbPx[i].y * W + nbPx[i].x];
         float b = float(min(nb.M, 20u));
         float share = (a + b) / max(T, 1.0);
         float3 nPos, nWo;

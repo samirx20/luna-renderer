@@ -5,7 +5,8 @@
 //
 // Two sources, by the frame that made the picture (LinePackPush.mode):
 //   LINE_PACK_WAVEFRONT (still frames: progressive refine, Luna finals' kernels): AOV 8 (WF_AOV_PDS: sample 0's
-//     object id and material, 0xFFFFFFFF where it met nothing), the mean normal guide gOutNormal;
+//     shown id (common.slang shownId) and material, 0xFFFFFFFF where it met nothing), the mean normal guide
+//     gOutNormal;
 //   LINE_PACK_GBUFFER (moving frames: the interactive G-buffer, gbuffer.slang): gGbufPosObj.w = the instance's index
 //     (0xFFFFFFFF bits = nothing), its object id and material read from gInstances, the normal from gOutNormal.
 
@@ -46,7 +47,11 @@ void csLinePack(uint3 tid : SV_DispatchThreadID) {
         }
     } else {
         uint b = gPack.a.y + (px.y * W + px.x) * 4u;
-        obj = gPackAov[b];
+        uint shown = gPackAov[b];
+        if (shown != LINE_PACK_NONE) {
+            bool object = (shown & 0x80000000u) != 0u;  // SHOWN_OBJECT, else a slot of gInstances
+            obj = (object ? shown : gPackInstances[shown * gPack.b.x + 3u]) & 0x1FFFFFFFu;  // OBJ_ID_MASK
+        }
         uint m = gPackAov[b + 1u];
         mat = (obj == LINE_PACK_NONE || m == LINE_PACK_NONE) ? 0u : m + 1u;
     }

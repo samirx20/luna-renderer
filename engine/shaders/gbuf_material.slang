@@ -5,6 +5,7 @@
 //   y: coat normal (octahedral 12 + 12)  | anisotropy (8 bits)
 //   z: specular tint / 4 (10 + 10 + 10)  | bit 30 hair fibre | bit 31 thin walled
 //   w: geometric normal (octahedral 12 + 12) | diffuse roughness (8 bits)
+// Once the lighting passes are done the denoiser uses gGbufExtra for its own (svgf.slang).
 // Per-material constants (SSS radius / scale / g, hair, thin film, dispersion) come from gMaterials as in
 // evaluateMaterial, so the viewport shades the same BSDF the final path tracer does.
 

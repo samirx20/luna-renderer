@@ -305,6 +305,13 @@ pub struct VkContext {
     /// memory, freed once the fence signals (`reclaim_uploads`). Same queue as every later submit, so the copies are
     /// ordered before any frame that samples them (the uploads end in ALL_COMMANDS barriers).
     pub pending_uploads: std::sync::Mutex<Vec<PendingUpload>>,
+    /// Deferred uploads submitted so far.
+    uploads: std::sync::atomic::AtomicU64,
+    /// The newest of them that writes what the scene is drawn or traced from (`submit_ahead`), while no later submission
+    /// is known to have run (0: none): what `wait_in_flight` waits for beside the last frame.
+    ahead: std::sync::atomic::AtomicU64,
+    /// Submissions waited for so far (`submit_one_shot`): none in a step of a drag (the tests count them).
+    one_shots: std::sync::atomic::AtomicU64,
     /// The GPU stopped answering here: a wait passed `GPU_WAIT_TIMEOUT_SECS`, or the driver said device lost. Every
     /// later submit or wait returns `GPU_LOST_ERROR` at once (`check_alive`); nothing is waited for again.
     pub lost: std::sync::atomic::AtomicBool,
@@ -312,12 +319,17 @@ pub struct VkContext {
     pub wait_limit_secs: std::sync::atomic::AtomicU64,
     /// `async_fence` belongs to a submission that was queued and not yet waited for (`wait_async`).
     pub async_pending: std::sync::atomic::AtomicBool,
+    /// How long the last wait for an async frame that was still running took, in ms (0: it was done already).
+    async_waited_ms: std::sync::atomic::AtomicU32,
     /// The images whose memory another Vulkan device imports (GpuImage with a Win32 handle: the shared presentation
     /// images), each with whether it is handed out to `VK_QUEUE_FAMILY_EXTERNAL` now. The rule for memory two devices
     /// share: between this context's submissions they are always handed out (GENERAL layout), so the importer may
     /// acquire them at any time; every command buffer recorded here takes them back first and hands them out again
     /// last (`take_back_exported` / `hand_out_exported`), whatever pass it records.
     exported_images: std::sync::Mutex<Vec<(vk::Image, bool)>>,
+    /// Signalled by the view's own device when its copy of the last shared picture has run, and not waited on yet: the
+    /// next submission here waits on it, on the card (`after_the_view`).
+    view_copy: std::sync::Mutex<Option<vk::Semaphore>>,
 }
 
 /// A deferred upload in flight: freed when `fence` signals.
@@ -328,6 +340,8 @@ pub struct PendingUpload {
     pub staging_memory: vk::DeviceMemory,
     pub staging_mapped: bool,
     pub bytes: u64,
+    /// Its number, counted up from 1 (`last_upload`).
+    pub serial: u64,
 }
 
 /// At most this many deferred uploads (or this many staging bytes) are in flight; past it the oldest is waited for.
@@ -357,15 +371,29 @@ pub fn uploads_to_drain(pending: &[(bool, u64)], extra_bytes: u64) -> usize {
     n
 }
 
+/// A Vulkan 1.3 GPU was found in this process (`VkContext::is_vulkan_available`).
+static CARD_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl VkContext {
     /// A GPU with hardware ray tracing (Luna's `rendered` path) is present.
     pub fn is_hardware_rt_available() -> bool {
         Self::probe(true)
     }
 
-    /// Any Vulkan 1.3 GPU Luna can run on (the raster viewport), with or without hardware RT.
+    /// Any Vulkan 1.3 GPU Luna can run on (the raster viewport), with or without hardware RT. Found once, it is found
+    /// for the process (a context made counts too): Hydra asks four times while it makes one engine, on the 3D
+    /// window's drawing thread, and each probe started every installed driver again (600 ms of a window's start on a
+    /// busy laptop). None found is asked again.
     pub fn is_vulkan_available() -> bool {
-        Self::probe(false)
+        use std::sync::atomic::Ordering;
+        if CARD_FOUND.load(Ordering::Acquire) {
+            return true;
+        }
+        let found = Self::probe(false);
+        if found {
+            CARD_FOUND.store(true, Ordering::Release);
+        }
+        found
     }
 
     fn probe(require_rt: bool) -> bool {
@@ -418,7 +446,9 @@ impl VkContext {
 
     /// The best GPU (`device_score`): Luna's single-device context.
     pub fn new() -> Result<Self, String> {
-        Self::create(None)
+        let made = Self::create(None)?;
+        CARD_FOUND.store(true, std::sync::atomic::Ordering::Release);
+        Ok(made)
     }
 
     /// The GPU at `index` in `vkEnumeratePhysicalDevices` order (`DeviceCandidate::index`): one context per device
@@ -915,10 +945,15 @@ impl VkContext {
             gipa,
             gdpa,
             pending_uploads: std::sync::Mutex::new(Vec::new()),
+            uploads: std::sync::atomic::AtomicU64::new(0),
             lost: std::sync::atomic::AtomicBool::new(false),
             wait_limit_secs: std::sync::atomic::AtomicU64::new(GPU_WAIT_TIMEOUT_SECS),
             async_pending: std::sync::atomic::AtomicBool::new(false),
+            ahead: std::sync::atomic::AtomicU64::new(0),
+            one_shots: std::sync::atomic::AtomicU64::new(0),
+            async_waited_ms: std::sync::atomic::AtomicU32::new(0),
             exported_images: std::sync::Mutex::new(Vec::new()),
+            view_copy: std::sync::Mutex::new(None),
         };
         let (tot_b, usage_b, budget_b) = ctx.query_vram_budget();
         eprintln!(
@@ -1237,15 +1272,44 @@ impl VkContext {
         }
     }
 
-    /// A queue submit; VK_ERROR_DEVICE_LOST marks the context lost.
+    /// The view's copy of the shared picture is on its queue, `signalled` its last act: whatever is submitted here next
+    /// takes the shared images back only after it. (That copy waits for the picture's own frame, submitted here before:
+    /// the two queues take turns, and the processor waits for neither.)
+    pub fn after_the_view(&self, signalled: vk::Semaphore) {
+        *self.view_copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(signalled);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waits_for_the_view(&self) -> bool {
+        self.view_copy.lock().unwrap().is_some()
+    }
+
+    /// The semaphore a next submission is to wait on, forgotten (before it is destroyed).
+    pub fn forget_the_view(&self) -> Option<vk::Semaphore> {
+        self.view_copy.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    /// A queue submit; VK_ERROR_DEVICE_LOST marks the context lost. Every command buffer of this context goes through
+    /// here, and takes the shared images back first: so the view's copy of them is waited for here, once.
     unsafe fn queue_submit_checked(
         &self,
         submits: &[vk::SubmitInfo],
         fence: vk::Fence,
         what: &str,
     ) -> Result<(), String> {
-        match self.device.queue_submit(self.queue, submits, fence) {
-            Ok(()) => Ok(()),
+        let mut view = self.view_copy.lock().unwrap_or_else(|e| e.into_inner());
+        let wait: Vec<vk::Semaphore> = view.iter().copied().collect();
+        let stage = [vk::PipelineStageFlags::ALL_COMMANDS];
+        // (a batch of its own, before the others: a semaphore wait holds back everything later in submission order)
+        let first = vk::SubmitInfo::default().wait_semaphores(&wait).wait_dst_stage_mask(&stage[..wait.len()]);
+        let all: Vec<vk::SubmitInfo> = wait.iter().map(|_| first).chain(submits.iter().copied()).collect();
+        match self.device.queue_submit(self.queue, &all, fence) {
+            Ok(()) => {
+                if view.take().is_some() && share_trace() {
+                    eprintln!("[rostrum-rt-share] luna submit at {what}: after the view's copy, on the card");
+                }
+                Ok(())
+            }
             Err(vk::Result::ERROR_DEVICE_LOST) => {
                 self.mark_lost(&format!("GPU device lost (VK_ERROR_DEVICE_LOST) at {what}"));
                 Err(GPU_LOST_ERROR.to_string())
@@ -1352,17 +1416,40 @@ impl VkContext {
     }
 
     /// What a buffer, image or descriptor about to be freed, rebound or rewritten may still be in use by: the last
-    /// async frame. Every other submission is waited for before its call returns (`submit_one_shot`, sparse binds,
+    /// async frame, and what was queued ahead of the next one (`submit_ahead`: a refit, a row of vertices). Every other
+    /// submission is waited for before its call returns (`submit_one_shot`, sparse binds,
     /// the wavefront `CmdRing` at render end), and a deferred texture upload writes only its own new image
     /// (`GpuTexture::destroy` waits for those). So unlike `wait_idle` this never waits behind queued texture uploads:
     /// a resize, an edit or a streaming tick costs at most the frame in flight. `wait_idle` stays for teardown.
     #[track_caller]
     pub fn wait_in_flight(&self) -> Result<(), String> {
         let site = site_of(std::panic::Location::caller());
-        self.wait_async_at(&site)
+        self.wait_async_at(&site)?;
+        self.wait_ahead_at(&site)
     }
 
-    /// The last `submit_async` done. Only a submission that was queued is waited for (`async_pending`): a fence reset
+    /// The newest `submit_ahead` done, and with it every submission before it (a fence covers all that is earlier in the
+    /// queue's order).
+    fn wait_ahead_at(&self, site: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let newest = self.ahead.load(Acquire);
+        if newest == 0 {
+            return Ok(());
+        }
+        {
+            let pending = self.pending_uploads.lock().unwrap_or_else(|p| p.into_inner());
+            // (none: freed as done)
+            if let Some(p) = pending.iter().find(|p| p.serial == newest) {
+                self.wait_fences_at(&[p.fence], &format!("{site} (queued ahead of the frame)"))?;
+            }
+        }
+        self.ahead.swap(0, AcqRel);
+        Ok(())
+    }
+
+    /// The last `submit_async` done: what a frame about to be recorded shares with it (its uniforms, its targets, its
+    /// command buffer) is free. What was queued ahead of the frame is not waited for (`wait_in_flight`). Only a submission
+    /// that was queued is waited for (`async_pending`): a fence reset
     /// whose submit then failed never signals, and waiting on it would only run into the time limit.
     #[track_caller]
     pub fn wait_async(&self) -> Result<(), String> {
@@ -1370,12 +1457,20 @@ impl VkContext {
         self.wait_async_at(&site)
     }
 
+    /// See `async_waited_ms`.
+    pub fn last_async_wait_ms(&self) -> u32 {
+        self.async_waited_ms.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn wait_async_at(&self, site: &str) -> Result<(), String> {
         self.check_alive()?;
         if !self.async_pending.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
+        let from = std::time::Instant::now();
         self.wait_fences_at(&[self.async_fence], &format!("{site} (the last async frame)"))?;
+        let waited = from.elapsed().as_millis() as u32;
+        self.async_waited_ms.store(waited, std::sync::atomic::Ordering::Release);
         self.async_pending.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -1426,6 +1521,8 @@ impl VkContext {
             }
             self.queue_submit_checked(&[submit], self.async_fence, &format!("{site} (async)"))?;
             self.async_pending.store(true, std::sync::atomic::Ordering::Release);
+            // (its fence covers what was queued ahead of it)
+            self.ahead.store(0, std::sync::atomic::Ordering::Release);
             if share_trace() {
                 let n = ASYNC_SUBMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 eprintln!(
@@ -1438,6 +1535,30 @@ impl VkContext {
             }
         }
         Ok(())
+    }
+
+    /// The number of the newest deferred upload (0: none yet), and of the oldest not known to be done (`reclaim_uploads`
+    /// looks): what an upload reads can go once every one up to it is done.
+    pub fn last_upload(&self) -> u64 {
+        self.uploads.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many submissions were waited for so far.
+    pub fn waited_for(&self) -> u64 {
+        self.one_shots.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether something is queued ahead of a frame that has not come yet.
+    pub fn queued_ahead(&self) -> bool {
+        self.ahead.load(std::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    pub fn oldest_upload(&self) -> Option<u64> {
+        let pending = match self.pending_uploads.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        pending.iter().map(|p| p.serial).min()
     }
 
     /// Frees deferred uploads whose fence has signalled; with `wait_all`, waits for every one first.
@@ -1482,6 +1603,28 @@ impl VkContext {
         }
         self.device.destroy_buffer(p.staging_buffer, None);
         self.device.free_memory(p.staging_memory, None);
+    }
+
+    /// `submit_upload_deferred` of work the next frame reads the scene from (acceleration structures brought to a pose, rows
+    /// of vertices or instances): it runs after every submission so far and before the frame, and nobody waits. `f`
+    /// begins with a barrier against all that ran before and ends with one for all that comes. `staging`: what it copies
+    /// from, freed once it is done; None: it copies nothing. What it writes is freed after `wait_in_flight`.
+    pub fn submit_ahead<F: FnOnce(vk::CommandBuffer)>(&self, staging: Option<crate::mem::GpuBuffer>, f: F) -> Result<(), String> {
+        let (buffer, memory, mapped, bytes) =
+            staging.as_ref().map_or((vk::Buffer::null(), vk::DeviceMemory::null(), false, 0), |s| (s.buffer, s.memory, !s.mapped.is_null(), s.size));
+        match self.submit_upload_deferred(buffer, memory, mapped, bytes, f) {
+            Ok(()) => {
+                std::mem::forget(staging); // the context's now
+                self.ahead.store(self.last_upload(), std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(s) = staging {
+                    s.destroy(self);
+                }
+                Err(e)
+            }
+        }
     }
 
     /// A texture upload recorded by `f` and submitted WITHOUT waiting for it: the staging buffer (`staging_buffer` /
@@ -1573,7 +1716,8 @@ impl VkContext {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
-            pending.push(PendingUpload { fence, cmd, staging_buffer, staging_memory, staging_mapped, bytes });
+            let serial = self.uploads.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+            pending.push(PendingUpload { fence, cmd, staging_buffer, staging_memory, staging_mapped, bytes, serial });
         }
         Ok(())
     }
@@ -1624,8 +1768,10 @@ impl VkContext {
                 self.device.free_command_buffers(self.cmd_pool, &[cmd]);
                 return Err(e);
             }
+            self.one_shots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // a command buffer still on a queue that stopped answering is never freed (nor its fence destroyed)
             self.wait_fences_at(&[fence], &format!("{site} (one-shot)"))?;
+            self.ahead.store(0, std::sync::atomic::Ordering::Release);
 
             self.device.destroy_fence(fence, None);
             self.device.free_command_buffers(self.cmd_pool, &[cmd]);

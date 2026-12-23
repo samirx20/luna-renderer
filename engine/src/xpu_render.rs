@@ -35,7 +35,7 @@ use glam::Mat4;
 use crate::renderer::RtRenderer;
 use crate::vk_ctx::{DeviceCandidate, VkContext};
 use crate::xpu::{
-    ChunkLayout, DeviceSelection, PartialFrame, WorkChunk, XpuAovMerger, XpuDeepMerger, XpuDeviceInfo, XpuDeviceKind,
+    ChunkLayout, DeviceSelection, PartialFrame, WorkChunk, XpuAovMerger, XpuDeepMerger, XpuDeviceInfo,
     XpuError, XpuFrameDesc, XpuScheduler, XpuWorker, DEEP_RECORD,
 };
 

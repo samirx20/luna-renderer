@@ -364,7 +364,9 @@ float3 wfSanitize(float3 v) {
     return select(isfinite(v) & (v > 0.0), v, float3(0.0));
 }
 
-// Warp-level atomic queue compaction: 1 global atomic per 32-thread warp instead of 32
+// Warp-level atomic queue compaction: 1 global atomic per 32-thread warp instead of 32. `counterIdx` must be the same
+// for every lane that calls it together (the first lane's counter takes the whole warp's count); lanes that append to
+// one of two queues call wfAtomicAlloc2.
 uint wfAtomicAlloc(uint counterIdx) {
     uint laneOff = WavePrefixCountBits(true);
     uint waveTot = WaveActiveCountBits(true);
@@ -373,6 +375,26 @@ uint wfAtomicAlloc(uint counterIdx) {
         InterlockedAdd(gWfCounters[counterIdx], waveTot, baseSlot);
     }
     return WaveReadLaneFirst(baseSlot) + laneOff;
+}
+
+// The same for lanes that each append to one of two queues: `toB` picks counterB, else counterA. Each queue is counted
+// on its own. (wfAtomicAlloc(toB ? b : a) gave a mixed warp places in the first lane's queue only: rays written over
+// others' or never traced, and places no one wrote, whose ray of an earlier step was traced again; level bands of
+// +-1..5 % on a matt backdrop that no number of samples removed, 2026-12-23.)
+uint wfAtomicAlloc2(uint counterA, uint counterB, bool toB) {
+    uint offA = WavePrefixCountBits(!toB);
+    uint offB = WavePrefixCountBits(toB);
+    uint totA = WaveActiveCountBits(!toB);
+    uint totB = WaveActiveCountBits(toB);
+    uint baseA = 0u;
+    uint baseB = 0u;
+    if (WaveIsFirstLane()) {
+        if (totA > 0u) InterlockedAdd(gWfCounters[counterA], totA, baseA);
+        if (totB > 0u) InterlockedAdd(gWfCounters[counterB], totB, baseB);
+    }
+    baseA = WaveReadLaneFirst(baseA);
+    baseB = WaveReadLaneFirst(baseB);
+    return toB ? (baseB + offB) : (baseA + offA);
 }
 
 uint wfReadCounter(uint idx) {
@@ -3109,7 +3131,7 @@ void wfEnqueueShadow(
     sr.radAB = wfPackRadAB(radDiff, radSpec);
     // M3 shadow linking (lightShadowLinkTag, bits 0..27) | M4 light group (0..7 = lg0..lg7, 8 = rest) << 28
     sr.radAB.w = (linkTag & WF_SR_LINK_MASK) | ((lgIdx & 15u) << 28u);
-    uint sl = wfAtomicAlloc(toMnee ? WFC_SHADOW_M : WFC_SHADOW);
+    uint sl = wfAtomicAlloc2(WFC_SHADOW, WFC_SHADOW_M, toMnee);
     uint cap = toMnee ? gPush.shadowCapM : gPush.shadowCapU;
     if (sl >= cap) return;
     gWfShadows[(toMnee ? gPush.shadowCapU : 0u) + sl] = sr;
@@ -3145,7 +3167,7 @@ void wfHairFiberSetup(HitSurface hit) {
     gWfHairFiber = false;
     GpuInstance inst = gInstances[instIdx];
     if (instIsCurves(inst)) {
-        GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+        GpuCurveSegment s = cvLoad(gCvSegments, instCurveBase(inst), primIdx);
         if ((s.flags & CV_FLAG_SHAPE_MASK) == CV_SHAPE_RIBBON) return;
         float4 P;
         float3 Tobj;
@@ -3858,7 +3880,8 @@ BsdfSample wfGuidedBsdfSample(EvalMaterial mat, BsdfViewData bview, float3 wo, f
 
 #if WF_ENABLE_AOVS
 // The first real surface's AOVs (bounce 0, or the surface behind transparent passes / thin sheets): position, uv,
-// ambient occlusion (one cosine ray of 1.5 m), motion, sample 0's ids + depth, the cryptomatte rank of the object.
+// ambient occlusion (one cosine ray of 1.5 m), motion, sample 0's ids + depth, the cryptomatte rank of the item
+// (common.slang shownId: items of one shape share a mesh and are told apart by their instance).
 void wfShadeFirstSurfaceAovs(uint fullPx, uint sampleIdx, HitSurface hit, EvalMaterial mat, inout WfPathState st) {
     // deep samples: the path's first real surface claims its depth's slot in the pixel's deep record
     if (wfDeepOn() && wfDeepSlotOf(st) == WF_SPX_DEEP_NONE) {
@@ -3890,13 +3913,13 @@ void wfShadeFirstSurfaceAovs(uint fullPx, uint sampleIdx, HitSurface hit, EvalMa
     if (pdsSlot != WF_AOV_NONE && sampleIdx == 0u && (st.dirPdfTpFlags.w & 8u) == 0u) {
         // one writer per pixel: its sample 0's first real surface
         uint b = wfAovBase(pdsSlot, fullPx);
-        gAovSum[b + 0u] = hit.objectId;
+        gAovSum[b + 0u] = shownId(hit.instanceIdx, hit.objectId);
         gAovSum[b + 1u] = hit.materialIdx;
         gAovSum[b + 2u] = asuint(hit.t);
     }
-    // cryptomatte: the object's rank among the pixel's (up to 6) ids, by first claim; coverage = samples / n
+    // cryptomatte: the item's rank among the pixel's (up to 6) ids, by first claim; coverage = samples / n
     if (wfAovSlot(WF_AOV_CRYPTO0) != WF_AOV_NONE) {
-        uint cid = hit.objectId + 1u;
+        uint cid = shownId(hit.instanceIdx, hit.objectId) + 1u;
         for (uint r = 0u; r < 6u; ++r) {
             uint cs = wfAovSlot(WF_AOV_CRYPTO0 + (r >> 1u));
             if (cs == WF_AOV_NONE) break;
@@ -4518,7 +4541,7 @@ void wfTriConeData(uint instIdx, uint primIdx, out float triUvAreaLog2, out floa
     if (instIsCurves(inst)) {
         // a curve segment: one face of the 3-sided tube around it (curves.rs tubes), a third of the way round in u and
         // the segment's part of the strand in v
-        GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+        GpuCurveSegment s = cvLoad(gCvSegments, instCurveBase(inst), primIdx);
         float4 A, B;
         float3 T, Tb, x, y;
         cvSegmentAt(s, 0.0, A, T);

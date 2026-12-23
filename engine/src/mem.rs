@@ -587,9 +587,89 @@ impl GpuBuffer {
         done
     }
 
+    /// `n` elements from byte `from`, brought back to the processor: straight out of system RAM when it is mapped, else
+    /// through staging copies, waited for. The buffer was made with TRANSFER_SRC. What the card is to write must be
+    /// submitted already.
+    pub fn read<T: bytemuck::Pod>(&self, ctx: &VkContext, from: u64, n: usize) -> Result<Vec<T>, String> {
+        let mut out = vec![T::zeroed(); n];
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut out);
+        let size = bytes.len() as u64;
+        if from + size > self.size {
+            return Err(format!("read: {size} bytes at {from} of a buffer of {}", self.size));
+        }
+        if size == 0 {
+            return Ok(out);
+        }
+        let mapped = !self.mapped.is_null();
+        let (seen, copied) = (vk::PipelineStageFlags2::ALL_COMMANDS, vk::PipelineStageFlags2::TRANSFER);
+        let barrier = |cmd, src: (vk::PipelineStageFlags2, vk::AccessFlags2), dst: (vk::PipelineStageFlags2, vk::AccessFlags2)| {
+            let b = [vk::MemoryBarrier2::default()
+                .src_stage_mask(src.0)
+                .src_access_mask(src.1)
+                .dst_stage_mask(dst.0)
+                .dst_access_mask(dst.1)];
+            unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b)) };
+        };
+        let to_host = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
+        if mapped {
+            ctx.submit_one_shot(|cmd| barrier(cmd, (seen, vk::AccessFlags2::MEMORY_WRITE), to_host))?;
+            unsafe { std::ptr::copy_nonoverlapping(self.mapped.add(from as usize), bytes.as_mut_ptr(), bytes.len()) };
+            return Ok(out);
+        }
+        // (memory the processor caches, where there is some: it reads the other kind a word at a time)
+        let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let run = size.min(STAGING_RUN);
+        let make = |f| Self::new(ctx, run, vk::BufferUsageFlags::TRANSFER_DST, f, false);
+        let staging = make(plain | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|_| make(plain))?;
+        let mut done = Ok(());
+        for (i, part) in bytes.chunks_mut(run as usize).enumerate() {
+            let at = from + i as u64 * run;
+            done = ctx.submit_one_shot(|cmd| {
+                barrier(cmd, (seen, vk::AccessFlags2::MEMORY_WRITE), (copied, vk::AccessFlags2::TRANSFER_READ));
+                let region = [vk::BufferCopy::default().src_offset(at).size(part.len() as u64)];
+                unsafe { ctx.device.cmd_copy_buffer(cmd, self.buffer, staging.buffer, &region) };
+                barrier(cmd, (copied, vk::AccessFlags2::TRANSFER_WRITE), to_host);
+            });
+            if done.is_err() {
+                break;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(staging.mapped, part.as_mut_ptr(), part.len()) };
+        }
+        staging.destroy(ctx);
+        done.map(|()| out)
+    }
+
+    /// Copies `regions` of `from` (made with TRANSFER_SRC) into this buffer (made with TRANSFER_DST), card to card,
+    /// waited for.
+    pub fn take_from(&self, ctx: &VkContext, from: &GpuBuffer, regions: &[vk::BufferCopy]) -> Result<(), String> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        if regions.iter().any(|r| r.src_offset + r.size > from.size || r.dst_offset + r.size > self.size) {
+            return Err(format!("take_from: a run past a buffer of {} or {}", from.size, self.size));
+        }
+        ctx.submit_one_shot(|cmd| unsafe {
+            let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+            let copy = vk::PipelineStageFlags2::TRANSFER;
+            let before = [vk::MemoryBarrier2::default()
+                .src_stage_mask(all)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(copy)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before));
+            ctx.device.cmd_copy_buffer(cmd, from.buffer, self.buffer, regions);
+            let after = [vk::MemoryBarrier2::default()
+                .src_stage_mask(copy)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(all)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&after));
+        })
+    }
+
     /// As `write_runs` in one copy, without waiting for it: the queue runs it after every frame already submitted and
     /// before every later one (the barriers), and the context frees the staging memory once it is done. The buffer is
-    /// freed only after a later frame's fence, which the copy, submitted earlier, is under.
+    /// freed only after `wait_in_flight`, which the copy is under.
     pub fn write_runs_queued(&self, ctx: &VkContext, runs: &[(u64, &[u8])]) -> Result<(), String> {
         if runs.is_empty() || runs.iter().any(|(at, b)| b.is_empty() || at + b.len() as u64 > self.size) {
             return Err(format!("write_runs_queued: {} runs that don't fit a buffer of {}", runs.len(), self.size));
@@ -609,7 +689,8 @@ impl GpuBuffer {
             false,
         )?;
         staging.write_mapped(&data);
-        let queued = ctx.submit_upload_deferred(staging.buffer, staging.memory, true, bytes, |cmd| unsafe {
+        let from = staging.buffer;
+        ctx.submit_ahead(Some(staging), |cmd| unsafe {
             let all = vk::PipelineStageFlags::ALL_COMMANDS;
             let copy = vk::PipelineStageFlags::TRANSFER;
             let none = vk::DependencyFlags::empty();
@@ -617,17 +698,12 @@ impl GpuBuffer {
                 .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
             ctx.device.cmd_pipeline_barrier(cmd, all, copy, none, &before, &[], &[]);
-            ctx.device.cmd_copy_buffer(cmd, staging.buffer, self.buffer, &region);
+            ctx.device.cmd_copy_buffer(cmd, from, self.buffer, &region);
             let after = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
             ctx.device.cmd_pipeline_barrier(cmd, copy, all, none, &after, &[], &[]);
-        });
-        match queued {
-            Ok(()) => std::mem::forget(staging), // the context's now
-            Err(_) => staging.destroy(ctx),
-        }
-        queued
+        })
     }
 
     pub fn write_mapped(&self, data: &[u8]) {

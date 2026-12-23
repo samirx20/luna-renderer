@@ -6,6 +6,9 @@
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/tf/token.h>
+#include <pxr/base/gf/vec4f.h>
+#include <pxr/base/vt/array.h>
+#include <pxr/base/vt/types.h>
 #include <pxr/usd/sdf/path.h>
 
 #include <algorithm>
@@ -16,94 +19,19 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "rostrum_rt_ffi.h"
+#include "clay_pool.h"
+#include "rig_words.h"
+#include "sync_times.h"
+#include "vertex_pack.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
-
-// One mesh vertex on the host, full precision: mesh.cpp welds these (indexed meshes), renderPass.cpp displaces and
-// subdivides them, then packs each into the engine's 32-byte RtGpuVertex (RtPackGpuVertex) at upload.
-struct RtHostVertex {
-    float pos[3] = {0.0f, 0.0f, 0.0f};
-    float normal[3] = {0.0f, 1.0f, 0.0f};
-    float tangent[4] = {1.0f, 0.0f, 0.0f, 1.0f};  // xyz unit tangent (MikkTSpace), w = bitangent sign +1 / -1
-    float uv[2] = {0.0f, 0.0f};                   // primary UV (`st`)
-    float uv1[2] = {0.0f, 0.0f};                  // secondary UV (`st1`), meaningful when RtMeshData::hasUv1
-    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};    // linear displayColor + displayOpacity (white when unauthored)
-};
-
-// --- packing, bit-exact twins of engine/src/types.rs (oct_encode_snorm16, tangent_encode, pack_vertex_color) ---
-
-inline uint32_t RtSnorm16(float x)
-{
-    float c = std::min(1.0f, std::max(-1.0f, x));
-    return uint32_t(uint16_t(int16_t(int32_t(std::lround(c * 32767.0f)))));
-}
-
-// Unit vector -> octahedral snorm16 x2 (x low 16 bits, y high 16 bits); zero / non-finite encodes +Z.
-inline uint32_t RtOctEncodeSnorm16(float x, float y, float z)
-{
-    float l1 = std::fabs(x) + std::fabs(y) + std::fabs(z);
-    if (!(l1 > 1e-20f) || !std::isfinite(l1)) return RtSnorm16(0.0f) | (RtSnorm16(0.0f) << 16);
-    x /= l1;
-    y /= l1;
-    z /= l1;
-    if (z < 0.0f) {
-        float ox = x, oy = y;
-        x = (1.0f - std::fabs(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
-        y = (1.0f - std::fabs(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
-    }
-    return RtSnorm16(x) | (RtSnorm16(y) << 16);
-}
-
-inline void RtOctDecodeSnorm16(uint32_t bits, float out[3])
-{
-    float x = std::max(-1.0f, float(int16_t(uint16_t(bits & 0xFFFFu))) / 32767.0f);
-    float y = std::max(-1.0f, float(int16_t(uint16_t(bits >> 16))) / 32767.0f);
-    float z = 1.0f - std::fabs(x) - std::fabs(y);
-    float t = std::max(-z, 0.0f);
-    x += x >= 0.0f ? -t : t;
-    y += y >= 0.0f ? -t : t;
-    float l = std::max(std::sqrt(x * x + y * y + z * z), 1e-20f);
-    out[0] = x / l;
-    out[1] = y / l;
-    out[2] = z / l;
-}
-
-// Tangent xyz (octahedral) with the handedness in bit 0 (set = bitangent sign -1).
-inline uint32_t RtTangentEncode(float const t[4])
-{
-    return (RtOctEncodeSnorm16(t[0], t[1], t[2]) & ~1u) | (t[3] < 0.0f ? 1u : 0u);
-}
-
-// Linear RGBA (clamped 0..1) -> RGB sRGB-encoded bytes + linear alpha byte, R in the low byte.
-inline uint32_t RtPackVertexColor(float const c[4])
-{
-    auto enc = [](float v) -> uint32_t {
-        v = std::min(1.0f, std::max(0.0f, v));
-        float s = v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
-        return uint32_t(s * 255.0f + 0.5f) & 0xFFu;
-    };
-    uint32_t a = uint32_t(std::min(1.0f, std::max(0.0f, c[3])) * 255.0f + 0.5f) & 0xFFu;
-    return enc(c[0]) | (enc(c[1]) << 8) | (enc(c[2]) << 16) | (a << 24);
-}
-
-inline RtGpuVertex RtPackGpuVertex(RtHostVertex const &h)
-{
-    RtGpuVertex g{};
-    g.pos[0] = h.pos[0];
-    g.pos[1] = h.pos[1];
-    g.pos[2] = h.pos[2];
-    g.normalOct = RtOctEncodeSnorm16(h.normal[0], h.normal[1], h.normal[2]);
-    g.uv0[0] = h.uv[0];
-    g.uv0[1] = h.uv[1];
-    g.tangentOctSign = RtTangentEncode(h.tangent);
-    bool white = h.color[0] >= 1.0f && h.color[1] >= 1.0f && h.color[2] >= 1.0f && h.color[3] >= 1.0f;
-    g.colorRgba8 = white ? RT_VERTEX_COLOR_NONE : RtPackVertexColor(h.color);
-    return g;
-}
 
 // Authored rostrumRayVisibility (Blender's ray visibility, core/src/cycles_lights.cpp: 1 camera, 2 diffuse, 4 glossy,
 // 8 transmission, 16 shadow, 32 volume) -> the 8-bit TLAS instance mask (RT_RAY_*). A holdout keeps camera rays.
@@ -196,7 +124,7 @@ struct RtSubdivStats {
 // viewProj, targets, cap): a static camera hits it and never re-dices. `version` changes each time the result does
 // (from the same counter as geomVersion), so an uploader re-sends the mesh only then.
 struct RtSubdivDiced {
-    std::vector<RtHostVertex> vertices;
+    std::vector<RtGpuVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<uint32_t> faceOfTri;   // authored (Hydra) face of each triangle
     // Each vertex's geometric point (DicedMesh::geoOfVertex: UV-seam copies share one), [0, geoCount): the GPU
@@ -208,8 +136,18 @@ struct RtSubdivDiced {
     uint64_t key = 0;                  // 0 = nothing diced yet
     uint32_t version = 0;
     uint32_t geomVersion = 0;
+    // The engine has it (renderPass.cpp), and its arrays went: whoever must send it again has it diced again
+    bool gone = false;
 
-    bool Valid() const { return key != 0 && !indices.empty(); }
+    bool Valid() const { return key != 0 && (gone || !indices.empty()); }
+    void LetGo()
+    {
+        std::vector<RtGpuVertex>().swap(vertices);
+        std::vector<uint32_t>().swap(indices);
+        std::vector<uint32_t>().swap(faceOfTri);
+        std::vector<uint32_t>().swap(geoOfVertex);
+        gone = true;
+    }
 };
 
 // --- Luna v3 M5-B §4: analytic curve segments (mesh.cpp HdRostrumRTCurves::Sync -> engine curves.slang) ---
@@ -246,6 +184,25 @@ static_assert(offsetof(RtCurveSegment, basisStrand) == 64 && offsetof(RtCurveSeg
                   offsetof(RtCurveSegment, color0) == 72 && offsetof(RtCurveSegment, color1) == 76,
               "RtCurveSegment field offsets must match curves.slang GpuCurveSegment");
 
+// A list that is made as long as it will be and then written by many threads: its new places are not filled first.
+// (For plain values alone.)
+template <class T> struct RtNoInit {
+    using value_type = T;
+    RtNoInit() = default;
+    template <class U> RtNoInit(RtNoInit<U> const &) noexcept {}
+    T *allocate(size_t n) { return std::allocator<T>().allocate(n); }
+    void deallocate(T *p, size_t n) noexcept { std::allocator<T>().deallocate(p, n); }
+    template <class U> void construct(U *) noexcept {}
+    template <class U, class First, class... Rest> void construct(U *p, First &&first, Rest &&...rest)
+    {
+        ::new (static_cast<void *>(p)) U(std::forward<First>(first), std::forward<Rest>(rest)...);
+    }
+    template <class U> bool operator==(RtNoInit<U> const &) const noexcept { return true; }
+    template <class U> bool operator!=(RtNoInit<U> const &) const noexcept { return false; }
+};
+using RtCurveSegments = std::vector<RtCurveSegment, RtNoInit<RtCurveSegment>>;
+static_assert(std::is_trivially_copyable_v<RtCurveSegment>);
+
 // RtCurveSegment::flags of a segment of shape `shape` running strand parameter v0 -> v1 (curves.rs pack_flags).
 inline uint32_t RtPackCurveFlags(uint32_t shape, float v0, float v1)
 {
@@ -256,6 +213,18 @@ inline uint32_t RtPackCurveFlags(uint32_t shape, float v0, float v1)
     return (shape & 1u) | (q(v0) << 2) | (q(v1) << 17);
 }
 
+// A groom's strands, kept once their segments are gone (RtMeshData::curveSegments).
+struct RtStrands {
+    uint32_t version = 0;           // another for other segments; the same ones synced again keep it
+    uint32_t count = 0;             // segments (0: no curves)
+    uint64_t order = 0;             // hash of every segment's basisStrand and flags: the same, the same strands
+    uint64_t all = 0;               // hash of every segment whole
+    float box[6] = {0, 0, 0, 0, 0, 0};  // round what is drawn of them, radii and all: min, max
+    bool ribbon = false;
+    bool white = true;              // no segment has a colour
+    std::vector<uint32_t> colours;  // color0, color1 a segment, for a coloured groom whose points move by themselves
+};
+
 struct RtMeshData;
 
 // Dices `cage` (object space) for `cam` (the same object space) with rostrum_subdiv::DiceAdaptive: semi-sharp creases
@@ -265,7 +234,7 @@ struct RtMeshData;
 // when the cage is empty, the camera is not Valid() or DiceAdaptive rejects the input: the caller keeps the plain
 // triangulation.
 // outGeoOfVertex / outGeoCount (optional): each vertex's geometric point (RtSubdivDiced::geoOfVertex).
-bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtHostVertex> &outVerts,
+bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtGpuVertex> &outVerts,
                               std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri,
                               RtSubdivStats *stats = nullptr, std::vector<uint32_t> *outGeoOfVertex = nullptr,
                               uint32_t *outGeoCount = nullptr);
@@ -276,8 +245,8 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
 // m.subdivDiced holds a valid result for this camera; false = use m.vertices / m.indices (no cage, no camera, or a
 // mesh whose uv1 / vertex colour / clay mask the dicing does not carry). Call under RtScene::lock. With
 // worldCam.gpu the engine's GPU dicer dices (the refined cage uploaded once per geometry version), the CPU path when
-// it fails.
-bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam);
+// it fails. `arrays`: they are wanted here too; gone (RtSubdivDiced::gone), the same is diced again, its version kept.
+bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam, bool arrays = false);
 
 // A live sculpt step's rows into a mesh's host vertices in place (core hydra.cpp Hydra::write_rows -> delegate.cpp
 // `rostrum:rt:write_rows`; Blender's partial GPU update of the sculpted rows, standing in for a full re-sync).
@@ -292,10 +261,44 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam);
 bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t spanCount, GfVec3f const *points,
                      GfVec3f const *normals, size_t rowCount);
 
+// Corners of different points that the weld joined, because they lay together and shared a normal, take vertices of their
+// own: a mesh the engine bends opens there as its points do. A new geomVersion when any did (the mesh is sent again).
+// Caller holds RtScene::lock.
+void RtUnweldPoints(RtMeshData &m);
+
+// The arrays of a mesh the engine has now are let go (RtMeshData::gone); `keepPoints`: but for `vertexPoint`, which a rig
+// bends it by. Caller holds RtScene::lock.
+void RtLetGoTriangles(RtMeshData &m, bool keepPoints);
+
 struct RtMeshData {
-    // Welded, indexed vertices (mesh.cpp): one per distinct (position, normal, uv, uv1, tangent sign, colour).
-    std::vector<RtHostVertex> vertices;
+    // Welded, indexed vertices (mesh.cpp): one per distinct (position, normal, uv, uv1, tangent, colour),
+    // made in the engine's own 32 bytes and sent from here as they lie.
+    std::vector<RtGpuVertex> vertices;
     std::vector<uint32_t> indices;
+    // A clay (clay_pool.h): its mesh is the core's pool, and `vertices` / `indices` stay empty
+    std::shared_ptr<rostrum_clay::Surface> clay;
+    // The engine has them (renderPass.cpp), which holds them on the card, packed: they are not held here too.
+    // Gone with them: every array that is one value a vertex, a corner or a triangle. An engine that hasn't got them, or
+    // one that needs them again, has the prim synced again (HdRostrumRTRenderPass::_Sync).
+    bool gone = false;
+    size_t goneVertices = 0;                // how many there were
+    float goneBox[6] = {0, 0, 0, 0, 0, 0};  // round them: min, max
+    // The number of what was sent (mesh.cpp GeomNumber): synced again the same, it keeps its geomVersion, and an engine that
+    // has it is sent nothing.
+    uint64_t goneNumber = 0;
+    // It is sculpted, or its points move: its arrays stay, the next step is written into them
+    bool keep = false;
+    // Its control cage (subdivCage) went too: a render that dices for its camera has the prim synced again before it starts
+    bool goneCage = false;
+    // The engine drags its points (RtScene::grabs), or did: its arrays stay, the let-go is written into them (MovePoints)
+    bool dragged = false;
+    // The stage's points moved while the engine bent it (something had its pose written there to read it): not taken, a rig
+    // starts from its own. Once no rig bends it the prim is synced again (HdRostrumRTRenderPass::_Sync)
+    bool stale = false;
+    // RtUnweldPoints gave some points vertices of their own; `goneNumber` is of the arrays before that
+    bool unwelded = false;
+    bool HasTriangles() const { return clay || gone || (!vertices.empty() && indices.size() >= 3); }
+    size_t VertexCount() const { return gone ? goneVertices : vertices.size(); }
     // Live sculpt rows (RtWriteMeshRows): each welded vertex's Hydra point (parallel to `vertices`; empty for curves),
     // the prim's point count, whether its authored normals are one per point (per vertex, or per corner where each
     // corner is its own point; else, or computed by Sync, rows can't be taken), and
@@ -319,8 +322,10 @@ struct RtMeshData {
     std::vector<uint32_t> rowsDirty;
     uint32_t rowsBase = 0;
     bool rowsAll = false;
-    // Any vertex's uv1 is authored (`st1` / `uv1` / `UVMap.001`): renderPass sends them (rt_set_mesh_uv1).
+    // The secondary UVs (`st1` / `uv1` / `UVMap.001`), parallel to `vertices` where any are authored (hasUv1), else empty:
+    // renderPass sends them (rt_set_mesh_uv1).
     bool hasUv1 = false;
+    std::vector<GfVec2f> uv1;
     // Arbitrary custom primvars (float / vec2 / vec3 / vec4) read by Attribute nodes (rt_set_mesh_primvars).
     struct CustomPrimvar {
         std::string name;
@@ -385,19 +390,22 @@ struct RtMeshData {
     uint64_t shadowLightMask = ~0ULL;
     uint32_t geomVersion = 0;
     uint32_t xformVersion = 0;
-    // Catmull-Clark meshes only (M5-B §3): the control cage, and the last camera dicing of it (a cache, filled by
+    // Catmull-Clark meshes that can be diced (mesh.cpp CanDice) only (M5-B §3): the control cage, and the last camera dicing of it (a cache, filled by
     // RtDiceMeshForCamera under RtScene::lock, hence mutable). `vertices` / `indices` above stay the plain
     // triangulation: the fallback when no camera is given.
     RtSubdivCage subdivCage;
     mutable RtSubdivDiced subdivDiced;
-    // LRU cache (cap 8) of recent camera dicings for the current geomVersion (avoids re-dicing across shots/meters).
-    mutable std::vector<RtSubdivDiced> subdivCache;
     // Curves only (M5-B §4): the analytic segments of every strand, for the procedural curve BLAS (curves.slang).
     // `vertices` / `indices` above are empty then: the engine draws and traces the segments, and makes tubes of them
-    // itself when it must (curves.rs). None for meshes. Shared with the engine, which reads this one list for as long
-    // as it needs it (rt_set_mesh_curves): a groom of a million strands is half a gigabyte of them.
-    std::shared_ptr<std::vector<RtCurveSegment> const> curveSegments;
-    bool IsCurves() const { return curveSegments && !curveSegments->empty(); }
+    // itself when it must (curves.rs). None for meshes. Gone once the engine has them (renderPass.cpp), which holds them
+    // on the card, packed: a groom of a million strands is half a gigabyte of them. `strands` says what they were;
+    // an engine that hasn't got them has the prim synced again (HdRostrumRTRenderPass::_Sync).
+    mutable std::shared_ptr<RtCurveSegments const> curveSegments;
+    RtStrands strands;
+    // The geomVersion since which only the strands' points changed (0: none since the last full Sync): an engine that
+    // holds that version, or a later one, is sent `curveSegments` alone.
+    uint32_t strandsBase = 0;
+    bool IsCurves() const { return strands.count > 0; }
 
     std::vector<GfMatrix4d> Matrices() const {
         return instances.empty() ? std::vector<GfMatrix4d>{xform} : instances;
@@ -550,8 +558,54 @@ struct RtLightData {
     std::string lightGroup;
 };
 
+// Strands the engine lays on their skin itself (rt_set_mesh_ride's arguments; delegate.cpp rostrum:rt:ride). On a mesh it
+// bends itself (`surface`, in RtScene::rigs) they go with its pose (rt_set_mesh_ride_on), and there are no turns.
+struct RtRide {
+    uint64_t key = 0;
+    SdfPath surface;
+    uint64_t skinKey = 0;
+    rostrum_rig::WordsPtr skin;  // made for an engine that hasn't got `skinKey`'s
+    bool Lays() const { return !turns.empty() || !surface.IsEmpty(); }
+    VtUIntArray of;
+    VtFloatArray by, turns;  // (no turns: the strands as Hydra has them)
+    VtVec3fArray rest;
+    float box[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t version = 0;
+};
+
+// A skinned mesh the engine bends itself (rt_set_rig, rt_set_rig_pose; delegate.cpp rostrum:rt:rig): the pose alone comes
+// each frame, and the mesh Hydra holds stays as it was. The arrays are shared with the core's, never copied.
+struct RtRig {
+    uint64_t number = 0;       // the engine's name for it, the same for the prim as long as it is held
+    uint64_t key = 0;
+    VtUIntArray sizes, lists;          // RtRigDesc's eight counts; its lists, two words each
+    rostrum_rig::WordsPtr words;       // its words, made for an engine that hasn't got `key`
+    VtFloatArray numbers;              // mush_step, mush_amount, h, gravity
+    VtUIntArray steps;                 // each step's flags and capsules, two words each (none: as Hydra has it)
+    VtFloatArray palette, shapes, capsules;  // step after step
+    uint64_t baseKey = 0;
+    VtVec4fArray base, baseNormals;
+    float box[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t version = 0;
+    bool refused = false;      // the engine can't: the core bends it (rostrum:rt:rig_refused)
+    bool Active() const { return !steps.empty() && !refused; }
+};
+
+// Points, edges or faces of a mesh being dragged, moved by the engine itself (core grab.h, `rostrum:rt:grab`).
+struct RtGrab {
+    uint64_t key = 0;
+    VtUIntArray sizes, words;  // RtGrabDesc's nine counts; its words
+    VtFloatArray by;           // the move, 12 floats a side
+    float box[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t version = 0;
+    bool refused = false;      // the engine can't: the core moves the points
+};
+
 struct RtScene {
     std::mutex lock;
+    std::map<SdfPath, RtGrab> grabs;
+    std::map<SdfPath, RtRide> rides;
+    std::map<SdfPath, RtRig> rigs;
     std::map<SdfPath, RtMeshData> meshes;
     std::map<SdfPath, RtMaterialData> materials;
     std::map<SdfPath, RtLightData> lights;
@@ -564,6 +618,8 @@ struct RtScene {
     std::mutex mtlxUnitsLock;
     std::map<std::string, std::map<std::string, std::string>> mtlxUnits;
     std::atomic<uint64_t> mtlxUnitsVersion{0};
+    // how long the prims' Syncs took since the last picture (the log's rt.sync_mesh, rt.sync_curves)
+    RtSyncTimes meshTimes, curveTimes;
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

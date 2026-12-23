@@ -44,11 +44,23 @@ public:
     // rostrum:rt:rhi_take (core hydra.cpp Hydra::rhi_take): args "serial" (int64); the window's native view takes that
     // shared picture (renderPass.cpp RhiTake); false = not the picture out, or no live pass: the view mustn't copy it.
     // rostrum:rt:rhi_copied (core hydra.cpp Hydra::rhi_copied): args "serial" (int64); the view's copy of the picture it
-    // took has run (its fence waited): Luna may signal semReady again (renderPass.cpp RhiCopied).
+    // took is submitted: Luna's next work waits for it on the card (renderPass.cpp RhiCopied).
     // rostrum:rt:write_rows (core hydra.cpp Hydra::write_rows): a live sculpt step's rows into the mesh `path` in
     // place (mesh.cpp RtWriteMeshRows); args "path" (SdfPath), "rows" (uint64: the prim's point count), "runs"
     // (VtUIntArray [first, count, ...]), "points" / "normals" (VtVec3fArray, the runs' rows back to back). False =
     // not taken (the caller sets the stage): see _liveRows for when Luna's mesh may be behind the stage.
+    // rostrum:rt:ride (core hydra.cpp Hydra::send_rides): the strands `path` laid on their skin by the engine from the next
+    // picture on; args "path" (SdfPath), "key" (uint64), "of" (VtUIntArray), "by" / "turns" (VtFloatArray), "rest"
+    // (VtVec3fArray), "box" (VtVec3fArray, min and max): rostrum_rt_ffi.h rt_set_mesh_ride. On a mesh
+    // the engine bends: "surface" (SdfPath, else empty), "skin_key" (uint64) and "skin" (rig_words.h WordsPtr) for turns:
+    // rt_set_mesh_ride_on. Neither: as Hydra has them.
+    // rostrum:rt:rig (core hydra.cpp Hydra::send_rigs): the mesh `path` bent by the engine from the next picture on; args
+    // "path" (SdfPath), "key" / "base_key" (uint64), and RtRig's arrays by name (scene.h; "words" a rig_words.h WordsPtr). No "steps": as Hydra has it.
+    // rostrum:rt:say_memory (core mem_said.cpp): args "at" (string); the log's lines of what this plug-in and the engine hold.
+    // rostrum:rt:rig_refused: args "path"; true = the engine can't bend that mesh (found as a picture was drawn).
+    // rostrum:rt:grab (core hydra.cpp Hydra::grab): the points of the mesh `path` moved by the engine from the next
+    // picture on; args "path" (SdfPath), "by" (VtFloatArray, 12 a side; empty: the drag is over), "key" (uint64), "sizes" /
+    // "words" (VtUIntArray, scene.h RtGrab), "box" (VtVec3fArray, min and max). False: the core moves them.
     HdCommandDescriptors GetCommandDescriptors() const override;
     bool InvokeCommand(TfToken const &command, HdCommandArgs const &args) override;
 
@@ -121,6 +133,10 @@ private:
     };
     std::map<SdfPath, LiveRows> _liveRows;
     bool _WriteRows(HdCommandArgs const &args);
+    bool _Ride(HdCommandArgs const &args);
+    bool _Rig(HdCommandArgs const &args);
+    bool _RigRefused(HdCommandArgs const &args);
+    bool _Grab(HdCommandArgs const &args);
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

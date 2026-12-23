@@ -192,6 +192,7 @@ public:
 
 private:
     RtScene *_scene;
+    bool _pointsMove = false;  // its points came alone once: its colours are kept from then on (RtStrands::colours)
 };
 
 // UsdGeomPoints / HdPoints (snow, dust, sparks, particle emitters): tessellated into smooth-normal spheres

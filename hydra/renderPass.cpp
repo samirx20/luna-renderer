@@ -3,7 +3,6 @@
 #include "renderBuffer.h"
 #include "prims.h"
 #include "render_tags.h"
-#include "rhi_mask.h"
 
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4d.h>
@@ -34,9 +33,14 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -415,13 +419,14 @@ RtHostVertex MidVertex(RtHostVertex const &a, RtHostVertex const &b)
     return m;
 }
 
-// Exact welding of host vertices whose packed GPU vertex (plus uv1 and mask) is identical: the indexed buffers
-// rt_set_mesh takes. `mask` may be empty (no clay mask); `inMask` parallel to `in` when not.
+// Exact welding of vertices that are the same once packed (with their uv1 and mask): the indexed buffers rt_set_mesh
+// takes. `outUv1` empty without uv1; `inMask` empty (no clay mask) or parallel to `in`.
 void WeldHostVertices(
     std::vector<RtHostVertex> const &in,
     std::vector<float> const &inMask,
     bool withUv1,
-    std::vector<RtHostVertex> &outVerts,
+    std::vector<RtGpuVertex> &outVerts,
+    std::vector<GfVec2f> &outUv1,
     std::vector<uint32_t> &outIndices,
     std::vector<float> &outMask
 ) {
@@ -441,6 +446,7 @@ void WeldHostVertices(
     std::unordered_map<Key, uint32_t, KeyHash> weld;
     weld.reserve(in.size() / 2 + 16);
     outVerts.clear();
+    outUv1.clear();
     outIndices.clear();
     outMask.clear();
     outVerts.reserve(in.size() / 3 + 16);
@@ -454,7 +460,8 @@ void WeldHostVertices(
         key.k[10] = hasMask ? bits(inMask[i]) : 0u;
         auto [it, isNew] = weld.try_emplace(key, uint32_t(outVerts.size()));
         if (isNew) {
-            outVerts.push_back(in[i]);
+            outVerts.push_back(g);
+            if (withUv1) outUv1.emplace_back(in[i].uv1[0], in[i].uv1[1]);
             if (hasMask) outMask.push_back(inMask[i]);
         }
         outIndices.push_back(it->second);
@@ -494,15 +501,16 @@ struct UdimHeights {
 // dicing (RtDiceMeshForCamera, ~1 px edges near the camera, coarse far away / off screen) and is displaced as is;
 // otherwise (no cage, or no render camera) it is first refined uniformly 4-to-1 up to a 65k-triangle budget.
 void DisplaceMeshCrackFree(
-    std::vector<RtHostVertex> const &inVerts,
+    std::vector<RtGpuVertex> const &inVerts,
+    std::vector<GfVec2f> const &inUv1,
     std::vector<uint32_t> const &inIndices,
     std::vector<float> const &inMaskShade,
     std::vector<uint32_t> const &inFaceOfTri,
     bool alreadyDiced,
-    bool hasUv1,
     RtMaterialData const &md,
     UdimHeights const *heights,
-    std::vector<RtHostVertex> &outVerts,
+    std::vector<RtGpuVertex> &outVerts,
+    std::vector<GfVec2f> &outUv1,
     std::vector<uint32_t> &outIndices,
     std::vector<float> &outMask,
     std::vector<uint32_t> &outFaceOfTri
@@ -510,6 +518,7 @@ void DisplaceMeshCrackFree(
     // Expand the indexed mesh to a triangle soup (welded back to an indexed mesh at the end)
     size_t triCount = inIndices.size() / 3;
     bool const hasMask = (!inMaskShade.empty() && inMaskShade.size() == inVerts.size());
+    bool const hasUv1 = !inUv1.empty() && inUv1.size() == inVerts.size();
     bool const hasFace = (!inFaceOfTri.empty() && inFaceOfTri.size() == triCount);
 
     std::vector<RtHostVertex> verts;
@@ -520,7 +529,8 @@ void DisplaceMeshCrackFree(
     for (size_t t = 0; t < triCount; ++t) {
         for (int k = 0; k < 3; ++k) {
             uint32_t idx = inIndices[t * 3 + k];
-            verts.push_back(inVerts[idx]);
+            verts.push_back(RtUnpackGpuVertex(inVerts[idx]));
+            if (hasUv1) verts.back().uv1[0] = inUv1[idx][0], verts.back().uv1[1] = inUv1[idx][1];
             if (hasMask) mask.push_back(inMaskShade[idx]);
         }
     }
@@ -658,7 +668,7 @@ void DisplaceMeshCrackFree(
         v.tangent[0] = T[0]; v.tangent[1] = T[1]; v.tangent[2] = T[2];
     }
 
-    WeldHostVertices(verts, mask, hasUv1, outVerts, outIndices, outMask);
+    WeldHostVertices(verts, mask, hasUv1, outVerts, outUv1, outIndices, outMask);
     outFaceOfTri = std::move(faces);
 }
 
@@ -669,7 +679,7 @@ void DisplaceMeshCrackFree(
 // same normal and tangent rebuild. No uniform pre-refinement (a dicing is already camera-dense) and no final weld (the
 // dicing is welded). False, outputs empty, when it cannot run: the caller displaces on the CPU.
 bool DisplaceDicedOnGpu(RtRenderer *rt, RtSubdivDiced const &dc, RtMaterialData const &md, int imgW, int imgH,
-                        std::vector<float> const *imgPix, uint64_t imgKey, std::vector<RtHostVertex> &outVerts,
+                        std::vector<float> const *imgPix, uint64_t imgKey, std::vector<RtGpuVertex> &outVerts,
                         std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaces)
 {
     outVerts.clear();
@@ -680,7 +690,7 @@ bool DisplaceDicedOnGpu(RtRenderer *rt, RtSubdivDiced const &dc, RtMaterialData 
     constexpr size_t kF = RT_SUBDIV_GPU_VERTEX_FLOATS;
     std::vector<float> packed(nv * kF);
     for (size_t i = 0; i < nv; ++i) {
-        RtHostVertex const &v = dc.vertices[i];
+        RtHostVertex const v = RtUnpackGpuVertex(dc.vertices[i]);
         float *g = &packed[i * kF];
         for (int k = 0; k < 3; ++k) {
             g[0 + k] = v.pos[k];
@@ -709,16 +719,105 @@ bool DisplaceDicedOnGpu(RtRenderer *rt, RtSubdivDiced const &dc, RtMaterialData 
     outVerts = dc.vertices;
     for (size_t i = 0; i < nv; ++i) {
         float const *g = &packed[i * kF];
-        RtHostVertex &v = outVerts[i];
-        for (int k = 0; k < 3; ++k) {
-            v.pos[k] = g[0 + k];
-            v.normal[k] = g[3 + k];
-        }
-        for (int k = 0; k < 3; ++k) v.tangent[k] = g[6 + k];  // w (handedness) kept
+        RtGpuVertex &v = outVerts[i];
+        for (int k = 0; k < 3; ++k) v.pos[k] = g[0 + k];
+        v.normalOct = RtOctEncodeSnorm16(g[3], g[4], g[5]);
+        v.tangentOctSign = (RtOctEncodeSnorm16(g[6], g[7], g[8]) & ~1u) | (v.tangentOctSign & 1u);  // (its handedness kept)
     }
     outIndices = dc.indices;
     outFaces = dc.faceOfTri;
     return true;
+}
+
+// A clay displaced, each of its blocks on its own as a mesh of its own is (DisplaceMeshCrackFree's budget is a mesh's;
+// the blocks' edges have the same points and normals bit for bit, so they meet). The caller holds its lock.
+void DisplaceClay(rostrum_clay::Surface const &s, RtMaterialData const &md, UdimHeights const *heights,
+                  std::vector<RtGpuVertex> &outVerts, std::vector<uint32_t> &outIndices, std::vector<float> &outMask)
+{
+    struct Made {
+        std::vector<RtGpuVertex> verts;
+        std::vector<GfVec2f> uv1;
+        std::vector<uint32_t> indices, faces;
+        std::vector<float> mask;
+    };
+    std::vector<Made> made(s.blocks.size());
+    // (isolated: while it waits, this thread takes no other work that could ask for the lock it holds)
+    tbb::this_task_arena::isolate([&] { tbb::parallel_for(size_t(0), made.size(), [&](size_t b) {
+        std::vector<uint32_t> from, tris;
+        s.Block(b, from, tris);
+        std::vector<RtGpuVertex> verts;
+        std::vector<float> mask;
+        verts.reserve(from.size());
+        for (uint32_t v : from) {
+            verts.push_back(s.vertices[v]);
+            if (!s.shade.empty()) mask.push_back(s.shade[v]);
+        }
+        Made &o = made[b];
+        DisplaceMeshCrackFree(verts, {}, tris, mask, {}, false, md, heights, o.verts, o.uv1, o.indices, o.mask, o.faces);
+    }); });
+    for (Made const &o : made) {
+        uint32_t const base = uint32_t(outVerts.size());
+        outVerts.insert(outVerts.end(), o.verts.begin(), o.verts.end());
+        for (uint32_t i : o.indices) outIndices.push_back(base + i);
+        outMask.insert(outMask.end(), o.mask.begin(), o.mask.end());
+    }
+}
+
+// The runs a clay's pool changed since the engine's copy of it (`held`), sent; `now` = what it holds after. False: the
+// engine must be sent the whole of it. The caller holds the pool's lock.
+bool PatchClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, ClaySync const &held, ClaySync const &now)
+{
+    rostrum_clay::Surface::Runs v, i;
+    if (!s.Since(held.version, v, i)) return false;
+    bool const shades = held.masked && now.masked;
+    if (!v.empty() || !i.empty()) {
+        std::vector<uint32_t> vr, ir, idx;
+        std::vector<RtGpuVertex> verts;
+        std::vector<float> shade;
+        for (auto const &[first, end] : v) {
+            vr.insert(vr.end(), {first, end - first});
+            verts.insert(verts.end(), s.vertices.begin() + first, s.vertices.begin() + end);
+            if (shades) shade.insert(shade.end(), s.shade.begin() + first, s.shade.begin() + end);
+        }
+        for (auto const &[first, end] : i) {
+            ir.insert(ir.end(), {first, end - first});
+            idx.insert(idx.end(), s.indices.begin() + first, s.indices.begin() + end);
+        }
+        if (!rt_patch_mesh(rt, id, vr.data(), uint32_t(vr.size() / 2), verts.data(), uint32_t(verts.size()), ir.data(),
+                           uint32_t(ir.size() / 2), idx.data(), uint32_t(idx.size()), shades ? shade.data() : nullptr))
+            return false;
+    }
+    if (held.masked == now.masked) return true;
+    // the first stroke of a mask, or the last of it gone: all of it
+    if (!now.masked) return rt_set_mesh_mask_shade(rt, id, nullptr, 0) == 1;
+    return rt_set_mesh_mask_shade(rt, id, s.shade.data(), uint32_t(s.shade.size())) == 1;
+}
+
+// A clay's stroke handed to the engine that has its mesh (rt_clay_run). The caller holds the pool's lock.
+void RunClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface &s)
+{
+    rostrum_clay::Surface::Card &c = s.card;
+    if (c.by == rt && rt_clay_refused(rt, id)) c.refused = true;
+    if (!c.changed) {
+        if (c.draw.bricks && c.by != rt) c.refused = true;  // (a second engine draws the clay: it has no bricks)
+        return;
+    }
+    if (!c.draw.bricks) {  // the stroke is over: for the engine that ran it
+        if (c.by != rt) return;
+        rt_clay_run(rt, id, nullptr, 0, nullptr, 0, &c.draw);
+        c.by = nullptr;
+        c.changed = false;
+        return;
+    }
+    if (!c.by) c.by = rt;
+    if (c.by != rt) {
+        c.refused = true;
+        return;
+    }
+    if (!rt_clay_run(rt, id, c.ops.data(), uint32_t(c.ops.size()), c.data.data(), c.data.size(), &c.draw)) c.refused = true;
+    c.ops.clear();
+    c.data.clear();
+    c.changed = false;
 }
 
 // Index 0 of the material table: what a prim with no material wears.
@@ -1342,6 +1441,45 @@ void HdRostrumRTRenderPass::_SyncRasterDecals()
     _ReleaseUnusedTextures();
 }
 
+namespace {
+RtRig const *RigOf(RtScene const &scene, SdfPath const &path);
+bool Dragged(RtScene const &scene, SdfPath const &path);
+}
+
+bool HdRostrumRTRenderPass::_MayDice() const
+{
+    return !_delegate->SettingBool("rostrum:rt:interactive", false) && !_delegate->SettingBool("rostrum:rt:metering", false) &&
+           _delegate->SettingBool("rostrum:rt:adaptive_subdiv", true);
+}
+
+void HdRostrumRTRenderPass::_Sync()
+{
+    SdfPathVector lost;
+    bool const cages = _dices && _MayDice();
+    {
+        RtScene &scene = _delegate->Scene();
+        std::lock_guard<std::mutex> lock(scene.lock);
+        for (auto &[path, m] : scene.meshes) {
+            m.dragged = m.dragged || Dragged(scene, path);
+            bool const strands = m.IsCurves() && !m.curveSegments;
+            if (!(strands || m.gone || m.stale) || !_Drawn(m)) continue;
+            auto const held = _meshSync.find(path);
+            bool const none = held == _meshSync.end();
+            if (strands && (none || held->second.strands != m.strands.version)) lost.push_back(path);
+            if (m.stale && !RigOf(scene, path)) {  // (only ever the prim itself)
+                lost.push_back(path);
+                continue;
+            }
+            // (a part is no prim of its own; a rig bends by the points that went with the rest, and
+            // a drag's let-go is written into them)
+            if (m.gone && ((cages && m.goneCage) || none || held->second.geom != m.geomVersion || m.dragged || (m.vertexPoint.empty() && RigOf(scene, path))))
+                lost.push_back(GetRenderIndex()->GetRprimPathFromPrimId(m.hydraPrimId));
+        }
+    }
+    for (SdfPath const &path : lost)
+        if (!path.IsEmpty()) GetRenderIndex()->GetChangeTracker().MarkRprimDirty(path, HdChangeTracker::DirtyTopology);
+}
+
 bool HdRostrumRTRenderPass::_Drawn(RtMeshData const &m) const
 {
     return rostrum_tags::MeshDrawn(m.visible, m.isGuide, _showGuides);  // T-21: render_tags.h
@@ -1561,11 +1699,244 @@ void HdRostrumRTRenderPass::_LowerMaterial(SdfPath const &path, RtMaterialData c
     out.gpu = g;
 }
 
+namespace {
+
+// A prim's parts in materials of their own are meshes under it (mesh.cpp).
+bool IsPart(SdfPath const &path)
+{
+    return path.IsPrimPath() && TfStringStartsWith(path.GetName(), "rostrumRtPart");
+}
+
+// The rig that bends the mesh `path`, or the prim it is a part of.
+RtRig const *RigOf(RtScene const &scene, SdfPath const &path)
+{
+    if (scene.rigs.empty()) return nullptr;
+    auto at = scene.rigs.find(path);
+    if (at == scene.rigs.end() && IsPart(path)) at = scene.rigs.find(path.GetParentPath());
+    return at != scene.rigs.end() && at->second.Active() ? &at->second : nullptr;
+}
+
+// The engine moves points of the mesh `path`, or of the prim it is a part of (RtScene::grabs).
+bool Dragged(RtScene const &scene, SdfPath const &path)
+{
+    if (scene.grabs.empty()) return false;
+    auto at = scene.grabs.find(path);
+    if (at == scene.grabs.end() && IsPart(path)) at = scene.grabs.find(path.GetParentPath());
+    return at != scene.grabs.end() && !at->second.refused;
+}
+
+// `f` on the mesh of the prim `path` and on each of its parts.
+template <class F>
+void EachRigMesh(RtScene &scene, SdfPath const &path, F &&f)
+{
+    for (auto it = scene.meshes.lower_bound(path); it != scene.meshes.end() && it->first.HasPrefix(path); ++it)
+        if (it->first == path || (IsPart(it->first) && it->first.GetParentPath() == path)) f(it->first, it->second);
+}
+
+}  // namespace
+
+// The skinned meshes the engine bends itself: a rig is sent once, then the pose alone. One it can't bend (its picture is
+// displaced or diced, its normals are not one a point, the card refused) is marked for the core, which bends it then.
+void HdRostrumRTRenderPass::_SyncRigs(RtScene &scene)
+{
+    // the engine ends the ride of the hair on a rig that goes or changes (rt_set_mesh_ride_on)
+    auto unlaid = [&](SdfPath const &path) {
+        for (auto const &[hair, ride] : scene.rides)
+            if (ride.surface == path)
+                if (auto const at = _meshSync.find(hair); at != _meshSync.end()) at->second.ride = 0;
+    };
+    auto drop = [&](SdfPath const &path) {
+        auto const held = _rigSync.find(path);
+        if (held == _rigSync.end()) return;
+        rt_set_rig(_rt, held->second.number, nullptr);
+        unlaid(path);
+        _rigSync.erase(held);
+        EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &) {
+            auto const at = _meshSync.find(p);
+            if (at == _meshSync.end() || at->second.rig == 0) return;
+            at->second.rig = 0;
+            at->second.Resend();  // (the engine has it bent alone)
+            _arraysMissing = true;
+        });
+    };
+    for (auto it = scene.rigs.begin(); it != scene.rigs.end();) {
+        auto const &path = it->first;
+        RtRig &r = it->second;
+        if (r.steps.empty()) {
+            drop(path);
+            it = scene.rigs.erase(it);
+            continue;
+        }
+        ++it;
+        if (r.refused) continue;
+        auto refuse = [&](char const *why) {
+            std::fprintf(stderr, "[rostrum-rt] %s: bent by the processor (%s)\n", path.GetText(), why);
+            r.refused = true;
+            drop(path);
+        };
+        uint32_t const *const n = r.sizes.cdata();
+        bool const normals = (n[5] & RT_RIG_NORMALS) != 0;
+        char const *not_plain = nullptr;
+        std::vector<std::pair<MeshSync *, RtMeshData const *>> drawn;
+        bool any = false, waits = false;
+        EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &m) {
+            any = true;
+            auto const at = _meshSync.find(p);
+            if (at == _meshSync.end() || !_Drawn(m) || m.VertexCount() == 0) return;
+            MeshSync &s = at->second;
+            if (!s.rows || !s.rows->plain || s.rows->vertexCount != m.VertexCount()) not_plain = "displaced or diced";
+            else if (m.gone && m.vertexPoint.empty()) waits = true;  // its points come with its next Sync (_Sync)
+            else if (m.pointCount != n[0] || m.vertexPoint.size() != m.VertexCount()) not_plain = "other points";
+            else if (normals && !m.normalByPoint) not_plain = "normals of its corners";
+            else if (!m.vertexVelocities.empty() || !m.pointsT0.empty()) not_plain = "it holds its own motion";
+            drawn.emplace_back(&s, &m);
+        });
+        if (not_plain) {
+            refuse(not_plain);
+            continue;
+        }
+        if (waits) {
+            _arraysMissing = true;
+            continue;
+        }
+        if (!any && !GetRenderIndex()->GetRprim(path)) {
+            refuse("not a mesh drawn by itself");
+            continue;
+        }
+        // hidden: the pose waits, but for springs, which go on from every picture, and hair on it that is seen
+        bool const ridden = std::any_of(scene.rides.begin(), scene.rides.end(), [&](auto const &ride) {
+            if (ride.second.surface != path) return false;
+            auto const hair = scene.meshes.find(ride.first);
+            return hair != scene.meshes.end() && _Drawn(hair->second);
+        });
+        if (drawn.empty() && !ridden && !(n[5] & RT_RIG_JIGGLE)) continue;
+        RigSync &held = _rigSync[path];
+        if (held.number != r.number || held.key != r.key) {
+            RtRigDesc d{};
+            d.key = r.key;
+            d.points = n[0], d.influences = n[1], d.joints = n[2], d.shapes = n[3];
+            d.capsules = n[4], d.flags = n[5], d.mush_iterations = n[6], d.substeps = n[7];
+            float const *const f = r.numbers.cdata();
+            d.mush_step = f[0], d.mush_amount = f[1], d.h = f[2];
+            for (int k = 0; k < 3; ++k) d.gravity[k] = f[3 + k];
+            VtUIntArray const words = r.words->Get();  // (made now, and gone once the card has them)
+            d.words = words.cdata();
+            d.word_count = words.size();
+            std::memcpy(d.lists, r.lists.cdata(), sizeof(d.lists));
+            held = {r.number, r.key, 0};
+            for (auto &[s, m] : drawn) s->rig = 0;  // (the engine lets go of who wore the last one)
+            unlaid(path);
+            if (!rt_set_rig(_rt, r.number, &d)) {
+                refuse("the card has no room for its rig");
+                continue;
+            }
+        }
+        bool worn = true;
+        for (auto &[s, m] : drawn) {
+            if (s->rig == r.key) continue;
+            worn = worn && rt_set_mesh_rig(_rt, s->id, r.number, m->geomVersion, m->vertexPoint.data(),
+                                           uint32_t(m->vertexPoint.size()), m->normalsFlipped ? 1 : 0);
+            s->rig = r.key;
+        }
+        if (!worn) {
+            refuse("not its vertices");
+            continue;
+        }
+        if (held.version == r.version) continue;
+        std::vector<RtRigStep> steps(r.steps.size() / 2);
+        size_t capsule = 0;
+        for (size_t s = 0; s < steps.size(); ++s) {
+            uint32_t const count = r.steps.cdata()[s * 2 + 1];
+            steps[s] = {r.steps.cdata()[s * 2], count, r.palette.cdata() + s * n[2] * 16, r.shapes.cdata() + s * n[3],
+                        r.capsules.cdata() + capsule * 8};
+            capsule += count;
+        }
+        if (!rt_set_rig_pose(_rt, r.number, steps.data(), uint32_t(steps.size()), r.baseKey,
+                             r.base.empty() ? nullptr : r.base.cdata()->data(),
+                             r.baseNormals.empty() ? nullptr : r.baseNormals.cdata()->data(), r.box)) {
+            refuse("not its pose");
+            continue;
+        }
+        held.version = r.version;
+    }
+    // rigs of prims that went are ended by the core; a mesh that went took its own off (rt_remove_mesh)
+}
+
+// Meshes whose points are being dragged: the picked points and what is round them once, then a matrix a move. After the
+// meshes: the document's own points, when the drag is let go, reach the engine while it still holds the drag, and it
+// writes only what lies elsewhere (rt_update_mesh_verts).
+void HdRostrumRTRenderPass::_SyncGrabs(RtScene &scene)
+{
+    auto drop = [&](SdfPath const &path) {
+        _grabSync.erase(path);
+        EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &) {
+            auto const at = _meshSync.find(p);
+            if (at == _meshSync.end() || !at->second.grab) return;
+            rt_set_mesh_grab(_rt, at->second.id, nullptr, nullptr, 0, 0);
+            at->second.grab = 0;
+        });
+    };
+    std::vector<SdfPath> over;
+    for (auto const &[path, version] : _grabSync)
+        if (!scene.grabs.count(path)) over.push_back(path);
+    for (SdfPath const &path : over) drop(path);
+    for (auto &[path, r] : scene.grabs) {
+        if (r.refused) continue;
+        uint32_t const *const n = r.sizes.cdata();
+        char const *why = nullptr;
+        bool sent = false, waits = false;
+        EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &m) {
+            auto const at = _meshSync.find(p);
+            if (why || at == _meshSync.end() || !_Drawn(m) || m.VertexCount() == 0) return;
+            if (m.gone) {
+                waits = true;  // its arrays come with its next Sync (_Sync)
+                return;
+            }
+            MeshSync &s = at->second;
+            if (!s.rows || !s.rows->plain || s.rows->vertexCount != m.vertices.size()) why = "displaced or diced";
+            else if (m.pointCount != n[0] || m.vertexPoint.size() != m.vertices.size() || !m.normalByPoint) why = "other corners";
+            if (why || s.grab == r.key) return;
+            RtGrabDesc const d{r.key, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], 0, r.words.cdata(), r.words.size()};
+            int32_t const took = rt_set_mesh_grab(_rt, s.id, &d, m.vertexPoint.data(), uint32_t(m.vertexPoint.size()), m.normalsFlipped ? 1 : 0);
+            if (!took) why = "the card can't hold it";
+            s.grab = took ? r.key : 0;
+            s.grabbed = took == 1;
+            sent = true;
+        });
+        if (waits && !why) {
+            _arraysMissing = true;
+            continue;
+        }
+        uint32_t &version = _grabSync[path];
+        if (!why && (sent || version != r.version))
+            EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &) {
+                auto const at = _meshSync.find(p);
+                if (why || at == _meshSync.end() || at->second.grab != r.key || !at->second.grabbed) return;
+                if (!rt_set_grab_step(_rt, at->second.id, r.by.cdata(), n[7], r.box)) why = "not its move";
+            });
+        version = r.version;
+        if (why) {
+            std::fprintf(stderr, "[rostrum-rt] %s: its points are moved by the processor (%s)\n", path.GetText(), why);
+            r.refused = true;
+            drop(path);
+        }
+    }
+}
+
 void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preserveDiced)
 {
     _lastDicingMs = 0.0;
     RtScene &scene = _delegate->Scene();
     std::lock_guard<std::mutex> lock(scene.lock);
+    // where this went, in the log's one line for it (ROSTRUM_PERF)
+    using Clock = std::chrono::steady_clock;
+    auto const since = [](Clock::time_point from) { return std::chrono::duration<double, std::milli>(Clock::now() - from).count(); };
+    auto const syncFrom = Clock::now();
+    double materialsMs = 0.0, unweldMs = 0.0, meshesMs = 0.0, curvesMs = 0.0, primvarsMs = 0.0;
+    rostrum_clay::Surfaces *clays = nullptr;
+    if (VtValue const *at = _delegate->SettingValue(rostrum_clay::kSetting); at && at->IsHolding<uint64_t>())
+        clays = reinterpret_cast<rostrum_clay::Surfaces *>(uintptr_t(at->UncheckedGet<uint64_t>()));
+    bool clayCardTold = false;
 
     // 0. A picture overwritten at the same path (texture, light texture, sky HDRI) with no USD change: its users sync
     // again and it loads afresh. Final renders always look; the live view at most once a second (a stat per file).
@@ -1725,10 +2096,15 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         if (!resend.empty()) {
             for (auto const &[mpath, md] : scene.meshes) {
                 if (!resend.count(md.material)) continue;
-                if (auto held = _meshSync.find(mpath); held != _meshSync.end()) held->second.Resend();
+                auto const held = _meshSync.find(mpath);
+                if (held == _meshSync.end()) continue;
+                if (md.clay) held->second.Resend();
+                else held->second.look = true;
             }
         }
     }
+
+    materialsMs = since(syncFrom);
 
     // 2. Meshes (incremental sync: full upload on geometry/material change, fast TLAS refit on transform-only change!)
     float const shutterOpen = _delegate->SettingFloat("rostrum:rt:shutter_open", 0.0f);
@@ -1746,14 +2122,20 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     // T-21: the pass's guide tag changed since the last sync: every guide mesh syncs again (uploaded or removed)
     bool const guidesFlipped = _guidesSynced != _showGuides;
     _guidesSynced = _showGuides;
+    auto const meshesFrom = Clock::now();
+    // a mesh the engine bends has a vertex for each of its points, before it is sent
+    for (auto const &[path, rig] : scene.rigs)
+        if (rig.Active()) EachRigMesh(scene, path, [](SdfPath const &, RtMeshData &m) { RtUnweldPoints(m); });
+    unweldMs = since(meshesFrom);
     // Both maps are in path order: `held` steps along with the scene's meshes. Equal paths compare by pointer; only a
     // mesh that came or went is told by its text.
+    _arraysMissing = false;
     auto held = _meshSync.begin();
     auto dropHeld = [&] {
         rt_remove_mesh(_rt, held->second.id);
         held = _meshSync.erase(held);
     };
-    for (auto const &[path, m] : scene.meshes) {
+    for (auto &[path, m] : scene.meshes) {
         while (held != _meshSync.end() && held->first != path && held->first < path) dropHeld();
         if (held == _meshSync.end() || held->first != path) {
             held = _meshSync.emplace_hint(held, path, MeshSync{});
@@ -1774,20 +2156,47 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             auto td0 = std::chrono::steady_clock::now();
             diced = RtDiceMeshForCamera(m, *subCam);
             _lastDicingMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        } else if (subCam && drawn && m.goneCage) {
+            _arraysMissing = true;  // (read again by the next _Sync; the plain triangulation the engine has is drawn till then)
         } else if (preserveDiced && !subCam && drawn && !m.subdivCage.Empty() && m.subdivDiced.Valid() &&
                    m.subdivDiced.geomVersion == m.geomVersion) {
             diced = true;
         }
         uint32_t const dicedVersion = diced ? m.subdivDiced.version : 0u;
         bool const dicedSynced = sync.diced == dicedVersion;
-        bool const geomSynced = sync.geom == m.geomVersion && dicedSynced;
+        // (bent by the engine: points Hydra moved since it was sent wait until its rig goes, then the patch below takes them)
+        bool const posed = !diced && m.rowsBase != 0 && sync.geom && *sync.geom >= m.rowsBase && RigOf(scene, path);
+        bool const geomSynced = (sync.geom == m.geomVersion || posed) && dicedSynced;
         bool const xformSynced = sync.xform == m.xformVersion;
-        if (geomSynced && xformSynced) continue;
-        if (auto meta = _objMeta.find(uint32_t(idRef)); meta != _objMeta.end()) meta->second.places = m.places;
+        bool const holdsStrands = m.IsCurves() && sync.strands == m.strands.version;
+        // what the engine has is not held here as well (a guide goes and comes without a Sync, so it is)
+        auto letGo = [&] {
+            if (!m.isGuide) m.curveSegments.reset();
+        };
+        // the same of a mesh's triangles, once they are sent as they are: but for those written into here (RtMeshData::keep) or
+        // moved over the shutter, which are read here again, and those of a render that dices, till it is over
+        auto letGoTriangles = [&] {
+            if (m.gone || m.keep || m.dragged || m.isGuide || m.clay || m.vertices.empty() || !sync.rows || !sync.rows->plain ||
+                sync.geom != m.geomVersion || (subCam && !m.subdivCage.Empty()) || !m.vertexVelocities.empty() || !m.pointsT0.empty())
+                return;
+            RtLetGoTriangles(m, RigOf(scene, path) != nullptr);
+        };
+        if (geomSynced && xformSynced && !sync.look) {
+            letGoTriangles();
+            continue;
+        }
+        if (auto meta = _objMeta.find(uint32_t(idRef)); meta != _objMeta.end() && meta->second.places != m.places) {
+            meta->second.places = m.places;
+            ++_objMetaVersion;
+        }
 
-        if (!drawn || (!m.IsCurves() && (m.vertices.empty() || m.indices.size() < 3))) {
+        if (!drawn || (!m.IsCurves() && !m.HasTriangles())) {
             rt_remove_mesh(_rt, idRef);
             sync.rows.reset();
+            sync.clay.reset();
+            sync.strands = 0;
+            sync.look = false;
+            letGo();  // (shown again, it is synced whole)
             sync.geom = m.geomVersion;
             sync.xform = m.xformVersion;
             sync.diced = dicedVersion;
@@ -1795,7 +2204,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
         // The base surface uploaded (or displaced): the camera dicing when there is one, else the triangulation
         RtSubdivDiced const &dc = m.subdivDiced;
-        std::vector<RtHostVertex> const &baseVerts = diced ? dc.vertices : m.vertices;
+        std::vector<RtGpuVertex> const &baseVerts = diced ? dc.vertices : m.vertices;
         std::vector<uint32_t> const &baseIndices = diced ? dc.indices : m.indices;
         std::vector<uint32_t> const &baseFaces = diced ? dc.faceOfTri : m.faceOfTri;
         static std::vector<float> const kNoMask;
@@ -1815,7 +2224,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         // vertices, same indices; m.rowsDirty lists them). Patch just those (rt_update_mesh_verts: a partial GPU
         // vertex upload + an in-place BLAS refit): no re-pack of the mesh, no scene re-upload, no BLAS rebuild.
         // Standard: Blender's sculpt mode updates only the dirty PBVH nodes' vertex buffers.
-        if (!geomSynced && dicedSynced && !diced && sync.geom && m.rowsBase != 0) {
+        if (!geomSynced && dicedSynced && !diced && !sync.look && sync.geom && m.rowsBase != 0) {
             bool ok = sync.rows && sync.rows->plain && sync.rows->version == *sync.geom &&
                       sync.rows->vertexCount == m.vertices.size();
             size_t from = 0;
@@ -1842,11 +2251,10 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 auto addRun = [&](uint32_t first, uint32_t end) {
                     runs.push_back(first);
                     runs.push_back(end - first);
-                    for (uint32_t v = first; v < end; ++v) packed.push_back(RtPackGpuVertex(m.vertices[v]));
+                    packed.insert(packed.end(), m.vertices.begin() + std::ptrdiff_t(first), m.vertices.begin() + std::ptrdiff_t(end));
                 };
                 if (m.rowsAll) {
-                    packed.reserve(m.vertices.size());
-                    addRun(0u, uint32_t(m.vertices.size()));
+                    runs = {0u, uint32_t(m.vertices.size())};
                 } else if (!dirty.empty()) {
                     constexpr uint32_t kJoin = 8;
                     uint32_t first = dirty.front(), end = first + 1;
@@ -1861,9 +2269,10 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                     }
                     addRun(first, end);
                 }
+                std::vector<RtGpuVertex> const &moved = m.rowsAll ? m.vertices : packed;
                 bool taken = runs.empty() ||
-                             rt_update_mesh_verts(_rt, idRef, runs.data(), uint32_t(runs.size() / 2), packed.data(),
-                                                  uint32_t(packed.size())) == 1;
+                             rt_update_mesh_verts(_rt, idRef, runs.data(), uint32_t(runs.size() / 2), moved.data(),
+                                                  uint32_t(moved.size())) == 1;
                 // a DirtyExtent-only Sync between steps moved xformVersion: the transforms go too (TLAS refit)
                 if (taken && !xformSynced) {
                     if (rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
@@ -1875,6 +2284,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                     }
                 }
                 if (taken) {
+                    if (!runs.empty()) sync.grab = 0;  // (they ended a drag of its points: another move begins it again)
                     MeshRowsSync &rs = *sync.rows;
                     rs.version = m.geomVersion;
                     rs.base = m.rowsBase;
@@ -1886,11 +2296,30 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
 
         // Fast path: transform-only update -> TLAS refit without rebuilding BLAS
-        if (geomSynced && rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
+        if (geomSynced && !sync.look && rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
             // M3 light / shadow linking (no-op when unchanged)
             rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
             SyncMeshMotion(_rt, idRef, m);
             sync.xform = m.xformVersion;
+            letGoTriangles();
+            continue;
+        }
+
+        // Strands that only moved since what the engine holds (scene.h strandsBase): the segments alone, their primvars
+        // (as many bytes again) and all else stay
+        auto sendStrands = [&] {
+            auto const from = Clock::now();
+            bool const taken = m.curveSegments && rt_set_mesh_curves(_rt, idRef, m.curveSegments->data(), uint32_t(m.curveSegments->size()));
+            curvesMs += since(from);
+            if (!taken) return false;
+            sync.strands = m.strands.version;
+            sync.ride = 0;
+            letGo();
+            return true;
+        };
+        if (xformSynced && !sync.look && m.IsCurves() && !holdsStrands && m.strandsBase != 0 && sync.geom && *sync.geom >= m.strandsBase &&
+            sendStrands()) {
+            sync.geom = m.geomVersion;
             continue;
         }
 
@@ -1907,15 +2336,89 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             }
         }
 
+        // The 8-bit ray mask (RT_RAY_*) rides in bits 16..23 (RT_MESH_RAYMASK8); a holdout tags its object id.
+        int32_t opaqueMask = RT_MESH_RAYMASK8 | (opaque ? 1 : 0) | (int32_t(m.rayMask) << 16) |
+                             (m.isHair ? 0x200 : 0) | (m.isShadowCatcher ? 0x400 : 0) |
+                             (m.isHoldout ? RT_MESH_HOLDOUT : 0) |
+                             (m.hasPrimColor ? RT_MESH_PRIM_COLOR : 0) | (holdsStrands ? RT_MESH_KEEP_CURVES : 0);
+
+        // Render-time displacement (below). A clay's comes when the stroke is let go: made anew, it is no patch.
+        std::unique_lock<std::mutex> clayLock;
+        if (m.clay) clayLock = std::unique_lock<std::mutex>(m.clay->m);
+        bool const displaces = boundMat && boundMat->displacementMethod >= 2 &&
+                               std::abs(boundMat->displacementScale) > 1e-6f && !m.isHair && !(m.clay && m.clay->live) &&
+                               (!boundMat->displacementTex.empty() || boundMat->displacementProcKind != 0);
+
+        // Another material slot or class of a surface that is drawn as it is: what it has stays, and that alone goes
+        if (sync.look && geomSynced && !displaces && !m.clay && sync.rows &&
+            (sync.rows->plain || (diced && !sync.rows->displaced) || (m.IsCurves() && holdsStrands)) &&
+            rt_set_mesh_look(_rt, idRef, matIdx, uint32_t(idRef), m.displayColor[0], m.displayColor[1], m.displayColor[2],
+                             opaqueMask, xfCols.data(), uint32_t(mats.size()))) {
+            rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
+            SyncMeshMotion(_rt, idRef, m);
+            ObjMeta &meta = _objMeta[uint32_t(idRef)];  // (its places are told above)
+            meta.materialPath = m.material;
+            meta.hydraPrimId = m.hydraPrimId;
+            sync.xform = m.xformVersion;
+            sync.look = false;
+            letGo();
+            letGoTriangles();
+            continue;
+        }
+        // It must be sent whole, and its arrays are gone: they are read again (_Sync), what the engine has is drawn till then
+        if (m.gone) {
+            sync.Resend();
+            _arraysMissing = true;
+            continue;
+        }
+
+        // (nor is a dicing kept once it is sent: with no camera to dice for again, what the engine has stays drawn)
+        if (diced && m.subdivDiced.gone) {
+            if (!subCam) continue;
+            if (!RtDiceMeshForCamera(m, *subCam, true)) {
+                sync.Resend();
+                continue;
+            }
+        }
+
+        // A clay (clay_pool.h): when only its surface changed since it was sent, the runs that did.
+        std::optional<ClaySync> clayNow;
+        if (m.clay) {
+            if (clays && !clayCardTold) {  // what a stroke begun next has to go by
+                uint64_t room = 0, most = 0;
+                uint32_t groups = 0;
+                bool const there = rt_clay_card(_rt, &room, &most, &groups) == 1;
+                clays->card.free = room, clays->card.most = most, clays->card.groups = groups, clays->card.there = there;
+                clayCardTold = true;
+            }
+            clayNow = ClaySync{m.clay->id, m.clay->version, !m.clay->shade.empty(), matIdx, opaqueMask, m.displayColor};
+            for (auto const &cp : m.customPrimvars) {
+                std::string_view const bytes(reinterpret_cast<char const *>(cp.dataF4.data()), cp.dataF4.size() * sizeof(float));
+                clayNow->primvars = clayNow->primvars * 31 + std::hash<std::string_view>{}(cp.name) * 7 + std::hash<std::string_view>{}(bytes);
+            }
+            if (!displaces && sync.geom && sync.clay && sync.clay->SameLook(*clayNow) && PatchClay(_rt, idRef, *m.clay, *sync.clay, *clayNow) &&
+                rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
+                rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
+                SyncMeshMotion(_rt, idRef, m);
+                ObjMeta &meta = _objMeta[uint32_t(idRef)];  // (its places are told above)
+                meta.materialPath = m.material;
+                meta.hydraPrimId = m.hydraPrimId;
+                sync.geom = m.geomVersion;
+                sync.xform = m.xformVersion;
+                sync.clay = clayNow;
+                RunClay(_rt, idRef, *m.clay);
+                continue;
+            }
+        }
+
         // Render-time crack-free adaptive micro-displacement (cycles_displacement method="true" or "both")
-        std::vector<RtHostVertex> dispVerts;
+        std::vector<RtGpuVertex> dispVerts;
+        std::vector<GfVec2f> dispUv1;
         std::vector<uint32_t> dispIndices;
         std::vector<float> dispMask;
         std::vector<uint32_t> dispFaces;
         bool useDisplaced = false;
-        if (boundMat && boundMat->displacementMethod >= 2 && std::abs(boundMat->displacementScale) > 1e-6f &&
-            !m.isHair &&
-            (!boundMat->displacementTex.empty() || boundMat->displacementProcKind != 0)) {
+        if (displaces) {
             // every tile of a UDIM height map (a plain image: itself as tile 1001), each decoded once (_heightCache)
             auto loadHeight = [&](std::string const &resolved) -> FloatHeightImage const * {
                 auto hit = _heightCache.find(resolved);
@@ -1990,11 +2493,13 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                                                       tile ? tile->h : 0, tile ? tile->pix : nullptr, imgKey,
                                                       dispVerts, dispIndices, dispFaces);
                 }
-                if (!gpuDisplaced) {
+                if (m.clay) {
+                    DisplaceClay(*m.clay, *boundMat, hImg ? &heights : nullptr, dispVerts, dispIndices, dispMask);
+                } else if (!gpuDisplaced) {
                     DisplaceMeshCrackFree(
-                        baseVerts, baseIndices, baseMask, baseFaces, diced, m.hasUv1, *boundMat,
+                        baseVerts, m.uv1, baseIndices, baseMask, baseFaces, diced, *boundMat,
                         hImg ? &heights : nullptr,
-                        dispVerts, dispIndices, dispMask, dispFaces
+                        dispVerts, dispUv1, dispIndices, dispMask, dispFaces
                     );
                 }
                 useDisplaced = !dispVerts.empty();
@@ -2006,35 +2511,35 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         auto const &uploadMask = useDisplaced ? dispMask : baseMask;
         auto const &uploadFaces = useDisplaced ? dispFaces : baseFaces;
 
-        // The 8-bit ray mask (RT_RAY_*) rides in bits 16..23 (RT_MESH_RAYMASK8); a holdout tags its object id.
-        int32_t opaqueMask = RT_MESH_RAYMASK8 | (opaque ? 1 : 0) | (int32_t(m.rayMask) << 16) |
-                             (m.isHair ? 0x200 : 0) | (m.isShadowCatcher ? 0x400 : 0) |
-                             (m.isHoldout ? RT_MESH_HOLDOUT : 0) |
-                             (m.hasPrimColor ? RT_MESH_PRIM_COLOR : 0);
-        _objMeta[uint32_t(idRef)] = {path, m.material, m.hydraPrimId, m.places};
-        // 32-byte GPU vertices (octahedral normal / tangent, packed colour): what the engine stores, 1/3 smaller
-        std::vector<RtGpuVertex> packed(uploadVerts.size());
-        for (size_t i = 0; i < uploadVerts.size(); ++i) packed[i] = RtPackGpuVertex(uploadVerts[i]);
+        ObjMeta &meta = _objMeta[uint32_t(idRef)];
+        if (meta.meshPath != path || meta.places != m.places) ++_objMetaVersion;
+        meta = {path, m.material, m.hydraPrimId, m.places};
+        bool const pool = m.clay && !useDisplaced;  // the clay's own arrays, as they lie
+        std::vector<RtGpuVertex> moved;  // the vertices where a slice of the shutter has them
+        auto const &sendIndices = pool ? m.clay->indices : uploadIndices;
+        auto const &sendMask = pool ? m.clay->shade : uploadMask;
         // Host slice loop (moving camera + liquid/particles): bake vertex positions at sliceT along velocity.
         if (sliceT >= 0.0f && !diced && !useDisplaced && !m.isHair &&
             m.vertexVelocities.size() == uploadVerts.size() && shutterClose > shutterOpen && fps > 0.0f) {
             float const dtSlice = (shutterOpen + sliceT * (shutterClose - shutterOpen)) / fps;
             bool const hasAcc = m.vertexAccelerations.size() == uploadVerts.size();
-            for (size_t i = 0; i < uploadVerts.size(); ++i) {
+            moved = uploadVerts;
+            for (size_t i = 0; i < moved.size(); ++i) {
                 GfVec3f const &v = m.vertexVelocities[i];
                 GfVec3f const acc = hasAcc ? m.vertexAccelerations[i] : GfVec3f(0.0f);
-                packed[i].pos[0] += v[0] * dtSlice + 0.5f * acc[0] * dtSlice * dtSlice;
-                packed[i].pos[1] += v[1] * dtSlice + 0.5f * acc[1] * dtSlice * dtSlice;
-                packed[i].pos[2] += v[2] * dtSlice + 0.5f * acc[2] * dtSlice * dtSlice;
+                moved[i].pos[0] += v[0] * dtSlice + 0.5f * acc[0] * dtSlice * dtSlice;
+                moved[i].pos[1] += v[1] * dtSlice + 0.5f * acc[1] * dtSlice * dtSlice;
+                moved[i].pos[2] += v[2] * dtSlice + 0.5f * acc[2] * dtSlice * dtSlice;
             }
         }
-        rt_set_mesh(
+        auto const &sendVerts = pool ? m.clay->vertices : !moved.empty() ? moved : uploadVerts;
+        bool const taken = rt_set_mesh(
             _rt,
             idRef,
-            packed.data(),
-            uint32_t(packed.size()),
-            uploadIndices.data(),
-            uint32_t(uploadIndices.size()),
+            sendVerts.data(),
+            uint32_t(sendVerts.size()),
+            sendIndices.data(),
+            uint32_t(sendIndices.size()),
             matIdx,
             uint32_t(idRef),
             m.displayColor[0],
@@ -2043,7 +2548,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             opaqueMask,
             xfCols.data(),
             uint32_t(mats.size())
-        );
+        ) != 0;
         // Slice E: shutter motion pair (rt_set_mesh keeps any previous pair only when the instance count matches)
         SyncMeshMotion(_rt, idRef, m);
         // LUNA-NEXT rank 6: deformation blur (rt_set_mesh clears it)
@@ -2054,26 +2559,26 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
         }
         // The secondary UV set (rt_set_mesh starts every mesh without one: meshes that author none cost nothing).
-        if (m.hasUv1) {
-            std::vector<float> uv1(uploadVerts.size() * 2);
-            for (size_t i = 0; i < uploadVerts.size(); ++i) {
-                uv1[i * 2 + 0] = uploadVerts[i].uv1[0];
-                uv1[i * 2 + 1] = uploadVerts[i].uv1[1];
-            }
-            rt_set_mesh_uv1(_rt, idRef, uv1.data(), uint32_t(uploadVerts.size()));
-        }
+        if (auto const &uv1 = useDisplaced ? dispUv1 : m.uv1; !diced && !uv1.empty() && uv1.size() == uploadVerts.size())
+            rt_set_mesh_uv1(_rt, idRef, uv1.front().data(), uint32_t(uv1.size()));
         // LUNA-NEXT rank 5: the strands as analytic segments (rt_set_mesh starts every mesh without them): all a
-        // curves mesh is, for the path tracer and the raster view alike
-        if (m.IsCurves()) {
-            using Held = decltype(m.curveSegments);
-            rt_set_mesh_curves(_rt, idRef, m.curveSegments->data(), uint32_t(m.curveSegments->size()),
-                               new Held(m.curveSegments), [](void *owner) { delete static_cast<Held *>(owner); });
+        // curves mesh is, for the path tracer and the raster view alike. Those it has stay, in their pose.
+        bool strandsThere = true;
+        if (holdsStrands && taken) {
+            letGo();
+        } else if (m.IsCurves()) {
+            sync.strands = 0;
+            strandsThere = sendStrands();
         }
         // Arbitrary custom primvars read by Attribute nodes (ocean foam, point/face/curve attrs).
         if (!m.customPrimvars.empty()) {
+            auto const from = Clock::now();
             std::vector<RtMeshPrimvarDesc> descs;
             std::vector<float> dataF4;
             descs.reserve(m.customPrimvars.size());
+            size_t floats = 0;
+            for (auto const &cp : m.customPrimvars) floats += cp.dataF4.size();
+            dataF4.reserve(floats);
             for (auto const &cp : m.customPrimvars) {
                 uint32_t const countF4 = uint32_t(cp.dataF4.size() / 4);
                 if (countF4 == 0) continue;
@@ -2098,10 +2603,11 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             } else {
                 rt_set_mesh_primvars(_rt, idRef, nullptr, 0, nullptr, 0);
             }
+            primvarsMs += since(from);
         }
         // Clay mask for Luna Raster's solid view (rt_set_mesh starts every mesh unmasked).
-        if (!uploadMask.empty() && uploadMask.size() == uploadVerts.size()) {
-            rt_set_mesh_mask_shade(_rt, idRef, uploadMask.data(), uint32_t(uploadMask.size()));
+        if (!sendMask.empty() && sendMask.size() == sendVerts.size()) {
+            rt_set_mesh_mask_shade(_rt, idRef, sendMask.data(), uint32_t(sendMask.size()));
         }
         // Each triangle's Hydra face (mesh.cpp faceOfTri): picks and the elementId output report faces, as Storm.
         if (!uploadFaces.empty() && uploadFaces.size() * 3 == uploadIndices.size()) {
@@ -2110,15 +2616,75 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         sync.geom = m.geomVersion;
         sync.xform = m.xformVersion;
         sync.diced = dicedVersion;
+        sync.rig = 0;
+        sync.grab = 0;
+        sync.look = false;
+        if (!strandsThere) {
+            sync.Resend();
+            _arraysMissing = true;
+        }
         // what the engine now holds, for the sculpt fast path above (plain = m.vertices one-to-one)
         MeshRowsSync &rs = sync.rows.emplace();
         rs.version = m.geomVersion;
         rs.base = m.rowsBase;
         rs.cursor = m.rowsDirty.size();
         rs.vertexCount = uploadVerts.size();
-        rs.plain = !diced && !useDisplaced && !m.isHair && !m.IsCurves();
+        rs.plain = !diced && !useDisplaced && !m.isHair && !m.IsCurves() && !m.clay;
+        rs.displaced = useDisplaced;
+        sync.clay = pool ? clayNow : std::nullopt;
+        if (taken) letGoTriangles();
+        if (taken && diced) m.subdivDiced.LetGo();
+        if (pool && taken) RunClay(_rt, idRef, *m.clay);
     }
     while (held != _meshSync.end()) dropHeld();  // after the scene's last
+    meshesMs = since(meshesFrom);
+
+    auto const rigsFrom = Clock::now();
+    _SyncRigs(scene);
+    _SyncGrabs(scene);
+
+    // the strands the engine lays on their skin itself: the pose alone (rt_set_mesh_ride)
+    for (auto it = scene.rides.begin(); it != scene.rides.end();) {
+        RtRide const &r = it->second;
+        auto const at = _meshSync.find(it->first);
+        auto const mesh = scene.meshes.find(it->first);
+        bool const there = at != _meshSync.end() && mesh != scene.meshes.end() && mesh->second.IsCurves() && _Drawn(mesh->second);
+        if (!r.Lays()) {
+            if (there && at->second.ride != 0) {
+                rt_set_mesh_ride(_rt, at->second.id, 0, nullptr, nullptr, 0, nullptr, nullptr, 0, nullptr);
+                at->second.ride = 0;
+            }
+            it = scene.rides.erase(it);
+            continue;
+        }
+        if (there && at->second.ride != r.version && !r.surface.IsEmpty()) {
+            // (a rig the engine refused, just now or before: the core lays the hair on the stage's points then)
+            auto const rig = scene.rigs.find(r.surface);
+            if (rig != scene.rigs.end() && rig->second.Active() && _rigSync.count(r.surface)) {
+                auto const ride = [&](VtUIntArray const &skin) {
+                    return rt_set_mesh_ride_on(_rt, at->second.id, r.key, r.of.cdata(), r.by.cdata(), uint32_t(r.of.size() / 3),
+                                               r.rest.cdata()->data(), uint32_t(r.rest.size()), rig->second.number, r.skinKey,
+                                               skin.empty() ? nullptr : skin.cdata(), uint32_t(skin.size()), r.box);
+                };
+                // the skin's table is made for the first coat on it alone
+                int32_t took = ride({});
+                if (took == 2) took = ride(r.skin->Get());
+                if (took != 1)
+                    std::fprintf(stderr, "[rostrum-rt] %s: its strands are drawn at rest, they don't fit %s\n", it->first.GetText(),
+                                 r.surface.GetText());
+                at->second.ride = r.version;
+            }
+        } else if (there && at->second.ride != r.version) {
+            if (!rt_set_mesh_ride(_rt, at->second.id, r.key, r.of.cdata(), r.by.cdata(), uint32_t(r.of.size() / 3),
+                                  r.rest.cdata()->data(), r.turns.cdata(), uint32_t(r.rest.size()), r.box))
+                std::fprintf(stderr, "[rostrum-rt] %s: its strands are drawn at rest, their roots are not theirs\n", it->first.GetText());
+            at->second.ride = r.version;
+        }
+        ++it;
+    }
+
+    double const rigsMs = since(rigsFrom);
+    auto const lightsFrom = Clock::now();
 
     // 3. Lights + Dome HDRI
     if (_syncedLightVer != scene.lightsVersion) {
@@ -2364,6 +2930,11 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
         _syncedLightVer = scene.lightsVersion;
     }
+    if (double const ms = since(syncFrom); ms >= 5.0 && RtPerfOn())
+        std::fprintf(stderr,
+                     "perf-info 3d rt.send %.1f ms (materials %.1f, meshes %.1f of which unwelding %.1f strands %.1f primvars %.1f, "
+                     "rigs %.1f, lights %.1f)\n",
+                     ms, materialsMs, meshesMs, unweldMs, curvesMs, primvarsMs, rigsMs, since(lightsFrom));
 }
 
 namespace {
@@ -2468,9 +3039,8 @@ bool HdRostrumRTRenderPass::RhiTake(int64_t serial)
                          (long long)_rhiOut);
         return false;
     }
-    // The view submits its copy right after this answer and waits for its fence (on the same thread, before Luna is
-    // asked for another picture). Luna has the last word: no signal out, no take; a take waits for the picture's frame
-    // on the GPU first, so the view's copy never waits on a signal that hasn't run (rt_notify_gl_done)
+    // The view submits its copy right after this answer (on the same thread, before Luna is asked for another picture).
+    // Luna has the last word: no signal out, no take
     if (!rt_notify_gl_done(_rt)) {
         if (ShareTrace())
             std::fprintf(stderr, "[rostrum-rt-share] take #%lld refused by Luna (no semReady out)\n", (long long)serial);
@@ -2500,25 +3070,51 @@ bool HdRostrumRTRenderPass::Rest()
     return rt_rest(_rt) != 0;
 }
 
+bool HdRostrumRTRenderPass::SayMemory(std::string const &at)
+{
+    if (!_rt) return false;
+    auto of = [](auto const &list) { return list.capacity() * sizeof(list[0]); };
+    size_t meshes = 0, values = 0, cages = 0, strands = 0;
+    {
+        RtScene &scene = _delegate->Scene();
+        std::lock_guard<std::mutex> lock(scene.lock);
+        for (auto const &[path, m] : scene.meshes) {
+            meshes += of(m.vertices) + of(m.indices) + of(m.uv1) + of(m.maskShade) + of(m.faceOfTri) + of(m.vertexPoint) + of(m.indexPoint) +
+                      of(m.rowStart) + of(m.rowVerts) + of(m.rowsDirty);
+            for (auto const &cp : m.customPrimvars) values += of(cp.dataF4);
+            cages += of(m.subdivCage.points) + of(m.subdivCage.faceVertexIndices) + of(m.subdivCage.faceVaryingUv) + of(m.subdivDiced.vertices) +
+                     of(m.subdivDiced.indices) + of(m.subdivDiced.faceOfTri);
+            if (m.curveSegments) strands += of(*m.curveSegments);
+            strands += of(m.strands.colours);
+        }
+    }
+    auto mb = [](size_t bytes) { return double(bytes) / double(1 << 20); };
+    std::fprintf(stderr, "perf-info 3d mem at=%s in=hydra meshes=%.0f values=%.0f cages=%.0f strands=%.0f\n", at.c_str(), mb(meshes), mb(values),
+                 mb(cages), mb(strands));
+    rt_say_memory(_rt, at.c_str());
+    return true;
+}
+
 bool HdRostrumRTRenderPass::RhiCopied(int64_t serial)
 {
-    if (serial <= 0 || serial != _rhiTaken) {
+    if (!_rt || serial <= 0 || serial != _rhiTaken) {
         if (ShareTrace())
             std::fprintf(stderr, "[rostrum-rt-share] copied #%lld: not the picture taken (#%lld)\n", (long long)serial,
                          (long long)_rhiTaken);
         return false;
     }
     _rhiTaken = 0;
+    rt_shared_picture_copied(_rt);
     _rhiConsumed = serial;
     _rhiConsumedBy = "copy";
     if (ShareTrace())
-        std::fprintf(stderr, "[rostrum-rt-share] copied #%lld: its fence done, its semReady wait run\n",
+        std::fprintf(stderr, "[rostrum-rt-share] copied #%lld: submitted, Luna's next work waits for it\n",
                      (long long)serial);
     return true;
 }
 
 namespace {
-// a rostrum:rt:rhi_selected / rhi_hovered setting: the item paths the view outlines (core hydra.cpp Hydra::view)
+// a rostrum:rt:rhi_selected / rhi_hovered setting: the item paths the view outlines
 SdfPathVector PathsOf(VtValue const *v)
 {
     if (v && v->IsHolding<SdfPathVector>()) return v->UncheckedGet<SdfPathVector>();
@@ -2528,6 +3124,37 @@ SdfPathVector PathsOf(VtValue const *v)
 int64_t AsInt64(void const *p) { return int64_t(reinterpret_cast<intptr_t>(p)); }
 }  // namespace
 
+// The selection ring and the hover outline (Blender's: an id picture of the picked items alone, then an edge detect in the
+// view's pass): which of Luna's objects they go round. Luna draws the picture with them; a camera move sends nothing.
+void HdRostrumRTRenderPass::_SendOutline()
+{
+    OutlineSent now{PathsOf(_delegate->SettingValue("rostrum:rt:rhi_selected")),
+                    PathsOf(_delegate->SettingValue("rostrum:rt:rhi_hovered")), _objMetaVersion};
+    if (_outlineSent && *_outlineSent == now) return;
+    std::vector<RtOutlineMark> marks;
+    if (!now.selected.empty() || !now.hovered.empty()) {
+        auto const flagsOf = [&](SdfPath const &path) {
+            uint32_t fl = 0;
+            for (SdfPath const &p : now.selected)
+                if (path.HasPrefix(p)) fl |= 1;
+            for (SdfPath const &p : now.hovered)
+                if (path.HasPrefix(p)) fl |= 2;
+            return fl;
+        };
+        for (auto const &[oid, meta] : _objMeta) {
+            if (uint32_t const fl = flagsOf(meta.meshPath)) {
+                marks.push_back({oid, 0, 0, fl, 0});
+                continue;
+            }
+            uint32_t const of = uint32_t(meta.places.size());  // items of one shape, drawn as one mesh: each its own flags
+            for (uint32_t i = 0; i < of; ++i)
+                if (uint32_t const fl = flagsOf(meta.places[i])) marks.push_back({oid, i, of, fl, 0});
+        }
+    }
+    rt_set_outline(_rt, marks.empty() ? nullptr : marks.data(), uint32_t(marks.size()));
+    _outlineSent = std::move(now);
+}
+
 // The live picture for the window's native Qt RHI view (core hydra.cpp Hydra::view, viewport_item.cpp). Published as
 // the delegate's "rostrum:rt:rhi" render stat, a dictionary:
 //   serial            int64, one more each picture (the view takes each picture once)
@@ -2535,14 +3162,17 @@ int64_t AsInt64(void const *p) { return int64_t(reinterpret_cast<intptr_t>(p)); 
 //   shared            int 1: Luna's own images, through GPU memory both devices share (Win32 handles, as
 //                     rt_get_interop_handles gives them): colorHandle / colorSize (RGBA32F), depthHandle / depthSize
 //                     (R32F GL window depth, 1 = nothing), semReady (Luna signals it when the picture is done: wait on
-//                     it once per picture: send rostrum:rt:rhi_take with the serial first; only when it answers true
-//                     wait on semReady, copy, wait for the copy's fence, then send rostrum:rt:rhi_copied with the
-//                     serial before Luna is asked for anything again), deviceUuid / driverUuid (16 bytes each: the
+//                     it once per picture) and semTaken (the copy's last act: Luna's next work waits on it). Send
+//                     rostrum:rt:rhi_take with the serial first; only when it answers true submit the copy, waiting on
+//                     semReady and signalling semTaken, then send rostrum:rt:rhi_copied with the serial before Luna is
+//                     asked for anything again: no fence is waited on. deviceUuid / driverUuid (16 bytes each: the
 //                     view shares only with the same GPU and driver), all int64 / string
 //   shared            int 0: the processor copy, colorPtr (width x height x 4 float) and depthPtr (width x height float),
 //                     int64 addresses in this process, valid until the next picture
-//   compiling         int 1: no picture (no serial), kernels it needs are still being compiled: ask again
-//   maskPtr           int64 address of the selection / hover mask (rhi_mask.h, width x height x 2 bytes), 0 = none
+//   compiling         int 1: kernels it needs are still being compiled: ask again. Without a serial there is no picture;
+//                     with one it is drawn simpler meanwhile (Solid for Material, rt_kernels_pending)
+//   maskHandle / maskSize, or maskPtr   the selection / hover mask (rt_get_outline: RG8): shared as the picture's images
+//                     are, or an int64 address as its processor copy's. Neither: the picture has no outline
 // Every image's rows run bottom up (Luna's order, as GL's).
 void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const &viewF, GfMatrix4f const &projF,
                                         bool gi, bool svgf, bool reset)
@@ -2562,17 +3192,18 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
         TF_RUNTIME_ERROR("Rostrum Fast RT: the native view's picture failed");
         _delegate->SetRhiFrame(VtDictionary());
     };
+    _SendOutline();
     // the shared picture out was never taken (RhiTake): no view will wait on its semReady (the view takes a picture
     // only while it is the one out). Luna waits on it itself before signalling it again (a binary semaphore signalled
     // twice is invalid).
     _DropShared();
-    // Luna signals semReady only when its last signal is known consumed: by Luna's own drop, or by a view copy whose
-    // fence the view saw done (RhiCopied). A picture taken whose copy was never confirmed (the view failed after the
+    // Luna signals semReady only when a wait for its last signal is submitted: Luna's own drop, or the view's copy
+    // (RhiCopied), which the frame that signals again waits for (semTaken). A picture taken whose copy was never confirmed (the view failed after the
     // take) leaves every later picture to the processor copy, which signals nothing.
     bool const unconfirmed = _rhiTaken != 0;
     if (unconfirmed && ShareTrace())
         std::fprintf(stderr,
-                     "[rostrum-rt-share] semReady slot 0: last signal consumed by copy #%lld: no (its fence not "
+                     "[rostrum-rt-share] semReady slot 0: last signal consumed by copy #%lld: no (its copy not "
                      "confirmed): this picture by the processor copy\n",
                      (long long)_rhiTaken);
     // rostrum:rt:rhi_cpu: a request that reads the pixels itself (panes side by side) takes the processor copy
@@ -2590,10 +3221,11 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             refused();
             return;
         }
-        intptr_t ch = 0, dh = 0, sr = 0;
+        if (rt_kernels_pending(_rt)) f["compiling"] = VtValue(1);
+        intptr_t ch = 0, dh = 0, sr = 0, st = 0;
         uint64_t cs = 0, ds = 0;
         uint8_t dev[16] = {}, drv[16] = {};
-        shared = rt_get_interop_handles(_rt, &ch, &cs, &dh, &ds, &sr) && ch && dh && sr &&
+        shared = rt_get_interop_handles(_rt, &ch, &cs, &dh, &ds, &sr, &st) && ch && dh && sr && st &&
                  rt_engine_device_uuids(_rt, dev, drv);
         if (shared) {
             f["shared"] = VtValue(1);
@@ -2602,6 +3234,7 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             f["depthHandle"] = VtValue(int64_t(dh));
             f["depthSize"] = VtValue(int64_t(ds));
             f["semReady"] = VtValue(int64_t(sr));
+            f["semTaken"] = VtValue(int64_t(st));
             f["deviceUuid"] = VtValue(std::string(reinterpret_cast<char const *>(dev), 16));
             f["driverUuid"] = VtValue(std::string(reinterpret_cast<char const *>(drv), 16));
             _rhiOut = _rhiSerial + 1;  // this picture's serial (f["serial"] below)
@@ -2621,82 +3254,19 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             refused();
             return;
         }
+        if (rt_kernels_pending(_rt)) f["compiling"] = VtValue(1);
         f["shared"] = VtValue(0);
         f["colorPtr"] = VtValue(AsInt64(_rhiColor.data()));
         f["depthPtr"] = VtValue(AsInt64(_rhiDepth.data()));
     }
-    // the selection ring and the hover outline (Blender's outline: an id picture of the picked items alone, then an edge
-    // detect in the view's pass): each pixel's item from Luna's pick target, once as the picture shows it and once with
-    // everything not selected or hovered left out, so an edge is the item's own and not that of what stands before it
-    SdfPathVector const sel = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_selected"));
-    SdfPathVector const hov = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_hovered"));
-    MaskKey key{w, h, rt_pick_scene_key(_rt), viewF, projF, sel, hov};
-    bool const outlined = !sel.empty() || !hov.empty();
-    bool const kept = outlined && _rhiMaskKey && *_rhiMaskKey == key;
-    if (!kept) {
-        _rhiMaskKey.reset();
-        _rhiMaskShows = false;
+    intptr_t maskHandle = 0;
+    uint64_t maskSize = 0;
+    uint8_t const *mask = nullptr;
+    if (rt_get_outline(_rt, &maskHandle, &maskSize, &mask) != 0) {
+        f["maskHandle"] = VtValue(int64_t(maskHandle));
+        f["maskSize"] = VtValue(int64_t(maskSize));
+        f["maskPtr"] = VtValue(AsInt64(mask));
     }
-    if (outlined && !kept && _rhiOut && ShareTrace())
-        std::fprintf(stderr, "[rostrum-rt-share] pick while #%lld out: the selection and hover outline (waits on Luna's "
-                     "frame only)\n", (long long)_rhiOut);
-    if (outlined && !kept && rt_pick_prepare(_rt, w, h, viewF.GetArray(), projF.GetArray())) {
-        r3d_rt::MaskFlags flags;
-        r3d_rt::PlaceFlags places;
-        std::vector<uint32_t> others;
-        std::vector<RtHiddenPlace> otherPlaces;  // items neither selected nor hovered, of a shape one that is shares
-        auto const flagsOf = [&](SdfPath const &path) {
-            uint8_t fl = 0;
-            for (SdfPath const &p : sel)
-                if (path.HasPrefix(p)) fl |= 1;
-            for (SdfPath const &p : hov)
-                if (path.HasPrefix(p)) fl |= 2;
-            return fl;
-        };
-        for (auto const &[oid, meta] : _objMeta) {
-            uint8_t fl = flagsOf(meta.meshPath);
-            if (!fl && !meta.places.empty()) {  // items of one shape, drawn as one mesh: each has its own flags
-                std::vector<uint8_t> each;
-                for (SdfPath const &p : meta.places) {
-                    each.push_back(flagsOf(p));
-                    fl |= each.back();
-                }
-                if (fl) {
-                    for (size_t i = 0; i < each.size(); ++i)
-                        if (!each[i]) otherPlaces.push_back({oid, uint32_t(i), uint32_t(each.size())});
-                    places[oid] = std::move(each);
-                }
-            }
-            if (fl) flags[oid] = fl;
-            else others.push_back(oid);
-        }
-        bool made = true;
-        if (!flags.empty()) {
-            made = false;
-            _rhiIds.resize(size_t(w) * h * 4);
-            if (rt_pick_region(_rt, 0, 0, w, h, _rhiIds.data(), nullptr)) {
-                // the second picture only when a flagged item shows at all, and something else could hide it
-                bool shows = false;
-                for (size_t i = 0; i < size_t(w) * h && !shows; ++i)
-                    shows = _rhiIds[i * 4] != RT_PICK_NONE && flags.count(_rhiIds[i * 4] & RT_PICK_ID_MASK) != 0;
-                uint32_t const *alone = _rhiIds.data();
-                made = true;
-                if (shows && (!others.empty() || !otherPlaces.empty())) {
-                    _rhiAlone.resize(size_t(w) * h * 4);
-                    if (rt_pick_prepare_hiding(_rt, w, h, viewF.GetArray(), projF.GetArray(), others.data(),
-                                               uint32_t(others.size()), otherPlaces.data(), uint32_t(otherPlaces.size())) &&
-                        rt_pick_region(_rt, 0, 0, w, h, _rhiAlone.data(), nullptr))
-                        alone = _rhiAlone.data();
-                    else
-                        made = false;
-                }
-                _rhiMaskShows = shows && r3d_rt::build_outline_mask(alone, _rhiIds.data(), size_t(w) * h, RT_PICK_NONE,
-                                                                    RT_PICK_ID_MASK, flags, _rhiMask, places);
-            }
-        }
-        if (made) _rhiMaskKey = std::move(key);
-    }
-    f["maskPtr"] = VtValue(_rhiMaskShows ? AsInt64(_rhiMask.data()) : int64_t(0));
     f["serial"] = VtValue(++_rhiSerial);
     _delegate->SetRhiFrame(std::move(f));
 }
@@ -2744,8 +3314,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     RtSubdivCamera subCam;
     bool const isInteractive = _delegate->SettingBool("rostrum:rt:interactive", false);
     bool const isMetering = _delegate->SettingBool("rostrum:rt:metering", false);
-    bool const wantDice = !isInteractive && !isMetering &&
-                          _delegate->SettingBool("rostrum:rt:adaptive_subdiv", true) && color->GetHeight() > 240;
+    bool const wantDice = _MayDice() && color->GetHeight() > 240;
     if (wantDice) {
         GfMatrix4d const worldToView = state->GetWorldToViewMatrix();
         GfMatrix4d const proj = state->GetProjectionMatrix();
@@ -2781,7 +3350,11 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         rt_oidn_prewarm(_rt);
     }
     auto t0 = std::chrono::steady_clock::now();
-    _SyncScene(wantDice && subCam.Valid() ? &subCam : nullptr, isMetering);
+    bool const dices = wantDice && subCam.Valid();
+    if (_MayDice()) _dices = dices;
+    _delegate->Scene().meshTimes.Say("rt.sync_mesh");
+    _delegate->Scene().curveTimes.Say("rt.sync_curves");
+    _SyncScene(dices ? &subCam : nullptr, isMetering);
     auto t1 = std::chrono::steady_clock::now();
     auto publishTimings = [&]() {
         RtFrameTimings ft{};
@@ -2857,7 +3430,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
             else if (n == "position") aovMask |= (1u << RT_AOV_POS);
             else if (n == "uv") aovMask |= (1u << RT_AOV_UV);
             else if (n == "ao") aovMask |= (1u << RT_AOV_AO);
-            else if (n == "primId" || n == "shadowCatcher") aovMask |= (1u << RT_AOV_PRIM_DEPTH_SC);
+            else if (n == "primId" || n == "instanceId" || n == "shadowCatcher") aovMask |= (1u << RT_AOV_PRIM_DEPTH_SC);
             else if (n == "motion") aovMask |= (1u << RT_AOV_MOTION);
             else if (n.rfind("Crypto", 0) == 0)
                 aovMask |= (1u << RT_AOV_CRYPTO0) | (1u << RT_AOV_CRYPTO1) | (1u << RT_AOV_CRYPTO2);
@@ -2888,6 +3461,17 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     if (!interactive) rt_set_deep_samples(_rt, _delegate->SettingBool("rostrum:rt:deep_samples", false) ? 1 : 0);
     rt_set_render_flags(_rt, interactive ? 1 : (castShadows ? 1 : 0), interactive ? 0 : (transparentBg ? 1 : 0));
     rt_set_aov_mask(_rt, aovMask);
+    if (uint32_t const ids = (1u << RT_AOV_PRIM_DEPTH_SC) | (1u << RT_AOV_CRYPTO0); !interactive && (aovMask & ids) != 0u) {
+        // the meshes that items of one shape share (the core names the items): told apart by their instances
+        std::unordered_set<SdfPath, SdfPath::Hash> items;
+        if (VtValue const *v = _delegate->SettingValue("rostrum:rt:items"); v && v->IsHolding<SdfPathVector>())
+            items.insert(v->UncheckedGet<SdfPathVector>().begin(), v->UncheckedGet<SdfPathVector>().end());
+        std::vector<uint32_t> shared;
+        for (auto const &[oid, meta] : _objMeta)
+            if (std::any_of(meta.places.begin(), meta.places.end(), [&](SdfPath const &p) { return items.count(p) != 0; }))
+                shared.push_back(oid);
+        rt_set_item_meshes(_rt, shared.data(), uint32_t(shared.size()));
+    }
 
     float const apertureR = _delegate->SettingFloat("rostrum:rt:aperture_radius", 0.0f);
     float const focusDist = _delegate->SettingFloat("rostrum:rt:focus_distance", 1.0f);
@@ -2974,34 +3558,44 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         RtScene &volScene = _delegate->Scene();
         std::lock_guard<std::mutex> volLock(volScene.lock);
         for (auto const &[path, mesh] : volScene.meshes) {
-            if (!_Drawn(mesh) || (mesh.vertices.empty() && !mesh.IsCurves())) continue;
+            if (!_Drawn(mesh) || (!mesh.HasTriangles() && !mesh.IsCurves())) continue;
             auto mit = volScene.materials.find(mesh.material);
             if (mit == volScene.materials.end() || !mit->second.hasVolume) continue;
             RtMaterialData const &md = mit->second;
             if (!(md.volDensity > 0.0f) && !(md.volEmissionStrength > 0.0f)) continue;
             GfVec3d lo(1e300), hi(-1e300);
             auto bIt = _volMeshBounds.find(path);
-            if (bIt != _volMeshBounds.end() && bIt->second.first == mesh.geomVersion) {
+            auto const ride = volScene.rides.find(path);
+            RtRig const *const rig = RigOf(volScene, path);
+            if (mesh.IsCurves() && ride != volScene.rides.end() && ride->second.Lays()) {
+                for (int c = 0; c < 3; ++c) lo[c] = ride->second.box[c], hi[c] = ride->second.box[3 + c];
+            } else if (rig) {
+                for (int c = 0; c < 3; ++c) lo[c] = rig->box[c], hi[c] = rig->box[3 + c];
+            } else if (bIt != _volMeshBounds.end() && bIt->second.first == mesh.geomVersion) {
                 lo = bIt->second.second.first;
                 hi = bIt->second.second.second;
             } else {
-                for (RtHostVertex const &v : mesh.vertices) {
+                auto const hold = [&](float const *p) {
                     for (int c = 0; c < 3; ++c) {
-                        lo[c] = std::min(lo[c], double(v.pos[c]));
-                        hi[c] = std::max(hi[c], double(v.pos[c]));
+                        lo[c] = std::min(lo[c], double(p[c]));
+                        hi[c] = std::max(hi[c], double(p[c]));
                     }
+                };
+                for (RtGpuVertex const &v : mesh.vertices) hold(v.pos);
+                if (mesh.gone) {
+                    hold(mesh.goneBox);
+                    hold(mesh.goneBox + 3);
                 }
-                // hair and lines hold no vertices, only segments: the control points with their radii (a B-spline's or
-                // Catmull-Rom's span is its middle two)
-                if (mesh.IsCurves()) for (RtCurveSegment const &s : *mesh.curveSegments) {
-                    uint32_t const basis = s.basisStrand & 3u;
-                    bool const spline = basis == RT_CURVE_BASIS_BSPLINE || basis == RT_CURVE_BASIS_CATMULL_ROM;
-                    for (int k = spline ? 1 : 0; k < (spline ? 3 : 4); ++k) {
-                        for (int c = 0; c < 3; ++c) {
-                            lo[c] = std::min(lo[c], double(s.p[k][c]) - double(s.p[k][3]));
-                            hi[c] = std::max(hi[c], double(s.p[k][c]) + double(s.p[k][3]));
-                        }
-                    }
+                if (mesh.clay) {
+                    std::lock_guard<std::mutex> const clayLock(mesh.clay->m);
+                    for (auto const &[first, count] : mesh.clay->blocks)
+                        for (size_t i = size_t(first) * 3; i < (size_t(first) + count) * 3; ++i)
+                            hold(mesh.clay->vertices[mesh.clay->indices[i]].pos);
+                }
+                // hair and lines hold no vertices, only segments
+                if (mesh.IsCurves()) for (int c = 0; c < 3; ++c) {
+                    lo[c] = std::min(lo[c], double(mesh.strands.box[c]));
+                    hi[c] = std::max(hi[c], double(mesh.strands.box[3 + c]));
                 }
                 _volMeshBounds[path] = {mesh.geomVersion, {lo, hi}};
             }
@@ -3257,6 +3851,10 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
 
     int ok = 0;
     if (interactive) {
+        if (_outlineSent) {  // (the window's own pictures alone have one)
+            rt_set_outline(_rt, nullptr, 0);
+            _outlineSent.reset();
+        }
         ok = rt_render_interactive(_rt, w, h, viewF.GetArray(), projF.GetArray(),
                                    enableGi ? 1 : 0, enableSvgf ? 1 : 0, resetAccum ? 1 : 0,
                                    colorDst, depthDst);
@@ -3376,15 +3974,46 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
             }
         }
 
-        // Precompute Murmur3 hashes per objectId
-        std::map<uint32_t, float> objHashF, matHashF, assetHashF;
-        for (auto const &[oid, meta] : _objMeta) {
-            objHashF[oid] = CryptoHashToFloat(Murmur3_32(meta.meshPath.GetString()));
-            matHashF[oid] = !meta.materialPath.IsEmpty()
-                ? CryptoHashToFloat(Murmur3_32(meta.materialPath.GetString()))
-                : 0.0f;
-            assetHashF[oid] = CryptoHashToFloat(Murmur3_32(CryptoAssetName(meta.meshPath)));
+        // What each id of the id passes is: an object, or an item of a shape several share, which goes by its instance's
+        // own scene prim (ObjMeta::places).
+        struct Shown {
+            int32_t prim = -1, place = -1;
+            float object = 0.0f, material = 0.0f, asset = 0.0f;  // Cryptomatte's names of it, hashed
+        };
+        std::unordered_map<uint32_t, Shown> objects;
+        std::vector<Shown> items;  // by number
+        if (!pds.empty() || !cRaw[0].empty()) {
+            bool const names = !cRaw[0].empty();
+            auto const hash = [](std::string const &s) { return CryptoHashToFloat(Murmur3_32(s)); };
+            objects.reserve(_objMeta.size());
+            for (auto const &[oid, meta] : _objMeta) {
+                Shown &s = objects[oid];
+                s.prim = meta.hydraPrimId;
+                if (!names) continue;
+                s.object = hash(meta.meshPath.GetString());
+                s.material = meta.materialPath.IsEmpty() ? 0.0f : hash(meta.materialPath.GetString());
+                s.asset = hash(CryptoAssetName(meta.meshPath));
+            }
+            std::vector<uint32_t> of(size_t(rt_shown_items(_rt, nullptr, 0)) * 2);
+            items.resize(rt_shown_items(_rt, of.data(), uint32_t(of.size() / 2)));
+            for (size_t k = 0; k < items.size(); ++k) {
+                auto const meta = _objMeta.find(of[k * 2]);
+                if (meta == _objMeta.end()) continue;
+                Shown &s = items[k] = objects[of[k * 2]];
+                uint32_t const place = of[k * 2 + 1];
+                s.place = int32_t(place);
+                SdfPathVector const &places = meta->second.places;
+                if (!names || place >= places.size() || places[place].IsEmpty()) continue;
+                s.object = hash(places[place].GetString());
+                s.asset = hash(CryptoAssetName(places[place]));
+            }
         }
+        auto const shownOf = [&](uint32_t id) -> Shown const * {
+            if (id == UINT32_MAX) return nullptr;
+            if ((id & RT_SHOWN_OBJECT) == 0u) return id < items.size() ? &items[id] : nullptr;
+            auto const it = objects.find(id & ~RT_SHOWN_OBJECT);
+            return it == objects.end() ? nullptr : &it->second;
+        };
 
         for (HdRenderPassAovBinding const &b : extraAovs) {
             auto *rb = static_cast<HdRostrumRTRenderBuffer *>(b.renderBuffer);
@@ -3394,17 +4023,15 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
             if (!dst) continue;
             auto *fDst = static_cast<float *>(dst);
 
-            if (n == "primId" && rb->GetFormat() == HdFormatInt32) {
+            if ((n == "primId" || n == "instanceId") && rb->GetFormat() == HdFormatInt32) {
                 auto *iDst = static_cast<int32_t *>(dst);
+                bool const prims = n == "primId";
                 for (size_t i = 0; i < pxCount; ++i) {
-                    int32_t pid = -1;
-                    if (!pds.empty()) {
-                        uint32_t oid = 0;
-                        std::memcpy(&oid, &pds[i * 4], 4);
-                        auto it = _objMeta.find(oid);
-                        if (it != _objMeta.end()) pid = it->second.hydraPrimId;
-                    }
-                    iDst[i] = pid;
+                    iDst[i] = -1;
+                    if (pds.empty()) continue;
+                    uint32_t id = 0;
+                    std::memcpy(&id, &pds[i * 4], 4);
+                    if (Shown const *s = shownOf(id)) iDst[i] = prims ? s->prim : s->place;
                 }
             } else if (n == "shadowCatcher") {
                 for (size_t i = 0; i < pxCount; ++i) {
@@ -3419,7 +4046,6 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                 int layer = 0;
                 if (n.size() >= 2 && n.substr(n.size() - 2) == "01") layer = 1;
                 else if (n.size() >= 2 && n.substr(n.size() - 2) == "02") layer = 2;
-                auto const &hashMap = isMat ? matHashF : (isAsset ? assetHashF : objHashF);
 
                 for (size_t i = 0; i < pxCount; ++i) {
                     std::array<std::pair<float, float>, 6> ranks{};
@@ -3429,9 +4055,8 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                         std::memcpy(&cid, &cRaw[r / 2][i * 4 + (r % 2) * 2], 4);
                         float cw = cRaw[r / 2][i * 4 + (r % 2) * 2 + 1];
                         if (cid == 0u || !(cw > 0.0f)) continue;
-                        uint32_t oid = cid - 1u;
-                        auto it = hashMap.find(oid);
-                        float hVal = (it != hashMap.end()) ? it->second : 0.0f;
+                        Shown const *of = shownOf(cid - 1u);
+                        float const hVal = !of ? 0.0f : isMat ? of->material : (isAsset ? of->asset : of->object);
                         if (hVal == 0.0f) continue;
                         int k = 0;
                         while (k < used && ranks[k].first != hVal) ++k;

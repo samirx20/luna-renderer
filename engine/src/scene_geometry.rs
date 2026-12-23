@@ -8,17 +8,22 @@
 //!
 //! Meshes of one shape share one place and one BLAS.
 //!
+//! A buffer laid out again takes what it still holds of the old one from there, card to card (`Move`): only what is new
+//! comes from the processor. Strands are on the card alone once they are uploaded (strand_rows.rs `Groom`), and so are
+//! the triangles and second UVs of a mesh nothing here reads (renderer.rs `let_meshes_go`, held.rs): a mesh that needs
+//! a place of its own then is read back first (`away`), and one no picture shows keeps the place it has.
+//!
 //! What a mesh holds is told by its stamp (`Stamps`): a number that changes with its bytes and comes back when the
 //! host sends the same bytes again, so a mesh sent for its material alone writes nothing and keeps its BLAS.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
-
-use crate::curves::{choose_curve_path, ribbon_steps, traced, CurveCaps, CurvePath, GpuCurveSegment, SharedSegments};
+use crate::curves::{choose_curve_path, CurveCaps, CurvePath};
+use crate::held::Held;
 use crate::raster::OBJECT_TAG_HAIR;
 use crate::renderer::MeshCpu;
-use crate::types::GpuVertex;
+use crate::strand_rows::{laid, Groom, Row};
+use crate::types::{GpuVertex, OBJECT_ID_MASK};
 
 // ---- the buffers ----
 
@@ -43,7 +48,7 @@ impl Stream {
             Stream::Vertices => std::mem::size_of::<GpuVertex>() as u64,
             Stream::Indices => 4,
             Stream::Uv1 => 8,
-            Stream::Segments => std::mem::size_of::<GpuCurveSegment>() as u64,
+            Stream::Segments => std::mem::size_of::<Row>() as u64,
         }
     }
 }
@@ -85,7 +90,7 @@ struct Place {
 }
 
 /// The places in one buffer, in elements.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Room {
     cap: u32,
     /// gap start -> length; neighbours are always joined
@@ -118,6 +123,11 @@ impl Room {
     /// Where `key`'s elements start (None: it has none here).
     pub fn off(&self, key: u64) -> Option<u32> {
         self.at.get(&key).map(|p| p.off)
+    }
+
+    /// Whether `key`'s place holds the bytes of `stamp`, all `len` elements.
+    pub fn holds(&self, key: u64, stamp: u64, len: usize) -> bool {
+        self.at.get(&key).is_some_and(|p| stamp != 0 && p.stamp == stamp && p.len as usize == len)
     }
 
     /// `key`'s place is `to`'s now, its bytes brought to `stamp` by someone else (a sculpt step's patch).
@@ -185,6 +195,20 @@ impl Room {
         Some(write)
     }
 
+    /// The places of `now`'s meshes that held the same bytes before, here: what goes over from the old buffer.
+    pub fn moves_to(&self, now: &Room) -> Vec<Move> {
+        let mut out: Vec<Move> = now
+            .at
+            .iter()
+            .filter_map(|(k, n)| {
+                let w = self.at.get(k).filter(|w| w.stamp == n.stamp && w.len == n.len && w.stamp != 0)?;
+                Some(Move { key: *k, from: w.off, to: n.off, len: n.len })
+            })
+            .collect();
+        out.sort_unstable_by_key(|m| m.to);
+        out
+    }
+
     /// Every mesh packed from the start, in order, in a buffer of `cap` elements (at least their sum).
     pub fn lay_out(&mut self, wants: &[Want], cap: u32) -> Vec<u64> {
         self.at.clear();
@@ -204,6 +228,15 @@ impl Room {
     }
 }
 
+/// Elements of the old buffer that go to a place in the new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Move {
+    pub key: u64,
+    pub from: u32,
+    pub to: u32,
+    pub len: u32,
+}
+
 // ---- what a mesh holds ----
 
 /// The stamps of a mesh's bytes: its triangles (vertices and indices), its second UV set, its strands. 0 = none.
@@ -212,12 +245,16 @@ pub struct Stamp {
     pub mesh: u64,
     pub uv1: u64,
     pub curves: u64,
+    /// the pose its strands lie in (strand_ride.rs; 0: as they were sent)
+    pub pose: u64,
 }
 
 #[derive(Default)]
 struct Resent {
-    uv1: Option<(Vec<[f32; 2]>, u64)>,
-    curves: Option<(Arc<SharedSegments>, u64)>,
+    /// (`array_hash`)
+    uv1: Option<([u64; 2], u64)>,
+    /// strand_rows.rs `Facts::hash`
+    curves: Option<([u64; 2], u64)>,
 }
 
 /// Every mesh's stamp. Meshes of the same triangles, bit for bit, have the same one: they share their place in the
@@ -230,38 +267,58 @@ pub struct Stamps {
     resent: HashMap<u64, Resent>,
     /// a `mesh` stamp -> the meshes that have it
     users: HashMap<u64, Vec<u64>>,
-    /// the shapes to compare a new mesh with: the hash of their bytes -> their stamps, and back
-    by_hash: HashMap<u64, Vec<u64>>,
-    hash_of: HashMap<u64, u64>,
-    /// shapes whose last mesh went since the last upload (the host takes the mesh out before or after it sends the one
-    /// that stands for it: two items of one shape become one mesh with two places), up to PARKED_MAX bytes
-    parked: HashMap<u64, MeshCpu>,
-    parked_bytes: usize,
-    /// the stamps left without a mesh since then
+    /// the shapes to compare a new mesh with: the number of their bytes (`shape_hash`) -> their stamp, and back. The bytes
+    /// themselves are on the card alone: 128 bits tell them apart, as strands (strand_rows.rs `Facts::hash`)
+    by_hash: HashMap<[u64; 2], u64>,
+    hash_of: HashMap<u64, [u64; 2]>,
+    /// the same of each mesh's second UVs
+    uv1_hash: HashMap<u64, [u64; 2]>,
+    /// the stamps left without a mesh since the last upload, their shapes still known (the host takes the mesh out before
+    /// or after it sends the one that stands for it: two items of one shape become one mesh with two places)
     idle: Vec<u64>,
 }
 
-const PARKED_MAX: usize = 256 << 20;
-
-fn mesh_bytes(m: &MeshCpu) -> usize {
-    std::mem::size_of_val(&m.vertices[..]) + std::mem::size_of_val(&m.indices[..])
-}
-
 fn same_shape(a: &MeshCpu, b: &MeshCpu) -> bool {
-    a.vertices.len() == b.vertices.len() && a.indices == b.indices && same_bytes(&a.vertices, &b.vertices)
+    fn same<T: bytemuck::Pod>(a: &Held<T>, b: &Held<T>) -> bool {
+        a.len() == b.len() && matches!((a.all(), b.all()), (Some(x), Some(y)) if same_bytes(x, y))
+    }
+    same(&a.indices, &b.indices) && same(&a.vertices, &b.vertices)
 }
 
-/// A quick hash of a mesh's triangles, 8 bytes at a time: what it finds is compared whole.
-fn shape_hash(m: &MeshCpu) -> u64 {
-    let mut h = (m.vertices.len() as u64) << 32 | m.indices.len() as u64;
-    for part in [bytemuck::cast_slice::<GpuVertex, u8>(&m.vertices), bytemuck::cast_slice::<u32, u8>(&m.indices)] {
-        for c in part.chunks(8) {
+/// The number of some arrays' bytes, 8 at a time, in two sums that share nothing.
+fn array_hash(parts: &[&[u8]]) -> [u64; 2] {
+    let (mut a, mut b) = (parts.len() as u64, !(parts.len() as u64));
+    let mut add = |w: u64| {
+        a = (a.rotate_left(23) ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        b = (b ^ w).wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(32);
+    };
+    for part in parts {
+        add(part.len() as u64);
+        let mut words = part.chunks_exact(8);
+        for c in &mut words {
+            add(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+        }
+        let rest = words.remainder();
+        if !rest.is_empty() {
             let mut w = [0u8; 8];
-            w[..c.len()].copy_from_slice(c);
-            h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            w[..rest.len()].copy_from_slice(rest);
+            add(u64::from_le_bytes(w));
         }
     }
-    h ^ (h >> 32)
+    [a ^ (a >> 32), b ^ (b >> 29)]
+}
+
+/// A stamp made of the bytes themselves (never 0), for arrays that are told apart by nothing else: the same bytes, the same
+/// place.
+pub fn stamp_of_bytes(bytes: &[u8]) -> u64 {
+    let [a, b] = array_hash(&[bytes]);
+    (a ^ b.rotate_left(29)).max(1)
+}
+
+/// The number of a mesh's triangles (both arrays are here).
+fn shape_hash(m: &MeshCpu) -> [u64; 2] {
+    let (v, i) = (m.vertices.all().unwrap_or(&[]), m.indices.all().unwrap_or(&[]));
+    array_hash(&[bytemuck::cast_slice(v), bytemuck::cast_slice(i)])
 }
 
 /// The stamp of the triangle an empty scene holds.
@@ -276,8 +333,7 @@ impl Default for Stamps {
             users: HashMap::new(),
             by_hash: HashMap::new(),
             hash_of: HashMap::new(),
-            parked: HashMap::new(),
-            parked_bytes: 0,
+            uv1_hash: HashMap::new(),
             idle: Vec::new(),
         }
     }
@@ -303,11 +359,13 @@ impl Stamps {
         self.users.get(&self.of(id).mesh).is_some_and(|u| u.len() > 1)
     }
 
+    /// Whether a mesh has these triangles now.
+    pub fn in_use(&self, stamp: u64) -> bool {
+        self.users.contains_key(&stamp)
+    }
+
     fn join(&mut self, id: u64, stamp: u64) {
         self.users.entry(stamp).or_default().push(id);
-        if let Some(m) = self.parked.remove(&stamp) {
-            self.parked_bytes -= mesh_bytes(&m);
-        }
     }
 
     /// `id` has the triangles of its stamp no more.
@@ -322,39 +380,35 @@ impl Stamps {
         }
     }
 
-    /// The stamp of a mesh with `new`'s triangles.
-    fn held(&self, new: &MeshCpu, hash: u64, meshes: &HashMap<u64, MeshCpu>) -> Option<u64> {
-        let one = |s: &&u64| {
-            let user = self.users.get(*s).and_then(|u| u.first()).and_then(|i| meshes.get(i));
-            user.or_else(|| self.parked.get(*s)).is_some_and(|m| same_shape(m, new))
-        };
-        self.by_hash.get(&hash)?.iter().find(one).copied()
-    }
-
-    /// The mesh `id` is `new` now, `meshes` as they were before; `uv1` / `curves` are the sets it had, taken from it.
-    /// Whether its triangles are the same. The mesh it replaces goes to `gone` after.
+    /// The mesh `id` is `new` now, `meshes` as they were before; `curves` is the number of the strands it had
+    /// (`Facts::hash`), None when they stay as they are. Its second UVs are sent again after it.
+    /// Whether its triangles are the same.
     pub fn mesh_set(
         &mut self,
         id: u64,
         meshes: &HashMap<u64, MeshCpu>,
         new: &MeshCpu,
-        uv1: Option<Vec<[f32; 2]>>,
-        curves: Option<Arc<SharedSegments>>,
+        curves: Option<[u64; 2]>,
     ) -> bool {
-        let same = meshes.get(&id).is_some_and(|o| same_shape(o, new));
         let was = self.of(id);
+        // (strands have no triangles to share)
+        let hash = (!new.vertices.is_empty() && !new.indices.is_empty()).then(|| shape_hash(new));
+        // one changed in place since it was sent has no number, but is here still (or is another one)
+        let same = match (self.hash_of.get(&was.mesh), hash) {
+            (Some(o), Some(n)) => *o == n,
+            _ => meshes.get(&id).is_some_and(|o| same_shape(o, new)),
+        };
+        let uv1 = self.uv1_hash.remove(&id);
         let mesh = if same && was.mesh != 0 {
             was.mesh
         } else {
             self.leave(id);
-            // (strands have no triangles to share)
-            let hash = (!new.vertices.is_empty() && !new.indices.is_empty()).then(|| shape_hash(new));
-            let stamp = match hash.and_then(|h| self.held(new, h, meshes)) {
+            let stamp = match hash.and_then(|h| self.by_hash.get(&h).copied()) {
                 Some(s) => s,
                 None => {
                     let s = self.fresh();
                     if let Some(h) = hash {
-                        self.by_hash.entry(h).or_default().push(s);
+                        self.by_hash.insert(h, s);
                         self.hash_of.insert(s, h);
                     }
                     s
@@ -372,17 +426,9 @@ impl Stamps {
                 r.curves = Some((c, was.curves));
             }
         }
-        self.of.insert(id, Stamp { mesh, uv1: 0, curves: 0 });
+        let (curves, pose) = if curves.is_some() { (0, 0) } else { (was.curves, was.pose) };
+        self.of.insert(id, Stamp { mesh, uv1: 0, curves, pose });
         same
-    }
-
-    /// A mesh that is no more, and the `mesh` stamp it had: held till the upload when no other has its triangles.
-    pub fn gone(&mut self, stamp: u64, old: MeshCpu) {
-        let bytes = mesh_bytes(&old);
-        let wanted = self.hash_of.contains_key(&stamp) && !self.users.contains_key(&stamp);
-        if wanted && self.parked_bytes + bytes <= PARKED_MAX && self.parked.insert(stamp, old).is_none() {
-            self.parked_bytes += bytes;
-        }
     }
 
     /// The triangles changed in place (a sculpt step, tubes made or freed).
@@ -396,50 +442,64 @@ impl Stamps {
     /// The mesh's second UVs (empty: none).
     pub fn uv1_set(&mut self, id: u64, uv1: &[[f32; 2]]) {
         let held = self.resent.get_mut(&id).and_then(|r| r.uv1.take());
+        let hash = array_hash(&[bytemuck::cast_slice(uv1)]);
         let s = match held {
             _ if uv1.is_empty() => 0,
-            Some((was, s)) if s != 0 && same_bytes(&was, uv1) => s,
+            Some((was, s)) if s != 0 && was == hash => s,
             _ => self.fresh(),
         };
+        self.uv1_hash.remove(&id);
+        if s != 0 {
+            self.uv1_hash.insert(id, hash);
+        }
         self.of.entry(id).or_default().uv1 = s;
     }
 
-    /// The mesh's strands (empty: none).
-    pub fn curves_set(&mut self, id: u64, segs: &[GpuCurveSegment]) {
+    /// The mesh's strands, by their number (None: none).
+    pub fn curves_set(&mut self, id: u64, hash: Option<[u64; 2]>) {
         let held = self.resent.get_mut(&id).and_then(|r| r.curves.take());
         let s = match held {
-            _ if segs.is_empty() => 0,
-            Some((was, s)) if s != 0 && same_bytes(&was[..], segs) => s,
+            _ if hash.is_none() => 0,
+            Some((was, s)) if s != 0 && Some(was) == hash => s,
             _ => self.fresh(),
         };
-        self.of.entry(id).or_default().curves = s;
+        let of = self.of.entry(id).or_default();
+        (of.curves, of.pose) = (s, 0);
     }
 
-    /// The mesh is taken out (`gone` after, with what it was).
+    /// The mesh's strands are laid in a pose (`rides`), or lie as they were sent. The pose's number.
+    pub fn posed(&mut self, id: u64, rides: bool) -> u64 {
+        let pose = if rides { self.fresh() } else { 0 };
+        self.of.entry(id).or_default().pose = pose;
+        pose
+    }
+
+    /// The mesh is taken out.
     pub fn removed(&mut self, id: u64) {
         self.leave(id);
         self.of.remove(&id);
         self.resent.remove(&id);
+        self.uv1_hash.remove(&id);
     }
 
     /// Everything the host had to send is in: what was held for comparing goes.
     pub fn settled(&mut self) {
         self.resent.clear();
-        self.parked.clear();
-        self.parked_bytes = 0;
         for s in std::mem::take(&mut self.idle) {
             if self.users.contains_key(&s) {
                 continue;
             }
             let Some(h) = self.hash_of.remove(&s) else { continue };
-            if let Some(l) = self.by_hash.get_mut(&h) {
-                l.retain(|x| *x != s);
-                if l.is_empty() {
-                    self.by_hash.remove(&h);
-                }
+            if self.by_hash.get(&h) == Some(&s) {
+                self.by_hash.remove(&h);
             }
         }
     }
+}
+
+/// Where a mesh's `len` elements of `stamp` lie in the vertex or index buffer: in its shape's place, or in its own.
+pub fn lies(room: &Room, id: u64, stamp: u64, len: usize) -> Option<u32> {
+    [stamp, OWN | id].into_iter().find(|&key| room.holds(key, stamp, len)).and_then(|key| room.off(key))
 }
 
 // ---- the scene's ranges ----
@@ -475,8 +535,45 @@ pub struct MeshRange {
     pub inst_cnt: u32,
 }
 
+/// The mark of an object id in the id passes (common.slang SHOWN_OBJECT); without it the id is an item's number.
+pub const SHOWN_OBJECT: u32 = 0x8000_0000;
+
+/// Every instance that is an item of its own (`items`: the object ids of the meshes that items of one shape share), in a
+/// fixed order (by mesh id, then place in the mesh), the same on every device: (object id, place in it). An item's number
+/// in the id passes (`number_ids`) is its place in this list.
+pub fn shown_items<'a>(ranges: &'a [MeshRange], items: &'a HashSet<u32>) -> impl Iterator<Item = (u32, u32)> + 'a {
+    let object = |r: &MeshRange| r.obj_id & OBJECT_ID_MASK;
+    ranges.iter().filter(move |r| items.contains(&object(r))).flat_map(move |r| (0..r.inst_cnt).map(move |j| (object(r), j)))
+}
+
+/// The id passes as the card wrote them (common.slang shownId: an object id, or an item's slot in gInstances, which each
+/// device lays out its own way) with the items' numbers instead of their slots. `slots`: how many there are; `first`:
+/// sample 0's pass (x = the id, all bits set for none); `ranks`: the cryptomatte passes (x and z = the id + 1, 0 for none).
+pub fn number_ids<'a>(ranges: &[MeshRange], items: &HashSet<u32>, slots: u32, first: Option<&mut [f32]>, ranks: impl Iterator<Item = &'a mut [f32]>) {
+    if items.is_empty() {
+        return;
+    }
+    let mut numbers = vec![u32::MAX; slots as usize];
+    let shared = ranges.iter().filter(|r| items.contains(&(r.obj_id & OBJECT_ID_MASK)));
+    for (n, slot) in shared.flat_map(|r| r.inst_off..r.inst_off + r.inst_cnt).enumerate() {
+        if let Some(at) = numbers.get_mut(slot as usize) {
+            *at = n as u32;
+        }
+    }
+    let number = |id: u32| if id & SHOWN_OBJECT != 0 { id } else { numbers.get(id as usize).copied().unwrap_or(u32::MAX) };
+    for px in first.into_iter().flat_map(|p| p.chunks_exact_mut(4)) {
+        px[0] = f32::from_bits(number(px[0].to_bits()));
+    }
+    for px in ranks.flat_map(|p| p.chunks_exact_mut(4)) {
+        for c in [0, 2] {
+            // (none: 0 - 1 has the mark, and + 1 is 0 again)
+            px[c] = f32::from_bits(number(px[c].to_bits().wrapping_sub(1)).wrapping_add(1));
+        }
+    }
+}
+
 impl MeshRange {
-    /// `GpuInstance::display_color[3]`: a curves instance's first segment in gCvSegments (common.slang
+    /// `GpuInstance::display_color[3]`: a curves instance's first row in gCvSegments (common.slang
     /// instCurveBase), as bits; 1.0 for any other mesh.
     pub fn strand_base(&self) -> f32 {
         self.strands.map_or(1.0, |s| f32::from_bits(s.seg_off))
@@ -491,11 +588,13 @@ impl MeshRange {
 /// A curves mesh's segments in gCvSegments.
 #[derive(Clone, Copy, Debug)]
 pub struct StrandRange {
-    /// first segment (the instance's displayColor.w)
+    /// first row (the instance's displayColor.w), and how many: strand_rows.rs
     pub seg_off: u32,
+    pub rows: u32,
     pub seg_cnt: u32,
     /// straight ribbon pieces a segment (curves.rs ribbon_steps)
     pub steps: u32,
+    pub shape: crate::curves::StrandShape,
 }
 
 /// What a curves mesh's BLAS of segments is built from (curves.rs traced, build_input).
@@ -522,7 +621,7 @@ pub struct BlasKey {
 fn blas_key(mesh_id: u64, place: u64, s: Stamp, opaque: bool, path: Option<CurvePath>) -> BlasKey {
     match path {
         // strands have no cut-out: their BLAS is the same for any opaque flag
-        Some(p) => BlasKey { place: OWN | mesh_id, stamp: s.curves, opaque: true, path: 1 + p as u8 },
+        Some(p) => BlasKey { place: OWN | mesh_id, stamp: if s.pose != 0 { s.pose } else { s.curves }, opaque: true, path: 1 + p as u8 },
         None => BlasKey { place, stamp: s.mesh, opaque, path: 0 },
     }
 }
@@ -530,8 +629,8 @@ fn blas_key(mesh_id: u64, place: u64, s: Stamp, opaque: bool, path: Option<Curve
 /// The meshes as the host sent them.
 pub struct Scene<'a> {
     pub meshes: &'a HashMap<u64, MeshCpu>,
-    pub uv1: &'a HashMap<u64, Vec<[f32; 2]>>,
-    pub curves: &'a HashMap<u64, Arc<SharedSegments>>,
+    pub uv1: &'a HashMap<u64, Held<[f32; 2]>>,
+    pub curves: &'a HashMap<u64, Groom>,
     pub prim_color: &'a HashSet<u64>,
     pub stamps: &'a Stamps,
     /// the meshes whose vertices are written in place (sculpted, or moved over the shutter)
@@ -545,8 +644,10 @@ pub struct Scene<'a> {
 struct Strands {
     stamp: u64,
     path: CurvePath,
+    rows: u32,
     seg_cnt: u32,
     steps: u32,
+    shape: crate::curves::StrandShape,
 }
 
 /// The key of the triangle an empty scene holds (Vulkan needs a buffer and a TLAS with something in it).
@@ -569,12 +670,19 @@ pub struct Change {
     pub write: [Vec<u64>; STREAMS],
     /// per buffer: it is full (`lay_out` it)
     pub full: [bool; STREAMS],
+    /// per buffer: the places as they were before this edit, which the buffer still holds
+    pub was: [Room; STREAMS],
 }
 
 impl Change {
     /// The elements a buffer must hold.
     pub fn need(&self, s: Stream) -> u64 {
         self.wants[s as usize].iter().map(|w| w.len as u64).sum()
+    }
+
+    /// The stamp of what `key` must hold in a buffer (0: nothing).
+    pub fn stamp(&self, s: Stream, key: u64) -> u64 {
+        self.wants[s as usize].iter().find(|w| w.key == key).map_or(0, |w| w.stamp)
     }
 }
 
@@ -636,7 +744,12 @@ impl SceneGeometry {
             let own = scene.stamps.shared(id) && (!m.mask_shade.is_empty() || scene.written.contains(&id));
             let place = if own { OWN | id } else { s.mesh };
             self.place_of.insert(id, place);
-            if self.owner.insert(place, id).is_none() {
+            let before = self.owner.get(&place).copied();
+            // (the one that has its triangles here, if any has: they are written from it)
+            if before.map_or(true, |o| scene.meshes[&o].away()) {
+                self.owner.insert(place, id);
+            }
+            if before.is_none() {
                 for (stream, len) in [(Stream::Vertices, m.vertices.len()), (Stream::Indices, m.indices.len())] {
                     c.wants[stream as usize].push(Want { key: place, len: len as u32, stamp: s.mesh });
                 }
@@ -647,30 +760,56 @@ impl SceneGeometry {
             if let Some(u) = scene.uv1.get(&id).filter(|u| u.len() == m.vertices.len()) {
                 want(Stream::Uv1, u.len(), s.uv1);
             }
-            if let Some(segs) = scene.curves.get(&id) {
-                let held = self.strands.get(&id).copied().filter(|h| h.stamp == s.curves);
+            if let Some(groom) = scene.curves.get(&id) {
+                // (strands laid on the card are traced as they lie in gCvSegments, a primitive each, never cut into pieces)
+                let rides = s.pose != 0;
+                let held = self.strands.get(&id).copied().filter(|h| h.stamp == s.curves && !(rides && h.path == CurvePath::Lss));
                 let h = held.unwrap_or_else(|| {
-                    let path = choose_curve_path(segs, scene.caps, scene.forced);
-                    let made = traced(segs, path);
-                    Strands {
-                        stamp: s.curves,
-                        path,
-                        seg_cnt: made.len() as u32,
-                        steps: ribbon_steps(&made),
-                    }
+                    let path = match choose_curve_path(groom.facts.segs, groom.facts.ribbon, scene.caps, scene.forced) {
+                        CurvePath::Lss if rides => CurvePath::Analytic,
+                        p => p,
+                    };
+                    let f = groom.sent.as_ref().map_or(groom.facts, |sent| laid(sent, path).facts);
+                    Strands { stamp: s.curves, path, rows: f.rows, seg_cnt: f.segs, steps: f.steps, shape: f.shape }
                 });
                 self.strands.insert(id, h);
-                want(Stream::Segments, h.seg_cnt as usize, s.curves);
+                want(Stream::Segments, h.rows as usize, s.curves);
             }
         }
+        // strands no picture shows now stay where they are: nobody else has them
+        for (&id, h) in self.strands.iter().filter(|(id, _)| !self.place_of.contains_key(id)) {
+            if h.stamp == scene.stamps.of(id).curves && self.rooms[Stream::Segments as usize].off(id).is_some() {
+                c.wants[Stream::Segments as usize].push(Want { key: id, len: h.rows, stamp: h.stamp });
+            }
+        }
+        c.wants[Stream::Segments as usize].sort_unstable_by_key(|w| w.key);
         // a scene with nothing in it, or of strands alone, still gets a triangle: drawn and traced by nothing
         if c.need(Stream::Vertices) == 0 && (scene.caps.ray_tracing || !c.ids.is_empty()) {
             for s in [Stream::Vertices, Stream::Indices] {
                 c.wants[s as usize].push(Want { key: PLACEHOLDER, len: 3, stamp: PLACEHOLDER_STAMP });
             }
         }
+        // triangles and second UVs no picture shows now, which the card alone has: they stay too
+        let mut hidden: Vec<u64> = scene.meshes.keys().filter(|id| !self.place_of.contains_key(id)).copied().collect();
+        hidden.sort_unstable();
+        for id in hidden {
+            let (m, s) = (&scene.meshes[&id], scene.stamps.of(id));
+            if let Some(u) = scene.uv1.get(&id).filter(|u| u.away()) {
+                c.wants[Stream::Uv1 as usize].push(Want { key: id, len: u.len() as u32, stamp: s.uv1 });
+            }
+            if !m.away() || self.owner.contains_key(&s.mesh) {
+                continue;
+            }
+            let here = |key| self.rooms[Stream::Vertices as usize].holds(key, s.mesh, m.vertices.len());
+            let place = if here(OWN | id) && !here(s.mesh) { OWN | id } else { s.mesh };
+            self.owner.insert(place, id);
+            for (stream, len) in [(Stream::Vertices, m.vertices.len()), (Stream::Indices, m.indices.len())] {
+                c.wants[stream as usize].push(Want { key: place, len: len as u32, stamp: s.mesh });
+            }
+        }
         for s in Stream::ALL {
             let k = s as usize;
+            c.was[k] = self.rooms[k].clone();
             match self.rooms[k].sync(&c.wants[k]) {
                 Some(w) => c.write[k] = w,
                 None => c.full[k] = true,
@@ -679,11 +818,50 @@ impl SceneGeometry {
         c
     }
 
-    /// Lays one buffer out from its start, `cap` elements long.
-    pub fn lay_out(&mut self, s: Stream, cap: u32, c: &mut Change) {
+    /// The meshes whose triangles (`Stream::Vertices`), and those whose second UVs (`Stream::Uv1`), this edit has to write
+    /// and nobody has here. They are read back from where the buffers held them (`Change::was`) before anything is
+    /// written: the room they leave may be taken.
+    pub fn away(&self, scene: &Scene, c: &Change) -> Vec<(Stream, u64)> {
+        let mut out: Vec<(Stream, u64)> = Vec::new();
+        for s in [Stream::Vertices, Stream::Indices, Stream::Uv1] {
+            let k = s as usize;
+            // a buffer laid out again takes over what lies in it under the same key
+            let anew = c.wants[k].iter().filter(|w| c.full[k] && !c.was[k].holds(w.key, w.stamp, w.len as usize)).map(|w| w.key);
+            for key in anew.chain(c.write[k].iter().copied()).filter(|&key| key != PLACEHOLDER) {
+                if s == Stream::Uv1 {
+                    if scene.uv1[&key].away() {
+                        out.push((Stream::Uv1, key));
+                    }
+                } else if scene.meshes[&self.owner[&key]].away() {
+                    out.push((Stream::Vertices, self.owner[&key]));
+                }
+            }
+        }
+        out.sort_unstable_by_key(|&(s, id)| (s as usize, id));
+        out.dedup();
+        out
+    }
+
+    /// Lays one buffer out from its start, `cap` elements long: a new one. What goes over from the old one, which `held`
+    /// says is still there; the rest is to be written.
+    pub fn lay_out(&mut self, s: Stream, cap: u32, held: bool, c: &mut Change) -> Vec<Move> {
         let k = s as usize;
         c.write[k] = self.rooms[k].lay_out(&c.wants[k], cap);
         c.full[k] = false;
+        if !held {
+            return Vec::new();
+        }
+        let moves = c.was[k].moves_to(&self.rooms[k]);
+        let there: HashSet<u64> = moves.iter().map(|m| m.key).collect();
+        c.write[k].retain(|key| !there.contains(key));
+        moves
+    }
+
+    /// How the strands of `id` lie in gCvSegments: their first row, how many, and whether they are as they were sent
+    /// (else their pieces, curves.rs `traced`).
+    pub fn strand_rows(&self, id: u64) -> Option<(u32, u32, bool)> {
+        let (h, off) = (self.strands.get(&id)?, self.rooms[Stream::Segments as usize].off(id)?);
+        Some((off, h.rows, h.path != CurvePath::Lss))
     }
 
     /// Triangles and segments of the drawn meshes whose BLAS `has` says is not there yet.
@@ -736,8 +914,10 @@ impl SceneGeometry {
                 prim_color: scene.prim_color.contains(&id),
                 strands: h.map(|h| StrandRange {
                     seg_off: off(Stream::Segments, id).unwrap_or(0),
+                    rows: h.rows,
                     seg_cnt: h.seg_cnt,
                     steps: h.steps,
+                    shape: h.shape,
                 }),
                 curve: h.filter(|h| h.path != CurvePath::Tubes).map(|h| CurveRange {
                     path: h.path,
@@ -767,7 +947,7 @@ impl SceneGeometry {
                 prim_color: false,
                 strands: None,
                 curve: None,
-                stamp: Stamp { mesh: PLACEHOLDER_STAMP, uv1: 0, curves: 0 },
+                stamp: Stamp { mesh: PLACEHOLDER_STAMP, ..Stamp::default() },
                 place: PLACEHOLDER,
                 inst_off: 0,
                 inst_cnt: 1,
@@ -787,14 +967,16 @@ impl SceneGeometry {
             return (at, Cow::Owned(b));
         }
         let b: Cow<'a, [u8]> = match s {
-            Stream::Vertices => Cow::Borrowed(bytemuck::cast_slice(&scene.meshes[&self.owner[&key]].vertices[..])),
-            Stream::Indices => Cow::Borrowed(bytemuck::cast_slice(&scene.meshes[&self.owner[&key]].indices[..])),
-            Stream::Uv1 => Cow::Borrowed(bytemuck::cast_slice(&scene.uv1[&key][..])),
+            Stream::Vertices => Cow::Borrowed(bytemuck::cast_slice(scene.meshes[&self.owner[&key]].vertices.all().unwrap_or(&[]))),
+            Stream::Indices => Cow::Borrowed(bytemuck::cast_slice(scene.meshes[&self.owner[&key]].indices.all().unwrap_or(&[]))),
+            Stream::Uv1 => Cow::Borrowed(bytemuck::cast_slice(scene.uv1[&key].all().unwrap_or(&[]))),
             Stream::Segments => {
                 let path = self.strands.get(&key).map_or(CurvePath::Tubes, |h| h.path);
-                match traced(&scene.curves[&key][..], path) {
-                    Cow::Borrowed(l) => Cow::Borrowed(bytemuck::cast_slice(l)),
-                    Cow::Owned(l) => Cow::Owned(bytemuck::cast_slice(&l).to_vec()),
+                match scene.curves[&key].sent.as_ref().map(|sent| laid(sent, path)) {
+                    Some(Cow::Borrowed(l)) => Cow::Borrowed(bytemuck::cast_slice(&l.rows)),
+                    Some(Cow::Owned(l)) => Cow::Owned(bytemuck::cast_slice(&l.rows).to_vec()),
+                    // (never written again: `lay_out` moves them)
+                    None => Cow::Borrowed(&[]),
                 }
             }
         };
@@ -822,23 +1004,14 @@ pub fn mask_changes(held: &[MaskRun], want: &[MaskRun]) -> (Vec<MaskRun>, Vec<us
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::curves::{input_floats, write_inputs};
+    use crate::curves::{input_floats, traced, write_inputs, GpuCurveSegment};
+    use crate::strand_rows::{pack, unpack};
     use crate::renderer::{instance_lists, InstanceScene};
-    use crate::types::{GpuInstance, GpuMaterial, OBJECT_ID_MASK};
+    use crate::types::{GpuInstance, GpuMaterial};
     use glam::{Mat4, Vec3};
 
     /// The mesh a mask or an in-place write shares its vertices with would be drawn wrong.
     const EDITED: f32 = 77.0;
-
-    /// `list` as the host holds a groom's segments.
-    fn shared(list: Vec<GpuCurveSegment>) -> Arc<SharedSegments> {
-        unsafe extern "C" fn give_back(owner: *mut std::ffi::c_void) {
-            drop(unsafe { Box::from_raw(owner.cast::<Vec<GpuCurveSegment>>()) });
-        }
-        let list = Box::new(list);
-        let (at, count) = (list.as_ptr(), list.len());
-        Arc::new(unsafe { SharedSegments::new(at, count, Box::into_raw(list).cast(), Some(give_back)) })
-    }
 
     struct Rng(u64);
     impl Rng {
@@ -859,10 +1032,16 @@ mod tests {
     /// The host's scene as the renderer keeps it, and its buffers as plain bytes.
     struct Model {
         meshes: HashMap<u64, MeshCpu>,
-        uv1: HashMap<u64, Vec<[f32; 2]>>,
-        curves: HashMap<u64, Arc<SharedSegments>>,
+        uv1: HashMap<u64, Held<[f32; 2]>>,
+        /// what the host sent, and the sculpt steps since: `meshes` and `uv1` let theirs go
+        shapes: HashMap<u64, (Vec<GpuVertex>, Vec<u32>)>,
+        uvs: HashMap<u64, Vec<[f32; 2]>>,
+        /// (their rows go with the upload, as the renderer's)
+        curves: HashMap<u64, Groom>,
+        segs: HashMap<u64, Vec<GpuCurveSegment>>,
         prim_color: HashSet<u64>,
         links: HashMap<u64, [u32; 4]>,
+        items: HashSet<u32>,
         written_in: HashSet<u64>,
         stamps: Stamps,
         /// gInstances as it was left, and how many rows of it the last upload wrote
@@ -875,6 +1054,14 @@ mod tests {
         /// elements written and BLASes built by the last upload
         written: u64,
         built: usize,
+        /// arrays it had to read back first
+        fetched: usize,
+    }
+
+    fn read<T: bytemuck::Pod>(buf: &[u8], s: Stream, off: u32, len: usize) -> Vec<T> {
+        let u = s.unit() as usize;
+        assert_eq!(u, std::mem::size_of::<T>());
+        buf[off as usize * u..(off as usize + len) * u].chunks_exact(u).map(bytemuck::pod_read_unaligned).collect()
     }
 
     const CAPS: CurveCaps = CurveCaps { ray_tracing: true, lss: false };
@@ -884,9 +1071,13 @@ mod tests {
             Model {
                 meshes: HashMap::new(),
                 uv1: HashMap::new(),
+                shapes: HashMap::new(),
+                uvs: HashMap::new(),
                 curves: HashMap::new(),
+                segs: HashMap::new(),
                 prim_color: HashSet::new(),
                 links: HashMap::new(),
+                items: HashSet::new(),
                 written_in: HashSet::new(),
                 stamps: Stamps::default(),
                 held: Vec::new(),
@@ -896,70 +1087,164 @@ mod tests {
                 blases: HashMap::new(),
                 written: 0,
                 built: 0,
+                fetched: 0,
             }
         }
 
         /// RtRenderer::set_mesh, then the sets the host sends after it.
         fn set(&mut self, id: u64, m: MeshCpu, uv1: Vec<[f32; 2]>, segs: Vec<GpuCurveSegment>) {
-            let (u, c) = (self.uv1.remove(&id), self.curves.remove(&id));
-            let was = self.stamps.of(id).mesh;
-            self.stamps.mesh_set(id, &self.meshes, &m, u, c);
-            if let Some(old) = self.meshes.insert(id, m) {
-                self.stamps.gone(was, old);
-            }
+            let c = self.curves.remove(&id);
+            self.uv1.remove(&id);
+            self.uvs.remove(&id);
+            self.segs.remove(&id);
+            self.stamps.mesh_set(id, &self.meshes, &m, Some(c.map_or([0; 2], |g| g.facts.hash)));
+            self.shapes.insert(id, (m.vertices.all().unwrap().to_vec(), m.indices.all().unwrap().to_vec()));
+            self.meshes.insert(id, m);
             if !uv1.is_empty() {
                 self.stamps.uv1_set(id, &uv1);
-                self.uv1.insert(id, uv1);
+                self.uvs.insert(id, uv1.clone());
+                self.uv1.insert(id, uv1.into());
             }
             if !segs.is_empty() {
-                self.stamps.curves_set(id, &segs);
-                self.curves.insert(id, shared(segs));
+                let rows = pack(&segs);
+                self.stamps.curves_set(id, Some(rows.facts.hash));
+                self.curves.insert(id, Groom { facts: rows.facts, sent: Some(std::sync::Arc::new(rows)) });
+                self.segs.insert(id, segs);
             }
         }
 
         fn remove(&mut self, id: u64) {
-            let was = self.stamps.of(id).mesh;
             self.uv1.remove(&id);
+            self.uvs.remove(&id);
+            self.shapes.remove(&id);
             self.curves.remove(&id);
+            self.segs.remove(&id);
             self.links.remove(&id);
             self.stamps.removed(id);
             self.written_in.remove(&id);
-            if let Some(old) = self.meshes.remove(&id) {
-                self.stamps.gone(was, old);
+            self.meshes.remove(&id);
+        }
+
+        /// The mesh as the host has it.
+        fn full(&self, id: u64) -> MeshCpu {
+            let (v, i) = self.shapes[&id].clone();
+            MeshCpu { vertices: v.into(), indices: i.into(), ..self.meshes[&id].clone() }
+        }
+
+        /// RtRenderer::mesh_here, off the buffers as `rooms` say they lie.
+        fn here(&mut self, id: u64, rooms: &[Room; STREAMS]) {
+            let m = self.meshes.get_mut(&id).unwrap();
+            if m.away() {
+                let at = |s: Stream, len: usize| lies(&rooms[s as usize], id, m.card, len).expect("away, and nowhere");
+                let (v, i) = (at(Stream::Vertices, m.vertices.len()), at(Stream::Indices, m.indices.len()));
+                assert!(m.vertices.come_back(read(&self.bufs[0], Stream::Vertices, v, m.vertices.len())));
+                assert!(m.indices.come_back(read(&self.bufs[1], Stream::Indices, i, m.indices.len())));
+            }
+        }
+
+        fn uv1_here(&mut self, id: u64, rooms: &[Room; STREAMS]) {
+            let (u, room) = (self.uv1.get_mut(&id).unwrap(), &rooms[Stream::Uv1 as usize]);
+            if u.away() {
+                assert!(room.holds(id, self.stamps.of(id).uv1, u.len()), "away, and nowhere");
+                assert!(u.come_back(read(&self.bufs[Stream::Uv1 as usize], Stream::Uv1, room.off(id).unwrap(), u.len())));
+            }
+        }
+
+        /// RtRenderer::update_mesh_verts of one vertex.
+        fn sculpt(&mut self, id: u64, x: f32) {
+            let rooms = self.geo.rooms.clone();
+            self.here(id, &rooms);
+            self.meshes.get_mut(&id).unwrap().vertices.all_mut().unwrap()[0].pos[0] = x;
+            self.shapes.get_mut(&id).unwrap().0[0].pos[0] = x;
+            self.written_in.insert(id);
+            self.stamps.mesh_moved(id);
+        }
+
+        /// RtRenderer::place_geometry_anew up to its upload: the buffers are given back, what they alone had is here.
+        fn lose_buffers(&mut self) {
+            let rooms = std::mem::take(&mut self.geo).rooms;
+            let ids: Vec<u64> = self.meshes.keys().copied().collect();
+            ids.into_iter().for_each(|id| self.here(id, &rooms));
+            let ids: Vec<u64> = self.uv1.keys().copied().collect();
+            ids.into_iter().for_each(|id| self.uv1_here(id, &rooms));
+            for (id, g) in self.curves.iter_mut() {
+                g.sent = Some(std::sync::Arc::new(pack(&self.segs[id])));
+            }
+            self.bufs = Default::default();
+            self.blases.clear();
+        }
+
+        /// RtRenderer::let_meshes_go; and nothing is away that lies nowhere.
+        fn let_go(&mut self, ranges: &[MeshRange], placeholder: bool) {
+            let rooms = &self.geo.rooms;
+            for r in ranges.iter().filter(|_| !placeholder) {
+                let (id, stamp) = (r.mesh_id, self.stamps.of(r.mesh_id));
+                if let Some(u) = self.uv1.get_mut(&id) {
+                    assert!(rooms[Stream::Uv1 as usize].holds(id, stamp.uv1, u.len()));
+                    u.let_go();
+                }
+                if !self.written_in.contains(&id) && !self.curves.contains_key(&id) {
+                    self.meshes.get_mut(&id).unwrap().let_go(stamp.mesh);
+                }
+            }
+            for (&id, m) in self.meshes.iter().filter(|(_, m)| m.away()) {
+                assert!(lies(&rooms[0], id, m.card, m.vertices.len()).is_some() && lies(&rooms[1], id, m.card, m.indices.len()).is_some());
             }
         }
 
         /// upload_scene_geometry and build_accel, the buffers and BLASes plain bytes.
         fn upload(&mut self, spare: u64) -> (Vec<MeshRange>, bool) {
             self.stamps.settled();
-            let scene = Scene {
-                meshes: &self.meshes,
-                uv1: &self.uv1,
-                curves: &self.curves,
-                prim_color: &self.prim_color,
-                stamps: &self.stamps,
-                written: &self.written_in,
-                caps: CAPS,
-                forced: None,
-            };
-            let mut c = self.geo.sync(&scene);
+            macro_rules! scene {
+                () => {
+                    Scene {
+                        meshes: &self.meshes,
+                        uv1: &self.uv1,
+                        curves: &self.curves,
+                        prim_color: &self.prim_color,
+                        stamps: &self.stamps,
+                        written: &self.written_in,
+                        caps: CAPS,
+                        forced: None,
+                    }
+                };
+            }
+            let mut c = self.geo.sync(&scene!());
+            let away = self.geo.away(&scene!(), &c);
+            self.fetched = away.len();
+            for (s, id) in away {
+                match s {
+                    Stream::Uv1 => self.uv1_here(id, &c.was),
+                    _ => self.here(id, &c.was),
+                }
+            }
+            let scene = scene!();
             self.written = 0;
             for s in Stream::ALL {
                 let k = s as usize;
                 if c.full[k] {
                     let cap = room_for(c.need(s) * s.unit(), spare, 0) / s.unit();
-                    self.geo.lay_out(s, cap as u32, &mut c);
                     // a new buffer holds anything: what isn't written must never be read
-                    self.bufs[k] = vec![0xCD; (cap * s.unit()) as usize];
+                    let old = std::mem::replace(&mut self.bufs[k], vec![0xCD; (cap * s.unit()) as usize]);
+                    for m in self.geo.lay_out(s, cap as u32, true, &mut c) {
+                        let at = |e: u32| e as usize * s.unit() as usize;
+                        self.bufs[k][at(m.to)..at(m.to + m.len)].copy_from_slice(&old[at(m.from)..at(m.from + m.len)]);
+                    }
                 }
                 for &key in &c.write[k] {
                     let (at, b) = self.geo.bytes(&scene, s, key);
+                    let want = c.wants[k].iter().find(|w| w.key == key).unwrap().len as u64;
+                    assert_eq!(b.len() as u64, want * s.unit(), "written from arrays that are away");
                     self.bufs[k][at as usize..at as usize + b.len()].copy_from_slice(&b);
                     self.written += b.len() as u64;
                 }
             }
             let keys = self.geo.blas_keys(&scene, &c);
             let (ranges, placeholder) = self.geo.ranges(&scene, &c);
+            for (id, g) in self.curves.iter_mut().filter(|(id, _)| self.geo.strand_rows(**id).is_some()) {
+                g.sent = None;
+                assert!(self.segs.contains_key(id));
+            }
             self.blases.retain(|k, _| keys.contains(k));
             self.built = 0;
             for r in &ranges {
@@ -972,6 +1257,7 @@ mod tests {
             let (gpu, _) = self.lists(&ranges, placeholder, &[GpuMaterial::default(); 4]);
             self.rows = crate::mem::changed_runs(&self.held, &gpu).iter().map(|r| r.1).sum();
             self.held = gpu;
+            self.let_go(&ranges, placeholder);
             (ranges, placeholder)
         }
 
@@ -983,8 +1269,11 @@ mod tests {
         /// The positions and indices, or the boxes, a build of this range's BLAS reads, and its opaque flag.
         fn blas_input(&self, r: &MeshRange) -> Vec<u8> {
             if let Some(c) = r.curve {
-                let list = traced(&self.curves[&r.mesh_id], c.path);
+                let list = traced(&self.segs[&r.mesh_id], c.path);
                 assert_eq!(list.len(), c.seg_cnt as usize);
+                let at = r.strands.unwrap();
+                let rows: Vec<Row> = read(&self.bufs[Stream::Segments as usize], Stream::Segments, at.seg_off, at.rows as usize);
+                assert_eq!(unpack(&rows, list.len()), list[..], "the strands of {}", r.mesh_id);
                 let mut input = vec![0.0f32; list.len() * input_floats(c.path)];
                 write_inputs(&list, c.path, &mut input);
                 return bytemuck::cast_slice(&input).to_vec();
@@ -1003,7 +1292,7 @@ mod tests {
         fn lists(&self, ranges: &[MeshRange], placeholder: bool, mats: &[GpuMaterial]) -> (Vec<GpuInstance>, Lists) {
             let addrs: Vec<u64> = (1..=ranges.len() as u64).collect();
             let slots = self.geo.slot_count(placeholder);
-            let scene = InstanceScene { ranges, placeholder, meshes: &self.meshes, materials: mats, links: &self.links, slots };
+            let scene = InstanceScene { ranges, placeholder, meshes: &self.meshes, materials: mats, links: &self.links, items: &self.items, slots };
             let (gpu, vk, draws) = instance_lists(&scene, Some(&addrs), &|_, _| Default::default());
             assert_eq!((gpu.len(), vk.len()), (slots as usize, slots as usize));
             (gpu, Lists { vk, draws })
@@ -1048,9 +1337,9 @@ mod tests {
             f.written_in = self.written_in.clone();
             f.prim_color = self.prim_color.clone();
             f.links = self.links.clone();
-            for (&id, m) in &self.meshes {
-                let uv1 = self.uv1.get(&id).cloned().unwrap_or_default();
-                f.set(id, m.clone(), uv1, self.curves.get(&id).map_or(vec![], |c| c.to_vec()));
+            for &id in self.meshes.keys() {
+                let uv1 = self.uvs.get(&id).cloned().unwrap_or_default();
+                f.set(id, self.full(id), uv1, self.segs.get(&id).cloned().unwrap_or_default());
             }
             f
         }
@@ -1070,8 +1359,8 @@ mod tests {
                 }
                 assert_eq!(a.strands.is_some(), b.strands.is_some());
                 if let (Some(x), Some(y)) = (a.strands, b.strands) {
-                    assert_eq!((x.seg_cnt, x.steps), (y.seg_cnt, y.steps));
-                    assert_eq!(self.slice(Stream::Segments, x.seg_off, x.seg_cnt), f.slice(Stream::Segments, y.seg_off, y.seg_cnt), "step {step}: strands of {}", a.mesh_id);
+                    assert_eq!((x.seg_cnt, x.rows, x.steps), (y.seg_cnt, y.rows, y.steps));
+                    assert_eq!(self.slice(Stream::Segments, x.seg_off, x.rows), f.slice(Stream::Segments, y.seg_off, y.rows), "step {step}: strands of {}", a.mesh_id);
                 }
                 // the BLAS kept from an earlier step was built from what the buffers hold now
                 assert_eq!(self.blases[&a.blas_key()], self.blas_input(a), "step {step}: a stale BLAS of {}", a.mesh_id);
@@ -1122,8 +1411,9 @@ mod tests {
     fn mesh(r: &mut Rng, id: u64) -> MeshCpu {
         let (nv, nt) = (3 + r.below(40), 1 + r.below(60));
         MeshCpu {
-            vertices: (0..nv).map(|_| GpuVertex::at([r.f(), r.f(), r.f()])).collect(),
-            indices: (0..nt * 3).map(|_| r.below(nv) as u32).collect(),
+            vertices: (0..nv).map(|_| GpuVertex::at([r.f(), r.f(), r.f()])).collect::<Vec<_>>().into(),
+            indices: (0..nt * 3).map(|_| r.below(nv) as u32).collect::<Vec<_>>().into(),
+            card: 0,
             material_id: r.below(4) as u32,
             object_id: id as u32 & OBJECT_ID_MASK,
             display_color: [r.f().abs(), 0.5, 0.25],
@@ -1157,6 +1447,7 @@ mod tests {
     /// fresh upload of the scene as it is then.
     #[test]
     fn any_run_of_edits_leaves_what_a_fresh_upload_would() {
+        let mut fetched = 0;
         for seed in 1..=12u64 {
             let mut r = Rng(seed * 0x9E37_79B9_7F4A_7C15);
             let mut m = Model::new();
@@ -1184,19 +1475,19 @@ mod tests {
                             let id = next;
                             next += 1;
                             let mut g = mesh(&mut r, id);
-                            g.vertices.clear();
-                            g.indices.clear();
+                            g.vertices = Held::default();
+                            g.indices = Held::default();
                             let s = strands(&mut r);
                             m.set(id, g, vec![], s);
                         }
                         (4..=5, Some(id)) => m.remove(id),
                         // sent again as it is, with another material or opaque flag
                         (6, Some(id)) => {
-                            let mut g = m.meshes[&id].clone();
+                            let mut g = m.full(id);
                             g.material_id = r.below(4) as u32;
                             g.opaque ^= r.below(2) == 0;
-                            let u = m.uv1.get(&id).cloned().unwrap_or_default();
-                            let c = m.curves.get(&id).map_or(vec![], |c| c.to_vec());
+                            let u = m.uvs.get(&id).cloned().unwrap_or_default();
+                            let c = m.segs.get(&id).cloned().unwrap_or_default();
                             m.set(id, g, u, c);
                         }
                         // other geometry in the same item, its second UVs with it or gone
@@ -1208,10 +1499,8 @@ mod tests {
                         // a sculpt step on the CPU copy
                         (8, Some(id)) => {
                             let v = r.f();
-                            if let Some(x) = m.meshes.get_mut(&id).and_then(|g| g.vertices.first_mut()) {
-                                x.pos[0] = v;
-                                m.written_in.insert(id);
-                                m.stamps.mesh_moved(id);
+                            if !m.shapes[&id].0.is_empty() {
+                                m.sculpt(id, v);
                             }
                         }
                         (9, Some(id)) => {
@@ -1225,10 +1514,10 @@ mod tests {
                         (12..=13, Some(id)) => {
                             let to = next;
                             next += 1;
-                            let mut g = m.meshes[&id].clone();
+                            let mut g = m.full(id);
                             g.material_id = r.below(4) as u32;
                             g.transforms = vec![place(&mut r)];
-                            let c = m.curves.get(&id).map_or(vec![], |c| c.to_vec());
+                            let c = m.segs.get(&id).cloned().unwrap_or_default();
                             let moved = r.below(3);
                             if moved == 0 {
                                 m.remove(id);
@@ -1247,11 +1536,57 @@ mod tests {
                         }
                     }
                 }
+                // a full card, or one that was lost
+                if r.below(20) == 0 {
+                    m.lose_buffers();
+                }
                 let (ranges, placeholder) = m.upload(spare);
+                fetched += m.fetched;
                 m.check(&ranges, placeholder, &mats, step);
                 m.check_rooms();
             }
         }
+        assert!(fetched > 0, "a shape that needs a place of its own is read back");
+    }
+
+    /// Hidden, a mesh the card alone has keeps its place; shown again it is neither read back nor written. A buffer that
+    /// is laid out anew takes it over without the processor.
+    #[test]
+    fn a_mesh_the_card_alone_has_is_not_lost() {
+        let mut r = Rng(31);
+        let mut m = Model::new();
+        for id in 1..=6 {
+            let g = mesh(&mut r, id);
+            let u = uv1(&mut r, g.vertices.len());
+            m.set(id, g, u, vec![]);
+        }
+        m.upload(0);
+        assert!(m.meshes.values().all(|g| g.away()) && m.uv1.values().all(|u| u.away()));
+        let shown = std::mem::take(&mut m.meshes.get_mut(&3).unwrap().transforms);
+        // (no room to spare: the buffers grow)
+        let g = mesh(&mut r, 7);
+        let bytes = (g.vertices.len() * 32 + g.indices.len() * 4) as u64;
+        m.set(7, g, vec![], vec![]);
+        let (ranges, p) = m.upload(0);
+        assert_eq!((m.written, m.fetched), (bytes, 0));
+        m.check(&ranges, p, &[GpuMaterial::default(); 4], 1);
+        m.meshes.get_mut(&3).unwrap().transforms = shown;
+        let (ranges, p) = m.upload(0);
+        assert_eq!((m.written, m.fetched), (0, 0));
+        m.check(&ranges, p, &[GpuMaterial::default(); 4], 2);
+        // masked beside another of its shape: a place of its own, written from what is read back
+        let g = m.full(3);
+        m.set(8, g, vec![], vec![]);
+        m.upload(0);
+        assert_eq!((m.written, m.fetched), (0, 0));
+        let n = m.meshes[&8].vertices.len();
+        m.meshes.get_mut(&8).unwrap().mask_shade = vec![EDITED; n];
+        let (ranges, p) = m.upload(0);
+        assert!(m.fetched == 1 && m.written > 0);
+        m.check(&ranges, p, &[GpuMaterial::default(); 4], 3);
+        m.lose_buffers();
+        let (ranges, p) = m.upload(0);
+        m.check(&ranges, p, &[GpuMaterial::default(); 4], 4);
     }
 
     fn many(n: u64) -> (Model, Rng) {
@@ -1287,7 +1622,7 @@ mod tests {
         m.upload(SPARE_MAX);
         assert_eq!((m.written, m.built), (0, 0));
         // another material of the same class: nothing; of the other class: its BLAS alone
-        let mut g = m.meshes[&9].clone();
+        let mut g = m.full(9);
         g.material_id ^= 1;
         m.set(9, g.clone(), vec![], vec![]);
         m.upload(SPARE_MAX);
@@ -1297,7 +1632,7 @@ mod tests {
         m.upload(SPARE_MAX);
         assert_eq!((m.written, m.built), (0, 1));
         // deleted, and put back by an undo (a new id): its own bytes, into the room it left
-        let g = m.meshes[&40].clone();
+        let g = m.full(40);
         let place_at = |m: &Model, id: u64| m.geo.place_of.get(&id).and_then(|&p| m.geo.rooms[0].off(p));
         let (bytes, at) = (size(&g), place_at(&m, 40));
         m.remove(40);
@@ -1315,7 +1650,7 @@ mod tests {
     fn a_duplicate_writes_no_geometry_and_builds_no_blas() {
         for gone_first in [true, false] {
             let (mut m, mut r) = many(3000);
-            let mut g = m.meshes[&70].clone();
+            let mut g = m.full(70);
             g.transforms.push(place(&mut r));
             if gone_first {
                 m.remove(70);
@@ -1334,16 +1669,65 @@ mod tests {
             m.upload(SPARE_MAX);
             assert_eq!((m.written, m.built, m.rows), (0, 0, 1));
             // one of them sculpted: it alone gets a place and a BLAS, the other keeps what it had
-            m.meshes.get_mut(&3002).unwrap().vertices[0].pos[1] = EDITED;
-            m.stamps.mesh_moved(3002);
-            m.written_in.insert(3002);
+            m.sculpt(3002, EDITED);
             m.upload(SPARE_MAX);
             assert_eq!((m.written, m.built), ((g.vertices.len() * 32 + g.indices.len() * 4) as u64, 1));
             assert_eq!(m.blases.len(), 3001);
             // nothing is held for shapes that are gone
             m.stamps.settled();
-            assert_eq!((m.stamps.parked.len(), m.stamps.by_hash.len()), (0, 3000));
+            assert_eq!((m.stamps.hash_of.len(), m.stamps.by_hash.len()), (3000, 3000));
         }
+    }
+
+    /// Items of one shape share one mesh and one BLAS and are told apart in the id passes all the same, by numbers that
+    /// don't depend on where a device put their instances.
+    #[test]
+    fn items_of_one_shape_are_numbered_and_share_a_mesh() {
+        let (mut m, mut r) = many(6);
+        for (id, more) in [(2, 3), (4, 1)] {
+            let to = &mut m.meshes.get_mut(&id).unwrap().transforms;
+            to.extend((0..more).map(|_| place(&mut r)));
+        }
+        // the shared shape is the 2nd mesh; the 4th is a scatter: its copies are one thing
+        m.items = HashSet::from([2]);
+        let (ranges, p) = m.upload(SPARE_MAX);
+        assert_eq!((ranges.len(), m.written, m.built), (6, 0, 0));
+        assert_eq!(shown_items(&ranges, &m.items).collect::<Vec<_>>(), [(2, 0), (2, 1), (2, 2), (2, 3)]);
+        let mats = [GpuMaterial::default(); 4];
+        let slots = m.geo.slot_count(p);
+        // what common.slang shownId writes for a hit on each instance, slot by slot
+        let hits = |gpu: &[GpuInstance], ranges: &[MeshRange]| -> Vec<u32> {
+            let of = |r: &MeshRange| (r.inst_off..r.inst_off + r.inst_cnt).collect::<Vec<_>>();
+            ranges
+                .iter()
+                .flat_map(of)
+                .map(|slot| {
+                    let i = &gpu[slot as usize];
+                    let items = i.normal_row1[3] as u32 & crate::renderer::INSTANCE_FLAG_ITEMS != 0;
+                    if items { slot } else { SHOWN_OBJECT | (i.object_id & OBJECT_ID_MASK) }
+                })
+                .collect()
+        };
+        let object = |id: u32| SHOWN_OBJECT | id;
+        let want = [object(1), 0, 1, 2, 3, object(3), object(4), object(4), object(5), object(6)];
+        let px = |id: u32| [f32::from_bits(id), 7.0, f32::from_bits(id), 0.5];
+        let numbered = |ranges: &[MeshRange], ids: &[u32], slots: u32| {
+            let mut first: Vec<f32> = ids.iter().chain(&[u32::MAX]).flat_map(|&id| px(id)).collect();
+            let mut rank: Vec<f32> = ids.iter().map(|id| id + 1).chain([0]).flat_map(px).collect();
+            number_ids(ranges, &m.items, slots, Some(&mut first), std::iter::once(&mut rank[..]));
+            let got: Vec<u32> = first.chunks(4).map(|p| p[0].to_bits()).collect();
+            let ranks: Vec<u32> = rank.chunks(4).map(|p| p[0].to_bits()).collect();
+            assert!(rank.chunks(4).all(|p| p[0].to_bits() == p[2].to_bits() && p[1] == 7.0 && p[3] == 0.5));
+            assert_eq!((got.last(), ranks.last()), (Some(&u32::MAX), Some(&0)), "nothing there stays nothing");
+            assert!(got.iter().zip(&ranks).all(|(g, r)| g.wrapping_add(1) == *r));
+            got[..ids.len()].to_vec()
+        };
+        let (gpu, _) = m.lists(&ranges, p, &mats);
+        assert_eq!(numbered(&ranges, &hits(&gpu, &ranges), slots), want);
+        // another device, whose instances lie elsewhere
+        let turned: Vec<MeshRange> = ranges.iter().map(|r| MeshRange { inst_off: slots - r.inst_off - r.inst_cnt, ..*r }).collect();
+        let (gpu, _) = m.lists(&turned, p, &mats);
+        assert_eq!(numbered(&turned, &hits(&gpu, &turned), slots), want);
     }
 
     /// The masks written step by step equal the whole mask written at once, a freed place taken by another mesh too.
@@ -1385,8 +1769,8 @@ mod tests {
         let u = uv1(&mut r, g.vertices.len());
         m.set(1, g.clone(), u.clone(), vec![]);
         let mut hair = g.clone();
-        hair.vertices.clear();
-        hair.indices.clear();
+        hair.vertices = Held::default();
+        hair.indices = Held::default();
         m.set(2, hair.clone(), vec![], s.clone());
         let was = (m.stamps.of(1), m.stamps.of(2));
         m.set(1, g.clone(), u.clone(), vec![]);

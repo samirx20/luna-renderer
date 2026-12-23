@@ -238,12 +238,12 @@ bool lightTreePick(
     return false;
 }
 
-// One alias pick in a light-texture importance table (gLightGrid words, dome_alias.rs build_light_alias).
+// One alias pick in a light-texture importance table (gLightTables words, dome_alias.rs build_light_alias).
 uint lightAliasPick(uint offset, uint n, float u, out float uRemap) {
     float un = u * float(n);
     uint i = min(uint(un), n - 1u);
     float f = min(un - float(i), 0.99999994);
-    uint e = gLightGrid[offset + i];
+    uint e = gLightTables[offset + i];
     float q = float(e & 0xFFFFu) * (1.0 / 65535.0);
     if (f < q) {
         uRemap = min(f / max(q, 1e-7), 0.99999994);
@@ -254,24 +254,24 @@ uint lightAliasPick(uint offset, uint n, float u, out float uRemap) {
 }
 
 // Samples a point of a textured light's unit UV square in proportion to the texture's luminance: uv and its area
-// density over the unit square (1 = uniform). Table at gLightGrid[off]: W, H, row table, column tables, densities.
+// density over the unit square (1 = uniform). Table at gLightTables[off]: W, H, row table, column tables, densities.
 float2 lightTexPick(uint off, float2 u, out float dens) {
-    uint W = max(gLightGrid[off], 1u);
-    uint H = max(gLightGrid[off + 1u], 1u);
+    uint W = max(gLightTables[off], 1u);
+    uint H = max(gLightTables[off + 1u], 1u);
     float dy, dx;
     uint y = lightAliasPick(off + 2u, H, u.y, dy);
     uint x = lightAliasPick(off + 2u + H + y * W, W, u.x, dx);
-    dens = asfloat(gLightGrid[off + 2u + H + H * W + y * W + x]);
+    dens = asfloat(gLightTables[off + 2u + H + H * W + y * W + x]);
     return float2((float(x) + dx) / float(W), (float(y) + dy) / float(H));
 }
 
 // The area density (over the unit square) the table samples uv with.
 float lightTexDensity(uint off, float2 uv) {
-    uint W = max(gLightGrid[off], 1u);
-    uint H = max(gLightGrid[off + 1u], 1u);
+    uint W = max(gLightTables[off], 1u);
+    uint H = max(gLightTables[off + 1u], 1u);
     uint x = min(uint(saturate(uv.x) * float(W)), W - 1u);
     uint y = min(uint(saturate(uv.y) * float(H)), H - 1u);
-    return asfloat(gLightGrid[off + 2u + H + H * W + y * W + x]);
+    return asfloat(gLightTables[off + 2u + H + H * W + y * W + x]);
 }
 
 // The light texture's linear RGB at uv (1 without a texture).
@@ -549,14 +549,14 @@ bool emissiveMeshSamplePointUv(GpuLight l, float2 u, out float3 sampleP, out flo
     uint hi = triCnt - 1u;
     while (lo < hi) {
         uint mid = (lo + hi) >> 1u;
-        if (asfloat(gLightGrid[cdfOff + mid]) < u.x) {
+        if (asfloat(gLightTables[cdfOff + mid]) < u.x) {
             lo = mid + 1u;
         } else {
             hi = mid;
         }
     }
-    float c0 = (lo > 0u) ? asfloat(gLightGrid[cdfOff + lo - 1u]) : 0.0;
-    float c1 = asfloat(gLightGrid[cdfOff + lo]);
+    float c0 = (lo > 0u) ? asfloat(gLightTables[cdfOff + lo - 1u]) : 0.0;
+    float c1 = asfloat(gLightTables[cdfOff + lo]);
     // Exact conditional remap preserves full 2D Sobol QMC stratification on the selected triangle!
     float u0 = clamp((u.x - c0) / max(c1 - c0, 1e-8), 0.0, 0.99999994);
     float u1 = u.y;

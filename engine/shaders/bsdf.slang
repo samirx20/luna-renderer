@@ -252,7 +252,7 @@ float3 cyclesBumpNormal(float3 N, float3 grad, float strength, float dist) {
     return (lo > 1e-8) ? (o / lo) : N;
 }
 
-EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleSalt = 0u) {
+RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleSalt = 0u) {
     EvalMaterial m = (EvalMaterial)0;
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
     GpuMaterial gm = gMaterials[hit.materialIdx];
@@ -1779,7 +1779,7 @@ BsdfEval evalTranslucentV(EvalMaterial m, BsdfViewData v, float3 wi) {
     return res;
 }
 
-BsdfEval evalBsdf(EvalMaterial m, float3 wo, float3 wi) {
+RT_CALL BsdfEval evalBsdf(EvalMaterial m, float3 wo, float3 wi) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return evalHairBsdf(m, wo, wi);
 #endif
@@ -2155,7 +2155,7 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
     return s;
 }
 
-BsdfSample sampleBsdf(EvalMaterial m, float3 wo, bool frontFace, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0), float etaI_override = 0.0, float etaT_override = 0.0) {
+RT_CALL BsdfSample sampleBsdf(EvalMaterial m, float3 wo, bool frontFace, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0), float etaI_override = 0.0, float etaT_override = 0.0) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return sampleHairBsdf(m, wo, rng);
 #endif
