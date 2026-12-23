@@ -28,6 +28,7 @@ use crate::pipeline_cache::KernelFiles;
 use crate::raster_pipes::{surface_pipes, RasterMaker, RasterPipe, RasterPipes};
 use crate::raster_shadow::{ShadowGpu, ShadowSetup};
 use crate::scene_geometry::{mask_changes, MaskRun};
+use crate::two_sizes::{Turn, TwoSizes};
 use crate::vk_ctx::VkContext;
 
 const SPV_RASTER_ACCUM_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_accum_cs.spv"));
@@ -326,6 +327,8 @@ pub struct PassPlan {
     pub reflect: bool,
     /// Material mode GTAO + screen-space contact shadows over the finished colour target (fsGtao).
     pub gtao: bool,
+    /// Solid's Cavity over the finished colour target (fsCavity).
+    pub cavity: bool,
 }
 
 /// The passes of one raster frame; `None` in `Rendered` (the path tracer draws that).
@@ -354,6 +357,7 @@ pub fn plan_passes(
         needs_env: material,
         reflect: material && (host_flags & FLAG_REFLECT) != 0,
         gtao: material && (host_flags & FLAG_CAVITY) != 0,
+        cavity: mode == ViewMode::Solid && (host_flags & FLAG_CAVITY) != 0,
     })
 }
 
@@ -789,8 +793,7 @@ struct AccumGpu {
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
     pipe: vk::Pipeline,
-    mean: Option<GpuImage>,
-    /// The colour view the set names now.
+    /// The colour view the set names now, with its targets' mean (RasterTargets.mean).
     bound: Option<vk::ImageView>,
     /// Frames the mean holds (0: none; a new image holds none).
     filled: u32,
@@ -845,28 +848,29 @@ impl AccumGpu {
         }
         .map_err(|e| format!("smooth edges layout: {e}"))?;
         let pipe = crate::line_gpu::build_pipe(ctx, layout, SPV_RASTER_ACCUM_CS, "csRasterAccum")?;
-        Ok(Self { dsl, pool, set, layout, pipe, mean: None, bound: None, filled: 0 })
+        Ok(Self { dsl, pool, set, layout, pipe, bound: None, filled: 0 })
     }
 
-    /// Points the pass at `color` (RGBA32F storage, `w` x `h`) and makes the mean at that size (holding nothing).
+    /// Points the pass at the targets' colour (RGBA32F with storage use) and their mean, made here (holding nothing).
     /// The caller has no frame using it in flight (render_raster: after the renderer's wait_async).
-    fn bind(&mut self, ctx: &VkContext, color: vk::ImageView, w: u32, h: u32) -> Result<(), String> {
-        if self.mean.as_ref().map_or(true, |m| m.width != w || m.height != h) {
-            if let Some(old) = self.mean.take() {
-                old.destroy(ctx);
-            }
+    fn bind(&mut self, ctx: &VkContext, t: &mut RasterTargets) -> Result<(), String> {
+        let color = t.color.view;
+        if t.mean.is_none() {
             self.bound = None;
-            self.filled = 0;
-            let mean = GpuImage::new_2d(ctx, w, h, COLOR_FORMAT, vk::ImageUsageFlags::STORAGE, false)?;
-            ctx.submit_one_shot(|cmd| {
+            let mean = GpuImage::new_2d(ctx, t.width, t.height, COLOR_FORMAT, vk::ImageUsageFlags::STORAGE, false)?;
+            let made = ctx.submit_one_shot(|cmd| {
                 GpuImage::transition(ctx, cmd, mean.image, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
-            })?;
-            self.mean = Some(mean);
+            });
+            if let Err(e) = made {
+                mean.destroy(ctx);
+                return Err(e);
+            }
+            t.mean = Some(mean);
         }
         if self.bound == Some(color) {
             return Ok(());
         }
-        let mean_view = self.mean.as_ref().unwrap().view;
+        let mean_view = t.mean.as_ref().ok_or("no mean")?.view;
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = [color, mean_view]
             .iter()
             .map(|&v| [vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::GENERAL)])
@@ -883,7 +887,7 @@ impl AccumGpu {
             })
             .collect();
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
-        // a colour image made again (new targets): the mean is of frames no longer drawn into it, so it starts over
+        // other targets (new ones, or the other size's): the mean is of frames no longer drawn into it, so it starts over
         self.filled = 0;
         self.bound = Some(color);
         Ok(())
@@ -905,10 +909,7 @@ impl AccumGpu {
         dev.cmd_dispatch(cmd, w.div_ceil(8), h.div_ceil(8), 1);
     }
 
-    fn destroy(mut self, ctx: &VkContext) {
-        if let Some(m) = self.mean.take() {
-            m.destroy(ctx);
-        }
+    fn destroy(self, ctx: &VkContext) {
         unsafe {
             ctx.device.destroy_pipeline(self.pipe, None);
             ctx.device.destroy_pipeline_layout(self.layout, None);
@@ -1206,15 +1207,23 @@ struct RasterTargets {
     reflect: GpuImage,
     /// The finished colour as fsReflect reads it: made by the first frame that mirrors (record).
     color_copy: Option<GpuImage>,
+    /// The mean of the live view's smooth edges (AccumGpu): made by the first shared frame with them on.
+    mean: Option<GpuImage>,
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
     framebuffer: vk::Framebuffer,
-    /// Colour alone, for the passes over the finished picture (fsReflect, fsGtao).
+    /// Colour alone, for the passes over the finished picture (fsReflect, fsGtao, fsCavity).
     gtao_fb: vk::Framebuffer,
 }
 
 impl RasterTargets {
+    fn held_bytes(&self) -> u64 {
+        let made = [Some(&self.color), Some(&self.depth_out), Some(&self.pick), Some(&self.reflect), self.color_copy.as_ref(), self.mean.as_ref()];
+        // (and the depth buffer, D32)
+        made.into_iter().flatten().map(|i| i.alloc_size).sum::<u64>() + self.width as u64 * self.height as u64 * 4
+    }
+
     fn destroy(self, ctx: &VkContext) {
         unsafe {
             ctx.device.destroy_framebuffer(self.gtao_fb, None);
@@ -1227,8 +1236,8 @@ impl RasterTargets {
         self.depth_out.destroy(ctx);
         self.pick.destroy(ctx);
         self.reflect.destroy(ctx);
-        if let Some(c) = self.color_copy {
-            c.destroy(ctx);
+        for i in [self.color_copy, self.mean].into_iter().flatten() {
+            i.destroy(ctx);
         }
     }
 }
@@ -1255,6 +1264,8 @@ pub struct RasterState {
     env_key: Option<EnvKey>,
     env_layout_ready: bool,
     targets: Option<RasterTargets>,
+    /// Those of the view's other size (two_sizes.rs).
+    sizes: TwoSizes<RasterTargets>,
     /// A frame has been drawn into the current targets (pick reads need one).
     frame_valid: bool,
     /// That frame drew the Line Style (pick z = material, not triangle): never reused as a pick (pick_reusable).
@@ -1586,6 +1597,7 @@ impl RasterState {
             env_key: None,
             env_layout_ready: false,
             targets: None,
+            sizes: TwoSizes::default(),
             frame_valid: false,
             lined: false,
             pick_rb: None,
@@ -1619,7 +1631,7 @@ impl RasterState {
     /// Whether `record` with this dome will run the prefilter first (the atlas is stale or never made).
     /// The attachments let go (RtRenderer::rest; the caller has the device idle): `ensure_targets` makes them again.
     pub fn free_targets(&mut self, ctx: &VkContext) {
-        if let Some(t) = self.targets.take() {
+        for t in [self.targets.take(), self.sizes.take_by()].into_iter().flatten() {
             t.destroy(ctx);
         }
         if let Some(l) = self.line.take() {
@@ -1630,6 +1642,27 @@ impl RasterState {
         }
         self.outline.free(ctx);
         self.frame_valid = false;
+    }
+
+    /// The view's own size (None: no second size is kept); no frame in flight.
+    pub fn set_view_size(&mut self, ctx: &VkContext, full: Option<(u32, u32)>) {
+        if let Some(t) = self.sizes.set_full(full) {
+            t.destroy(ctx);
+        }
+        self.outline.set_view_size(ctx, full);
+    }
+
+    /// The other size's images go; no frame in flight.
+    pub fn drop_size_by(&mut self, ctx: &VkContext) {
+        if let Some(t) = self.sizes.take_by() {
+            t.destroy(ctx);
+        }
+        self.outline.drop_size_by(ctx);
+    }
+
+    /// Bytes of the other size's images.
+    pub fn held_by(&self) -> u64 {
+        self.sizes.by().map_or(0, |t| t.held_bytes()) + self.outline.held_by()
     }
 
     pub fn env_stale(&self, key: &EnvKey) -> bool {
@@ -1651,16 +1684,36 @@ impl RasterState {
         if !accum {
             if let Some(a) = self.accum.take() {
                 a.destroy(ctx);
+                if let Some(m) = self.targets.as_mut().and_then(|t| t.mean.take()) {
+                    m.destroy(ctx);
+                }
+                self.sizes.take_by().into_iter().for_each(|t| t.destroy(ctx));
             }
         }
         let storage = line || accum;
-        if self.targets.as_ref().map_or(false, |t| {
-            t.width == width && t.height == height && t.storage == storage
-        }) {
-            return Ok(());
+        // (made with or without storage use: another one is no use at any size)
+        if self.sizes.by().is_some_and(|t| t.storage != storage) {
+            self.sizes.take_by().into_iter().for_each(|t| t.destroy(ctx));
         }
-        if let Some(old) = self.targets.take() {
-            old.destroy(ctx);
+        if self.targets.as_ref().is_some_and(|t| t.storage != storage) {
+            self.targets.take().into_iter().for_each(|t| t.destroy(ctx));
+        }
+        let gone = match self.sizes.turn(&mut self.targets, (width.max(1), height.max(1)), |t| (t.width, t.height)) {
+            Turn::Same => return Ok(()),
+            Turn::Back => None,
+            Turn::Make(gone) => Some(gone),
+        };
+        self.frame_valid = false;
+        let Some(gone) = gone else {
+            if let Some(t) = self.targets.as_ref() {
+                self.point_at(ctx, t);
+            }
+            return Ok(());
+        };
+        gone.into_iter().for_each(|t| t.destroy(ctx));
+        // (a view made next may be given the handle of one just gone)
+        if let Some(a) = self.accum.as_mut() {
+            a.bound = None;
         }
         // the Line Style turned off: its pass and scratch go too (made again by the next frame that draws lines)
         if !line {
@@ -1668,7 +1721,6 @@ impl RasterState {
                 l.destroy(ctx);
             }
         }
-        self.frame_valid = false;
         let w = width.max(1);
         let h = height.max(1);
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -1708,16 +1760,38 @@ impl RasterState {
             .layers(1);
         let gtao_fb = unsafe { ctx.device.create_framebuffer(&gtao_fb_ci, None) }
             .map_err(|e| format!("raster create_framebuffer(gtao): {e}"))?;
+        let made = RasterTargets {
+            width: w,
+            height: h,
+            storage,
+            color,
+            depth_out,
+            pick,
+            reflect,
+            color_copy: None,
+            mean: None,
+            depth_image,
+            depth_memory,
+            depth_view,
+            framebuffer,
+            gtao_fb,
+        };
+        self.point_at(ctx, &made);
+        self.targets = Some(made);
+        Ok(())
+    }
 
+    /// The set names these targets' images. No frame in flight.
+    fn point_at(&self, ctx: &VkContext, t: &RasterTargets) {
         let input = |view: vk::ImageView, layout: vk::ImageLayout| {
             [vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(layout)]
         };
-        let i_depth = input(depth_out.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let i_pick = input(pick.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let i_color = input(color.view, vk::ImageLayout::GENERAL);
-        let i_reflect = input(reflect.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let i_depth = input(t.depth_out.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let i_pick = input(t.pick.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let i_color = input(t.color.view, vk::ImageLayout::GENERAL);
+        let i_reflect = input(t.reflect.view, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(6);
         for (binding, info) in [
             (B_IN_DEPTH, &i_depth),
@@ -1742,23 +1816,22 @@ impl RasterState {
             );
         }
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        if let Some(copy) = t.color_copy.as_ref() {
+            self.point_at_copy(ctx, copy);
+        }
+    }
 
-        self.targets = Some(RasterTargets {
-            width: w,
-            height: h,
-            storage,
-            color,
-            depth_out,
-            pick,
-            reflect,
-            color_copy: None,
-            depth_image,
-            depth_memory,
-            depth_view,
-            framebuffer,
-            gtao_fb,
-        });
-        Ok(())
+    /// The set names the finished colour's copy.
+    fn point_at_copy(&self, ctx: &VkContext, copy: &GpuImage) {
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(copy.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(self.desc_set)
+            .dst_binding(B_SAMPLED_COLOR)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&info)];
+        unsafe { ctx.device.update_descriptor_sets(&write, &[]) };
     }
 
     /// Per-vertex clay mask shades, where their meshes lie in the vertex buffer of `cap` vertices (none = no mesh has
@@ -1998,13 +2071,7 @@ impl RasterState {
 
     /// Bytes on the card: (the view's own images, the shadow maps).
     pub fn held_bytes(&self) -> (u64, u64) {
-        let view = self.targets.as_ref().map_or(0, |t| {
-            let made = [Some(&t.color), Some(&t.depth_out), Some(&t.pick), Some(&t.reflect), t.color_copy.as_ref()];
-            // (and the depth buffer, D32)
-            made.into_iter().flatten().map(|i| i.alloc_size).sum::<u64>() + t.width as u64 * t.height as u64 * 4
-        });
-        let mean = self.accum.as_ref().and_then(|a| a.mean.as_ref()).map_or(0, |m| m.alloc_size);
-        (view + mean, self.shadow.bytes())
+        (self.targets.as_ref().map_or(0, |t| t.held_bytes()), self.shadow.bytes())
     }
 
     /// The shadow maps hold nothing trustworthy (a frame that was to draw them failed): all drawn again next time.
@@ -2314,7 +2381,7 @@ impl RasterState {
                 dev.cmd_end_render_pass(cmd);
             }
 
-            if plan.reflect || plan.gtao {
+            if plan.reflect || plan.gtao || plan.cavity {
                 self.record_over(ctx, cmd, t, area, &viewport, &plan);
             }
 
@@ -2472,21 +2539,15 @@ impl RasterState {
 
     /// The finished colour's copy (fsReflect reads it while it writes the colour), in the current targets.
     fn ensure_color_copy(&mut self, ctx: &VkContext) -> Result<(), String> {
-        let Some(t) = self.targets.as_mut().filter(|t| t.color_copy.is_none()) else {
+        let Some((w, h)) = self.targets.as_ref().filter(|t| t.color_copy.is_none()).map(|t| (t.width, t.height)) else {
             return Ok(());
         };
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
-        let copy = GpuImage::new_2d(ctx, t.width, t.height, COLOR_FORMAT, usage, false)?;
-        let info = [vk::DescriptorImageInfo::default()
-            .image_view(copy.view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-        let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.desc_set)
-            .dst_binding(B_SAMPLED_COLOR)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(&info)];
-        unsafe { ctx.device.update_descriptor_sets(&write, &[]) };
-        t.color_copy = Some(copy);
+        let copy = GpuImage::new_2d(ctx, w, h, COLOR_FORMAT, usage, false)?;
+        self.point_at_copy(ctx, &copy);
+        if let Some(t) = self.targets.as_mut() {
+            t.color_copy = Some(copy);
+        }
         Ok(())
     }
 
@@ -2560,8 +2621,9 @@ impl RasterState {
     }
 
     /// The passes over the finished attachments (TRANSFER_SRC after the main render pass): reflections in the picture
-    /// (fsReflect, from a copy of the colour), then Material-mode GTAO + screen-space contact shadows (fsGtao).
-    /// Transitions depth_out, pick and reflect to SHADER_READ_ONLY_OPTIMAL, changes the colour in place via gtao_pass,
+    /// (fsReflect, from a copy of the colour), then Material-mode GTAO + screen-space contact shadows (fsGtao)
+    /// or Solid's Cavity (fsCavity). Transitions depth_out, pick and reflect to SHADER_READ_ONLY_OPTIMAL, changes the
+    /// colour in place via gtao_pass,
     /// then restores TRANSFER_SRC_OPTIMAL for Line Style / copies out / pick readback.
     unsafe fn record_over(
         &self,
@@ -2648,6 +2710,9 @@ impl RasterState {
         }
         if plan.gtao {
             over(self.pipes.get(RasterPipe::Gtao));
+        }
+        if plan.cavity {
+            over(self.pipes.get(RasterPipe::Cavity));
         }
         let back = [
             barrier(t.depth_out.image, false),
@@ -2737,10 +2802,10 @@ impl RasterState {
                 }
             }
         }
-        let (Some(t), Some(acc)) = (self.targets.as_ref(), self.accum.as_mut()) else {
+        let (Some(t), Some(acc)) = (self.targets.as_mut(), self.accum.as_mut()) else {
             return None;
         };
-        if let Err(e) = acc.bind(ctx, t.color.view, t.width, t.height) {
+        if let Err(e) = acc.bind(ctx, t) {
             eprintln!("[rostrum-rt] Luna Raster smooth edges: {e}");
             return None;
         }
@@ -2941,7 +3006,7 @@ impl RasterState {
 
     pub fn destroy(mut self, ctx: &VkContext) {
         self.pipes.destroy(); // (before the layout and the passes its workers make them with)
-        if let Some(t) = self.targets.take() {
+        for t in [self.targets.take(), self.sizes.take_by()].into_iter().flatten() {
             t.destroy(ctx);
         }
         self.shadow.destroy(ctx);
@@ -3650,7 +3715,7 @@ mod tests {
     /// Every binding raster.slang's entry points reference (slangc -target spirv-asm, `Decorate .. Binding`):
     /// vsRaster 1 2 3 42 43, fsRaster 1 4 9 43, vsRibbon 1 43 81, fsMaterial 1 2 3 4 5 6 8 9 30 31 41 43 45 81 82 83,
     /// csPrefilterEnv 6 8 46, fsBackground 6 8 43 47, vsDecal 43 44, fsDecal 6 8 9 43 44 45 47 48 49, vsVolume 32 43,
-    /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59 62, fsReflect 6 8 43 45 56 57 58; the shadow maps (raster_shadow.slang): fsMaterial also
+    /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59 62, fsCavity 43 58 59, fsReflect 6 8 43 45 56 57 58; the shadow maps (raster_shadow.slang): fsMaterial also
     /// 60 61 62 63, vsShadow 1 2 3 5 63, vsShadowRibbon 1 5 63 81, fsShadow 4 9 31.
     const SHADER_BINDINGS: [u32; 32] = [
         1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 59, 60, 61, 62, 63, 81, 82, 83,
@@ -3668,6 +3733,19 @@ mod tests {
         let mut none = [PICK_NONE; 4];
         take_off_glass(&mut none);
         assert_eq!(none, [PICK_NONE; 4]);
+    }
+
+    #[test]
+    fn cavity_reads_the_finished_picture_and_no_triangles_own_steps() {
+        // a triangle thinner than a pixel carries its derivatives past its edges: dark dots on smooth clay
+        let src = include_str!("../shaders/raster.slang").replace("\r\n", "\n");
+        let body = |from: &str| {
+            let at = src.find(from).expect(from);
+            src[at..at + src[at..].find("\n}\n").expect("its end")].to_string()
+        };
+        assert!(!body("FsOut fsRaster(").contains("FLAG_CAVITY"), "Solid's own shader leaves it to the pass");
+        let cavity = body("float4 fsCavity(");
+        assert!(cavity.contains("cavityNeighbour(") && !cavity.contains("ddx") && !cavity.contains("ddy"));
     }
 
     #[test]
@@ -3803,11 +3881,14 @@ mod tests {
         assert!(m.needs_env && !m.reflect && !m.gtao);
         assert!(plan_passes(ViewMode::Material, FLAG_REFLECT, 0, 0, 0, false).unwrap().reflect);
         let m_ao = plan_passes(ViewMode::Material, FLAG_CAVITY, 0, 0, 0, false).unwrap();
-        assert!(m_ao.gtao);
+        assert!(m_ao.gtao && !m_ao.cavity);
         let s = plan_passes(ViewMode::Solid, FLAG_XRAY | FLAG_CAVITY | FLAG_REFLECT, 0, 0, 0, true).unwrap();
         // solid stays on fsRaster, ignores X-ray (a wireframe flag), never prefilters, draws the dome or runs fsGtao
         assert_eq!(s.surface, SurfacePipe::Opaque);
         assert!(!s.needs_env && !s.background && !s.gtao && !s.reflect);
+        // Cavity is its own pass there, and a Solid view without it runs none
+        assert!(s.cavity && !plan_passes(ViewMode::Solid, 0, 0, 0, 0, true).unwrap().cavity);
+        assert!(!plan_passes(ViewMode::Wireframe, FLAG_CAVITY, 0, 0, 0, false).unwrap().cavity);
         let w = plan_passes(ViewMode::Wireframe, 0, 0, 0, 0, false).unwrap();
         assert_eq!(w.surface, SurfacePipe::Opaque);
         let x = plan_passes(ViewMode::Wireframe, FLAG_XRAY, 0, 0, 0, false).unwrap();

@@ -25,6 +25,17 @@ impl RtRenderer {
         self.rigs.as_mut()
     }
 
+    /// The kernels that bend a skinned mesh and lay the hair on it, made as the window starts: made with the first of each,
+    /// they were a part of a character's first picture.
+    pub(super) fn bending_ahead(&mut self) {
+        let t = std::time::Instant::now();
+        self.rigs();
+        self.ensure_rider();
+        if perf_info_on() {
+            eprintln!("perf-info 3d rt.bending kernels made ahead {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+
     /// The host's number of the rig held as `rig` (None: none).
     pub fn rig_key(&self, rig: u64) -> Option<u64> {
         self.rigs.as_ref().and_then(|r| r.desc(rig)).map(|d| d.key)
@@ -44,12 +55,20 @@ impl RtRenderer {
             return true;
         }
         self.drop_rig(rig);
+        let t = std::time::Instant::now();
         if self.rigs().is_none() {
             return false;
         }
+        let (kernels, points) = (t.elapsed(), desc.points);
         let Some(rigs) = self.rigs.as_mut() else { return false };
         match rigs.set(&self.ctx, rig, desc) {
-            Ok(()) => true,
+            Ok(()) => {
+                if perf_info_on() {
+                    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+                    eprintln!("perf-info 3d rt.rig {rig} of {points} points on the card {:.0} ms (its kernels {:.0})", ms(t.elapsed()), ms(kernels));
+                }
+                true
+            }
             Err(e) => {
                 eprintln!("[rostrum-rt] {e}; this mesh is bent by the host");
                 false

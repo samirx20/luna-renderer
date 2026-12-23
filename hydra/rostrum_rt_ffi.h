@@ -152,6 +152,22 @@ int32_t rt_set_mesh(
     const float* transforms_col_major_f32,
     uint32_t transform_count
 );
+// A clay to be sent in shares: rt_set_mesh of a mesh this large with nothing in it yet (every triangle three times vertex
+// 0), box = lo xyz, hi xyz round all that will come. rt_patch_mesh fills it, from the next frame on. 0 = not here (no ray
+// tracing, several cards): send it whole.
+int32_t rt_set_mesh_blank(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    uint32_t vertex_count,
+    uint32_t index_count,
+    const float* box,
+    uint32_t material_id,
+    uint32_t object_id,
+    const float* display_rgb,
+    int32_t opaque,
+    const float* transforms_col_major_f32,
+    uint32_t transform_count
+);
 // What rt_set_mesh says of a mesh beside its triangles, for one the engine has: another material, class, colour or places.
 // All else that was sent for it stays. 0 = no such mesh: it must be sent.
 int32_t rt_set_mesh_look(
@@ -239,8 +255,9 @@ int32_t rt_clay_run(
     uint64_t data_bytes,
     const RtClayDraw* draw
 );
-// 1 = the last stroke couldn't be shown whole (known a frame or two after it ran)
-int32_t rt_clay_refused(RtRenderer* ptr, uint64_t mesh_id);
+// 1 = the last stroke couldn't be shown whole (known a frame or two after it ran). `used`: the vertices and triangles its
+// bricks have (0, 0 till a picture of them is done); more than the range's: some weren't drawn, and it is to grow
+int32_t rt_clay_refused(RtRenderer* ptr, uint64_t mesh_id, uint32_t used[2]);
 // Luna M5 Slice E: each instance's shutter-open (t0) / shutter-close (t1) transform, 16 column-major floats per
 // instance each; count = the mesh's instance count (0 / null clears). 1 = taken, 0 = no such mesh / wrong count.
 int32_t rt_set_mesh_motion_transforms(
@@ -921,5 +938,19 @@ void rt_prewarm_shaders(RtRenderer* ptr);
 // for Material). 0: it waits.
 void rt_set_no_wait(RtRenderer* ptr, int32_t on);
 int32_t rt_kernels_pending(const RtRenderer* ptr);
+// 1: a moving Rendered view would draw nothing now, its kernels were still being compiled at the last frame.
+int32_t rt_moving_waits(const RtRenderer* ptr);
+// A still Rendered view of the window's (rt_set_no_wait, shared pictures) is made better a share of a frame at a time
+// (engine renderer/still.rs). rt_set_picture_shown 1: the window still shows the last picture of the very ask that comes
+// next, so one is drawn only when it is better; else rt_render_interactive returns 1 with rt_still_refining 1 and no
+// picture (nothing is signalled): ask again. rt_still_progress: its samples, of how many (equal: done); 0: not refined.
+void rt_set_picture_shown(RtRenderer* ptr, int32_t on);
+// The size of the window's own view, whose moving pictures may be asked for smaller: what both sizes are drawn into is kept,
+// so that a gesture's first picture and the one after it make nothing (engine two_sizes.rs). 0, 0: nothing is kept.
+void rt_set_view_size(RtRenderer* ptr, uint32_t width, uint32_t height);
+// The size of the shared images kept beside the last picture's: a view keeps its import of those too, and no others. 0: none.
+int32_t rt_kept_size(const RtRenderer* ptr, uint32_t* width, uint32_t* height);
+int32_t rt_still_refining(const RtRenderer* ptr);
+int32_t rt_still_progress(const RtRenderer* ptr, uint32_t* samples, uint32_t* of);
 
 }  // extern "C"

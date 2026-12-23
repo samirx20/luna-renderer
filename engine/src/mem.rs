@@ -667,6 +667,34 @@ impl GpuBuffer {
         })
     }
 
+    /// Zeros into `runs` (byte offset, bytes, both whole words), by the card itself. As `write_runs` else.
+    pub fn write_zeros(&self, ctx: &VkContext, runs: &[(u64, u64)]) -> Result<(), String> {
+        if runs.iter().any(|&(at, n)| at + n > self.size || at % 4 != 0 || n % 4 != 0) {
+            return Err(format!("write_zeros: a run past a buffer of {}, or of part of a word", self.size));
+        }
+        let runs: Vec<(u64, u64)> = runs.iter().copied().filter(|r| r.1 > 0).collect();
+        if !self.mapped.is_null() {
+            for &(at, n) in &runs {
+                unsafe { std::ptr::write_bytes(self.mapped.add(at as usize), 0, n as usize) };
+            }
+            return Ok(());
+        }
+        if runs.is_empty() {
+            return Ok(());
+        }
+        ctx.submit_one_shot(|cmd| unsafe {
+            for &(at, n) in &runs {
+                ctx.device.cmd_fill_buffer(cmd, self.buffer, at, n, 0);
+            }
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+            ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+        })
+    }
+
     /// As `write_runs` in one copy, without waiting for it: the queue runs it after every frame already submitted and
     /// before every later one (the barriers), and the context frees the staging memory once it is done. The buffer is
     /// freed only after `wait_in_flight`, which the copy is under.

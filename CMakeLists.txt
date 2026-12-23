@@ -40,6 +40,8 @@ target_link_libraries(hdRostrumRT PRIVATE
 
 install(TARGETS hdRostrumRT RUNTIME DESTINATION .)
 install(FILES ${RT_LIB_DIR}/rostrum_rt.dll DESTINATION .)
+# compiles Luna's kernels in a process of its own (engine/src/kernel_helper.rs); it loads the DLL from its own folder
+install(PROGRAMS ${RT_LIB_DIR}/luna_kernels.exe DESTINATION .)
 install(FILES resources/plugInfo.json DESTINATION hdRostrumRT/resources)
 install(FILES plugInfo.root.json DESTINATION . RENAME plugInfo.json)
 

@@ -392,7 +392,8 @@ impl Stamps {
     ) -> bool {
         let was = self.of(id);
         // (strands have no triangles to share)
-        let hash = (!new.vertices.is_empty() && !new.indices.is_empty()).then(|| shape_hash(new));
+        // (nor has one that is blank yet: another as large is another clay)
+        let hash = (!new.vertices.is_empty() && !new.indices.is_empty() && !new.blank()).then(|| shape_hash(new));
         // one changed in place since it was sent has no number, but is here still (or is another one)
         let same = match (self.hash_of.get(&was.mesh), hash) {
             (Some(o), Some(n)) => *o == n,
@@ -832,7 +833,7 @@ impl SceneGeometry {
                     if scene.uv1[&key].away() {
                         out.push((Stream::Uv1, key));
                     }
-                } else if scene.meshes[&self.owner[&key]].away() {
+                } else if scene.meshes.get(&self.owner[&key]).is_some_and(|m| m.away() && !m.blank()) {
                     out.push((Stream::Vertices, self.owner[&key]));
                 }
             }
@@ -954,6 +955,16 @@ impl SceneGeometry {
             });
         }
         (out, placeholder)
+    }
+
+    /// Where one written key's zeros go in the buffer, and how many bytes; None: it has bytes of its own (`bytes`).
+    pub fn blank(&self, scene: &Scene, s: Stream, key: u64) -> Option<(u64, u64)> {
+        if key == PLACEHOLDER || !matches!(s, Stream::Vertices | Stream::Indices) {
+            return None;
+        }
+        let m = scene.meshes.get(self.owner.get(&key)?).filter(|m| m.blank())?;
+        let len = if s == Stream::Vertices { m.vertices.len() } else { m.indices.len() };
+        Some((self.rooms[s as usize].off(key)? as u64 * s.unit(), len as u64 * s.unit()))
     }
 
     /// The bytes of one written key, and where they go in the buffer.

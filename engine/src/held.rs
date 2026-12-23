@@ -3,26 +3,36 @@
 //!
 //! Standard: a game engine's static mesh has no processor copy after its upload; Unreal keeps one only where a mesh asks.
 
-/// `len` elements, here or away.
+/// `len` elements, here or away; `blank`: away, all zeros and not on the card yet.
 #[derive(Clone, Debug)]
 pub struct Held<T> {
     here: Vec<T>,
     len: usize,
+    blank: bool,
 }
 
 impl<T> Default for Held<T> {
     fn default() -> Self {
-        Self { here: Vec::new(), len: 0 }
+        Self { here: Vec::new(), len: 0, blank: false }
     }
 }
 
 impl<T> From<Vec<T>> for Held<T> {
     fn from(here: Vec<T>) -> Self {
-        Self { len: here.len(), here }
+        Self { len: here.len(), here, blank: false }
     }
 }
 
 impl<T> Held<T> {
+    /// `len` zeros nobody wrote anywhere: the card clears its place for them.
+    pub fn zeros(len: usize) -> Self {
+        Self { here: Vec::new(), len, blank: len > 0 }
+    }
+
+    pub fn blank(&self) -> bool {
+        self.blank
+    }
+
     pub fn len(&self) -> usize {
         self.len
     }
@@ -51,6 +61,7 @@ impl<T> Held<T> {
 
     pub fn let_go(&mut self) {
         self.here = Vec::new();
+        self.blank = false;
     }
 
     /// False, nothing changed: not as many as it has.
@@ -58,6 +69,7 @@ impl<T> Held<T> {
         let fits = all.len() == self.len;
         if fits {
             self.here = all;
+            self.blank = false;
         }
         fits
     }
@@ -80,5 +92,16 @@ mod tests {
         let mut none = Held::<u32>::default();
         none.let_go();
         assert!(!none.away() && none.is_empty(), "nothing is never away");
+    }
+
+    #[test]
+    fn zeros_are_away_and_blank_until_the_card_has_them_or_they_come_here() {
+        let mut a = Held::<u32>::zeros(3);
+        assert!((a.len(), a.away(), a.blank(), a.bytes()) == (3, true, true, 0) && a.all().is_none());
+        let mut b = a.clone();
+        a.let_go();
+        assert!(a.away() && !a.blank(), "the card has them");
+        assert!(b.come_back(vec![0; 3]) && !b.blank() && !b.away());
+        assert!(!Held::<u32>::zeros(0).blank());
     }
 }

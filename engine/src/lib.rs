@@ -13,6 +13,9 @@ pub mod grab;
 pub mod groom_frames;
 pub mod held;
 pub mod kernel_bank;
+pub mod kernel_helper;
+pub mod put_by;
+pub mod two_sizes;
 pub mod level_store;
 pub mod light_tables;
 pub mod line_gpu;
@@ -366,6 +369,61 @@ pub unsafe extern "C" fn rt_set_mesh(
     })
 }
 
+/// `mesh_id` as a mesh of `vertex_count` / `index_count` zeros: a big clay's place, whose arrays come in shares over the next
+/// frames (rt_patch_mesh), inside `bounds` = lo xyz, hi xyz once they have. All else as rt_set_mesh. 1 = taken; 0 = nothing
+/// changed, this machine takes it whole (rt_set_mesh).
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_blank(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    vertex_count: u32,
+    index_count: u32,
+    bounds: *const f32,
+    material_id: u32,
+    object_id: u32,
+    display_rgb: *const f32,
+    opaque: i32,
+    transforms_col_major_f32: *const f32,
+    transform_count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_blank", 0, || {
+        if ptr.is_null()
+            || vertex_count == 0
+            || index_count == 0
+            || bounds.is_null()
+            || display_rgb.is_null()
+            || transforms_col_major_f32.is_null()
+            || transform_count == 0
+        {
+            return 0;
+        }
+        let r = &mut *ptr;
+        let raw = std::slice::from_raw_parts(transforms_col_major_f32, transform_count as usize * 16);
+        let transforms: Vec<Mat4> = raw.chunks_exact(16).map(Mat4::from_cols_slice).collect();
+        let (obj_id_tagged, ray_mask) = mesh_flags(object_id, opaque);
+        let mesh = MeshCpu {
+            vertices: held::Held::zeros(vertex_count as usize),
+            indices: held::Held::zeros(index_count as usize),
+            card: 0,
+            material_id,
+            object_id: obj_id_tagged,
+            display_color: *(display_rgb as *const [f32; 3]),
+            opaque: (opaque & 1) != 0,
+            ray_mask,
+            prev_transforms: transforms.clone(),
+            transforms,
+            mask_shade: Vec::new(),
+        };
+        if !r.set_mesh_blank(mesh_id, mesh, *(bounds as *const [f32; 6])) {
+            return 0;
+        }
+        if (opaque & MESH_FLAG_PRIM_COLOR) != 0 {
+            r.set_mesh_prim_color(mesh_id, true);
+        }
+        1
+    })
+}
+
 /// What rt_set_mesh says of a mesh beside its triangles, for one the engine has: those, and all that was sent for it since,
 /// stay (MESH_FLAG_KEEP_CURVES says nothing here). 0: no such mesh, it must be sent.
 #[no_mangle]
@@ -552,10 +610,20 @@ pub unsafe extern "C" fn rt_clay_run(
     })
 }
 
-/// 1 = the clay's last stroke couldn't be shown whole (known a frame or two after).
+/// 1 = the clay's last stroke couldn't be shown whole (known a frame or two after). `used`: the vertices and triangles its
+/// bricks have (0 till a picture of them is done).
 #[no_mangle]
-pub unsafe extern "C" fn rt_clay_refused(ptr: *mut RtRenderer, mesh_id: u64) -> i32 {
-    ffi_guard("rt_clay_refused", 0, || if ptr.is_null() { 0 } else { i32::from((*ptr).clay_refused(mesh_id)) })
+pub unsafe extern "C" fn rt_clay_refused(ptr: *mut RtRenderer, mesh_id: u64, used: *mut u32) -> i32 {
+    ffi_guard("rt_clay_refused", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let (refused, has) = (*ptr).clay_refused(mesh_id);
+        if !used.is_null() {
+            std::ptr::copy_nonoverlapping(has.as_ptr(), used, 2);
+        }
+        i32::from(refused)
+    })
 }
 
 /// Luna M5 Slice E: each instance's shutter-open (`t0`) and shutter-close (`t1`) transform of a mesh already set,
@@ -2215,6 +2283,17 @@ pub unsafe extern "C" fn rt_prewarm_shaders(ptr: *mut RtRenderer) {
     })
 }
 
+/// The whole work of the program luna_kernels (kernel_helper.rs): compiles what its input asks for until that closes.
+#[no_mangle]
+pub unsafe extern "C" fn rt_kernel_helper(card: *const c_char, cache_key: *const c_char) -> i32 {
+    ffi_guard("rt_kernel_helper", 1, || {
+        if card.is_null() || cache_key.is_null() {
+            return 2;
+        }
+        kernel_helper::serve(&CStr::from_ptr(card).to_string_lossy(), &CStr::from_ptr(cache_key).to_string_lossy())
+    })
+}
+
 /// 1: the next `rt_render_interactive` is a window's: it never waits for a kernel still to compile, it refuses
 /// (`rt_kernels_pending`). 0: it waits (an agent's look). `rt_render_frame` always waits.
 #[no_mangle]
@@ -2231,6 +2310,68 @@ pub unsafe extern "C" fn rt_set_no_wait(ptr: *mut RtRenderer, on: i32) {
 #[no_mangle]
 pub unsafe extern "C" fn rt_kernels_pending(ptr: *const RtRenderer) -> i32 {
     ffi_guard("rt_kernels_pending", 0, || i32::from(!ptr.is_null() && (*ptr).kernels_pending))
+}
+
+/// 1 when a moving Rendered view would draw nothing now: its kernels were still being compiled at the last frame (a still
+/// one may be path traced meanwhile).
+#[no_mangle]
+pub unsafe extern "C" fn rt_moving_waits(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_moving_waits", 0, || i32::from(!ptr.is_null() && (*ptr).live_missing))
+}
+
+/// 1: the window still shows the last picture of the very ask that comes next (nothing asked differently since), so a still
+/// Rendered view draws one only when it is better (`rt_still_refining`). 0: it needs one.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_picture_shown(ptr: *mut RtRenderer, on: i32) {
+    ffi_guard("rt_set_picture_shown", (), || {
+        if !ptr.is_null() {
+            (*ptr).picture_shown = on != 0;
+        }
+    })
+}
+
+/// The size of the window's own view, whose moving pictures may be asked for smaller: what both sizes are drawn into is
+/// kept (two_sizes.rs). 0, 0: no such view, nothing is kept.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_view_size(ptr: *mut RtRenderer, width: u32, height: u32) {
+    ffi_guard("rt_set_view_size", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_view_size((width > 0 && height > 0).then_some((width, height)));
+        }
+    })
+}
+
+/// The size of the shared images kept beside the ones the last picture is in: a view keeps its import of those too, and
+/// of no others. 0: none.
+#[no_mangle]
+pub unsafe extern "C" fn rt_kept_size(ptr: *const RtRenderer, width: *mut u32, height: *mut u32) -> i32 {
+    ffi_guard("rt_kept_size", 0, || {
+        if ptr.is_null() || width.is_null() || height.is_null() {
+            return 0;
+        }
+        let Some((w, h)) = (*ptr).kept_size() else { return 0 };
+        (*width, *height) = (w, h);
+        1
+    })
+}
+
+/// 1 when the last `rt_render_interactive` (it returned 1) drew no picture, because the one shown is as good: ask again.
+#[no_mangle]
+pub unsafe extern "C" fn rt_still_refining(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_still_refining", 0, || i32::from(!ptr.is_null() && (*ptr).refining))
+}
+
+/// How far a still Rendered view is: its samples, of how many (equal once it is done). 0: it isn't being refined.
+#[no_mangle]
+pub unsafe extern "C" fn rt_still_progress(ptr: *const RtRenderer, samples: *mut u32, of: *mut u32) -> i32 {
+    ffi_guard("rt_still_progress", 0, || {
+        if ptr.is_null() || samples.is_null() || of.is_null() {
+            return 0;
+        }
+        let Some((at, all)) = (*ptr).still_progress() else { return 0 };
+        (*samples, *of) = (at, all);
+        1
+    })
 }
 
 #[no_mangle]

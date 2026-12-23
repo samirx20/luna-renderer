@@ -62,6 +62,10 @@ struct ClaySync {
     int32_t flags = 0;
     GfVec3f color{0.0f};
     size_t primvars = 0;  // a hash of the constant ones
+    // sent in shares (PatchClay): how far in the pool's vertices and indices, kAll once all of it is there
+    static constexpr uint32_t kAll = UINT32_MAX;
+    uint32_t vSent = kAll, iSent = kAll;
+    bool Whole() const { return vSent == kAll && iSent == kAll; }
     bool SameLook(ClaySync const &o) const
     {
         return surface == o.surface && material == o.material && flags == o.flags && color == o.color &&

@@ -490,7 +490,6 @@ FsOut fsRaster(VsOut i) {
     float3 Nv = normalize(mul(gRU.viewMat, float4(Nw, 0.0)).xyz);
     bool ortho = gRU.eyeOrtho.w > 0.5;
     float3 Vv = ortho ? float3(0.0, 0.0, 1.0) : normalize(-Pv);
-    float3 Ns = Nv;  // the surface's own side: what its curvature is read from (a flip inside a pixel block is no crease)
     float side = dot(Nv, Vv) < 0.0 ? -1.0 : 1.0;
     Nv *= side;  // double-sided: back faces lit as seen
 
@@ -509,21 +508,6 @@ FsOut fsRaster(VsOut i) {
         }
     }
     float3 lit = solidShade(base, mat.roughMetalIorSpec.x, Nv, Vv);
-
-    if ((flags & FLAG_CAVITY) != 0u && i.prim != PRIM_RIBBON) {
-        // Curvature from the shading normal's screen derivatives: > 0 convex (ridge), < 0 concave (valley), as the turn
-        // over one pixel of the view (worldPixel, not the surface's own step: that grows without end where it turns
-        // away). Faded out toward a silhouette, where the derivatives are the triangle's plane carried past its edge:
-        // they drew a dark and light pixel line round everything that no averaging smoothed. A ridge scales the
-        // surface's colour; it adds no light (0.25 added over a thin tube drew near-black paint as mid grey).
-        float3 dpx = ddx(Pv);
-        float3 dpy = ddy(Pv);
-        float3 dnx = ddx(Ns);
-        float3 dny = ddy(Ns);
-        float curv = 0.5 * side * (dot(dnx, dpx) / max(dot(dpx, dpx), 1e-12) + dot(dny, dpy) / max(dot(dpy, dpy), 1e-12));
-        float k = curv * worldPixel(length(Pv)) * 8.0 * gRU.tuning.z * smoothstep(0.25, 0.6, dot(Nv, Vv));
-        lit *= 1.0 - saturate(-k) * 0.6 + saturate(k) * 0.35;
-    }
 
     lit *= saturate(i.mask);  // clay sculpt mask (1 - darken * mask), primvars:rostrumMaskShade
     if ((flags & FLAG_FLIPPED) != 0u && seenFromBack(i, inst, Vw)) lit = flippedRed(lit);
@@ -1269,6 +1253,58 @@ float4 fsReflect(DeferredOut i) : SV_Target0 {
         front = false;
     }
     return float4(0.0);
+}
+
+// ---- Solid's Cavity (fsCavity): ridges lighter, valleys darker, from how the finished picture's normals turn from pixel
+// to pixel. (Standard: Blender's Workbench reads its curvature from the normal picture the same way.) A triangle's own
+// derivatives, read before, are carried past its edges: one much thinner than a pixel took a turn no surface has, and
+// drew a full-dark dot; rows of them stood on smooth clay. Multiplies the colour (a ridge adds no light: over a thin tube
+// that drew near-black paint as mid grey).
+
+// The view normal and the distance of a neighbour on the same surface; false: another thing's, a farther fold's, none.
+bool cavityNeighbour(int2 at, int2 dims, uint4 own, float ownZ, float reach, out float3 n) {
+    n = float3(0.0);
+    if (at.x < 0 || at.y < 0 || at.x >= dims.x || at.y >= dims.y) return false;
+    uint4 pk = gSampledPick.Load(int3(at, 0));
+    float3 nw;
+    if (pk.x != own.x || pk.y != own.y || !unpackDecalNormal(pk.w, nw)) return false;
+    if (abs(loadViewPos(at, gSampledDepth.Load(int3(at, 0))).z - ownZ) > reach) return false;
+    n = mul(gRU.viewMat, float4(nw, 0.0)).xyz;
+    return true;
+}
+
+[shader("fragment")]
+float4 fsCavity(DeferredOut i) : SV_Target0 {
+    int2 dims = int2(int(gRU.params.z), int(gRU.params.w));
+    int2 px = clamp(int2(i.pos.xy), int2(0, 0), dims - int2(1, 1));
+    float d = gSampledDepth.Load(int3(px, 0));
+    uint4 pk = gSampledPick.Load(int3(px, 0));
+    float3 Nw;
+    if (d >= 1.0 || (pk.x & (OBJ_TAG_HOLDOUT | 0x80000000u)) != 0u || !unpackDecalNormal(pk.w, Nw)) return float4(1.0);
+    float3 Pv = loadViewPos(px, d);
+    float3 Nv = normalize(mul(gRU.viewMat, float4(Nw, 0.0)).xyz);
+    float3 Vv = gRU.eyeOrtho.w > 0.5 ? float3(0.0, 0.0, 1.0) : normalize(-Pv);
+    // faded out toward a silhouette: the turn there is the outline's, and drew a line round everything
+    float seen = smoothstep(0.25, 0.6, dot(Nv, Vv));
+    if (seen <= 0.0) return float4(1.0);
+    float reach = 8.0 * worldPixel(length(Pv));  // (seen as steeply as 0.25, a surface goes 4 pixels away in one)
+    float up = loadViewPos(px + int2(0, 1), d).y > Pv.y ? 1.0 : -1.0;  // which way the next row lies in the view
+    float turn = 0.0;  // over a pixel along x and along y: 1 / the radius on a ball, in pixels, on each
+    for (int a = 0; a < 2; ++a) {
+        int2 step1 = a == 0 ? int2(1, 0) : int2(0, 1);
+        float way = a == 0 ? 1.0 : up;
+        float sum = 0.0, count = 0.0;
+        for (int side = -1; side <= 1; side += 2) {
+            float3 n;
+            if (!cavityNeighbour(px + step1 * side, dims, pk, Pv.z, reach, n)) continue;
+            sum += (n[a] - Nv[a]) * float(side) * way;
+            count += 1.0;
+        }
+        if (count > 0.0) turn += sum / count;
+    }
+    float k = 0.5 * turn * 8.0 * gRU.tuning.z * seen;
+    float shade = 1.0 - saturate(-k) * 0.6 + saturate(k) * 0.35;
+    return float4(shade, shade, shade, 1.0);
 }
 
 float gtaoSliceIntegral(float h1, float h2, float n) {

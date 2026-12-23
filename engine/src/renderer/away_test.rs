@@ -393,16 +393,16 @@ fn a_stroke_the_card_draws_is_never_taken_for_the_clays_own_triangles() {
         return;
     }
     // one brick of one triangle (brick_extract.comp's slot), and the list that names it
-    let mut slot = vec![0u32; 1924];
+    let mut slot = vec![0u32; 2308];
     (slot[0], slot[1]) = (3, 1);
     for k in 0..3 {
         slot[4 + k * 4..7 + k * 4].copy_from_slice(&[k as f32, 2.0, 3.0].map(f32::to_bits));
-        slot[772 + k] = k as u32;
+        slot[1540] |= (k as u32) << (10 * k);
     }
     slot.push(0);
     let data: Vec<u8> = bytemuck::cast_slice(&slot).to_vec();
     let op = |kind, id, bytes, data| ClayOp { kind, id, bytes, data, ..Default::default() };
-    let ops = [op(MAKE, 1, 7696, 0), op(MAKE, 2, 4, 0), op(WRITE, 1, 7696, 0), op(WRITE, 2, 4, 7696)];
+    let ops = [op(MAKE, 1, 9232, 0), op(MAKE, 2, 4, 0), op(WRITE, 1, 9232, 0), op(WRITE, 2, 4, 9232)];
     let draw = ClayDraw { mesh: 1, list: 2, bricks: 1, v_first, v_room: 8, t_first, t_room: 4, lo: [0.0, 2.0, 3.0], hi: [2.0, 2.0, 3.0] };
     assert!(r.clay_run(1, &ops, &data, &draw));
     let drawn = |r: &RtRenderer, id: u64| -> Vec<u32> {
@@ -433,6 +433,55 @@ fn a_stroke_the_card_draws_is_never_taken_for_the_clays_own_triangles() {
     r.rebuild_raster_geometry().unwrap();
     assert_eq!(drawn(&r, 1)[own..], new);
     assert_eq!(r.triangles_now(1).unwrap().1[own..], new, "its own triangles are read");
+}
+
+#[test]
+fn a_mesh_sent_in_shares_is_the_mesh_sent_whole() {
+    let Some(mut r) = renderer() else { return };
+    let (clay, other) = (sheet(0.0), sheet(1.0));
+    let blank = |id: u32, (v, i): &(Vec<GpuVertex>, Vec<u32>)| MeshCpu {
+        vertices: crate::held::Held::zeros(v.len()),
+        indices: crate::held::Held::zeros(i.len()),
+        ..mesh(id, &other)
+    };
+    let zeros = (vec![<GpuVertex as bytemuck::Zeroable>::zeroed(); clay.0.len()], vec![0u32; clay.1.len()]);
+    let share = |r: &mut RtRenderer, id: u64, v: (usize, usize), i: (usize, usize)| {
+        let run = |(from, to): (usize, usize)| if to > from { vec![(from as u32, (to - from) as u32)] } else { vec![] };
+        let (vat, iat) = (run(v), run(i));
+        let p = MeshPatch {
+            vertices: Runs { at: &vat, data: &clay.0[v.0..v.1] },
+            indices: Runs { at: &iat, data: &clay.1[i.0..i.1] },
+            shade: &[],
+        };
+        assert!(r.patch_mesh(id, &p));
+    };
+    r.set_mesh(2, mesh(2, &other));
+    r.rebuild_raster_geometry().unwrap();
+    assert!(r.set_mesh_blank(1, blank(1, &clay), box_of(&clay.0)));
+    assert!(!r.set_mesh_blank(3, mesh(3, &clay), box_of(&clay.0)), "one that has its triangles is set as any");
+    r.rebuild_raster_geometry().unwrap();
+    assert!(away(&r, 1) && !r.meshes[&1].blank(), "its place is the card's, cleared");
+    holds(&mut r, 1, &zeros, "nothing sent yet");
+    let (nv, ni) = (clay.0.len(), clay.1.len());
+    share(&mut r, 1, (0, 40), (0, 0));
+    r.rebuild_raster_geometry().unwrap();
+    share(&mut r, 1, (40, nv), (0, ni / 2));
+    // moved with an upload half way
+    r.set_mesh(4, mesh(4, &sheet(4.0)));
+    r.remove_mesh(2);
+    r.rebuild_raster_geometry().unwrap();
+    share(&mut r, 1, (0, 0), (ni / 2, ni));
+    r.rebuild_raster_geometry().unwrap();
+    assert!(away(&r, 1), "no copy of it was made here");
+    holds(&mut r, 1, &clay, "all of it sent");
+    assert_eq!(r.mesh_local_aabb[&1], (nv, box_of(&clay.0)));
+    // a share that comes before its place is on the card, and one read before it
+    assert!(r.set_mesh_blank(5, blank(5, &clay), box_of(&clay.0)));
+    share(&mut r, 5, (0, nv), (0, ni));
+    r.rebuild_raster_geometry().unwrap();
+    holds(&mut r, 5, &clay, "sent at once");
+    assert!(r.set_mesh_blank(6, blank(6, &clay), box_of(&clay.0)) && r.mesh_here(6));
+    assert!(same_bytes(r.meshes[&6].vertices.all().unwrap(), &zeros.0), "zeros, brought here");
 }
 
 #[test]

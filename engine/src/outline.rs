@@ -21,6 +21,7 @@ use crate::raster::{
     FRONT_DEPTH, PICK_ID_MASK,
 };
 use crate::raster_pipes::{create_graphics_pipe, BlendMode, DepthMode, PipeDesc, Stage};
+use crate::two_sizes::{Turn, TwoSizes};
 use crate::types::GpuMaterial;
 use crate::vk_ctx::VkContext;
 
@@ -255,6 +256,8 @@ pub struct Outline {
     /// [meshes, strands], depth-tested then X-ray
     pipes: [vk::Pipeline; 4],
     target: Option<Target>,
+    /// The view's other size's (two_sizes.rs).
+    sizes: TwoSizes<Target>,
     /// The mask on the processor (a view that can't share the card's memory).
     host: Option<GpuBuffer>,
     /// What the mask holds, None: nothing a frame may show.
@@ -296,6 +299,7 @@ impl Outline {
             layout: vk::PipelineLayout::null(),
             pipes: [vk::Pipeline::null(); 4],
             target: None,
+            sizes: TwoSizes::default(),
             host: None,
             drawn: None,
             copied: false,
@@ -469,14 +473,14 @@ impl Outline {
     }
 
     fn sized(&mut self, ctx: &VkContext, w: u32, h: u32, export: bool) -> Result<(), String> {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|t| t.mask.width == w && t.mask.height == h)
+        let gone = match self
+            .sizes
+            .turn(&mut self.target, (w, h), |t| (t.mask.width, t.mask.height))
         {
-            return Ok(());
-        }
-        self.free(ctx);
+            Turn::Same | Turn::Back => return Ok(()), // (the caller draws it again)
+            Turn::Make(gone) => gone,
+        };
+        gone.into_iter().for_each(|t| self.let_go(ctx, t));
         let mask = GpuImage::new_2d(ctx, w, h, MASK_FORMAT, MASK_USAGE, export)?;
         let depth = match unsafe { create_depth_image(ctx, w, h) } {
             Ok(d) => d,
@@ -522,19 +526,43 @@ impl Outline {
         made
     }
 
+    fn let_go(&self, ctx: &VkContext, t: Target) {
+        unsafe {
+            self.device.destroy_framebuffer(t.framebuffer, None);
+            self.device.destroy_image_view(t.depth.2, None);
+            self.device.destroy_image(t.depth.0, None);
+            self.device.free_memory(t.depth.1, None);
+        }
+        t.mask.destroy(ctx);
+    }
+
+    /// The view's own size (None: no second size is kept); no frame in flight.
+    pub fn set_view_size(&mut self, ctx: &VkContext, full: Option<(u32, u32)>) {
+        if let Some(t) = self.sizes.set_full(full) {
+            self.let_go(ctx, t);
+        }
+    }
+
+    pub fn drop_size_by(&mut self, ctx: &VkContext) {
+        if let Some(t) = self.sizes.take_by() {
+            self.let_go(ctx, t);
+        }
+    }
+
+    /// Bytes of the other size's mask and its depth (D32).
+    pub fn held_by(&self) -> u64 {
+        self.sizes
+            .by()
+            .map_or(0, |t| t.mask.alloc_size + t.mask.width as u64 * t.mask.height as u64 * 4)
+    }
+
     /// The pictures go (another size, or nobody looks at the view); no frame in flight.
     pub fn free(&mut self, ctx: &VkContext) {
         self.drawn = None;
         self.copied = false;
         self.job = None;
-        if let Some(t) = self.target.take() {
-            unsafe {
-                self.device.destroy_framebuffer(t.framebuffer, None);
-                self.device.destroy_image_view(t.depth.2, None);
-                self.device.destroy_image(t.depth.0, None);
-                self.device.free_memory(t.depth.1, None);
-            }
-            t.mask.destroy(ctx);
+        for t in [self.target.take(), self.sizes.take_by()].into_iter().flatten() {
+            self.let_go(ctx, t);
         }
         if let Some(b) = self.host.take() {
             b.destroy(ctx);
@@ -620,8 +648,11 @@ impl Outline {
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         }
         let copy = !ask.shared && !self.copied;
-        if copy && self.host.is_none() {
-            let size = w as u64 * h as u64 * 2;
+        let size = w as u64 * h as u64 * 2;
+        if copy && self.host.as_ref().map_or(true, |b| b.size < size) {
+            if let Some(b) = self.host.take() {
+                b.destroy(ctx);
+            }
             let plain =
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let to = vk::BufferUsageFlags::TRANSFER_DST;

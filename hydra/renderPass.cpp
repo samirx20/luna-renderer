@@ -763,13 +763,37 @@ void DisplaceClay(rostrum_clay::Surface const &s, RtMaterialData const &md, Udim
     }
 }
 
-// The runs a clay's pool changed since the engine's copy of it (`held`), sent; `now` = what it holds after. False: the
-// engine must be sent the whole of it. The caller holds the pool's lock.
-bool PatchClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, ClaySync const &held, ClaySync const &now)
+// A clay new to a view that may take several pictures for it comes this much at a time (a few ms to copy on a laptop)
+constexpr size_t kClayShare = size_t(8) << 20;
+
+size_t ClayBytes(rostrum_clay::Surface const &s)
+{
+    return s.vertices.size() * sizeof(RtGpuVertex) + s.indices.size() * sizeof(uint32_t);
+}
+
+// The runs a clay's pool changed since the engine's copy of it (`held`), sent; `now` = what it holds after. One sent in
+// shares gets its next (`shares`: the view can wait for it, and the clay is the one it was), or all that is left: its
+// vertices first, so no triangle comes before them. False: the engine must be sent the whole of it. The caller holds the
+// pool's lock.
+bool PatchClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, ClaySync const &held, ClaySync &now, bool shares)
 {
     rostrum_clay::Surface::Runs v, i;
     if (!s.Since(held.version, v, i)) return false;
     bool const shades = held.masked && now.masked;
+    if (!held.Whole()) {
+        size_t left = shares && held.version == now.version && held.masked == now.masked && !s.card.draw.bricks ? kClayShare : SIZE_MAX;
+        auto const next = [&left](rostrum_clay::Surface::Runs &runs, uint32_t from, size_t all, size_t unit) -> uint32_t {
+            // what changed past here comes with its share
+            for (auto &r : runs) r.second = std::min(r.second, from);
+            runs.erase(std::remove_if(runs.begin(), runs.end(), [](auto const &r) { return r.first >= r.second; }), runs.end());
+            size_t const n = std::min(all - std::min(all, size_t(from)), left / unit);
+            if (n) runs.emplace_back(from, uint32_t(from + n));
+            left -= n * unit;
+            return from + n >= all ? ClaySync::kAll : uint32_t(from + n);
+        };
+        now.vSent = next(v, held.vSent, s.vertices.size(), sizeof(RtGpuVertex));
+        now.iSent = now.vSent == ClaySync::kAll ? next(i, held.iSent, s.indices.size(), sizeof(uint32_t)) : held.iSent;
+    }
     if (!v.empty() || !i.empty()) {
         std::vector<uint32_t> vr, ir, idx;
         std::vector<RtGpuVertex> verts;
@@ -797,7 +821,7 @@ bool PatchClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, Clay
 void RunClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface &s)
 {
     rostrum_clay::Surface::Card &c = s.card;
-    if (c.by == rt && rt_clay_refused(rt, id)) c.refused = true;
+    if (c.by == rt && rt_clay_refused(rt, id, c.used)) c.refused = true;
     if (!c.changed) {
         if (c.draw.bricks && c.by != rt) c.refused = true;  // (a second engine draws the clay: it has no bricks)
         return;
@@ -1937,6 +1961,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     if (VtValue const *at = _delegate->SettingValue(rostrum_clay::kSetting); at && at->IsHolding<uint64_t>())
         clays = reinterpret_cast<rostrum_clay::Surfaces *>(uintptr_t(at->UncheckedGet<uint64_t>()));
     bool clayCardTold = false;
+    bool const clayShares = clays && _delegate->SettingBool("rostrum:rt:clay_shares", false);
 
     // 0. A picture overwritten at the same path (texture, light texture, sky HDRI) with no USD change: its users sync
     // again and it loads afresh. Final renders always look; the live view at most once a second (a stat per file).
@@ -2181,7 +2206,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 return;
             RtLetGoTriangles(m, RigOf(scene, path) != nullptr);
         };
-        if (geomSynced && xformSynced && !sync.look) {
+        if (geomSynced && xformSynced && !sync.look && !(sync.clay && !sync.clay->Whole())) {
             letGoTriangles();
             continue;
         }
@@ -2396,7 +2421,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 std::string_view const bytes(reinterpret_cast<char const *>(cp.dataF4.data()), cp.dataF4.size() * sizeof(float));
                 clayNow->primvars = clayNow->primvars * 31 + std::hash<std::string_view>{}(cp.name) * 7 + std::hash<std::string_view>{}(bytes);
             }
-            if (!displaces && sync.geom && sync.clay && sync.clay->SameLook(*clayNow) && PatchClay(_rt, idRef, *m.clay, *sync.clay, *clayNow) &&
+            if (!displaces && sync.geom && sync.clay && sync.clay->SameLook(*clayNow) && PatchClay(_rt, idRef, *m.clay, *sync.clay, *clayNow, clayShares) &&
                 rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
                 rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
                 SyncMeshMotion(_rt, idRef, m);
@@ -2406,6 +2431,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 sync.geom = m.geomVersion;
                 sync.xform = m.xformVersion;
                 sync.clay = clayNow;
+                if (!clayNow->Whole()) clays->more = true;
                 RunClay(_rt, idRef, *m.clay);
                 continue;
             }
@@ -2533,7 +2559,17 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             }
         }
         auto const &sendVerts = pool ? m.clay->vertices : !moved.empty() ? moved : uploadVerts;
-        bool const taken = rt_set_mesh(
+        // a big clay the view didn't have: its place now, what is in it with the pictures after (PatchClay)
+        bool const inShares = pool && clayShares && !sync.clay && !m.clay->live && !m.clay->card.draw.bricks &&
+                              ClayBytes(*m.clay) > kClayShare;
+        float const box[6] = {inShares ? m.clay->lo[0] : 0, inShares ? m.clay->lo[1] : 0, inShares ? m.clay->lo[2] : 0,
+                              inShares ? m.clay->hi[0] : 0, inShares ? m.clay->hi[1] : 0, inShares ? m.clay->hi[2] : 0};
+        bool const blank = inShares && rt_set_mesh_blank(_rt, idRef, uint32_t(m.clay->vertices.size()), uint32_t(m.clay->indices.size()), box,
+                                                         matIdx, uint32_t(idRef), m.displayColor.data(), opaqueMask, xfCols.data(),
+                                                         uint32_t(mats.size()));
+        if (clayNow) clayNow->vSent = clayNow->iSent = blank ? 0 : ClaySync::kAll;
+        if (blank) clays->more = true;
+        bool const taken = blank || rt_set_mesh(
             _rt,
             idRef,
             sendVerts.data(),
@@ -2972,7 +3008,8 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
     // picture's top left; view, proj: GfMatrix4d as given to SetCameraState; hide, optional SdfPathVector: the
     // items left out of the pick frame, each with what it holds}. The answer, region rows top first:
     // primId (Hydra prim id, -1 = nothing), instanceId, elementId (Hydra face), depth (GL window depth, 1 = nothing)
-    // and, for a 1 x 1 region on a mesh, the triangle's world normal. Any picture size: a pick-only raster frame of
+    // and, for a 1 x 1 region on a mesh, the triangle's world normal (`normal` false: not wanted; a mesh the processor
+    // holds no copy of is read back from the card for it, twice). Any picture size: a pick-only raster frame of
     // that size is drawn when the last one isn't it (refused only while Luna's images are shared at another size).
     if (!_rt || !out) return false;
     int W = 0, H = 0, x = 0, y = 0, rw = 0, rh = 0;
@@ -2981,6 +3018,8 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
         !ArgOf(args, "w", &rw) || !ArgOf(args, "h", &rh) || !ArgOf(args, "view", &view) || !ArgOf(args, "proj", &proj))
         return false;
     if (W <= 0 || H <= 0 || rw <= 0 || rh <= 0 || x < 0 || y < 0 || x + rw > W || y + rh > H) return false;
+    bool wantNormal = true;
+    ArgOf(args, "normal", &wantNormal);
     SdfPathVector hide;
     ArgOf(args, "hide", &hide);
     std::vector<uint32_t> hidden;
@@ -3023,7 +3062,7 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
     (*out)["instanceId"] = VtValue(inst);
     (*out)["elementId"] = VtValue(elem);
     (*out)["depth"] = VtValue(depth);
-    if (n == 1 && ids[0] != RT_PICK_NONE && (ids[0] & RT_PICK_TAG_HAIR) == 0) {
+    if (wantNormal && n == 1 && ids[0] != RT_PICK_NONE && (ids[0] & RT_PICK_TAG_HAIR) == 0) {
         float nrm[3] = {0, 0, 0};
         if (rt_pick_normal(_rt, ids[0] & RT_PICK_ID_MASK, ids[1], ids[3], nrm))
             (*out)["normal"] = VtValue(GfVec3d(nrm[0], nrm[1], nrm[2]));
@@ -3165,12 +3204,17 @@ void HdRostrumRTRenderPass::_SendOutline()
 //                     it once per picture) and semTaken (the copy's last act: Luna's next work waits on it). Send
 //                     rostrum:rt:rhi_take with the serial first; only when it answers true submit the copy, waiting on
 //                     semReady and signalling semTaken, then send rostrum:rt:rhi_copied with the serial before Luna is
-//                     asked for anything again: no fence is waited on. deviceUuid / driverUuid (16 bytes each: the
+//                     asked for anything again: no fence is waited on. keptWidth / keptHeight: the size of the images
+//                     Luna keeps beside these (rt_kept_size), which the view may be handed again; absent: none. deviceUuid / driverUuid (16 bytes each: the
 //                     view shares only with the same GPU and driver), all int64 / string
 //   shared            int 0: the processor copy, colorPtr (width x height x 4 float) and depthPtr (width x height float),
 //                     int64 addresses in this process, valid until the next picture
 //   compiling         int 1: kernels it needs are still being compiled: ask again. Without a serial there is no picture;
 //                     with one it is drawn simpler meanwhile (Solid for Material, rt_kernels_pending)
+//   refining          int 1 (no serial): a still view whose picture is being made better, none better yet: the one shown
+//                     stays, ask again (rt_still_refining; only with rostrum:rt:picture_shown)
+//   movingWaits       int 1: a moving Rendered view would draw nothing now (rt_moving_waits)
+//   samples, of       int, how far a still view is (rt_still_progress), with or without a picture
 //   maskHandle / maskSize, or maskPtr   the selection / hover mask (rt_get_outline: RG8): shared as the picture's images
 //                     are, or an int64 address as its processor copy's. Neither: the picture has no outline
 // Every image's rows run bottom up (Luna's order, as GL's).
@@ -3184,6 +3228,7 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     // no picture: Luna's kernels are still being compiled aside (rostrum:rt:no_wait; not an error: the view asks again), or
     // it refused
     auto const refused = [&]() {
+        if (rt_moving_waits(_rt)) f["movingWaits"] = VtValue(1);
         if (rt_kernels_pending(_rt)) {
             f["compiling"] = VtValue(1);
             _delegate->SetRhiFrame(std::move(f));
@@ -3221,6 +3266,17 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             refused();
             return;
         }
+        if (rt_moving_waits(_rt)) f["movingWaits"] = VtValue(1);
+        uint32_t samples = 0, of = 0;
+        if (rt_still_progress(_rt, &samples, &of)) {
+            f["samples"] = VtValue(int(samples));
+            f["of"] = VtValue(int(of));
+        }
+        if (rt_still_refining(_rt)) {
+            f["refining"] = VtValue(1);
+            _delegate->SetRhiFrame(std::move(f));
+            return;
+        }
         if (rt_kernels_pending(_rt)) f["compiling"] = VtValue(1);
         intptr_t ch = 0, dh = 0, sr = 0, st = 0;
         uint64_t cs = 0, ds = 0;
@@ -3235,6 +3291,11 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
             f["depthSize"] = VtValue(int64_t(ds));
             f["semReady"] = VtValue(int64_t(sr));
             f["semTaken"] = VtValue(int64_t(st));
+            uint32_t kw = 0, kh = 0;
+            if (rt_kept_size(_rt, &kw, &kh)) {
+                f["keptWidth"] = VtValue(int(kw));
+                f["keptHeight"] = VtValue(int(kh));
+            }
             f["deviceUuid"] = VtValue(std::string(reinterpret_cast<char const *>(dev), 16));
             f["driverUuid"] = VtValue(std::string(reinterpret_cast<char const *>(drv), 16));
             _rhiOut = _rhiSerial + 1;  // this picture's serial (f["serial"] below)
@@ -3818,6 +3879,10 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     bool const directRhi = interactive && _delegate->SettingBool("rostrum:rt:direct_rhi", false);
     // the window's view only: an agent's look and every render wait for the kernels they need
     rt_set_no_wait(_rt, directRhi && _delegate->SettingBool("rostrum:rt:no_wait", false) ? 1 : 0);
+    rt_set_picture_shown(_rt, directRhi && _delegate->SettingBool("rostrum:rt:picture_shown", false) ? 1 : 0);
+    // (every other picture is of one size, and a render needs the room)
+    rt_set_view_size(_rt, directRhi ? uint32_t(std::max(0, _delegate->SettingInt("rostrum:rt:view_width", 0))) : 0u,
+                     directRhi ? uint32_t(std::max(0, _delegate->SettingInt("rostrum:rt:view_height", 0))) : 0u);
     if (directRhi) {
         _ExecuteRhi(w, h, viewF, projF, enableGi, enableSvgf, resetAccum);
         publishTimings();

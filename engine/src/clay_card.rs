@@ -156,7 +156,13 @@ struct Card {
     /// To be drawn again: its bricks changed, or its range was written over.
     due: bool,
     refused: bool,
+    /// Why it couldn't be shown whole, already in the log.
+    told: std::cell::Cell<bool>,
 }
+
+/// What the card said of a clay's bricks (brick_draw.comp's counts): the vertices and triangles they have, 1 = one ran
+/// over its slot, 2 = they ran over the clay's range.
+const SLOT_OVER: u32 = 1;
 
 /// What a command buffer still reads.
 enum Old {
@@ -328,7 +334,7 @@ impl ClayCards {
         }
         if !self.clays.contains_key(&id) {
             let Some(row) = (0..MOST_CLAYS).find(|r| self.clays.values().all(|c| c.row != *r)) else { return false };
-            let card = Card { row, bufs: HashMap::new(), ops: Vec::new(), data: Vec::new(), draw: ClayDraw::default(), laid: None, due: false, refused: false };
+            let card = Card { row, bufs: HashMap::new(), ops: Vec::new(), data: Vec::new(), draw: ClayDraw::default(), laid: None, due: false, refused: false, told: std::cell::Cell::new(false) };
             self.clays.insert(id, card);
             self.hush(row);
         }
@@ -343,6 +349,10 @@ impl ClayCards {
             && held.contains_key(&draw.mesh)
             && held.get(&draw.list).is_some_and(|&n| n >= draw.bricks as u64 * 4);
         if !fits || !shown {
+            eprintln!(
+                "[rostrum-rt] a clay's stroke isn't the card's: {}",
+                if fits { format!("{} bricks in a range of {} vertices, {} triangles", draw.bricks, draw.v_room, draw.t_room) } else { "its list can't be run".into() }
+            );
             c.refused = true;
             c.ops.clear();
             c.data.clear();
@@ -365,9 +375,10 @@ impl ClayCards {
         unsafe { std::ptr::write_bytes(self.said.mapped.add(row * ROW as usize), 0, ROW as usize) };
     }
 
-    /// Whether a clay's stroke couldn't be shown whole: a brick ran over, no room, no memory.
-    pub fn refused(&self, id: u64) -> bool {
-        let Some(c) = self.clays.get(&id) else { return false };
+    /// Whether a clay's stroke couldn't be shown whole: a brick ran over its slot, no memory. And the vertices and
+    /// triangles its bricks have, by the last picture the card finished: the host keeps the clay's range ahead of them.
+    pub fn refused(&self, id: u64) -> (bool, [u32; 2]) {
+        let Some(c) = self.clays.get(&id) else { return (false, [0; 2]) };
         let mut said = [0u32; 4];
         unsafe {
             let from = self.said.mapped.add(c.row * ROW as usize) as *const u32;
@@ -375,7 +386,20 @@ impl ClayCards {
                 *w = std::ptr::read_volatile(from.add(i));
             }
         }
-        c.refused || (c.draw.bricks > 0 && said[2] != 0)
+        if c.draw.bricks == 0 {
+            return (c.refused, [0; 2]);
+        }
+        let [v, t, over, _] = said;
+        if over != 0 && !c.told.replace(true) {
+            eprintln!(
+                "[rostrum-rt] a clay's stroke: {}: {} bricks of {v} vertices, {t} triangles in a range of {}, {}",
+                if over & SLOT_OVER != 0 { "a brick has more than its slot takes, so it isn't the card's from here on" } else { "its range is too small and grows" },
+                c.draw.bricks,
+                c.draw.v_room,
+                c.draw.t_room
+            );
+        }
+        (c.refused || over & SLOT_OVER != 0, [v, t])
     }
 
     /// The clay's stroke is over, or the clay is gone from the scene.

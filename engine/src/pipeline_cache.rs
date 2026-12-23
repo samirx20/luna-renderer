@@ -12,6 +12,7 @@
 use ash::vk;
 use std::path::{Path, PathBuf};
 
+use crate::kernel_helper::Helper;
 use crate::vk_ctx::VkContext;
 
 const HEADER_BYTES: usize = 32; // VkPipelineCacheHeaderVersionOne
@@ -23,6 +24,8 @@ const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 pub struct KernelFiles {
     dir: Option<PathBuf>,
     key_prefix: String,
+    /// compiles them in a program of its own (kernel_helper.rs)
+    helper: Option<Helper>,
 }
 
 impl KernelFiles {
@@ -37,6 +40,34 @@ impl KernelFiles {
 
     pub fn has(&self, kernel: &str) -> bool {
         self.path(kernel).is_some_and(|p| p.exists())
+    }
+
+    /// `kernel` is on disk now: it was, or the helper compiled it there. False: it is to be compiled in this process.
+    pub fn aside(&self, kernel: &str) -> Result<bool, String> {
+        match &self.helper {
+            _ if self.has(kernel) => Ok(true),
+            Some(h) if self.keeps() => Ok(h.make(kernel)? && self.has(kernel)),
+            _ => Ok(false),
+        }
+    }
+
+    /// As `aside`, for one nobody waits for: true too when another window's helper is at it.
+    pub fn aside_ahead(&self, kernel: &str) -> Result<bool, String> {
+        if self.keeps() && self.helper.as_ref().is_some_and(|h| h.left_to_another()) {
+            return Ok(true);
+        }
+        self.aside(kernel)
+    }
+
+    /// The bank wants `kernels` ahead: the helper finishes them even if this program ends first.
+    pub fn later(&self, kernels: &[String]) {
+        if let Some(h) = self.helper.as_ref().filter(|_| self.keeps()) {
+            h.later(kernels.iter().filter(|k| !self.has(k)).cloned());
+        }
+    }
+
+    pub fn helper(&self) -> Option<&Helper> {
+        self.helper.as_ref()
     }
 
     /// Calls `make` with a driver cache holding what the disk has of `kernel`, and writes the cache back when `make`
@@ -72,6 +103,8 @@ pub struct PersistentPipelineCache {
     pub shader_hash: u64,
     /// Size of the data the cache started with (0 = new); saved again only when the driver's data changed.
     loaded_len: usize,
+    /// The one program that compiles this renderer's kernels.
+    helper: Helper,
 }
 
 fn fnv1a64(h: &mut u64, bytes: &[u8]) {
@@ -160,12 +193,13 @@ impl PersistentPipelineCache {
         if initial.len() > 0 {
             eprintln!("[rostrum-rt] pipeline cache: loaded {} KB", initial.len() / 1024);
         }
-        Self { path, dir, key_prefix, shader_hash, loaded_len }
+        let helper = Helper::new(ctx.device_uuid, &key_prefix);
+        Self { path, dir, key_prefix, shader_hash, loaded_len, helper }
     }
 
     /// The kernels' own files, beside this one.
     pub fn kernel_files(&self) -> KernelFiles {
-        KernelFiles { dir: self.dir.clone(), key_prefix: self.key_prefix.clone() }
+        KernelFiles { dir: self.dir.clone(), key_prefix: self.key_prefix.clone(), helper: Some(self.helper.clone()) }
     }
 
     fn header_matches(bytes: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
@@ -216,7 +250,7 @@ impl PersistentPipelineCache {
                 if name.starts_with(&self.key_prefix) {
                     continue;
                 }
-                if p != *path && p.extension().map_or(false, |x| x == "bin" || x == "tmp") {
+                if p != *path && p.extension().and_then(|x| x.to_str()).is_some_and(|x| x == "bin" || x.starts_with("tmp")) {
                     let _ = std::fs::remove_file(p);
                 }
             }
@@ -231,7 +265,7 @@ mod tests {
     #[test]
     fn each_kernel_has_its_own_file_that_a_save_keeps() {
         let dir = std::env::temp_dir().join(format!("rostrum-pc-kernels-{}", std::process::id()));
-        let files = KernelFiles { dir: Some(dir.clone()), key_prefix: "10de-2504-00000001-deadbeef-0123456789abcdef".into() };
+        let files = KernelFiles { dir: Some(dir.clone()), key_prefix: "10de-2504-00000001-deadbeef-0123456789abcdef".into(), helper: None };
         let (a, b) = (files.path("wf_exit").unwrap(), files.path("wf_exit_af").unwrap());
         assert_ne!(a, b);
         let name = a.file_name().unwrap().to_str().unwrap();
@@ -239,7 +273,8 @@ mod tests {
         assert!(!files.has("wf_exit"));
         assert!(write_atomic(&a, b"compiled"));
         assert!(files.has("wf_exit") && !files.has("wf_exit_af"));
-        assert!(!KernelFiles { dir: None, key_prefix: String::new() }.has("wf_exit"), "the cache switched off: nothing on disk");
+        assert_eq!((files.aside("wf_exit"), files.aside("wf_exit_af")), (Ok(true), Ok(false)), "no helper: the rest is compiled here");
+        assert!(!KernelFiles { dir: None, key_prefix: String::new(), helper: None }.has("wf_exit"), "the cache switched off: nothing on disk");
     }
 
     #[test]

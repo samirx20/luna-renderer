@@ -305,6 +305,8 @@ pub struct VkContext {
     /// memory, freed once the fence signals (`reclaim_uploads`). Same queue as every later submit, so the copies are
     /// ordered before any frame that samples them (the uploads end in ALL_COMMANDS barriers).
     pub pending_uploads: std::sync::Mutex<Vec<PendingUpload>>,
+    /// Command buffers done with, for the next submissions (`take_cmd`).
+    spare_cmds: std::sync::Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
     /// Deferred uploads submitted so far.
     uploads: std::sync::atomic::AtomicU64,
     /// The newest of them that writes what the scene is drawn or traced from (`submit_ahead`), while no later submission
@@ -945,6 +947,7 @@ impl VkContext {
             gipa,
             gdpa,
             pending_uploads: std::sync::Mutex::new(Vec::new()),
+            spare_cmds: std::sync::Mutex::new(Vec::new()),
             uploads: std::sync::atomic::AtomicU64::new(0),
             lost: std::sync::atomic::AtomicBool::new(false),
             wait_limit_secs: std::sync::atomic::AtomicU64::new(GPU_WAIT_TIMEOUT_SECS),
@@ -1595,9 +1598,47 @@ impl VkContext {
         }
     }
 
+    /// A command buffer to record once, and its fence, unsignalled: one that is done with, else a new one: a picture makes
+    /// tens of submissions, and the driver has nothing to allocate for them.
+    unsafe fn take_cmd(&self) -> Result<(vk::CommandBuffer, vk::Fence), String> {
+        let spare = self.spare_cmds.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        if let Some((cmd, fence)) = spare {
+            return match self.device.reset_fences(&[fence]) {
+                Ok(()) => Ok((cmd, fence)),
+                Err(e) => {
+                    self.device.destroy_fence(fence, None);
+                    self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                    Err(format!("reset_fences: {e}"))
+                }
+            };
+        }
+        let alloc_ci = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd = self.device.allocate_command_buffers(&alloc_ci).map_err(|e| format!("allocate_command_buffers: {e}"))?[0];
+        match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
+            Ok(fence) => Ok((cmd, fence)),
+            Err(e) => {
+                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                Err(format!("create_fence: {e}"))
+            }
+        }
+    }
+
+    /// `take_cmd`'s back, not on the queue (done, or never submitted): the next `begin` resets it.
+    unsafe fn give_cmd(&self, cmd: vk::CommandBuffer, fence: vk::Fence) {
+        let mut spare = self.spare_cmds.lock().unwrap_or_else(|p| p.into_inner());
+        if spare.len() < SPARE_CMDS {
+            spare.push((cmd, fence));
+        } else {
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+        }
+    }
+
     unsafe fn free_pending_upload(&self, p: &PendingUpload) {
-        self.device.destroy_fence(p.fence, None);
-        self.device.free_command_buffers(self.cmd_pool, &[p.cmd]);
+        self.give_cmd(p.cmd, p.fence);
         if p.staging_mapped {
             self.device.unmap_memory(p.staging_memory);
         }
@@ -1677,17 +1718,10 @@ impl VkContext {
             }
         }
         unsafe {
-            let alloc_ci = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.cmd_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let cmd = self
-                .device
-                .allocate_command_buffers(&alloc_ci)
-                .map_err(|e| format!("allocate_command_buffers: {e}"))?[0];
+            let (cmd, fence) = self.take_cmd()?;
             let begin_ci = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             if let Err(e) = self.device.begin_command_buffer(cmd, &begin_ci) {
-                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                self.give_cmd(cmd, fence);
                 return Err(format!("begin_command_buffer: {e}"));
             }
             let back = self.take_back_exported(cmd);
@@ -1695,21 +1729,13 @@ impl VkContext {
             let out = self.hand_out_exported(cmd);
             self.trace_ownership("deferred upload", back, out);
             if let Err(e) = self.device.end_command_buffer(cmd) {
-                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                self.give_cmd(cmd, fence);
                 return Err(format!("end_command_buffer: {e}"));
             }
-            let fence = match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(f) => f,
-                Err(e) => {
-                    self.device.free_command_buffers(self.cmd_pool, &[cmd]);
-                    return Err(format!("create_fence: {e}"));
-                }
-            };
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             if let Err(e) = self.queue_submit_checked(&submit, fence, "deferred upload") {
-                self.device.destroy_fence(fence, None);
-                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                self.give_cmd(cmd, fence);
                 return Err(e);
             }
             let mut pending = match self.pending_uploads.lock() {
@@ -1730,14 +1756,7 @@ impl VkContext {
         self.wait_async_at(&site)?;
         self.reclaim_uploads(false);
         unsafe {
-            let alloc_ci = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.cmd_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let cmd = self
-                .device
-                .allocate_command_buffers(&alloc_ci)
-                .map_err(|e| format!("allocate_command_buffers: {e}"))?[0];
+            let (cmd, fence) = self.take_cmd()?;
 
             let begin_ci = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -1754,18 +1773,10 @@ impl VkContext {
                 .end_command_buffer(cmd)
                 .map_err(|e| format!("end_command_buffer: {e}"))?;
 
-            let fence = match self.device.create_fence(&vk::FenceCreateInfo::default(), None) {
-                Ok(f) => f,
-                Err(e) => {
-                    self.device.free_command_buffers(self.cmd_pool, &[cmd]);
-                    return Err(format!("create_fence: {e}"));
-                }
-            };
             let cmds = [cmd];
             let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
             if let Err(e) = self.queue_submit_checked(&submit, fence, &format!("{site} (one-shot)")) {
-                self.device.destroy_fence(fence, None);
-                self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+                self.give_cmd(cmd, fence);
                 return Err(e);
             }
             self.one_shots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1773,8 +1784,7 @@ impl VkContext {
             self.wait_fences_at(&[fence], &format!("{site} (one-shot)"))?;
             self.ahead.store(0, std::sync::atomic::Ordering::Release);
 
-            self.device.destroy_fence(fence, None);
-            self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+            self.give_cmd(cmd, fence);
         }
         Ok(())
     }
@@ -2019,10 +2029,12 @@ impl GpuTimestamps {
 
 pub const CMD_RING_SLOTS: usize = 2;
 
+/// Command buffers kept for the next submissions (`take_cmd`): one at a time but for uploads nobody waits for.
+const SPARE_CMDS: usize = 8;
+
 /// Two reusable primary command buffers, each with its own fence. Recording batch k waits only for batch k-2 (the
 /// one that last used the slot), so the host records the next batch while the GPU runs the current one; nothing is
-/// allocated, destroyed or drained per batch (`submit_one_shot` allocates a command buffer + fence and waits idle
-/// every call). Work in different submissions is ordered by the queue; each recorded batch must begin with its own
+/// allocated, destroyed or drained per batch (`submit_one_shot` waits every call). Work in different submissions is ordered by the queue; each recorded batch must begin with its own
 /// barrier against earlier submissions (pipeline barriers cover all commands earlier in submission order).
 pub struct CmdRing {
     cmds: [vk::CommandBuffer; CMD_RING_SLOTS],
@@ -2156,6 +2168,9 @@ impl Drop for VkContext {
             self.device.destroy_fence(self.async_fence, None);
             if self.pipeline_cache != vk::PipelineCache::null() {
                 self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            }
+            for (_, fence) in self.spare_cmds.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+                self.device.destroy_fence(fence, None);
             }
             self.device.destroy_command_pool(self.cmd_pool, None);
             self.device.destroy_device(None);

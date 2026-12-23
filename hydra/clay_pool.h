@@ -52,6 +52,7 @@ struct Surface {
     bool live = false;              // a stroke is being drawn
     // the runs of triangles that are there, one a block (what is made of the surface is made a block at a time)
     std::vector<std::pair<uint32_t, uint32_t>> blocks;  // (first triangle, count)
+    float lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};         // round what is drawn
     std::vector<Change> changes;    // since wholeSince, oldest first
 
     // A stroke worked out by the engine that draws it: what the core asked for and the engine hasn't been handed yet
@@ -63,6 +64,7 @@ struct Surface {
         bool changed = false;             // the draw is to be told
         void const *by = nullptr;         // the engine that runs it: one alone has the bricks
         std::atomic<bool> refused{false};
+        uint32_t used[2] = {0, 0};        // vertices and triangles its bricks have, as the card said last
     } card;
 
     using Runs = std::vector<std::pair<uint32_t, uint32_t>>;  // (first, end), in order, apart
@@ -126,6 +128,9 @@ class Surfaces {
         std::atomic<uint64_t> free{0}, most{0};
         std::atomic<uint32_t> groups{0};
     } card;
+
+    // a clay sent in shares (renderPass.cpp PatchClay) has some left: the view is to be drawn again
+    std::atomic<bool> more{false};
 
   private:
     mutable std::mutex _m;

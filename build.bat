@@ -1,5 +1,5 @@
 @echo off
-REM Build rostrum_rt.dll (Rust Vulkan 1.3 + Slang) and hdRostrumRT.dll (thin C++ Hydra delegate) into .build\install
+REM Build rostrum_rt.dll (Rust Vulkan 1.3 + Slang), luna_kernels.exe (compiles its kernels) and hdRostrumRT.dll (thin C++ Hydra delegate) into .build\install
 setlocal
 set HERE=%~dp0
 if "%ROSTRUM3D_SDK%"=="" (set SDK=%USERPROFILE%\.rostrum\libs\3d\current\sdk) else (set SDK=%ROSTRUM3D_SDK%)
@@ -8,7 +8,7 @@ if not exist "%SDK%\usd\include\pxr\pxr.h" (echo build.bat: no OpenUSD in "%SDK%
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 
 pushd "%HERE%engine"
-cargo build --release --lib || (popd & exit /b 1)
+cargo build --release --lib --bin luna_kernels || (popd & exit /b 1)
 popd
 
 set RT_LIB_DIR=%HERE%engine\target\release

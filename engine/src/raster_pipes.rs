@@ -41,14 +41,15 @@ const DECAL_FS: Stage = Stage { spv: spv!("raster_decal_fs.spv"), entry: "fsDeca
 const VOLUME_VS: Stage = Stage { spv: spv!("raster_volume_vs.spv"), entry: "vsVolume" };
 const VOLUME_FS: Stage = Stage { spv: spv!("raster_volume_fs.spv"), entry: "fsVolume" };
 const GTAO_FS: Stage = Stage { spv: spv!("raster_gtao_fs.spv"), entry: "fsGtao" };
+const CAVITY_FS: Stage = Stage { spv: spv!("raster_cavity_fs.spv"), entry: "fsCavity" };
 const REFLECT_FS: Stage = Stage { spv: spv!("raster_reflect_fs.spv"), entry: "fsReflect" };
 const PREFILTER_CS: Stage = Stage { spv: spv!("raster_prefilter_cs.spv"), entry: "csPrefilterEnv" };
 
 /// Every shader here, for the driver cache's key (pipeline_cache.rs shader_set_hash).
-pub const SPVS: [&[u8]; 14] = [
+pub const SPVS: [&[u8]; 15] = [
     RASTER_VS.spv, RASTER_FS.spv, RIBBON_VS.spv, MATERIAL_FS.spv, MATERIAL_CORE_FS.spv, FULLSCREEN_VS.spv,
     BACKGROUND_FS.spv, DECAL_VS.spv, DECAL_FS.spv, VOLUME_VS.spv, VOLUME_FS.spv, GTAO_FS.spv, REFLECT_FS.spv,
-    PREFILTER_CS.spv,
+    PREFILTER_CS.spv, CAVITY_FS.spv,
 ];
 
 /// Luna Raster's pipelines, by what they draw.
@@ -75,10 +76,12 @@ pub enum RasterPipe {
     Reflect,
     /// csPrefilterEnv: the dome's blurred atlas.
     Prefilter,
+    /// Over the finished colour: Solid's Cavity.
+    Cavity,
 }
 
 impl RasterPipe {
-    pub const ALL: [RasterPipe; 14] = [
+    pub const ALL: [RasterPipe; 15] = [
         RasterPipe::MeshSolid,
         RasterPipe::MeshXray,
         RasterPipe::MeshMaterial,
@@ -93,6 +96,7 @@ impl RasterPipe {
         RasterPipe::Gtao,
         RasterPipe::Reflect,
         RasterPipe::Prefilter,
+        RasterPipe::Cavity,
     ];
 
     /// Its name in the bank and on disk.
@@ -120,6 +124,7 @@ impl RasterPipe {
             Self::Decal => deferred(DECAL_VS, DECAL_FS, B::Off),
             Self::Volume => deferred(VOLUME_VS, VOLUME_FS, B::Premultiplied),
             Self::Gtao => over(GTAO_FS, B::Multiply),
+            Self::Cavity => over(CAVITY_FS, B::Multiply),
             Self::Reflect => over(REFLECT_FS, B::Add),
             Self::Prefilter => return None,
         })
@@ -147,6 +152,7 @@ pub fn needed(plan: &PassPlan, core: bool) -> Vec<RasterPipe> {
         (plan.decals, RasterPipe::Decal),
         (plan.volumes, RasterPipe::Volume),
         (plan.gtao, RasterPipe::Gtao),
+        (plan.cavity, RasterPipe::Cavity),
         (plan.reflect, RasterPipe::Reflect),
         (plan.needs_env, RasterPipe::Prefilter),
     ]
@@ -155,11 +161,12 @@ pub fn needed(plan: &PassPlan, core: bool) -> Vec<RasterPipe> {
     .collect()
 }
 
-/// Made ahead when the window opens, first needed first: hair's plain one (a first picture with hair waits for it), then
+/// Made ahead when the window opens, first needed first: hair's plain one and Cavity (a first picture with them waits), then
 /// Material by its small shader, then the whole of it. (Solid's mesh is waited for, `RasterPipes::ready`; strands' in
 /// Material and the rarer passes' are made by the first frame that draws them.)
-pub const AHEAD: [RasterPipe; 7] = [
+pub const AHEAD: [RasterPipe; 8] = [
     RasterPipe::RibbonSolid,
+    RasterPipe::Cavity,
     RasterPipe::MeshCore,
     RasterPipe::Prefilter,
     RasterPipe::Background,
@@ -206,9 +213,13 @@ impl Maker for RasterMaker {
 
     fn make(&self, key: &str) -> Result<vk::Pipeline, String> {
         let pipe = RasterPipe::of(key).ok_or_else(|| format!("unknown raster pipeline '{key}'"))?;
+        // (Solid's take the driver a moment and little memory, and the first picture waits for them: no helper is)
+        if !matches!(pipe, RasterPipe::MeshSolid | RasterPipe::RibbonSolid) {
+            self.files.aside(key)?;
+        }
         self.files.with_cache(&self.device, key, |cache| match pipe.desc() {
             Some(d) => {
-                let over = matches!(pipe, RasterPipe::Gtao | RasterPipe::Reflect);
+                let over = matches!(pipe, RasterPipe::Gtao | RasterPipe::Cavity | RasterPipe::Reflect);
                 let pass = if over { self.over_pass } else { self.surface_pass };
                 create_graphics_pipe(&self.device, cache, self.layout, pass, &d, key)
             }
@@ -222,6 +233,26 @@ impl Maker for RasterMaker {
 
     fn discard(&self, made: vk::Pipeline) {
         unsafe { self.device.destroy_pipeline(made, None) };
+    }
+
+    fn make_ahead(&self, key: &str) -> Result<Option<vk::Pipeline>, String> {
+        if self.files.aside_ahead(key)? { Ok(None) } else { self.make(key).map(Some) }
+    }
+
+    fn later(&self, keys: &[String]) {
+        self.files.later(keys);
+    }
+
+    fn hurry(&self, on: bool) {
+        self.files.helper().iter().for_each(|h| h.hurry(on));
+    }
+
+    fn rest(&self) {
+        self.files.helper().iter().for_each(|h| h.rest(|k| self.files.has(k)));
+    }
+
+    fn stop(&self) {
+        self.files.helper().iter().for_each(|h| h.stop());
     }
 }
 
@@ -259,6 +290,11 @@ impl RasterPipes {
         if self.keeps {
             self.bank.ahead(AHEAD.iter().map(|p| p.key()));
         }
+    }
+
+    /// For the helper: compiles one onto the disk (kernel_helper.rs).
+    pub fn compiler(&self) -> impl Fn(&str) -> Result<(), String> + Send + Sync + 'static {
+        self.bank.compiler()
     }
 
     /// The pipeline, null when no frame asked for it (`ready`).
@@ -359,7 +395,7 @@ fn deferred(vs: Stage, fs: Stage, blend: BlendMode) -> PipeDesc {
     PipeDesc { vs, fs, subpass: 1, color_attachments: 1, depth: DepthMode::Off, blend }
 }
 
-/// The pass over the finished colour (fsReflect, fsGtao).
+/// The pass over the finished colour (fsReflect, fsGtao, fsCavity).
 fn over(fs: Stage, blend: BlendMode) -> PipeDesc {
     PipeDesc { vs: FULLSCREEN_VS, fs, subpass: 0, color_attachments: 1, depth: DepthMode::Off, blend }
 }
@@ -478,6 +514,7 @@ mod tests {
     #[test]
     fn solid_needs_one_small_pipeline() {
         assert_eq!(needed(&plan(ViewMode::Solid, 0, 0), false), [P::MeshSolid]);
+        assert_eq!(needed(&plan(ViewMode::Solid, FLAG_CAVITY, 0), false), [P::MeshSolid, P::Cavity]);
         assert_eq!(needed(&plan(ViewMode::Solid, 0, 2), false), [P::MeshSolid, P::RibbonSolid]);
         // hair's first picture is waited for (Solid stands in for Material too): the window makes its pipeline ahead
         assert!(AHEAD.contains(&P::RibbonSolid));

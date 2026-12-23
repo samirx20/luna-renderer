@@ -16,6 +16,10 @@ crate-type = ["cdylib", "rlib"]
 name = "rt_bench"
 path = "src/bin/rt_bench.rs"
 
+[[bin]]
+name = "luna_kernels"
+path = "src/bin/luna_kernels.rs"
+
 [dependencies]
 ash = "0.38"
 bytemuck = { version = "1.25", features = ["derive"] }

@@ -552,6 +552,7 @@ fn main() {
         ("vsVolume", "vertex", "raster_volume_vs.spv"),
         ("fsVolume", "fragment", "raster_volume_fs.spv"),
         ("fsGtao", "fragment", "raster_gtao_fs.spv"),
+        ("fsCavity", "fragment", "raster_cavity_fs.spv"),
         ("fsReflect", "fragment", "raster_reflect_fs.spv"),
         ("csPrefilterEnv", "compute", "raster_prefilter_cs.spv"),
         // the lights' shadow maps (raster_shadow.rs / raster_shadow.slang, included by raster.slang)
