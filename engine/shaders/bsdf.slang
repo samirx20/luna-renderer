@@ -205,6 +205,7 @@ BumpFrame hitBumpFrame(HitSurface hit, float3 N) {
     f.Ry = float3(0.0);
     f.invDet = 0.0;
     f.ok = false;
+    if (hit.isHair) return f;  // a strand has no triangle to read, nor a UV map across it
     GpuInstance inst = gInstances[hit.instanceIdx];
     uint i0 = gIndices[inst.indexOffset + hit.primIdx * 3u + 0u];
     uint i1 = gIndices[inst.indexOffset + hit.primIdx * 3u + 1u];

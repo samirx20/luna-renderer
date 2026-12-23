@@ -10,6 +10,7 @@
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/gf/vec3f.h>
+#include <pxr/base/gf/vec4d.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/tf/token.h>
@@ -720,6 +721,45 @@ bool DisplaceDicedOnGpu(RtRenderer *rt, RtSubdivDiced const &dc, RtMaterialData 
     return true;
 }
 
+// Index 0 of the material table: what a prim with no material wears.
+RtGpuMaterial DefaultGpuMaterial()
+{
+    RtGpuMaterial def{};
+    def.base_color_alpha[0] = def.base_color_alpha[1] = def.base_color_alpha[2] = 0.6f;
+    def.base_color_alpha[3] = 1.0f;
+    def.rough_metal_ior_spec[0] = 0.5f;
+    def.rough_metal_ior_spec[2] = 1.5f;
+    // Wave 19 (Pixar Kitchen_set, +13 % uniform): a prim with no material is Cycles' default surface, a plain
+    // Diffuse BSDF of its displayColor (Cycles ShaderManager::add_default; its Hydra delegate feeds displayColor
+    // in), so no specular layer: specularLevel 0 switches Luna's dielectric lobe off at every angle
+    // (bsdf.slang dielectricSpecScale), leaving the Lambert base. It was a Principled default (specular 0.5,
+    // roughness 0.5), whose white GGX layer added ~5-10 % albedo at every bounce of an untextured interior.
+    def.rough_metal_ior_spec[3] = 0.0f;
+    def.coat_params[1] = 0.03f;
+    def.coat_params[2] = 1.5f;
+    def.coat_tint_subsurf[0] = def.coat_tint_subsurf[1] = def.coat_tint_subsurf[2] = 1.0f;
+    def.sheen_params[1] = 0.5f;
+    def.sheen_params[3] = 1.0f;
+    def.sheen_tint_aniso[0] = def.sheen_tint_aniso[1] = def.sheen_tint_aniso[2] = 1.0f;
+    def.tex_ids0[0] = def.tex_ids0[1] = def.tex_ids0[2] = def.tex_ids0[3] = RT_TEX_NONE;
+    def.tex_ids1[0] = def.tex_ids1[1] = RT_TEX_NONE;
+    // M3 look-dev defaults: no specular tint, SSS g 0 (Cycles' / OpenPBR's default), no absorption, Cycles' bump defaults
+    def.spec_tint_sss_g[0] = def.spec_tint_sss_g[1] = def.spec_tint_sss_g[2] = 1.0f;
+    def.spec_tint_sss_g[3] = 0.0f;
+    def.coat_bump[0] = 1.0f;
+    def.coat_bump[1] = 0.1f;
+    def.tex_ids2[0] = def.tex_ids2[1] = RT_TEX_NONE;
+    def.coat_extra[0] = 1.0f;  // coat_darkening: full (every Cycles coat)
+    return def;
+}
+
+// Whether a node's op[3] is an offset into the program's data.
+bool SvmReadsData(uint32_t op, uint32_t sub)
+{
+    return op == 2u /*MAPPING*/ || op == 6u /*BRICK*/ || op == 11u /*RAMP*/ ||
+           (op == 3u /*IMAGE_TEX*/ && (sub & 1u) != 0u) || (op == 26u /*MIX_CLOSURE*/ && sub == 2u);
+}
+
 uint64_t ComputeMatDispHash(RtMaterialData const &m)
 {
     if (m.displacementMethod < 2 || std::abs(m.displacementScale) < 1e-6f) return 0ULL;
@@ -741,7 +781,7 @@ uint64_t ComputeMatDispHash(RtMaterialData const &m)
 
 HdRostrumRTRenderPass::HdRostrumRTRenderPass(HdRenderIndex *index, HdRprimCollection const &collection,
                                              HdRostrumRTDelegate *delegate)
-    : HdRenderPass(index, collection), _delegate(delegate)
+    : HdRenderPass(index, collection), _delegate(delegate), _matTable(DefaultGpuMaterial())
 {
 }
 
@@ -826,6 +866,20 @@ RtTexFileId RtTexFileIdOf(std::string const &path)
 // Hashed into the engine's dome cache stamp key (rt_set_dome_hdri_cached): bump whenever LoadHdriRgba32f changes
 // the pixels a file turns into.
 constexpr uint32_t kRtDomeDecodeVersion = 1;
+
+// A sky's picture as it is now, by name (rt_keep_dome / rt_set_dome_kept): a changed file is another picture. 0: none.
+uint64_t DomeKeyOf(RtTexFileId const &file)
+{
+    if (!file.ok) return 0;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    std::string const words = file.path + "|" + std::to_string(file.stamp.size) + "|" +
+                              std::to_string(file.stamp.mtime) + "|" + std::to_string(kRtDomeDecodeVersion);
+    for (unsigned char const c : words) {
+        h ^= uint64_t(c);
+        h *= 0x0100000001b3ULL;
+    }
+    return h ? h : 1;
+}
 
 // The sky's HDRI decoded for rt_set_dome_hdri_stamped. `before` = the file's stamp just before the read: the
 // engine's cache records the stamp only when it is still the file's stamp after (pixels = stamp).
@@ -1094,6 +1148,7 @@ uint32_t HdRostrumRTRenderPass::_LoadTexture2D(std::string const &rawPath, bool 
             bool const sameFile = file.ok && img.before == file.stamp && RtStampOf(path) == file.stamp;
             id = UploadDecoded(_rt, img, srgb, sameFile ? &file : nullptr);
         }
+        if (it != _texCache.end()) _texReloaded = true;  // others may still show the old one
         _texCache[key] = TexEntry{id, stamp};
         if (id != RT_TEX_NONE) _texOwned.insert(id);
     }
@@ -1162,7 +1217,9 @@ void HdRostrumRTRenderPass::_ReleaseUnusedTextures()
     if (!_rt || _texOwned.empty()) return;
     std::vector<uint32_t> dead;
     for (uint32_t id : _texOwned) {
-        if (!_matTexIds.count(id) && !_decalTexIds.count(id) && !_lightTexIds.count(id)) dead.push_back(id);
+        if (!_matTexIds.count(id) && !_decalTexIds.count(id) && !_lightTexIds.count(id) &&
+            !_matcapTexIds.count(id))
+            dead.push_back(id);
     }
     if (dead.empty()) return;
     std::set<uint32_t> const gone(dead.begin(), dead.end());
@@ -1239,9 +1296,9 @@ void HdRostrumRTRenderPass::_SyncRasterDecals()
     for (size_t k = 0; k < 6; ++k) {
         if (VtValue const *v = _delegate->SettingValue(kKeys[k])) now[k] = *v;
     }
-    if (now == _decalSettings && _decalMeshCount == _meshIds.size()) return;
+    if (now == _decalSettings && _decalMeshCount == _meshSync.size()) return;
     _decalSettings = now;
-    _decalMeshCount = _meshIds.size();
+    _decalMeshCount = _meshSync.size();
     _decalTexIds.clear();
     _texCollect = &_decalTexIds;
 
@@ -1271,8 +1328,8 @@ void HdRostrumRTRenderPass::_SyncRasterDecals()
             for (std::string const &word : TfStringTokenize(targets[i])) {
                 SdfPath const target(word);
                 if (target.IsEmpty()) continue;
-                for (auto const &[path, meshId] : _meshIds) {
-                    if (n < 4 && path.HasPrefix(target)) ids[n++] = uint32_t(meshId);
+                for (auto const &[path, held] : _meshSync) {
+                    if (n < 4 && path.HasPrefix(target)) ids[n++] = uint32_t(held.id);
                 }
             }
         }
@@ -1288,6 +1345,220 @@ void HdRostrumRTRenderPass::_SyncRasterDecals()
 bool HdRostrumRTRenderPass::_Drawn(RtMeshData const &m) const
 {
     return rostrum_tags::MeshDrawn(m.visible, m.isGuide, _showGuides);  // T-21: render_tags.h
+}
+
+// `m` as the engine reads it, its textures loaded (material_table.h Lowered: offsets from its own start).
+void HdRostrumRTRenderPass::_LowerMaterial(SdfPath const &path, RtMaterialData const &m, rostrum_mat::Lowered &out)
+{
+    out = {};
+    // A material slot's UDIM tile table (GpuMaterial.udim_tables: the table's svm data float4 offset + 1; 0 = a
+    // plain texture, or a UDIM with only its first tile): every tile's texture in engine/src/udim.rs's layout,
+    // which common.slang matSlotTex reads. The slot itself keeps _LoadTexture2D's first tile.
+    auto slotUdimTable = [&](std::string const &raw, bool srgb) -> uint32_t {
+        if (raw.find("<UDIM>") == std::string::npos && raw.find("<udim>") == std::string::npos) return 0u;
+        auto tiles = _LoadUdimTextures(raw, srgb);
+        if (tiles.empty() || (tiles.size() == 1 && tiles[0].first == 1001u)) return 0u;
+        std::vector<uint32_t> pairs;
+        pairs.reserve(tiles.size() * 2);
+        for (auto const &[tile, tid] : tiles) {
+            pairs.push_back(tile);
+            pairs.push_back(tid);
+        }
+        size_t const off = out.data.size() / 4;
+        out.data.resize(out.data.size() + RT_UDIM_TABLE_FLOATS, 0.0f);
+        rt_udim_table(pairs.data(), uint32_t(tiles.size()), out.data.data() + off * 4);
+        return uint32_t(off) + 1u;
+    };
+
+    RtGpuMaterial g = DefaultGpuMaterial();
+    g.base_color_alpha[0] = m.baseColor[0];
+    g.base_color_alpha[1] = m.baseColor[1];
+    g.base_color_alpha[2] = m.baseColor[2];
+    g.base_color_alpha[3] = m.opacity;
+    g.rough_metal_ior_spec[0] = m.roughness;
+    g.rough_metal_ior_spec[1] = m.metallic;
+    g.rough_metal_ior_spec[2] = m.ior;
+    g.rough_metal_ior_spec[3] = m.specularLevel;
+    g.emission_strength[0] = m.emission[0];
+    g.emission_strength[1] = m.emission[1];
+    g.emission_strength[2] = m.emission[2];
+    g.emission_strength[3] = m.emissionStrength;
+    g.coat_params[0] = m.coatWeight;
+    g.coat_params[1] = m.coatRoughness;
+    g.coat_params[2] = m.coatIor;
+    g.coat_params[3] = m.transmission;
+    g.coat_tint_subsurf[0] = m.coatTint[0];
+    g.coat_tint_subsurf[1] = m.coatTint[1];
+    g.coat_tint_subsurf[2] = m.coatTint[2];
+    g.coat_tint_subsurf[3] = m.subsurfaceWeight;
+    g.sheen_params[0] = m.sheenWeight;
+    g.sheen_params[1] = m.sheenRoughness;
+    g.sheen_params[2] = m.alphaThreshold;
+    g.sheen_params[3] = m.bumpStrength;
+    g.sigma_a[3] = m.bumpDistance;  // the height texture's Cycles Bump distance (bsdf.slang)
+    g.sheen_tint_aniso[0] = m.sheenTint[0];
+    g.sheen_tint_aniso[1] = m.sheenTint[1];
+    g.sheen_tint_aniso[2] = m.sheenTint[2];
+    g.sheen_tint_aniso[3] = m.anisotropy;
+    g.subsurf_color_radius[0] = m.subsurfaceColor[0];
+    g.subsurf_color_radius[1] = m.subsurfaceColor[1];
+    g.subsurf_color_radius[2] = m.subsurfaceColor[2];
+    g.subsurf_color_radius[3] = m.thinFilmThickness;
+    g.sss_aniso_hair[0] = m.subsurfaceScale;
+    g.sss_aniso_hair[1] = m.anisotropyRotation;
+    g.sss_aniso_hair[2] = m.hairRadialRoughness;
+    g.sss_aniso_hair[3] = m.hairCuticleShiftRad;
+    if (m.isHair) g.tex_ids1[2] |= 8u;
+    g.tex_ids1[2] |= ((m.anisoRadialAxis & 3u) << 4u);
+    if (m.thinWalled) g.tex_ids1[2] |= 0x40u;
+    uint32_t tfIorPack = uint32_t(std::clamp(m.thinFilmIor, 1.0f, 5.0f) * 10000.0f + 0.5f) & 0xFFFFu;
+    g.tex_ids1[2] |= (tfIorPack << 16u);
+
+    g.tex_ids0[0] = _LoadTexture2D(m.baseColorTex, true);
+    // a UDIM base colour: Solid view (raster.slang) and the slot reader read every tile (common.slang matSlotTex)
+    g.udim_tables[3] = slotUdimTable(m.baseColorTex, true);
+    g.tex_ids0[1] = _LoadTexture2D(m.roughnessTex, false);
+    g.tex_ids0[2] = _LoadTexture2D(m.metallicTex, false);
+    if (!m.normalTex.empty()) {
+        g.tex_ids0[3] = _LoadTexture2D(m.normalTex, false);
+        g.tex_ids1[2] |= 4u;  // tangent normal map
+    } else if (!m.bumpTex.empty()) {
+        g.tex_ids0[3] = _LoadTexture2D(m.bumpTex, false);
+        g.tex_ids1[2] |= 1u;  // height bump map
+    }
+    g.tex_ids1[0] = _LoadTexture2D(m.emissionTex, true);
+    g.tex_ids1[1] = _LoadTexture2D(m.opacityTex, false);
+    // a UDIM opacity: the shadow / alpha cut-out and the surface read each tile (common.slang matSlotTex)
+    g.udim_tables[0] = slotUdimTable(m.opacityTex, false);
+    if (m.opacityFromGrey) g.tex_ids1[2] |= 2u;
+    uint32_t dispScalePack = uint32_t(std::clamp(m.dispersionScale, 0.0f, 1.0f) * 255.0f + 0.5f) & 0xFFu;
+    uint32_t dispAbbePack = uint32_t(std::clamp(m.dispersionAbbe, 1.0f, 200.0f) * 20.0f + 0.5f) & 0xFFFu;
+    g.tex_ids1[3] = (m.procMode & 0xFFu) | (dispScalePack << 8u) | (dispAbbePack << 16u);
+    g.proc_color_b[0] = m.procColorB[0];
+    g.proc_color_b[1] = m.procColorB[1];
+    g.proc_color_b[2] = m.procColorB[2];
+    g.proc_color_b[3] = m.procScale;
+    g.proc_color_c[0] = m.procColorC[0];
+    g.proc_color_c[1] = m.procColorC[1];
+    g.proc_color_c[2] = m.procColorC[2];
+    g.proc_color_c[3] = m.procParam2;
+    g.proc_params[0] = m.procDir;
+    g.proc_params[1] = m.procFlags;
+    g.proc_params[2] = m.bumpProcKind;
+    g.proc_params[3] = m.bumpProcScale;
+    g.proc_bump2[0] = m.bumpProcStrength;
+    g.proc_bump2[1] = m.bumpProcDistortion;
+    g.proc_bump2[2] = m.bumpProcPhase;
+    g.proc_bump2[3] = m.procParam2;
+
+    // The compiled GPU SVM bytecode: the surface program, then the bump program, their data offsets moved past the
+    // tables above and the textures / UDIMs patched in
+    uint32_t const dataBase = uint32_t(out.data.size() / 4);
+    out.data.insert(out.data.end(), m.svmData.begin(), m.svmData.end());
+    out.data.resize((out.data.size() + 3) / 4 * 4, 0.0f);
+    uint32_t const surfCount = uint32_t(m.svmNodes.size());
+    uint32_t const bumpCount = uint32_t(m.bumpSvmNodes.size());
+    for (auto const *prog : {&m.svmNodes, &m.bumpSvmNodes}) {
+        for (RtSvmNode ins : *prog) {
+            bool const reads = SvmReadsData(ins.op[0], ins.op[1] >> 16);
+            if (reads) ins.op[3] += dataBase;  // 32-bit data offset
+            out.nodes.push_back(ins);
+            out.readsData.push_back(reads);
+        }
+    }
+
+    for (SvmTexRef const &tr : m.svmTexRefs) {
+        uint32_t const node = (tr.isBump ? surfCount : 0u) + tr.nodeIdx;
+        if (node >= out.nodes.size()) continue;
+        RtSvmNode &ins = out.nodes[node];
+        if (!tr.isUdim) {
+            ins.op[3] = _LoadTexture2D(tr.path, tr.srgb);  // the full 32-bit texture id (RT_TEX_NONE = none)
+            out.readsData[node] = 0;
+        } else {
+            auto tiles = _LoadUdimTextures(tr.path, tr.srgb);
+            uint32_t off = ins.op[3];
+            if (size_t(off) * 4 + RT_UDIM_TABLE_FLOATS <= out.data.size()) {
+                // the table svm.slang reads (engine/src/udim.rs): every tile's texture, none where a file is
+                // missing (the shader then samples the fallback, the first tile)
+                std::vector<uint32_t> pairs;
+                pairs.reserve(tiles.size() * 2);
+                for (auto const &[tile, tid] : tiles) {
+                    pairs.push_back(tile);
+                    pairs.push_back(tid);
+                }
+                rt_udim_table(pairs.data(), uint32_t(tiles.size()), out.data.data() + size_t(off) * 4);
+            }
+        }
+    }
+
+    g.svm_span[0] = 0;
+    g.svm_span[1] = surfCount;
+    g.svm_span[2] = surfCount;
+    g.svm_span[3] = bumpCount;
+    // Blender's Translucent BSDF (bsdf.slang's back-side Lambert lobe): its share of the diffuse lobe, and its colour
+    // packed in one float's bits (0x3F high byte: always a normal float; bsdf.slang unpackTranslucentColor)
+    {
+        auto q = [](float x) { return uint32_t(std::lround(std::clamp(x, 0.0f, 1.0f) * 255.0f)); };
+        uint32_t const bits = 0x3F000000u | (q(m.translucentColor[0]) << 16) | (q(m.translucentColor[1]) << 8) |
+                              q(m.translucentColor[2]);
+        float packed = 0.0f;
+        std::memcpy(&packed, &bits, sizeof packed);
+        g.coat_extra[2] = std::clamp(m.translucency, 0.0f, 1.0f);
+        g.coat_extra[3] = packed;
+    }
+
+    // M3 look-dev: specular tint (dielectric tint / conductor F82), SSS anisotropy, Beer-Lambert absorption,
+    // coat normal, full indirect detail, fused bump height register
+    HdRenderIndex *index = GetRenderIndex();
+    auto const *hm = index ? dynamic_cast<HdRostrumRTMaterial const *>(
+                                 index->GetSprim(HdPrimTypeTokens->material, path))
+                           : nullptr;
+    if (hm) {
+        RtMaterialLookDev const &ld = hm->LookDev();
+        g.spec_tint_sss_g[0] = std::max(ld.specularTint[0], 0.0f);
+        g.spec_tint_sss_g[1] = std::max(ld.specularTint[1], 0.0f);
+        g.spec_tint_sss_g[2] = std::max(ld.specularTint[2], 0.0f);
+        g.spec_tint_sss_g[3] = std::clamp(ld.subsurfaceAnisotropy, -0.9f, 0.9f);
+        if (!m.thinWalled) {
+            g.sigma_a[0] = std::max(ld.sigmaA[0], 0.0f);
+            g.sigma_a[1] = std::max(ld.sigmaA[1], 0.0f);
+            g.sigma_a[2] = std::max(ld.sigmaA[2], 0.0f);
+            // OpenPBR transmission_scatter: the medium's scattering and its HG g (wavefront.slang free flight)
+            g.sigma_s[0] = std::max(ld.sigmaS[0], 0.0f);
+            g.sigma_s[1] = std::max(ld.sigmaS[1], 0.0f);
+            g.sigma_s[2] = std::max(ld.sigmaS[2], 0.0f);
+            g.sigma_s[3] = std::clamp(ld.transmissionScatterAnisotropy, -0.95f, 0.95f);
+        }
+        // OpenPBR coat_darkening / coat_roughness_anisotropy (bsdf.slang)
+        g.coat_extra[0] = std::clamp(ld.coatDarkening, 0.0f, 1.0f);
+        g.coat_extra[1] = std::clamp(ld.coatRoughnessAnisotropy, 0.0f, 1.0f);
+        // Wave 12: the diffuse lobe's own roughness (0 = Lambert), never the specular one
+        g.coat_bump[3] = std::clamp(ld.diffuseRoughness, 0.0f, 1.0f);
+        g.tex_ids2[0] = _LoadTexture2D(ld.specularTintTex, true);
+        g.udim_tables[1] = slotUdimTable(ld.specularTintTex, true);  // a UDIM tint: every tile
+        uint32_t flags2 = ld.fullIndirectDetail ? RT_MAT2_FULL_INDIRECT_DETAIL : 0u;
+        if (ld.coatNormal.kind != RtCoatNormalData::None && !ld.coatNormal.tex.empty()) {
+            uint32_t ct = _LoadTexture2D(ld.coatNormal.tex, ld.coatNormal.texSrgb);
+            if (ct != RT_TEX_NONE) {
+                g.tex_ids2[1] = ct;
+                g.udim_tables[2] = slotUdimTable(ld.coatNormal.tex, ld.coatNormal.texSrgb);  // every tile
+                flags2 |= (ld.coatNormal.kind == RtCoatNormalData::TangentNormalMap) ? RT_MAT2_COAT_NORMAL_MAP
+                                                                                      : RT_MAT2_COAT_BUMP_HEIGHT;
+                g.coat_bump[0] = ld.coatNormal.strength;
+                g.coat_bump[1] = ld.coatNormal.distance;
+                g.coat_bump[2] = ld.coatNormal.invert ? 1.0f : 0.0f;
+            }
+        }
+        g.tex_ids2[2] = flags2;
+        // the engine validates it against the bump program (upload_materials)
+        g.tex_ids2[3] = (ld.fusedBumpHeightReg >= 0 && ld.fusedBumpHeightReg < 48 && bumpCount > 0)
+                            ? uint32_t(ld.fusedBumpHeightReg + 1)
+                            : 0u;
+    }
+    if (m.baseColorWired || !m.baseColorTex.empty() || m.procMode != 0u) {
+        g.tex_ids2[2] |= RT_MAT2_BASE_COLOR_WIRED;
+    }
+    out.gpu = g;
 }
 
 void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preserveDiced)
@@ -1306,6 +1577,25 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
     }
 
+    // 0a. The viewport's studio, which lights a view with no scene dome in it: its strength (rostrum:rt:studio) and its
+    // picture (rostrum:rt:studio_picture: Material's, a file; "" = one soft colour). A change of either is a change of
+    // the lights, though no light of the scene changed (Solid to Material in a scene with none).
+    float const studio = _delegate->SettingFloat("rostrum:rt:studio", 0.0f);
+    std::string studioPicture;
+    bool sceneDome = false;
+    for (auto const &[lpath, l] : scene.lights) {
+        sceneDome = sceneDome || (l.enabled && l.type == HdPrimTypeTokens->domeLight);
+    }
+    if (!sceneDome && studio > 0.0f) {
+        VtValue const *v = _delegate->SettingValue("rostrum:rt:studio_picture");
+        if (v && v->IsHolding<std::string>()) studioPicture = v->UncheckedGet<std::string>();
+    }
+    std::string const studioNow = sceneDome ? std::string() : std::to_string(studio) + "|" + studioPicture;
+    if (studioNow != _syncedStudio) {
+        _syncedStudio = studioNow;
+        _syncedLightVer = 0;
+    }
+
     // 0b. The sky's HDRI, when it changes and the engine's disk cache doesn't have it: decoded on a worker thread
     // while the materials below load their pictures; the light sync (4) takes it.
     std::future<RtDomeImage> domeAhead;
@@ -1314,80 +1604,37 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         for (auto const &[lpath, l] : scene.lights) {
             if (l.enabled && l.type == HdPrimTypeTokens->domeLight) domeFile = &l.domeFile;
         }
+        if (!domeFile) domeFile = &studioPicture;
         if (domeFile && !domeFile->empty() && *domeFile != _syncedDomeFile) {
             RtTexFileId const f = RtTexFileIdOf(*domeFile);
-            if (!(f.ok && rt_dome_cache_probe(_rt, f.path.c_str(), f.stamp.size, f.stamp.mtime, kRtDomeDecodeVersion) != 0)) {
+            if (rt_dome_kept(_rt, DomeKeyOf(f)) == 0 &&
+                !(f.ok && rt_dome_cache_probe(_rt, f.path.c_str(), f.stamp.size, f.stamp.mtime, kRtDomeDecodeVersion) != 0)) {
                 domeAhead = std::async(std::launch::async, DecodeDomeFile, *domeFile);
             }
         }
     }
 
-    // 1. Materials + GPU SVM bytecode + UDIM patches
-    if (_syncedMatVer != scene.materialsVersion) {
-        _matTexIds.clear();
-        _texCollect = &_matTexIds;
-        auto prevMatIndices = _matIndices;
-        auto prevDispHashes = _matDispHashes;
-        auto prevOpaque = _matOpaque;
-        _matIndices.clear();
-        _matDispHashes.clear();
-        _matOpaque.clear();
-        std::vector<RtGpuMaterial> gpuMats;
-        std::vector<RtSvmNode> allSvmNodes;
-        std::vector<float> allSvmData;
-
-        // Index 0 = default fallback material
-        RtGpuMaterial def{};
-        def.base_color_alpha[0] = def.base_color_alpha[1] = def.base_color_alpha[2] = 0.6f;
-        def.base_color_alpha[3] = 1.0f;
-        def.rough_metal_ior_spec[0] = 0.5f;
-        def.rough_metal_ior_spec[2] = 1.5f;
-        // Wave 19 (Pixar Kitchen_set, +13 % uniform): a prim with no material is Cycles' default surface, a plain
-        // Diffuse BSDF of its displayColor (Cycles ShaderManager::add_default; its Hydra delegate feeds displayColor
-        // in), so no specular layer: specularLevel 0 switches Luna's dielectric lobe off at every angle
-        // (bsdf.slang dielectricSpecScale), leaving the Lambert base. It was a Principled default (specular 0.5,
-        // roughness 0.5), whose white GGX layer added ~5-10 % albedo at every bounce of an untextured interior.
-        def.rough_metal_ior_spec[3] = 0.0f;
-        def.coat_params[1] = 0.03f;
-        def.coat_params[2] = 1.5f;
-        def.coat_tint_subsurf[0] = def.coat_tint_subsurf[1] = def.coat_tint_subsurf[2] = 1.0f;
-        def.sheen_params[1] = 0.5f;
-        def.sheen_params[3] = 1.0f;
-        def.sheen_tint_aniso[0] = def.sheen_tint_aniso[1] = def.sheen_tint_aniso[2] = 1.0f;
-        def.tex_ids0[0] = def.tex_ids0[1] = def.tex_ids0[2] = def.tex_ids0[3] = RT_TEX_NONE;
-        def.tex_ids1[0] = def.tex_ids1[1] = RT_TEX_NONE;
-        // M3 look-dev defaults: no specular tint, SSS g 0 (Cycles' / OpenPBR's default), no absorption, Cycles' bump defaults
-        def.spec_tint_sss_g[0] = def.spec_tint_sss_g[1] = def.spec_tint_sss_g[2] = 1.0f;
-        def.spec_tint_sss_g[3] = 0.0f;
-        def.coat_bump[0] = 1.0f;
-        def.coat_bump[1] = 0.1f;
-        def.tex_ids2[0] = def.tex_ids2[1] = RT_TEX_NONE;
-        def.coat_extra[0] = 1.0f;  // coat_darkening: full (every Cycles coat)
-        gpuMats.push_back(def);
-        HdRenderIndex *matIndex = GetRenderIndex();
-        // A material slot's UDIM tile table (GpuMaterial.udim_tables: the table's svm data float4 offset + 1; 0 = a
-        // plain texture, or a UDIM with only its first tile): every tile's texture in engine/src/udim.rs's layout,
-        // which common.slang matSlotTex reads. The slot itself keeps _LoadTexture2D's first tile.
-        auto slotUdimTable = [&](std::string const &raw, bool srgb) -> uint32_t {
-            if (raw.find("<UDIM>") == std::string::npos && raw.find("<udim>") == std::string::npos) return 0u;
-            auto tiles = _LoadUdimTextures(raw, srgb);
-            if (tiles.empty() || (tiles.size() == 1 && tiles[0].first == 1001u)) return 0u;
-            std::vector<uint32_t> pairs;
-            pairs.reserve(tiles.size() * 2);
-            for (auto const &[tile, tid] : tiles) {
-                pairs.push_back(tile);
-                pairs.push_back(tid);
+    // 1. Materials: only the ones that changed are lowered again (their textures looked up, their SVM program patched),
+    // each in the place it has in the tables (material_table.h), and the engine uploads only the bytes that differ
+    if (_syncedMatVer != scene.materialsVersion || _texReloaded) {
+        // a picture file changed: any material may hold the old one (cached pictures are reused, only that one loads)
+        bool all = _syncedMatVer == 0 || _texReloaded;
+        _texReloaded = false;
+        // the materials whose meshes must be sent again: another slot, displacement or BLAS opaque class
+        std::set<SdfPath> resend;
+        for (auto it = _matSlots.begin(); it != _matSlots.end();) {
+            if (scene.materials.count(it->first)) {
+                ++it;
+                continue;
             }
-            size_t const off = allSvmData.size() / 4;
-            allSvmData.resize(allSvmData.size() + RT_UDIM_TABLE_FLOATS, 0.0f);
-            rt_udim_table(pairs.data(), uint32_t(tiles.size()), allSvmData.data() + off * 4);
-            return uint32_t(off) + 1u;
-        };
-
-        auto usesDataOff = [](uint32_t op, uint32_t sub) -> bool {
-            return op == 2u /*MAPPING*/ || op == 6u /*BRICK*/ || op == 11u /*RAMP*/ ||
-                   (op == 3u /*IMAGE_TEX*/ && (sub & 1u) != 0u) ||
-                   (op == 26u /*MIX_CLOSURE*/ && sub == 2u);
+            resend.insert(it->first);
+            _matTable.Drop(it->second.place);
+            it = _matSlots.erase(it);
+        }
+        auto due = [&](SdfPath const &path, RtMaterialData const &m) {
+            if (all) return true;
+            auto const it = _matSlots.find(path);
+            return it == _matSlots.end() || it->second.version != m.version;
         };
 
         // Decode this sync's new pictures ahead on worker threads, in the order the loop below loads them (only
@@ -1410,6 +1657,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 if (seen.insert(p).second) prefetchPaths.push_back(std::move(p));
             };
             for (auto const &[path, m] : scene.materials) {
+                if (!due(path, m)) continue;
                 want(m.baseColorTex, true);
                 want(m.roughnessTex, false);
                 want(m.metallicTex, false);
@@ -1426,257 +1674,63 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         if (prefetchPaths.size() > 1) prefetch = std::make_unique<RtTexPrefetch>(std::move(prefetchPaths));
         _texPrefetch = prefetch.get();
 
+        auto lowerDue = [&] {
+            for (auto const &[path, m] : scene.materials) {
+                if (!due(path, m)) continue;
+                MatSlot &slot = _matSlots[path];
+                bool const isNew = slot.place.index == 0;
+                slot.textures.clear();
+                _texCollect = &slot.textures;
+                _LowerMaterial(path, m, slot.lowered);
+                _texCollect = nullptr;
+                _matTable.Put(slot.place, slot.lowered);
+                slot.version = m.version;
+                uint64_t const dispHash = ComputeMatDispHash(m);
+                // Same test as the mesh upload's BLAS opaque flag (below): only a flip of this class needs a re-upload
+                bool const opaque = !(m.alphaThreshold > 0.0f || m.opacity < 0.999f || !m.opacityTex.empty() ||
+                                      m.transmission > 0.01f);
+                if (isNew || dispHash != slot.dispHash || opaque != slot.opaque) resend.insert(path);
+                slot.dispHash = dispHash;
+                slot.opaque = opaque;
+            }
+        };
+        lowerDue();
+        if (_texReloaded && !all) {
+            // one of them found a picture overwritten since it was loaded: whoever else shows it takes the new one too
+            all = true;
+            lowerDue();
+        }
+        _texReloaded = false;
+        if (_matTable.Sparse()) {
+            _matTable.Unpack();
+            for (auto &[path, slot] : _matSlots) rostrum_mat::Table::Unplace(slot.place);
+            for (auto &[path, slot] : _matSlots) _matTable.Put(slot.place, slot.lowered);
+        }
         _anyVolumeMaterial = false;
         for (auto const &[path, m] : scene.materials) {
             if (m.hasVolume && (m.volDensity > 0.0f || m.volEmissionStrength > 0.0f)) _anyVolumeMaterial = true;
-            uint32_t idx = uint32_t(gpuMats.size());
-            _matIndices[path] = idx;
-            _matDispHashes[path] = ComputeMatDispHash(m);
-            // Same test as the mesh upload's BLAS opaque flag (below): only a flip of this class needs a re-upload
-            _matOpaque[path] = !(m.alphaThreshold > 0.0f || m.opacity < 0.999f || !m.opacityTex.empty() ||
-                                 m.transmission > 0.01f);
-
-            RtGpuMaterial g = def;
-            g.base_color_alpha[0] = m.baseColor[0];
-            g.base_color_alpha[1] = m.baseColor[1];
-            g.base_color_alpha[2] = m.baseColor[2];
-            g.base_color_alpha[3] = m.opacity;
-            g.rough_metal_ior_spec[0] = m.roughness;
-            g.rough_metal_ior_spec[1] = m.metallic;
-            g.rough_metal_ior_spec[2] = m.ior;
-            g.rough_metal_ior_spec[3] = m.specularLevel;
-            g.emission_strength[0] = m.emission[0];
-            g.emission_strength[1] = m.emission[1];
-            g.emission_strength[2] = m.emission[2];
-            g.emission_strength[3] = m.emissionStrength;
-            g.coat_params[0] = m.coatWeight;
-            g.coat_params[1] = m.coatRoughness;
-            g.coat_params[2] = m.coatIor;
-            g.coat_params[3] = m.transmission;
-            g.coat_tint_subsurf[0] = m.coatTint[0];
-            g.coat_tint_subsurf[1] = m.coatTint[1];
-            g.coat_tint_subsurf[2] = m.coatTint[2];
-            g.coat_tint_subsurf[3] = m.subsurfaceWeight;
-            g.sheen_params[0] = m.sheenWeight;
-            g.sheen_params[1] = m.sheenRoughness;
-            g.sheen_params[2] = m.alphaThreshold;
-            g.sheen_params[3] = m.bumpStrength;
-            g.sigma_a[3] = m.bumpDistance;  // the height texture's Cycles Bump distance (bsdf.slang)
-            g.sheen_tint_aniso[0] = m.sheenTint[0];
-            g.sheen_tint_aniso[1] = m.sheenTint[1];
-            g.sheen_tint_aniso[2] = m.sheenTint[2];
-            g.sheen_tint_aniso[3] = m.anisotropy;
-            g.subsurf_color_radius[0] = m.subsurfaceColor[0];
-            g.subsurf_color_radius[1] = m.subsurfaceColor[1];
-            g.subsurf_color_radius[2] = m.subsurfaceColor[2];
-            g.subsurf_color_radius[3] = m.thinFilmThickness;
-            g.sss_aniso_hair[0] = m.subsurfaceScale;
-            g.sss_aniso_hair[1] = m.anisotropyRotation;
-            g.sss_aniso_hair[2] = m.hairRadialRoughness;
-            g.sss_aniso_hair[3] = m.hairCuticleShiftRad;
-            if (m.isHair) g.tex_ids1[2] |= 8u;
-            g.tex_ids1[2] |= ((m.anisoRadialAxis & 3u) << 4u);
-            if (m.thinWalled) g.tex_ids1[2] |= 0x40u;
-            uint32_t tfIorPack = uint32_t(std::clamp(m.thinFilmIor, 1.0f, 5.0f) * 10000.0f + 0.5f) & 0xFFFFu;
-            g.tex_ids1[2] |= (tfIorPack << 16u);
-
-            g.tex_ids0[0] = _LoadTexture2D(m.baseColorTex, true);
-            // a UDIM base colour: Solid view (raster.slang) and the slot reader read every tile (common.slang matSlotTex)
-            g.udim_tables[3] = slotUdimTable(m.baseColorTex, true);
-            g.tex_ids0[1] = _LoadTexture2D(m.roughnessTex, false);
-            g.tex_ids0[2] = _LoadTexture2D(m.metallicTex, false);
-            if (!m.normalTex.empty()) {
-                g.tex_ids0[3] = _LoadTexture2D(m.normalTex, false);
-                g.tex_ids1[2] |= 4u;  // tangent normal map
-            } else if (!m.bumpTex.empty()) {
-                g.tex_ids0[3] = _LoadTexture2D(m.bumpTex, false);
-                g.tex_ids1[2] |= 1u;  // height bump map
-            }
-            g.tex_ids1[0] = _LoadTexture2D(m.emissionTex, true);
-            g.tex_ids1[1] = _LoadTexture2D(m.opacityTex, false);
-            // a UDIM opacity: the shadow / alpha cut-out and the surface read each tile (common.slang matSlotTex)
-            g.udim_tables[0] = slotUdimTable(m.opacityTex, false);
-            if (m.opacityFromGrey) g.tex_ids1[2] |= 2u;
-            uint32_t dispScalePack = uint32_t(std::clamp(m.dispersionScale, 0.0f, 1.0f) * 255.0f + 0.5f) & 0xFFu;
-            uint32_t dispAbbePack = uint32_t(std::clamp(m.dispersionAbbe, 1.0f, 200.0f) * 20.0f + 0.5f) & 0xFFFu;
-            g.tex_ids1[3] = (m.procMode & 0xFFu) | (dispScalePack << 8u) | (dispAbbePack << 16u);
-            g.proc_color_b[0] = m.procColorB[0];
-            g.proc_color_b[1] = m.procColorB[1];
-            g.proc_color_b[2] = m.procColorB[2];
-            g.proc_color_b[3] = m.procScale;
-            g.proc_color_c[0] = m.procColorC[0];
-            g.proc_color_c[1] = m.procColorC[1];
-            g.proc_color_c[2] = m.procColorC[2];
-            g.proc_color_c[3] = m.procParam2;
-            g.proc_params[0] = m.procDir;
-            g.proc_params[1] = m.procFlags;
-            g.proc_params[2] = m.bumpProcKind;
-            g.proc_params[3] = m.bumpProcScale;
-            g.proc_bump2[0] = m.bumpProcStrength;
-            g.proc_bump2[1] = m.bumpProcDistortion;
-            g.proc_bump2[2] = m.bumpProcPhase;
-            g.proc_bump2[3] = m.procParam2;
-
-            // Append compiled GPU SVM bytecode + relocate data offsets & patch textures/UDIMs
-            uint32_t dataBase = uint32_t(allSvmData.size() / 4);
-            allSvmData.insert(allSvmData.end(), m.svmData.begin(), m.svmData.end());
-
-            uint32_t surfStart = uint32_t(allSvmNodes.size());
-            uint32_t surfCount = uint32_t(m.svmNodes.size());
-            for (RtSvmNode ins : m.svmNodes) {
-                if (usesDataOff(ins.op[0], ins.op[1] >> 16)) ins.op[3] += dataBase;  // 32-bit data offset
-                allSvmNodes.push_back(ins);
-            }
-
-            uint32_t bumpStart = uint32_t(allSvmNodes.size());
-            uint32_t bumpCount = uint32_t(m.bumpSvmNodes.size());
-            for (RtSvmNode ins : m.bumpSvmNodes) {
-                if (usesDataOff(ins.op[0], ins.op[1] >> 16)) ins.op[3] += dataBase;  // 32-bit data offset
-                allSvmNodes.push_back(ins);
-            }
-
-            for (SvmTexRef const &tr : m.svmTexRefs) {
-                uint32_t globalNode = (tr.isBump ? bumpStart : surfStart) + tr.nodeIdx;
-                if (globalNode >= allSvmNodes.size()) continue;
-                RtSvmNode &ins = allSvmNodes[globalNode];
-                if (!tr.isUdim) {
-                    ins.op[3] = _LoadTexture2D(tr.path, tr.srgb);  // the full 32-bit texture id (RT_TEX_NONE = none)
-                } else {
-                    auto tiles = _LoadUdimTextures(tr.path, tr.srgb);
-                    uint32_t off = ins.op[3];
-                    if (size_t(off) * 4 + RT_UDIM_TABLE_FLOATS <= allSvmData.size()) {
-                        // the table svm.slang reads (engine/src/udim.rs): every tile's texture, none where a file is
-                        // missing (the shader then samples the fallback, the first tile)
-                        std::vector<uint32_t> pairs;
-                        pairs.reserve(tiles.size() * 2);
-                        for (auto const &[tile, tid] : tiles) {
-                            pairs.push_back(tile);
-                            pairs.push_back(tid);
-                        }
-                        rt_udim_table(pairs.data(), uint32_t(tiles.size()), allSvmData.data() + size_t(off) * 4);
-                    }
-                }
-            }
-
-            g.svm_span[0] = surfStart;
-            g.svm_span[1] = surfCount;
-            g.svm_span[2] = bumpStart;
-            g.svm_span[3] = bumpCount;
-            // Blender's Translucent BSDF (bsdf.slang's back-side Lambert lobe): its share of the diffuse lobe, and its colour
-            // packed in one float's bits (0x3F high byte: always a normal float; bsdf.slang unpackTranslucentColor)
-            {
-                auto q = [](float x) { return uint32_t(std::lround(std::clamp(x, 0.0f, 1.0f) * 255.0f)); };
-                uint32_t const bits = 0x3F000000u | (q(m.translucentColor[0]) << 16) | (q(m.translucentColor[1]) << 8) |
-                                      q(m.translucentColor[2]);
-                float packed = 0.0f;
-                std::memcpy(&packed, &bits, sizeof packed);
-                g.coat_extra[2] = std::clamp(m.translucency, 0.0f, 1.0f);
-                g.coat_extra[3] = packed;
-            }
-
-            // M3 look-dev: specular tint (dielectric tint / conductor F82), SSS anisotropy, Beer-Lambert absorption,
-            // coat normal, full indirect detail, fused bump height register
-            auto const *hm = matIndex ? dynamic_cast<HdRostrumRTMaterial const *>(
-                                            matIndex->GetSprim(HdPrimTypeTokens->material, path))
-                                      : nullptr;
-            if (hm) {
-                RtMaterialLookDev const &ld = hm->LookDev();
-                g.spec_tint_sss_g[0] = std::max(ld.specularTint[0], 0.0f);
-                g.spec_tint_sss_g[1] = std::max(ld.specularTint[1], 0.0f);
-                g.spec_tint_sss_g[2] = std::max(ld.specularTint[2], 0.0f);
-                g.spec_tint_sss_g[3] = std::clamp(ld.subsurfaceAnisotropy, -0.9f, 0.9f);
-                if (!m.thinWalled) {
-                    g.sigma_a[0] = std::max(ld.sigmaA[0], 0.0f);
-                    g.sigma_a[1] = std::max(ld.sigmaA[1], 0.0f);
-                    g.sigma_a[2] = std::max(ld.sigmaA[2], 0.0f);
-                    // OpenPBR transmission_scatter: the medium's scattering and its HG g (wavefront.slang free flight)
-                    g.sigma_s[0] = std::max(ld.sigmaS[0], 0.0f);
-                    g.sigma_s[1] = std::max(ld.sigmaS[1], 0.0f);
-                    g.sigma_s[2] = std::max(ld.sigmaS[2], 0.0f);
-                    g.sigma_s[3] = std::clamp(ld.transmissionScatterAnisotropy, -0.95f, 0.95f);
-                }
-                // OpenPBR coat_darkening / coat_roughness_anisotropy (bsdf.slang)
-                g.coat_extra[0] = std::clamp(ld.coatDarkening, 0.0f, 1.0f);
-                g.coat_extra[1] = std::clamp(ld.coatRoughnessAnisotropy, 0.0f, 1.0f);
-                // Wave 12: the diffuse lobe's own roughness (0 = Lambert), never the specular one
-                g.coat_bump[3] = std::clamp(ld.diffuseRoughness, 0.0f, 1.0f);
-                g.tex_ids2[0] = _LoadTexture2D(ld.specularTintTex, true);
-                g.udim_tables[1] = slotUdimTable(ld.specularTintTex, true);  // a UDIM tint: every tile
-                uint32_t flags2 = ld.fullIndirectDetail ? RT_MAT2_FULL_INDIRECT_DETAIL : 0u;
-                if (ld.coatNormal.kind != RtCoatNormalData::None && !ld.coatNormal.tex.empty()) {
-                    uint32_t ct = _LoadTexture2D(ld.coatNormal.tex, ld.coatNormal.texSrgb);
-                    if (ct != RT_TEX_NONE) {
-                        g.tex_ids2[1] = ct;
-                        g.udim_tables[2] = slotUdimTable(ld.coatNormal.tex, ld.coatNormal.texSrgb);  // every tile
-                        flags2 |= (ld.coatNormal.kind == RtCoatNormalData::TangentNormalMap) ? RT_MAT2_COAT_NORMAL_MAP
-                                                                                              : RT_MAT2_COAT_BUMP_HEIGHT;
-                        g.coat_bump[0] = ld.coatNormal.strength;
-                        g.coat_bump[1] = ld.coatNormal.distance;
-                        g.coat_bump[2] = ld.coatNormal.invert ? 1.0f : 0.0f;
-                    }
-                }
-                g.tex_ids2[2] = flags2;
-                // the engine validates it against the bump program (upload_materials)
-                g.tex_ids2[3] = (ld.fusedBumpHeightReg >= 0 && ld.fusedBumpHeightReg < 48 && bumpCount > 0)
-                                    ? uint32_t(ld.fusedBumpHeightReg + 1)
-                                    : 0u;
-            }
-            if (m.baseColorWired || !m.baseColorTex.empty() || m.procMode != 0u) {
-                g.tex_ids2[2] |= RT_MAT2_BASE_COLOR_WIRED;
-            }
-
-            gpuMats.push_back(g);
         }
-        rt_set_materials(_rt, gpuMats.data(), uint32_t(gpuMats.size()));
-        rt_set_svm_program(_rt, allSvmNodes.data(), uint32_t(allSvmNodes.size()), allSvmData.data(),
-                           uint32_t(allSvmData.size() / 4));
-        _texCollect = nullptr;
+        rt_set_materials(_rt, _matTable.materials.data(), uint32_t(_matTable.materials.size()));
+        rt_set_svm_program(_rt, _matTable.nodes.data(), uint32_t(_matTable.nodes.size()), _matTable.data.data(),
+                           uint32_t(_matTable.data.size() / 4));
         // textures no material uses any more (an edited picture's old copy, a removed material's) leave the GPU
+        _matTexIds.clear();
+        for (auto const &[path, slot] : _matSlots) _matTexIds.insert(slot.textures.begin(), slot.textures.end());
         _ReleaseUnusedTextures();
         _texPrefetch = nullptr;
         prefetch.reset();  // joins the decoders (any picture the loop didn't ask for is dropped)
         _syncedMatVer = scene.materialsVersion;
         if (!_anyVolumeMaterial) _volMeshBounds.clear();
-        // Only force mesh geometry/BLAS re-sync if material slot indices actually changed!
-        // Parameter-only material animation (e.g. animated water waves) only updates the
-        // material/SVM buffer (~0.1ms) and must NOT rebuild every BLAS in the scene!
-        if (_matIndices != prevMatIndices) {
-            _meshGeomVersions.clear();
-            _meshXformVersions.clear();
-        } else if (_matDispHashes != prevDispHashes || _matOpaque != prevOpaque) {
-            // Slice A: a parameter edit re-uploads only the meshes whose displacement or BLAS opaque class changed
-            // (a colour / roughness drag touches neither, so no BLAS / TLAS work at all)
+        // A parameter edit (a colour, animated water waves) sends no mesh: no BLAS / TLAS work at all.
+        if (!resend.empty()) {
             for (auto const &[mpath, md] : scene.meshes) {
-                auto itNew = _matDispHashes.find(md.material);
-                auto itOld = prevDispHashes.find(md.material);
-                uint64_t hNew = (itNew != _matDispHashes.end()) ? itNew->second : 0ULL;
-                uint64_t hOld = (itOld != prevDispHashes.end()) ? itOld->second : 0ULL;
-                auto oNew = _matOpaque.find(md.material);
-                auto oOld = prevOpaque.find(md.material);
-                bool const opNew = (oNew != _matOpaque.end()) ? oNew->second : true;
-                bool const opOld = (oOld != prevOpaque.end()) ? oOld->second : true;
-                if (hNew != hOld || opNew != opOld) {
-                    _meshGeomVersions.erase(mpath);
-                    _meshXformVersions.erase(mpath);
-                }
+                if (!resend.count(md.material)) continue;
+                if (auto held = _meshSync.find(mpath); held != _meshSync.end()) held->second.Resend();
             }
         }
     }
 
     // 2. Meshes (incremental sync: full upload on geometry/material change, fast TLAS refit on transform-only change!)
-    for (auto it = _meshIds.begin(); it != _meshIds.end();) {
-        if (scene.meshes.find(it->first) == scene.meshes.end()) {
-            rt_remove_mesh(_rt, it->second);
-            _meshGeomVersions.erase(it->first);
-            _meshXformVersions.erase(it->first);
-            _meshDicedVersions.erase(it->first);
-            _meshRowsSync.erase(it->first);
-            it = _meshIds.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
     float const shutterOpen = _delegate->SettingFloat("rostrum:rt:shutter_open", 0.0f);
     float const shutterClose = _delegate->SettingFloat("rostrum:rt:shutter_close", 0.0f);
     float const fps = _delegate->SettingFloat("rostrum:rt:frames_per_second", 24.0f);
@@ -1692,11 +1746,24 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     // T-21: the pass's guide tag changed since the last sync: every guide mesh syncs again (uploaded or removed)
     bool const guidesFlipped = _guidesSynced != _showGuides;
     _guidesSynced = _showGuides;
+    // Both maps are in path order: `held` steps along with the scene's meshes. Equal paths compare by pointer; only a
+    // mesh that came or went is told by its text.
+    auto held = _meshSync.begin();
+    auto dropHeld = [&] {
+        rt_remove_mesh(_rt, held->second.id);
+        held = _meshSync.erase(held);
+    };
     for (auto const &[path, m] : scene.meshes) {
-        auto &idRef = _meshIds[path];
-        if (idRef == 0) idRef = _nextMeshId++;
-        if (guidesFlipped && m.isGuide) _meshGeomVersions.erase(path);
-        if (shutterChanged && !m.vertexVelocities.empty()) _meshGeomVersions.erase(path);
+        while (held != _meshSync.end() && held->first != path && held->first < path) dropHeld();
+        if (held == _meshSync.end() || held->first != path) {
+            held = _meshSync.emplace_hint(held, path, MeshSync{});
+            held->second.id = _nextMeshId++;
+        }
+        MeshSync &sync = held->second;
+        ++held;
+        uint64_t const idRef = sync.id;
+        if (guidesFlipped && m.isGuide) sync.geom.reset();
+        if (shutterChanged && !m.vertexVelocities.empty()) sync.geom.reset();
         bool const drawn = _Drawn(m);
 
         // M5-B §3 camera-adaptive Catmull-Clark (Cycles' adaptive subdivision: final renders dice for the render
@@ -1712,21 +1779,18 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             diced = true;
         }
         uint32_t const dicedVersion = diced ? m.subdivDiced.version : 0u;
-        auto dIt = _meshDicedVersions.find(path);
-        bool const dicedSynced = (dIt == _meshDicedVersions.end()) ? (dicedVersion == 0u) : (dIt->second == dicedVersion);
-
-        auto gIt = _meshGeomVersions.find(path);
-        auto xIt = _meshXformVersions.find(path);
-        bool const geomSynced = (gIt != _meshGeomVersions.end() && gIt->second == m.geomVersion) && dicedSynced;
-        bool const xformSynced = (xIt != _meshXformVersions.end() && xIt->second == m.xformVersion);
+        bool const dicedSynced = sync.diced == dicedVersion;
+        bool const geomSynced = sync.geom == m.geomVersion && dicedSynced;
+        bool const xformSynced = sync.xform == m.xformVersion;
         if (geomSynced && xformSynced) continue;
+        if (auto meta = _objMeta.find(uint32_t(idRef)); meta != _objMeta.end()) meta->second.places = m.places;
 
-        if (!drawn || m.vertices.empty() || m.indices.size() < 3) {
+        if (!drawn || (!m.IsCurves() && (m.vertices.empty() || m.indices.size() < 3))) {
             rt_remove_mesh(_rt, idRef);
-            _meshRowsSync.erase(path);
-            _meshGeomVersions[path] = m.geomVersion;
-            _meshXformVersions[path] = m.xformVersion;
-            _meshDicedVersions[path] = dicedVersion;
+            sync.rows.reset();
+            sync.geom = m.geomVersion;
+            sync.xform = m.xformVersion;
+            sync.diced = dicedVersion;
             continue;
         }
         // The base surface uploaded (or displaced): the camera dicing when there is one, else the triangulation
@@ -1751,13 +1815,12 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         // vertices, same indices; m.rowsDirty lists them). Patch just those (rt_update_mesh_verts: a partial GPU
         // vertex upload + an in-place BLAS refit): no re-pack of the mesh, no scene re-upload, no BLAS rebuild.
         // Standard: Blender's sculpt mode updates only the dirty PBVH nodes' vertex buffers.
-        if (!geomSynced && dicedSynced && !diced && gIt != _meshGeomVersions.end() && m.rowsBase != 0) {
-            auto rIt = _meshRowsSync.find(path);
-            bool ok = rIt != _meshRowsSync.end() && rIt->second.plain && rIt->second.version == gIt->second &&
-                      rIt->second.vertexCount == m.vertices.size();
+        if (!geomSynced && dicedSynced && !diced && sync.geom && m.rowsBase != 0) {
+            bool ok = sync.rows && sync.rows->plain && sync.rows->version == *sync.geom &&
+                      sync.rows->vertexCount == m.vertices.size();
             size_t from = 0;
             if (ok) {
-                MeshRowsSync const &rs = rIt->second;
+                MeshRowsSync const &rs = *sync.rows;
                 if (rs.base == m.rowsBase && (m.rowsAll || rs.cursor <= m.rowsDirty.size()))
                     from = m.rowsAll ? 0 : rs.cursor;  // the list we last saw grew (or collapsed to every vertex)
                 else if (rs.version == m.rowsBase)
@@ -1806,17 +1869,17 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                     if (rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
                         rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
                         SyncMeshMotion(_rt, idRef, m);
-                        _meshXformVersions[path] = m.xformVersion;
+                        sync.xform = m.xformVersion;
                     } else {
                         taken = false;  // instance count changed: the whole mesh below
                     }
                 }
                 if (taken) {
-                    MeshRowsSync &rs = rIt->second;
+                    MeshRowsSync &rs = *sync.rows;
                     rs.version = m.geomVersion;
                     rs.base = m.rowsBase;
                     rs.cursor = m.rowsDirty.size();
-                    _meshGeomVersions[path] = m.geomVersion;
+                    sync.geom = m.geomVersion;
                     continue;
                 }
             }
@@ -1827,12 +1890,12 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             // M3 light / shadow linking (no-op when unchanged)
             rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
             SyncMeshMotion(_rt, idRef, m);
-            _meshXformVersions[path] = m.xformVersion;
+            sync.xform = m.xformVersion;
             continue;
         }
 
         uint32_t matIdx = 0;
-        if (auto mit = _matIndices.find(m.material); mit != _matIndices.end()) matIdx = mit->second;
+        if (auto mit = _matSlots.find(m.material); mit != _matSlots.end()) matIdx = mit->second.place.index;
 
         bool opaque = true;
         RtMaterialData const *boundMat = nullptr;
@@ -1948,7 +2011,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                              (m.isHair ? 0x200 : 0) | (m.isShadowCatcher ? 0x400 : 0) |
                              (m.isHoldout ? RT_MESH_HOLDOUT : 0) |
                              (m.hasPrimColor ? RT_MESH_PRIM_COLOR : 0);
-        _objMeta[uint32_t(idRef)] = {path, m.material, m.hydraPrimId};
+        _objMeta[uint32_t(idRef)] = {path, m.material, m.hydraPrimId, m.places};
         // 32-byte GPU vertices (octahedral normal / tangent, packed colour): what the engine stores, 1/3 smaller
         std::vector<RtGpuVertex> packed(uploadVerts.size());
         for (size_t i = 0; i < uploadVerts.size(); ++i) packed[i] = RtPackGpuVertex(uploadVerts[i]);
@@ -1999,10 +2062,12 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             }
             rt_set_mesh_uv1(_rt, idRef, uv1.data(), uint32_t(uploadVerts.size()));
         }
-        // LUNA-NEXT rank 5: the strands as analytic segments (rt_set_mesh starts every mesh without them); the path
-        // tracer traces them, the raster view keeps the prisms
-        if (!m.curveSegments.empty()) {
-            rt_set_mesh_curves(_rt, idRef, m.curveSegments.data(), uint32_t(m.curveSegments.size()));
+        // LUNA-NEXT rank 5: the strands as analytic segments (rt_set_mesh starts every mesh without them): all a
+        // curves mesh is, for the path tracer and the raster view alike
+        if (m.IsCurves()) {
+            using Held = decltype(m.curveSegments);
+            rt_set_mesh_curves(_rt, idRef, m.curveSegments->data(), uint32_t(m.curveSegments->size()),
+                               new Held(m.curveSegments), [](void *owner) { delete static_cast<Held *>(owner); });
         }
         // Arbitrary custom primvars read by Attribute nodes (ocean foam, point/face/curve attrs).
         if (!m.customPrimvars.empty()) {
@@ -2042,17 +2107,18 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         if (!uploadFaces.empty() && uploadFaces.size() * 3 == uploadIndices.size()) {
             rt_set_mesh_face_map(_rt, idRef, uploadFaces.data(), uint32_t(uploadFaces.size()));
         }
-        _meshGeomVersions[path] = m.geomVersion;
-        _meshXformVersions[path] = m.xformVersion;
-        _meshDicedVersions[path] = dicedVersion;
+        sync.geom = m.geomVersion;
+        sync.xform = m.xformVersion;
+        sync.diced = dicedVersion;
         // what the engine now holds, for the sculpt fast path above (plain = m.vertices one-to-one)
-        MeshRowsSync &rs = _meshRowsSync[path];
+        MeshRowsSync &rs = sync.rows.emplace();
         rs.version = m.geomVersion;
         rs.base = m.rowsBase;
         rs.cursor = m.rowsDirty.size();
         rs.vertexCount = uploadVerts.size();
-        rs.plain = !diced && !useDisplaced && !m.isHair && m.curveSegments.empty();
+        rs.plain = !diced && !useDisplaced && !m.isHair && !m.IsCurves();
     }
+    while (held != _meshSync.end()) dropHeld();  // after the scene's last
 
     // 3. Lights + Dome HDRI
     if (_syncedLightVer != scene.lightsVersion) {
@@ -2236,19 +2302,32 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         _ReleaseUnusedTextures();  // light textures / IES grids no light uses any more
         rt_set_light_portals(_rt, gpuPortals.empty() ? nullptr : gpuPortals.data(), uint32_t(gpuPortals.size()));
 
+        if (!foundDome && !studioPicture.empty()) {  // the studio's picture: a dome of its own, never seen itself
+            domeData.domeFile = studioPicture;
+            domeData.intensity = studio;
+            domeData.seenByCamera = false;
+            foundDome = true;
+        }
         if (foundDome) {
             GfVec3d dx = domeData.xform.TransformDir(GfVec3d(1, 0, 0));
             float rotRad = float(std::atan2(dx[2], dx[0]));
             bool visible = domeData.seenByCamera && _delegate->SettingBool("domeLightCameraVisibility", true);
             if (_syncedDomeFile != domeData.domeFile) {
-                // the engine's disk cache first (pixels + importance table by file stamp: no decode, no table
+                // the picture the engine still holds (the view gone to Material's studio and back), else
+                // the engine's disk cache (pixels + importance table by file stamp: no decode, no table
                 // build), else the decode started ahead (0b), else decode here
                 RtTexFileId const file = RtTexFileIdOf(domeData.domeFile);
-                bool done = file.ok && rt_set_dome_hdri_cached(_rt, file.path.c_str(), file.stamp.size,
-                                                               file.stamp.mtime, kRtDomeDecodeVersion,
-                                                               domeData.color[0], domeData.color[1],
-                                                               domeData.color[2], domeData.intensity, rotRad,
-                                                               visible ? 1 : 0) != 0;
+                uint64_t const key = DomeKeyOf(file);
+                bool done = key != 0 && rt_set_dome_kept(_rt, key, domeData.color[0], domeData.color[1],
+                                                         domeData.color[2], domeData.intensity, rotRad,
+                                                         visible ? 1 : 0) != 0;
+                if (!done && file.ok) {
+                    done = rt_set_dome_hdri_cached(_rt, file.path.c_str(), file.stamp.size, file.stamp.mtime,
+                                                   kRtDomeDecodeVersion, domeData.color[0], domeData.color[1],
+                                                   domeData.color[2], domeData.intensity, rotRad,
+                                                   visible ? 1 : 0) != 0;
+                    if (done) rt_keep_dome(_rt, key);
+                }
                 RtDomeImage img;
                 if (!done) {
                     if (domeAhead.valid()) img = domeAhead.get();
@@ -2260,6 +2339,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                                              domeData.color[1], domeData.color[2], domeData.intensity, rotRad,
                                              visible ? 1 : 0, sameFile ? file.path.c_str() : nullptr,
                                              file.stamp.size, file.stamp.mtime, kRtDomeDecodeVersion);
+                    if (sameFile) rt_keep_dome(_rt, key);
                 } else if (!done) {
                     rt_set_dome_hdri(_rt, 0, 0, nullptr, domeData.color[0], domeData.color[1],
                                      domeData.color[2], domeData.intensity, rotRad, visible ? 1 : 0);
@@ -2277,8 +2357,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             }
             rt_set_dome_light_group(_rt, domeLg);
         } else {
-            // Optional viewport studio fallback when no scene dome is active
-            float studio = _delegate->SettingFloat("rostrum:rt:studio", 0.0f);
+            // Optional viewport studio fallback when no scene dome is active: one soft colour
             rt_set_dome_hdri(_rt, 0, 0, nullptr, 0.85f, 0.88f, 0.95f, studio, 0.0f, 0);
             rt_set_dome_light_group(_rt, 0u);
             _syncedDomeFile.clear();
@@ -2297,6 +2376,25 @@ template <class T> bool ArgOf(VtDictionary const &d, char const *key, T *out)
 }
 }  // namespace
 
+// The Luna objects of the items at `paths` with what each holds: every mesh at or under one (`objects`); of a mesh several
+// items share, only the instances of those named (`places`).
+void HdRostrumRTRenderPass::_ObjectsUnder(SdfPathVector const &paths, std::vector<uint32_t> *objects,
+                                          std::vector<RtHiddenPlace> *places) const
+{
+    if (paths.empty()) return;
+    auto const named = [&](SdfPath const &path) {
+        return std::any_of(paths.begin(), paths.end(), [&](SdfPath const &p) { return path.HasPrefix(p); });
+    };
+    for (auto const &[oid, meta] : _objMeta) {
+        if (named(meta.meshPath)) {
+            objects->push_back(oid);
+            continue;
+        }
+        for (size_t i = 0; i < meta.places.size(); ++i)
+            if (named(meta.places[i])) places->push_back({oid, uint32_t(i), uint32_t(meta.places.size())});
+    }
+}
+
 bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
 {
     // core hydra.cpp Hydra::pick / Hydra::ids: {width, height: the picture; x, y, w, h: the region, px from the
@@ -2314,24 +2412,16 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
     if (W <= 0 || H <= 0 || rw <= 0 || rh <= 0 || x < 0 || y < 0 || x + rw > W || y + rh > H) return false;
     SdfPathVector hide;
     ArgOf(args, "hide", &hide);
-    // the hidden items' Luna objects: every mesh at or under one of the paths (a group hides what it holds)
     std::vector<uint32_t> hidden;
-    if (!hide.empty()) {
-        for (auto const &[oid, meta] : _objMeta) {
-            for (SdfPath const &h : hide) {
-                if (meta.meshPath.HasPrefix(h)) {
-                    hidden.push_back(oid);
-                    break;
-                }
-            }
-        }
-    }
+    std::vector<RtHiddenPlace> hiddenPlaces;
+    _ObjectsUnder(hide, &hidden, &hiddenPlaces);
     GfMatrix4f const viewF(view), projF(proj);
     if (_rhiOut && ShareTrace())
         std::fprintf(stderr, "[rostrum-rt-share] pick while #%lld out: a click or marquee (waits on Luna's frame only)\n",
                      (long long)_rhiOut);
     if (!rt_pick_prepare_hiding(_rt, uint32_t(W), uint32_t(H), viewF.GetArray(), projF.GetArray(),
-                                hidden.empty() ? nullptr : hidden.data(), uint32_t(hidden.size())))
+                                hidden.empty() ? nullptr : hidden.data(), uint32_t(hidden.size()),
+                                hiddenPlaces.empty() ? nullptr : hiddenPlaces.data(), uint32_t(hiddenPlaces.size())))
         return false;
     size_t const n = size_t(rw) * size_t(rh);
     std::vector<uint32_t> ids(n * 4, RT_PICK_NONE);
@@ -2451,6 +2541,7 @@ int64_t AsInt64(void const *p) { return int64_t(reinterpret_cast<intptr_t>(p)); 
 //                     view shares only with the same GPU and driver), all int64 / string
 //   shared            int 0: the processor copy, colorPtr (width x height x 4 float) and depthPtr (width x height float),
 //                     int64 addresses in this process, valid until the next picture
+//   compiling         int 1: no picture (no serial), kernels it needs are still being compiled: ask again
 //   maskPtr           int64 address of the selection / hover mask (rhi_mask.h, width x height x 2 bytes), 0 = none
 // Every image's rows run bottom up (Luna's order, as GL's).
 void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const &viewF, GfMatrix4f const &projF,
@@ -2460,6 +2551,17 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     f["width"] = VtValue(int(w));
     f["height"] = VtValue(int(h));
     bool shared = false;
+    // no picture: Luna's kernels are still being compiled aside (rostrum:rt:no_wait; not an error: the view asks again), or
+    // it refused
+    auto const refused = [&]() {
+        if (rt_kernels_pending(_rt)) {
+            f["compiling"] = VtValue(1);
+            _delegate->SetRhiFrame(std::move(f));
+            return;
+        }
+        TF_RUNTIME_ERROR("Rostrum Fast RT: the native view's picture failed");
+        _delegate->SetRhiFrame(VtDictionary());
+    };
     // the shared picture out was never taken (RhiTake): no view will wait on its semReady (the view takes a picture
     // only while it is the one out). Luna waits on it itself before signalling it again (a binary semaphore signalled
     // twice is invalid).
@@ -2473,7 +2575,7 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
                      "[rostrum-rt-share] semReady slot 0: last signal consumed by copy #%lld: no (its fence not "
                      "confirmed): this picture by the processor copy\n",
                      (long long)_rhiTaken);
-    // rostrum:rt:rhi_cpu: a request that reads the pixels itself (the eyedropper) takes the processor copy
+    // rostrum:rt:rhi_cpu: a request that reads the pixels itself (panes side by side) takes the processor copy
     if (!_rhiShareFailed && !unconfirmed && !_delegate->SettingBool("rostrum:rt:rhi_cpu", false)) {
         if (ShareTrace()) {
             if (_rhiConsumed)
@@ -2485,8 +2587,7 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
         // (a picture still out, its semReady never waited on, is dropped at the top: Luna waits on it itself)
         if (!rt_render_interactive(_rt, w, h, viewF.GetArray(), projF.GetArray(), gi ? 1 : 0, svgf ? 1 : 0,
                                    reset ? 1 : 0, nullptr, nullptr)) {
-            TF_RUNTIME_ERROR("Rostrum Fast RT: the native view's picture failed");
-            _delegate->SetRhiFrame(VtDictionary());
+            refused();
             return;
         }
         intptr_t ch = 0, dh = 0, sr = 0;
@@ -2517,8 +2618,7 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
         _rhiDepth.resize(size_t(w) * h);
         if (!rt_render_interactive(_rt, w, h, viewF.GetArray(), projF.GetArray(), gi ? 1 : 0, svgf ? 1 : 0,
                                    reset ? 1 : 0, _rhiColor.data(), _rhiDepth.data())) {
-            TF_RUNTIME_ERROR("Rostrum Fast RT: the native view's picture failed");
-            _delegate->SetRhiFrame(VtDictionary());
+            refused();
             return;
         }
         f["shared"] = VtValue(0);
@@ -2530,23 +2630,49 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     // everything not selected or hovered left out, so an edge is the item's own and not that of what stands before it
     SdfPathVector const sel = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_selected"));
     SdfPathVector const hov = PathsOf(_delegate->SettingValue("rostrum:rt:rhi_hovered"));
-    int64_t maskPtr = 0;
-    if ((!sel.empty() || !hov.empty()) && _rhiOut && ShareTrace())
+    MaskKey key{w, h, rt_pick_scene_key(_rt), viewF, projF, sel, hov};
+    bool const outlined = !sel.empty() || !hov.empty();
+    bool const kept = outlined && _rhiMaskKey && *_rhiMaskKey == key;
+    if (!kept) {
+        _rhiMaskKey.reset();
+        _rhiMaskShows = false;
+    }
+    if (outlined && !kept && _rhiOut && ShareTrace())
         std::fprintf(stderr, "[rostrum-rt-share] pick while #%lld out: the selection and hover outline (waits on Luna's "
                      "frame only)\n", (long long)_rhiOut);
-    if ((!sel.empty() || !hov.empty()) && rt_pick_prepare(_rt, w, h, viewF.GetArray(), projF.GetArray())) {
+    if (outlined && !kept && rt_pick_prepare(_rt, w, h, viewF.GetArray(), projF.GetArray())) {
         r3d_rt::MaskFlags flags;
+        r3d_rt::PlaceFlags places;
         std::vector<uint32_t> others;
-        for (auto const &[oid, meta] : _objMeta) {
+        std::vector<RtHiddenPlace> otherPlaces;  // items neither selected nor hovered, of a shape one that is shares
+        auto const flagsOf = [&](SdfPath const &path) {
             uint8_t fl = 0;
             for (SdfPath const &p : sel)
-                if (meta.meshPath.HasPrefix(p)) fl |= 1;
+                if (path.HasPrefix(p)) fl |= 1;
             for (SdfPath const &p : hov)
-                if (meta.meshPath.HasPrefix(p)) fl |= 2;
+                if (path.HasPrefix(p)) fl |= 2;
+            return fl;
+        };
+        for (auto const &[oid, meta] : _objMeta) {
+            uint8_t fl = flagsOf(meta.meshPath);
+            if (!fl && !meta.places.empty()) {  // items of one shape, drawn as one mesh: each has its own flags
+                std::vector<uint8_t> each;
+                for (SdfPath const &p : meta.places) {
+                    each.push_back(flagsOf(p));
+                    fl |= each.back();
+                }
+                if (fl) {
+                    for (size_t i = 0; i < each.size(); ++i)
+                        if (!each[i]) otherPlaces.push_back({oid, uint32_t(i), uint32_t(each.size())});
+                    places[oid] = std::move(each);
+                }
+            }
             if (fl) flags[oid] = fl;
             else others.push_back(oid);
         }
+        bool made = true;
         if (!flags.empty()) {
+            made = false;
             _rhiIds.resize(size_t(w) * h * 4);
             if (rt_pick_region(_rt, 0, 0, w, h, _rhiIds.data(), nullptr)) {
                 // the second picture only when a flagged item shows at all, and something else could hide it
@@ -2554,20 +2680,23 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
                 for (size_t i = 0; i < size_t(w) * h && !shows; ++i)
                     shows = _rhiIds[i * 4] != RT_PICK_NONE && flags.count(_rhiIds[i * 4] & RT_PICK_ID_MASK) != 0;
                 uint32_t const *alone = _rhiIds.data();
-                if (shows && !others.empty()) {
+                made = true;
+                if (shows && (!others.empty() || !otherPlaces.empty())) {
                     _rhiAlone.resize(size_t(w) * h * 4);
                     if (rt_pick_prepare_hiding(_rt, w, h, viewF.GetArray(), projF.GetArray(), others.data(),
-                                               uint32_t(others.size())) &&
+                                               uint32_t(others.size()), otherPlaces.data(), uint32_t(otherPlaces.size())) &&
                         rt_pick_region(_rt, 0, 0, w, h, _rhiAlone.data(), nullptr))
                         alone = _rhiAlone.data();
+                    else
+                        made = false;
                 }
-                if (shows && r3d_rt::build_outline_mask(alone, _rhiIds.data(), size_t(w) * h, RT_PICK_NONE,
-                                                        RT_PICK_ID_MASK, flags, _rhiMask))
-                    maskPtr = AsInt64(_rhiMask.data());
+                _rhiMaskShows = shows && r3d_rt::build_outline_mask(alone, _rhiIds.data(), size_t(w) * h, RT_PICK_NONE,
+                                                                    RT_PICK_ID_MASK, flags, _rhiMask, places);
             }
         }
+        if (made) _rhiMaskKey = std::move(key);
     }
-    f["maskPtr"] = VtValue(maskPtr);
+    f["maskPtr"] = VtValue(_rhiMaskShows ? AsInt64(_rhiMask.data()) : int64_t(0));
     f["serial"] = VtValue(++_rhiSerial);
     _delegate->SetRhiFrame(std::move(f));
 }
@@ -2845,7 +2974,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         RtScene &volScene = _delegate->Scene();
         std::lock_guard<std::mutex> volLock(volScene.lock);
         for (auto const &[path, mesh] : volScene.meshes) {
-            if (!_Drawn(mesh) || mesh.vertices.empty()) continue;
+            if (!_Drawn(mesh) || (mesh.vertices.empty() && !mesh.IsCurves())) continue;
             auto mit = volScene.materials.find(mesh.material);
             if (mit == volScene.materials.end() || !mit->second.hasVolume) continue;
             RtMaterialData const &md = mit->second;
@@ -2860,6 +2989,18 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                     for (int c = 0; c < 3; ++c) {
                         lo[c] = std::min(lo[c], double(v.pos[c]));
                         hi[c] = std::max(hi[c], double(v.pos[c]));
+                    }
+                }
+                // hair and lines hold no vertices, only segments: the control points with their radii (a B-spline's or
+                // Catmull-Rom's span is its middle two)
+                if (mesh.IsCurves()) for (RtCurveSegment const &s : *mesh.curveSegments) {
+                    uint32_t const basis = s.basisStrand & 3u;
+                    bool const spline = basis == RT_CURVE_BASIS_BSPLINE || basis == RT_CURVE_BASIS_CATMULL_ROM;
+                    for (int k = spline ? 1 : 0; k < (spline ? 3 : 4); ++k) {
+                        for (int c = 0; c < 3; ++c) {
+                            lo[c] = std::min(lo[c], double(s.p[k][c]) - double(s.p[k][3]));
+                            hi[c] = std::max(hi[c], double(s.p[k][c]) + double(s.p[k][3]));
+                        }
                     }
                 }
                 _volMeshBounds[path] = {mesh.geomVersion, {lo, hi}};
@@ -3003,10 +3144,41 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     if (viewMode != RT_VIEW_RENDERED) {
         uint32_t rasterFlags = 0u;
         if (_delegate->SettingBool("rostrum:rt:xray", false)) rasterFlags |= RT_RASTER_XRAY;
-        if (_delegate->SettingBool("rostrum:rt:cavity", true)) rasterFlags |= RT_RASTER_CAVITY;
+        if (_delegate->SettingBool("rostrum:rt:cavity", false)) rasterFlags |= RT_RASTER_CAVITY;
         if (_delegate->SettingBool("rostrum:rt:wire_overlay", false)) rasterFlags |= RT_RASTER_WIRE_OVERLAY;
         if (_delegate->SettingBool("rostrum:rt:textured", true)) rasterFlags |= RT_RASTER_TEXTURED;
         if (_delegate->SettingBool("rostrum:rt:single_color", false)) rasterFlags |= RT_RASTER_SINGLE_COLOR;
+        if (_delegate->SettingBool("rostrum:rt:reflections", true)) rasterFlags |= RT_RASTER_REFLECT;
+        if (_delegate->SettingBool("rostrum:rt:flipped", false)) rasterFlags |= RT_RASTER_FLIPPED;
+        if (_delegate->SettingBool("rostrum:rt:flat", false)) rasterFlags |= RT_RASTER_FLAT;
+        // Solid's MatCap (rostrum:rt:matcap, a picture file; "" or one that can't be read: the studio light)
+        {
+            std::set<uint32_t> held;
+            uint32_t matcap = RT_TEX_NONE;
+            if (VtValue const *v = _delegate->SettingValue("rostrum:rt:matcap");
+                viewMode == RT_VIEW_SOLID && v && v->IsHolding<std::string>()) {
+                _texCollect = &held;
+                matcap = _LoadTexture2D(v->UncheckedGet<std::string>(), true);
+                _texCollect = nullptr;
+                _delegate->SetMatcapUnread(matcap == RT_TEX_NONE ? v->UncheckedGet<std::string>() : std::string());
+            }
+            rt_set_raster_matcap(_rt, matcap);
+            if (viewMode == RT_VIEW_SOLID && held != _matcapTexIds) {  // (kept through Material: a flip back loads nothing)
+                _matcapTexIds.swap(held);
+                _ReleaseUnusedTextures();
+            }
+        }
+        // the items shown In front (rostrum:rt:front), with what each holds; of a mesh several share, theirs alone
+        {
+            SdfPathVector front;
+            if (VtValue const *v = _delegate->SettingValue("rostrum:rt:front"); v && v->IsHolding<SdfPathVector>())
+                front = v->UncheckedGet<SdfPathVector>();
+            std::vector<uint32_t> ids;
+            std::vector<RtHiddenPlace> places;
+            _ObjectsUnder(front, &ids, &places);
+            rt_set_raster_front(_rt, ids.empty() ? nullptr : ids.data(), uint32_t(ids.size()),
+                                places.empty() ? nullptr : places.data(), uint32_t(places.size()));
+        }
         GfVec4f wireRgba;
         GfVec3f clayRgb;
         float const *wireP = nullptr;
@@ -3034,12 +3206,25 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         // Core (rostrum:rt:raster_picture: 0 the first, -1 moving). Absent: one frame
         rt_set_raster_samples(_rt, uint32_t(std::max(1, _delegate->SettingInt("rostrum:rt:raster_samples", 1))),
                               int32_t(_delegate->SettingInt("rostrum:rt:raster_picture", 0)));
+        // the clipping region (the view's Alt+B; Hydra's own camera clip planes, in the camera's space): turned into the
+        // world here, so a pick through another camera cuts where the picture does
+        std::vector<float> clip;
+        GfMatrix4d const toCam = state->GetWorldToViewMatrix();
+        for (GfVec4d const &q : state->GetClipPlanes()) {
+            // Gf's points are rows (camera = world * toCam): the world plane is toCam * q
+            for (int i = 0; i < 4; ++i)
+                clip.push_back(float(toCam[i][0] * q[0] + toCam[i][1] * q[1] + toCam[i][2] * q[2] + toCam[i][3] * q[3]));
+        }
+        rt_set_raster_clip(_rt, clip.empty() ? nullptr : clip.data(), uint32_t(clip.size() / 4));
     }
     // the decals in every view: Raster's deferred pass and the path tracer's (decal_pt.slang) read the same set
     _SyncRasterDecals();
 
     // The window's native Qt RHI view (Vulkan / Metal, no OpenGL): Luna's picture handed over as it is (_ExecuteRhi)
-    if (interactive && _delegate->SettingBool("rostrum:rt:direct_rhi", false)) {
+    bool const directRhi = interactive && _delegate->SettingBool("rostrum:rt:direct_rhi", false);
+    // the window's view only: an agent's look and every render wait for the kernels they need
+    rt_set_no_wait(_rt, directRhi && _delegate->SettingBool("rostrum:rt:no_wait", false) ? 1 : 0);
+    if (directRhi) {
         _ExecuteRhi(w, h, viewF, projF, enableGi, enableSvgf, resetAccum);
         publishTimings();
         color->SetConverged(true);
@@ -3100,10 +3285,13 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     if (!ok) {
         if (directColor) color->Unmap();
         if (directDepth) depth->Unmap();
-        TF_RUNTIME_ERROR("%s", rt_failed_for_memory()
-                                   ? "the scene needs more graphics memory than this card has free: use smaller "
-                                     "pictures or fewer faces, or close other programs"
-                                   : "Rostrum Fast RT: render dispatch failed");
+        uint8_t why[1024] = {};
+        rt_last_refusal(why, uint32_t(sizeof(why)));
+        TF_RUNTIME_ERROR("%s (%s)", rt_failed_for_memory()
+                                        ? "the scene needs more graphics memory than this card has free: use smaller "
+                                          "pictures or fewer faces, or close other programs"
+                                        : "Rostrum Fast RT: render dispatch failed",
+                         reinterpret_cast<char const *>(why));
         return;
     }
 

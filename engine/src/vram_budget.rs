@@ -192,9 +192,9 @@ pub struct GeoInputs {
     pub total_vram: u64,
     /// VRAM the driver budget still allows now, before the arena (`VkContext::vram_free_headroom`).
     pub free_headroom: u64,
-    /// Bytes of the vertex, UV and index arena.
+    /// Bytes of the vertex, UV, index and strand segment arena.
     pub arena_bytes: u64,
-    /// Triangles the BLASes will hold.
+    /// Triangles (and strand segments, a box each) the BLASes will hold.
     pub triangles: u64,
     /// System RAM the GPU can still map (`VkContext::host_heap_free`; 0 = unknown: the arena stays on the card).
     pub host_free: u64,

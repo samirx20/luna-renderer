@@ -1,18 +1,22 @@
 //! LUNA-NEXT rank 5: hair and fur as curves, not prism tubes.
 //!
-//! Hydra sends a curve prim's strands twice: as 3-sided prism tubes (the raster viewport's ribbons, and the last
-//! fallback) and as analytic segments (`rt_set_mesh_curves`, curves.slang `GpuCurveSegment`). The path tracer picks
-//! one path per mesh (`choose_curve_path`):
+//! Hydra sends a curve prim's strands as analytic segments (`rt_set_mesh_curves`, curves.slang `GpuCurveSegment`),
+//! 80 bytes each. The raster viewport draws its ribbons from them (raster.slang vsRibbon); the path tracer picks one
+//! path per mesh (`choose_curve_path`):
 //!   - `Lss`: hardware linear swept spheres (`VK_NV_ray_tracing_linear_swept_spheres`). Each segment is cut into
 //!     linear pieces (`linear_pieces`) close enough to the cubic, and the BLAS holds one swept sphere per piece. The
 //!     shaders reconstruct the hit from the same piece with `intersectLinearCurve`, the same primitive.
 //!   - `Analytic`: one procedural AABB per segment (`segment_aabb`); the shaders' ray-query loops intersect the exact
 //!     cubic / linear tube or ribbon (curves.slang `intersectCurveSegment`). Any ray-tracing device.
-//!   - `Tubes`: the prism tubes, as before (no ray tracing, no segments, or `ROSTRUM_RT_CURVES=tubes`).
+//!   - `Tubes`: 3-sided prism tubes, made from the segments (`tubes`) when the path tracer first needs them: no ray
+//!     tracing hardware, `ROSTRUM_RT_CURVES=tubes`, or strands that glow (the light sampler picks triangles). They
+//!     take 264 bytes a segment in RAM and again on the card, so nothing else makes them.
 
-use crate::types::{pack_vertex_color, unpack_vertex_color};
+use crate::mem::GpuBuffer;
+use crate::types::{pack_vertex_color, unpack_vertex_color, GpuVertex};
 use ash::vk;
 use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
 use std::ffi::CStr;
 
 pub const BASIS_BEZIER: u32 = 0;
@@ -23,7 +27,9 @@ pub const SHAPE_ROUND: u32 = 0;
 pub const SHAPE_RIBBON: u32 = 1;
 
 /// curves.slang `GpuCurveSegment` and hydra/scene.h `RtCurveSegment`, byte for byte (80 bytes).
-/// `p[k]` = control point k in the curve prim's object space, `w` = the radius there. `flags`: bit 0 = shape
+/// `p[k]` = control point k in the curve prim's object space, `w` = the radius there. `basis_strand`: bits 0..1 = the
+/// basis (`BASIS_*`), the rest = which of the mesh's strands it is of (those with a segment, counted from 0): what a
+/// strand's custom primvars are read by. `flags`: bit 0 = shape
 /// (`SHAPE_*`), bits 2..16 / 17..31 = the strand parameter (0 root .. 1 tip) at the segment's start / end as 15-bit
 /// unorms (`pack_flags`). `color0` / `color1` = the strand colour at the segment's ends, `GpuVertex::color_rgba8`'s
 /// encoding (`pack_vertex_color`; 0xFFFFFFFF = white).
@@ -31,12 +37,19 @@ pub const SHAPE_RIBBON: u32 = 1;
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuCurveSegment {
     pub p: [[f32; 4]; 4],
-    pub basis: u32,
+    pub basis_strand: u32,
     pub flags: u32,
     pub color0: u32,
     pub color1: u32,
 }
 const _: () = assert!(std::mem::size_of::<GpuCurveSegment>() == 80);
+
+impl GpuCurveSegment {
+    /// `BASIS_*` (curves.slang cvSegBasis).
+    pub fn basis(&self) -> u32 {
+        self.basis_strand & 3
+    }
+}
 
 const RANGE_MAX: f32 = 32767.0;
 
@@ -53,6 +66,51 @@ pub fn strand_range(flags: u32) -> (f32, f32) {
 
 pub fn is_ribbon(s: &GpuCurveSegment) -> bool {
     (s.flags & 1) == SHAPE_RIBBON
+}
+
+/// A mesh's segments where Hydra laid them, given back when the last device lets go of them (`rt_set_mesh_curves`).
+pub struct SharedSegments {
+    at: *const GpuCurveSegment,
+    count: usize,
+    owner: *mut std::ffi::c_void,
+    release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+}
+
+// SAFETY: only read, and the host keeps them unchanged until `release`, which it takes from any thread.
+unsafe impl Send for SharedSegments {}
+unsafe impl Sync for SharedSegments {}
+
+impl SharedSegments {
+    /// # Safety
+    /// `at` holds `count` segments (or is null: none) that stay there, unchanged, until `release(owner)`.
+    pub unsafe fn new(
+        at: *const GpuCurveSegment,
+        count: usize,
+        owner: *mut std::ffi::c_void,
+        release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    ) -> Self {
+        SharedSegments { at, count: if at.is_null() { 0 } else { count }, owner, release }
+    }
+}
+
+impl std::ops::Deref for SharedSegments {
+    type Target = [GpuCurveSegment];
+    fn deref(&self) -> &[GpuCurveSegment] {
+        if self.count == 0 {
+            return &[];
+        }
+        // SAFETY: `new`'s promise
+        unsafe { std::slice::from_raw_parts(self.at, self.count) }
+    }
+}
+
+impl Drop for SharedSegments {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            // SAFETY: once, and nothing reads them any more
+            unsafe { release(self.owner) }
+        }
+    }
 }
 
 type V4 = [f32; 4];
@@ -73,7 +131,7 @@ fn dist3(a: V4, b: V4) -> f32 {
 /// The segment's Bezier control points (curves.slang `cvToBezier`).
 pub fn to_bezier(s: &GpuCurveSegment) -> [V4; 4] {
     let [a, b, c, d] = s.p;
-    match s.basis {
+    match s.basis() {
         BASIS_BSPLINE => [
             scale(add(add(a, scale(b, 4.0)), c), 1.0 / 6.0),
             scale(add(scale(b, 4.0), scale(c, 2.0)), 1.0 / 6.0),
@@ -112,7 +170,7 @@ pub const PIECE_TOLERANCE: f32 = 0.1;
 /// How many linear pieces bring every chord of segment `s` within `PIECE_TOLERANCE` of its radius (checked at each
 /// piece's quarter points): 1 for a linear segment, doubled up to `MAX_PIECES`.
 pub fn piece_count(s: &GpuCurveSegment) -> u32 {
-    if s.basis == BASIS_LINEAR {
+    if s.basis() == BASIS_LINEAR {
         return 1;
     }
     let mut n = 1u32;
@@ -158,7 +216,7 @@ pub fn linear_pieces(s: &GpuCurveSegment) -> Vec<GpuCurveSegment> {
             let (a, b) = (eval(s, u0), eval(s, u1));
             GpuCurveSegment {
                 p: [a, b, b, b],
-                basis: BASIS_LINEAR,
+                basis_strand: BASIS_LINEAR | (s.basis_strand & !3),
                 flags: pack_flags(SHAPE_ROUND, v0 + (v1 - v0) * u0, v0 + (v1 - v0) * u1),
                 color0: lerp_color(s.color0, s.color1, u0),
                 color1: lerp_color(s.color0, s.color1, u1),
@@ -214,29 +272,98 @@ pub fn choose_curve_path(segs: &[GpuCurveSegment], caps: CurveCaps, forced: Opti
     }
 }
 
-/// What a mesh puts in the arenas for its path: the segments `gCvSegments` holds for it (the pieces on the hardware
-/// path) and its BLAS build input as f32s (`VkAabbPositionsKHR` per segment, or two (xyz, radius) vertices per piece).
-pub fn build_inputs(segs: &[GpuCurveSegment], path: CurvePath) -> (Vec<GpuCurveSegment>, Vec<f32>) {
+/// Whether a mesh of strands is traced as tubes whatever its segments are (`choose_curve_path`'s first questions).
+pub fn traces_tubes(caps: CurveCaps, forced: Option<CurvePath>) -> bool {
+    !caps.ray_tracing || forced == Some(CurvePath::Tubes)
+}
+
+/// The segments `gCvSegments` holds for a mesh on its path, a BLAS primitive each: its own, or their linear pieces on
+/// the hardware path.
+pub fn traced(segs: &[GpuCurveSegment], path: CurvePath) -> Cow<'_, [GpuCurveSegment]> {
     match path {
-        CurvePath::Tubes => (Vec::new(), Vec::new()),
-        CurvePath::Analytic => {
-            let mut boxes = Vec::with_capacity(segs.len() * 6);
-            for s in segs {
+        CurvePath::Lss => Cow::Owned(segs.iter().flat_map(linear_pieces).collect()),
+        CurvePath::Analytic | CurvePath::Tubes => Cow::Borrowed(segs),
+    }
+}
+
+/// f32s of BLAS build input a traced segment takes: a `VkAabbPositionsKHR`, or two (xyz, radius) vertices; none for
+/// tubes, whose BLAS is triangles.
+pub fn input_floats(path: CurvePath) -> usize {
+    match path {
+        CurvePath::Analytic => 6,
+        CurvePath::Lss => 8,
+        CurvePath::Tubes => 0,
+    }
+}
+
+/// The build input of `traced` segments, `input_floats` each, into `out`.
+pub fn write_inputs(traced: &[GpuCurveSegment], path: CurvePath, out: &mut [f32]) {
+    for (s, to) in traced.iter().zip(out.chunks_exact_mut(input_floats(path).max(1))) {
+        match path {
+            CurvePath::Analytic => {
                 let b = segment_aabb(s);
-                boxes.extend_from_slice(&[b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z]);
+                to.copy_from_slice(&[b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z]);
             }
-            (segs.to_vec(), boxes)
-        }
-        CurvePath::Lss => {
-            let pieces: Vec<GpuCurveSegment> = segs.iter().flat_map(linear_pieces).collect();
-            let mut verts = Vec::with_capacity(pieces.len() * 8);
-            for p in &pieces {
-                verts.extend_from_slice(&p.p[0]);
-                verts.extend_from_slice(&p.p[1]);
-            }
-            (pieces, verts)
+            CurvePath::Lss => to.copy_from_slice(s.p[..2].as_flattened()),
+            CurvePath::Tubes => {}
         }
     }
+}
+
+/// `traced`'s build input on the card, for as long as its BLAS is being built (24 bytes a segment that nothing reads
+/// after that).
+pub fn build_input(ctx: &crate::vk_ctx::VkContext, traced: &[GpuCurveSegment], path: CurvePath) -> Result<GpuBuffer, String> {
+    let floats = input_floats(path);
+    let mut left = traced;
+    GpuBuffer::new_device_with(
+        ctx,
+        (traced.len() * floats * 4) as vk::DeviceSize,
+        floats * 4,
+        vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
+        true,
+        |run| {
+            let out: &mut [f32] = bytemuck::cast_slice_mut(run);
+            let (now, rest) = left.split_at(out.len() / floats.max(1));
+            write_inputs(now, path, out);
+            left = rest;
+        },
+    )
+}
+
+/// How many straight ribbon pieces the raster viewport draws a segment as (raster.slang vsRibbon asks the segment's
+/// basis the same way): a Bezier span is three control points long, every other segment one.
+pub fn ribbon_steps(segs: &[GpuCurveSegment]) -> u32 {
+    if segs.first().is_some_and(|s| s.basis() == BASIS_BEZIER) { 3 } else { 1 }
+}
+
+/// The strands as 3-sided prism tubes: 6 vertices a segment (k = 0..2 around it, each its start then its end, radial
+/// normals, the segment's direction as tangent) and 18 indices. Triangle `6 s` is segment `s`'s first.
+pub fn tubes(segs: &[GpuCurveSegment]) -> (Vec<GpuVertex>, Vec<u32>) {
+    let mut verts = Vec::with_capacity(segs.len() * 6);
+    let mut idx = Vec::with_capacity(segs.len() * 18);
+    for s in segs {
+        let (a, b) = (eval(s, 0.0), eval(s, 1.0));
+        let (v0, v1) = strand_range(s.flags);
+        let dir = glam::Vec3::new(b[0] - a[0], b[1] - a[1], b[2] - a[2]).try_normalize().unwrap_or(glam::Vec3::Y);
+        let up = if dir.y.abs() < 0.95 { glam::Vec3::Y } else { glam::Vec3::X };
+        let x = dir.cross(up).normalize();
+        let y = dir.cross(x).normalize();
+        let base = verts.len() as u32;
+        for k in 0..3u32 {
+            let (sin, cos) = (k as f32 * std::f32::consts::TAU / 3.0).sin_cos();
+            let out = x * cos + y * sin;
+            for (p, v, colour) in [(a, v0, s.color0), (b, v1, s.color1)] {
+                let at = glam::Vec3::new(p[0], p[1], p[2]) + out * p[3];
+                let tangent = [dir.x, dir.y, dir.z, 1.0];
+                verts.push(GpuVertex::new(at.to_array(), out.to_array(), tangent, [k as f32 / 3.0, v], colour));
+            }
+        }
+        for k in 0..3u32 {
+            let (a0, b0) = (base + k * 2, base + (k + 1) % 3 * 2);
+            idx.extend_from_slice(&[a0, b0, b0 + 1, a0, b0 + 1, a0 + 1]);
+        }
+    }
+    (verts, idx)
 }
 
 // ---- VK_NV_ray_tracing_linear_swept_spheres (ash 0.38 = Vulkan 1.3.281 predates it: raw structs) ----
@@ -291,7 +418,7 @@ pub struct LssGeometryDataNv {
     pub end_caps_mode: i32,
 }
 
-/// Swept spheres over `build_inputs`' vertices at `addr`: (xyz, radius) f32 quads, two a piece, no index buffer
+/// Swept spheres over `write_inputs`' vertices at `addr`: (xyz, radius) f32 quads, two a piece, no index buffer
 /// (successive pairs), both caps on every piece (no two pieces share a vertex, so none chain) - what
 /// `intersectLinearCurve` intersects.
 pub fn lss_geometry_data(addr: vk::DeviceAddress) -> LssGeometryDataNv {
@@ -317,7 +444,7 @@ mod tests {
     use super::*;
 
     fn seg(basis: u32, p: [[f32; 4]; 4]) -> GpuCurveSegment {
-        GpuCurveSegment { p, basis, flags: pack_flags(SHAPE_ROUND, 0.0, 1.0), color0: u32::MAX, color1: u32::MAX }
+        GpuCurveSegment { p, basis_strand: basis, flags: pack_flags(SHAPE_ROUND, 0.0, 1.0), color0: u32::MAX, color1: u32::MAX }
     }
 
     fn bent() -> GpuCurveSegment {
@@ -397,32 +524,79 @@ mod tests {
     }
 
     #[test]
+    fn shared_segments_are_given_back_once() {
+        unsafe extern "C" fn give_back(owner: *mut std::ffi::c_void) {
+            unsafe { *owner.cast::<u32>() += 1 };
+        }
+        let (segs, mut given) = ([bent(), bent()], 0u32);
+        let owner = std::ptr::addr_of_mut!(given).cast();
+        let a = std::sync::Arc::new(unsafe { SharedSegments::new(segs.as_ptr(), 2, owner, Some(give_back)) });
+        let b = a.clone();
+        drop(a);
+        assert_eq!((b.len(), b[1]), (2, segs[1]));
+        assert_eq!(unsafe { *owner.cast::<u32>() }, 0);
+        drop(b);
+        assert_eq!(unsafe { *owner.cast::<u32>() }, 1);
+        let none = unsafe { SharedSegments::new(std::ptr::null(), 5, owner, None) };
+        assert!(none.is_empty());
+    }
+
+    #[test]
     fn strand_range_and_colours_survive_the_cut() {
         let mut s = bent();
         s.flags = pack_flags(SHAPE_ROUND, 0.25, 0.5);
+        s.basis_strand |= 41 << 2;
         s.color0 = pack_vertex_color([1.0, 0.0, 0.0, 1.0]);
         s.color1 = pack_vertex_color([0.0, 0.0, 1.0, 1.0]);
         let pieces = linear_pieces(&s);
         let (a, _) = strand_range(pieces[0].flags);
         let (_, b) = strand_range(pieces.last().unwrap().flags);
         assert!((a - 0.25).abs() < 1e-4 && (b - 0.5).abs() < 1e-4);
+        assert!(pieces.iter().all(|p| p.basis() == BASIS_LINEAR && p.basis_strand >> 2 == 41));
         assert_eq!(pieces[0].color0, s.color0);
         assert_eq!(pieces.last().unwrap().color1, s.color1);
     }
 
     #[test]
-    fn build_inputs_match_their_blas_layout() {
+    fn inputs_match_their_blas_layout() {
         let segs = [bent(), bent()];
-        let (g, boxes) = build_inputs(&segs, CurvePath::Analytic);
+        let inputs = |path| {
+            let g = traced(&segs, path).into_owned();
+            let mut b = vec![0.0f32; g.len() * input_floats(path)];
+            write_inputs(&g, path, &mut b);
+            (g, b)
+        };
+        let (g, boxes) = inputs(CurvePath::Analytic);
         assert_eq!(g.len(), 2);
         assert_eq!(boxes.len(), 12);
-        let (pieces, verts) = build_inputs(&segs, CurvePath::Lss);
+        assert_eq!(boxes[9], segment_aabb(&segs[1]).max_x);
+        let (pieces, verts) = inputs(CurvePath::Lss);
         assert_eq!(verts.len(), pieces.len() * 8);
         assert_eq!(&verts[0..4], &pieces[0].p[0]);
         assert_eq!(&verts[4..8], &pieces[0].p[1]);
         let d = lss_geometry_data(4096);
         assert_eq!(unsafe { d.radius_data.device_address }, 4096 + 12);
-        assert_eq!(build_inputs(&segs, CurvePath::Tubes).0.len(), 0);
+        // tubes: the segments (the ribbons read them), no curve BLAS
+        assert_eq!(inputs(CurvePath::Tubes).0.len(), 2);
+        assert_eq!(inputs(CurvePath::Tubes).1.len(), 0);
+    }
+
+    #[test]
+    fn tubes_stand_a_radius_off_the_strand() {
+        let segs = [bent(), bent()];
+        let (v, i) = tubes(&segs);
+        assert_eq!((v.len(), i.len()), (12, 36));
+        assert_eq!(i[18], 6); // the second segment's first triangle starts at its own first vertex
+        let (a, b) = (eval(&segs[0], 0.0), eval(&segs[0], 1.0));
+        for k in 0..3 {
+            for (p, end) in [(v[k * 2].pos, a), (v[k * 2 + 1].pos, b)] {
+                assert!((dist3([p[0], p[1], p[2], 0.0], end) - end[3]).abs() < 1e-6);
+            }
+        }
+        // the three corners' middle is the strand itself
+        let mid: f32 = (0..3).map(|k| v[k * 2].pos[0]).sum::<f32>() / 3.0;
+        assert!((mid - a[0]).abs() < 1e-6);
+        assert_eq!(ribbon_steps(&segs), 3);
     }
 
     #[test]

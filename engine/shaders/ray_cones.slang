@@ -339,3 +339,14 @@ float rayConeOctaveWeight(float footprint, float octaveFrequency) {
     float x = abs(rcFinite(footprint, 0.0)) * abs(rcFinite(octaveFrequency, 0.0));
     return 1.0 - smoothstep(0.25, 0.5, x);
 }
+
+// Lines that repeat (a brick wall's mortar) under a pixel: how much of the `width` centred on `x` is open, where every
+// `period` has a line `band` wide at each of its two ends. The exact box filter (the pulse train's integral, differenced),
+// so a line thinner than the pixel keeps its true share. x: within its period (0..period), for precision.
+float rayConeOpenShare(float x, float period, float band, float width) {
+    float open = max(period - 2.0 * band, 0.0);
+    float2 t = float2(x - 0.5 * width, x + 0.5 * width);
+    float2 k = floor(t / period);
+    float2 f = k * open + clamp(t - k * period - band, 0.0, open);
+    return saturate((f.y - f.x) / max(width, 1e-9));
+}

@@ -3,6 +3,7 @@ pub mod cinema_post;
 pub mod curves;
 pub mod cwbvh;
 pub mod dlss_rr;
+pub mod kernel_bank;
 pub mod level_store;
 pub mod line_gpu;
 pub mod line_style;
@@ -14,6 +15,7 @@ pub mod pipeline_cache;
 pub mod raster;
 pub mod raster_shadow;
 pub mod renderer;
+pub mod scene_geometry;
 pub mod ser;
 pub mod sms;
 pub mod sparse_tex;
@@ -90,7 +92,6 @@ pub extern "C" fn rt_engine_create(export_win32: i32) -> *mut RtRenderer {
                 eprintln!("[rostrum-rt] Vulkan RT device: {}", r.ctx.device_name);
                 // M5-A: ROSTRUM_RT_DEVICES = all | 0,1 | 0,cpu | primary (default) -> XPU peers / CPU fallback
                 xpu_render::attach_devices(&mut r);
-                r.spawn_shader_prewarm();
                 Box::into_raw(Box::new(r))
             }
             Err(e) => {
@@ -127,7 +128,6 @@ pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
         }
         // the window's first view draws Solid (Luna Raster): its raster state made here, on the parker's worker
         (*ptr).prepare_raster();
-        (*ptr).spawn_shader_prewarm();
         let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
         if *slot == 0 {
             *slot = ptr as usize;
@@ -192,6 +192,13 @@ pub unsafe extern "C" fn rt_engine_device_uuids(
     })
 }
 
+/// The most of the card this process may hold, in bytes, beside what other programs hold there now (0: not known). The host
+/// reads it from Windows' counters: the driver's own budget does not count other programs.
+#[no_mangle]
+pub extern "C" fn rt_set_card_room(bytes: u64) {
+    ffi_guard("rt_set_card_room", (), || crate::vk_ctx::set_card_room(bytes))
+}
+
 /// 1 while a Luna GPU device of this process that stopped answering is still held (`vk_ctx::any_device_lost`: a GPU wait passed
 /// `GPU_WAIT_TIMEOUT_SECS`, or the driver said VK_ERROR_DEVICE_LOST). Every later call on that device fails at once; 0
 /// again once its engine was destroyed.
@@ -239,16 +246,23 @@ pub unsafe extern "C" fn rt_set_mesh(
     transform_count: u32,
 ) {
     ffi_guard("rt_set_mesh", (), || {
+        // strands come without triangles (0 / 0): their segments follow (rt_set_mesh_curves)
+        let no_tris = vertex_count == 0 && index_count == 0;
         if ptr.is_null()
-            || vertices.is_null()
-            || indices.is_null()
+            || (!no_tris && (vertices.is_null() || indices.is_null()))
             || transforms_col_major_f32.is_null()
         {
             return;
         }
         let r = &mut *ptr;
-        let verts = std::slice::from_raw_parts(vertices, vertex_count as usize).to_vec();
-        let idxs = std::slice::from_raw_parts(indices, index_count as usize).to_vec();
+        let (verts, idxs) = if no_tris {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                std::slice::from_raw_parts(vertices, vertex_count as usize).to_vec(),
+                std::slice::from_raw_parts(indices, index_count as usize).to_vec(),
+            )
+        };
         let xf_raw =
             std::slice::from_raw_parts(transforms_col_major_f32, (transform_count as usize) * 16);
         let mut transforms = Vec::with_capacity(transform_count as usize);
@@ -481,25 +495,25 @@ pub unsafe extern "C" fn rt_set_mesh_deform_motion(
 }
 
 /// LUNA-NEXT rank 5: a hair / curves mesh's strands as analytic segments (hydra/scene.h `RtCurveSegment`, 80 bytes
-/// each, object space; curves.rs `GpuCurveSegment`), sent after its `rt_set_mesh` (which clears them). The path
-/// tracer then traces them (hardware swept spheres or exact analytic curves, curves.rs `choose_curve_path`) instead
-/// of the mesh's prism tubes; raster keeps drawing the tubes as ribbons. null / 0 clears. 1 = taken, 0 = no such mesh.
+/// each, object space; curves.rs `GpuCurveSegment`), sent after its `rt_set_mesh` (which clears them; it needs no
+/// triangles then). The path tracer traces them (hardware swept spheres, exact analytic curves, or tubes the engine
+/// makes from them when it must: curves.rs `choose_curve_path`), raster draws them as ribbons. null / 0 clears.
+/// 1 = taken, 0 = no such mesh. No copy is kept: `segments` are read until `release(owner)`, called once whatever is
+/// answered (curves.rs `SharedSegments`), and must stay as they are until then.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_mesh_curves(
     ptr: *mut RtRenderer,
     mesh_id: u64,
     segments: *const curves::GpuCurveSegment,
     count: u32,
+    owner: *mut std::ffi::c_void,
+    release: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
 ) -> i32 {
     ffi_guard("rt_set_mesh_curves", 0, || {
+        let segs = std::sync::Arc::new(curves::SharedSegments::new(segments, count as usize, owner, release));
         if ptr.is_null() {
             return 0;
         }
-        let segs: Vec<curves::GpuCurveSegment> = if segments.is_null() || count == 0 {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(segments, count as usize).to_vec()
-        };
         if each_device(ptr, |x| x.set_mesh_curves(mesh_id, segs.clone())) {
             1
         } else {
@@ -1386,6 +1400,59 @@ pub unsafe extern "C" fn rt_set_dome_hdri_cached(
     })
 }
 
+/// Names the dome picture in use (`key`: the host's own name for the file as it is now, 0 = none): when another takes
+/// its place it stays on the card, for rt_set_dome_kept.
+#[no_mangle]
+pub unsafe extern "C" fn rt_keep_dome(ptr: *mut RtRenderer, key: u64) {
+    ffi_guard("rt_keep_dome", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.keep_dome(key));
+        }
+    })
+}
+
+/// Whether the picture named `key` (rt_keep_dome) is still here, in use or kept: 1 / 0.
+#[no_mangle]
+pub unsafe extern "C" fn rt_dome_kept(ptr: *mut RtRenderer, key: u64) -> i32 {
+    ffi_guard("rt_dome_kept", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let mut all = true;
+        each_device(ptr, |x| all &= x.has_dome(key));
+        all as i32
+    })
+}
+
+/// The picture named `key` (rt_keep_dome) as the dome again, with no read and no upload. 1 = set, 0 = no longer kept,
+/// nothing changed: set it from its file.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_dome_kept(
+    ptr: *mut RtRenderer,
+    key: u64,
+    r_col: f32,
+    g_col: f32,
+    b_col: f32,
+    intensity: f32,
+    rot_rad: f32,
+    visible: i32,
+) -> i32 {
+    ffi_guard("rt_set_dome_kept", 0, || {
+        if rt_dome_kept(ptr, key) == 0 {
+            return 0;
+        }
+        let mut done = true;
+        each_device(ptr, |x| match x.set_dome_kept(key, [r_col, g_col, b_col], intensity, rot_rad, visible != 0) {
+            Ok(set) => done &= set,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_set_dome_kept failed: {e}");
+                done = false;
+            }
+        });
+        done as i32
+    })
+}
+
 /// rt_set_dome_hdri, plus the file stamp of the HDRI (as rt_set_dome_hdri_cached takes it): the pixels and their
 /// importance table go to the disk cache on a background thread, so the next cold start of the unchanged file
 /// hits rt_set_dome_hdri_cached. A null `path_utf8` = plain rt_set_dome_hdri. The table is built once on up to 8
@@ -1481,6 +1548,37 @@ pub extern "C" fn rt_failed_for_memory() -> i32 {
     })
 }
 
+/// The last frame's refusal in words: the engine's error and, when its device was lost, the call, its Vulkan result and
+/// the card's memory then.
+static LAST_REFUSAL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn frame_refused(what: &str, e: &str) {
+    let lost = if vk_ctx::any_device_lost() { vk_ctx::lost_why() } else { String::new() };
+    let said = if lost.is_empty() { e.to_string() } else { format!("{e}: {lost}") };
+    eprintln!("[rostrum-rt] {what} failed: {said}");
+    FAILED_FOR_MEMORY.store(mem::out_of_memory(e), std::sync::atomic::Ordering::Relaxed);
+    *LAST_REFUSAL.lock().unwrap_or_else(|p| p.into_inner()) = said;
+}
+
+/// The last frame's refusal (`frame_refused`) as UTF-8 with an ending 0, cut to `len` bytes; returns the bytes written
+/// without the 0.
+#[no_mangle]
+pub unsafe extern "C" fn rt_last_refusal(out: *mut u8, len: u32) -> u32 {
+    ffi_guard("rt_last_refusal", 0, || {
+        if out.is_null() || len == 0 {
+            return 0;
+        }
+        let said = LAST_REFUSAL.lock().unwrap_or_else(|p| p.into_inner());
+        let mut n = said.len().min(len as usize - 1);
+        while !said.is_char_boundary(n) {
+            n -= 1;
+        }
+        std::ptr::copy_nonoverlapping(said.as_ptr(), out, n);
+        *out.add(n) = 0;
+        n as u32
+    })
+}
+
 #[cfg(test)]
 mod ffi_tests {
     use super::ffi_guard;
@@ -1532,13 +1630,32 @@ pub unsafe extern "C" fn rt_get_frame_timings(
     })
 }
 
+/// The window opened: every kernel not on disk yet is compiled on a worker, in the order a view meets them.
 #[no_mangle]
 pub unsafe extern "C" fn rt_prewarm_shaders(ptr: *mut RtRenderer) {
     ffi_guard("rt_prewarm_shaders", (), || {
         if !ptr.is_null() {
-            (*ptr).spawn_shader_prewarm();
+            (*ptr).kernels_ahead();
         }
     })
+}
+
+/// 1: the next `rt_render_interactive` is a window's: it never waits for a kernel still to compile, it refuses
+/// (`rt_kernels_pending`). 0: it waits (an agent's look). `rt_render_frame` always waits.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_no_wait(ptr: *mut RtRenderer, on: i32) {
+    ffi_guard("rt_set_no_wait", (), || {
+        if !ptr.is_null() {
+            (*ptr).no_wait = on != 0;
+        }
+    })
+}
+
+/// 1 when the last `rt_render_interactive` drew nothing because kernels it needs are still being compiled aside: no
+/// error, ask again.
+#[no_mangle]
+pub unsafe extern "C" fn rt_kernels_pending(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_kernels_pending", 0, || i32::from(!ptr.is_null() && (*ptr).kernels_pending))
 }
 
 #[no_mangle]
@@ -1562,6 +1679,8 @@ pub unsafe extern "C" fn rt_render_frame(
         let r = &mut *ptr;
         let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
         let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
+        r.ctx.set_wait_limit(vk_ctx::FINAL_WAIT_TIMEOUT_SECS);
+        r.xpu_peers.iter().for_each(|p| p.ctx.set_wait_limit(vk_ctx::FINAL_WAIT_TIMEOUT_SECS));
         if denoise != 0 && dlss_rr::is_enabled() && r.aov_slot_count == 0 {
             match r.render_pathtrace_dlss_rr(
                 width,
@@ -1639,8 +1758,7 @@ pub unsafe extern "C" fn rt_render_frame(
         );
         r.wf_skip_guides = false;
         if let Err(e) = rendered {
-            eprintln!("[rostrum-rt] render_pathtrace failed: {e}");
-            FAILED_FOR_MEMORY.store(mem::out_of_memory(&e), std::sync::atomic::Ordering::Relaxed);
+            frame_refused("render_pathtrace", &e);
             return 0;
         }
         if !out_color_rgba32f.is_null() || !out_depth_f32.is_null() {
@@ -1654,7 +1772,7 @@ pub unsafe extern "C" fn rt_render_frame(
                     }
                 }
                 Err(e) => {
-                    eprintln!("[rostrum-rt] readback failed: {e}");
+                    frame_refused("readback", &e);
                     return 0;
                 }
             }
@@ -1684,6 +1802,8 @@ pub unsafe extern "C" fn rt_render_interactive(
         let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
         let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
         let direct_gl = out_color_rgba32f.is_null() && out_depth_f32.is_null();
+        r.ctx.set_wait_limit(vk_ctx::GPU_WAIT_TIMEOUT_SECS);
+        r.kernels_again = std::mem::take(&mut r.kernels_pending);
         if let Err(e) = r.render_interactive_ex(
             width,
             height,
@@ -1694,8 +1814,10 @@ pub unsafe extern "C" fn rt_render_interactive(
             reset_history != 0,
             direct_gl,
         ) {
-            eprintln!("[rostrum-rt] render_interactive failed: {e}");
-            FAILED_FOR_MEMORY.store(mem::out_of_memory(&e), std::sync::atomic::Ordering::Relaxed);
+            if r.kernels_pending {
+                return 0;
+            }
+            frame_refused("render_interactive", &e);
             return 0;
         }
         if !direct_gl {
@@ -2254,6 +2376,32 @@ pub unsafe extern "C" fn rt_set_raster_samples(ptr: *mut RtRenderer, samples: u3
     })
 }
 
+/// The clipping region (the view's Alt+B; renderPass, Hydra's camera clip planes): `count` world planes (at most 6), 4
+/// floats each [a, b, c, d], a*x + b*y + c*z + d >= 0 is drawn; what is cut away has no depth and no pick id. 0 or a
+/// null list = nothing cut. Kept until set again, so a pick through any camera cuts as the picture does.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_clip(ptr: *mut RtRenderer, planes: *const f32, count: u32) {
+    ffi_guard("rt_set_raster_clip", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let n = if planes.is_null() { 0 } else { (count as usize).min(crate::raster::MAX_CLIP_PLANES) };
+        let given = if n == 0 { &[] as &[f32] } else { std::slice::from_raw_parts(planes, n * 4) };
+        (*ptr).raster_opts.clip = crate::raster::clip_planes(given);
+    })
+}
+
+/// Solid's MatCap (the view's Lighting › MatCap): the picture of a lit ball every surface is shaded by, a texture id
+/// (rt_add_texture_*, sRGB); RT_TEX_NONE = the studio light. Kept until set again.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_matcap(ptr: *mut RtRenderer, texture_id: u32) {
+    ffi_guard("rt_set_raster_matcap", (), || {
+        if !ptr.is_null() {
+            (*ptr).raster_opts.matcap = texture_id.wrapping_add(1); // (none is u32::MAX: 0)
+        }
+    })
+}
+
 /// Raster look beyond rt_set_raster_options: material mode's dome IBL strength (1 = the path tracer's dome), hair
 /// ribbons' width against the curves' own `widths` (1 = as authored), VDB proxies' bounds-grid opacity (0 = none).
 #[no_mangle]
@@ -2412,8 +2560,8 @@ pub unsafe extern "C" fn rt_render_raster(
 /// Pick ids + depth of the `w` x `h` region at (`x`, `y`) of the last raster frame (rows bottom-up, row 0 =
 /// the image's bottom). `out_ids` gets 4 u32 per pixel: object id (rt_set_mesh `object_id` with its tag bits:
 /// 0x80000000 hair, 0x40000000 shadow catcher; 0xFFFFFFFF = nothing), instance in the mesh, Hydra's face
-/// (rt_set_mesh_face_map; the triangle when the mesh has no table, 0xFFFFFFFF past its end; hair: its segment's
-/// prism triangle), triangle in the mesh. `out_depth` (may be null) gets window depth [0, 1] (1 = background).
+/// (rt_set_mesh_face_map; the triangle when the mesh has no table, 0xFFFFFFFF past its end; hair: 6 x its
+/// segment), triangle in the mesh. `out_depth` (may be null) gets window depth [0, 1] (1 = background).
 /// Returns 1 on success.
 #[no_mangle]
 pub unsafe extern "C" fn rt_pick_region(
@@ -2505,9 +2653,17 @@ pub unsafe extern "C" fn rt_pick_prepare(
     })
 }
 
+/// What rt_pick_prepare + rt_pick_region answer from besides the camera and the size (RtRenderer::pick_scene_key):
+/// while it stays the same, so do the ids. Read it after a frame. 0 = no renderer.
+#[no_mangle]
+pub unsafe extern "C" fn rt_pick_scene_key(ptr: *const RtRenderer) -> u64 {
+    ffi_guard("rt_pick_scene_key", 0, || if ptr.is_null() { 0 } else { (*ptr).pick_scene_key() })
+}
+
 /// As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them, tag bits ignored: & PICK_ID_MASK)
-/// left out of the pick frame. hidden_count > 0 always draws a pick-only raster frame without them (never reuses
-/// the last frame) and that frame is not kept for a later reuse. hidden may be null when hidden_count is 0.
+/// left out of the pick frame, and single items of a mesh several share (`places`: place_count x {object id, place, of},
+/// every instance i of the object with i % of == place). Either count > 0 always draws a pick-only raster frame without
+/// them (never reuses the last frame) and that frame is not kept for a later reuse. Each may be null when its count is 0.
 #[no_mangle]
 pub unsafe extern "C" fn rt_pick_prepare_hiding(
     ptr: *mut RtRenderer,
@@ -2517,12 +2673,14 @@ pub unsafe extern "C" fn rt_pick_prepare_hiding(
     proj_col_major: *const f32,
     hidden: *const u32,
     hidden_count: u32,
+    places: *const raster::HiddenPlace,
+    place_count: u32,
 ) -> i32 {
     ffi_guard("rt_pick_prepare_hiding", 0, || {
         if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
             return 0;
         }
-        if hidden.is_null() && hidden_count > 0 {
+        if hidden.is_null() && hidden_count > 0 || places.is_null() && place_count > 0 {
             return 0;
         }
         let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
@@ -2532,7 +2690,12 @@ pub unsafe extern "C" fn rt_pick_prepare_hiding(
         } else {
             std::slice::from_raw_parts(hidden, hidden_count as usize)
         };
-        match (*ptr).pick_prepare_hiding(width, height, view, proj, ids) {
+        let places: &[raster::HiddenPlace] = if place_count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(places, place_count as usize)
+        };
+        match (*ptr).pick_prepare_hiding(width, height, view, proj, ids, places) {
             Ok(true) => 1,
             Ok(false) => 0,
             Err(e) => {
@@ -2540,6 +2703,28 @@ pub unsafe extern "C" fn rt_pick_prepare_hiding(
                 0
             }
         }
+    })
+}
+
+/// The items the raster views show In front (Blender's In Front): `objects` (object ids as rt_set_mesh gave them, tag
+/// bits ignored) and single items of a mesh several share (`places`, as rt_pick_prepare_hiding's). Drawn before
+/// everything else, shaded as ever, and picked first. Kept until set again; each may be null when its count is 0.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_raster_front(
+    ptr: *mut RtRenderer,
+    objects: *const u32,
+    count: u32,
+    places: *const raster::HiddenPlace,
+    place_count: u32,
+) {
+    ffi_guard("rt_set_raster_front", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        let ids: &[u32] = if objects.is_null() || count == 0 { &[] } else { std::slice::from_raw_parts(objects, count as usize) };
+        let at: &[raster::HiddenPlace] =
+            if places.is_null() || place_count == 0 { &[] } else { std::slice::from_raw_parts(places, place_count as usize) };
+        (*ptr).set_raster_front(ids, at);
     })
 }
 

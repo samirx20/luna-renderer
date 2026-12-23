@@ -164,6 +164,102 @@ struct NodeParams {
     }
 };
 
+// A wire that carries one fixed value (the core sends a Mapping's move / turn / scale through a Combine XYZ, and a Box
+// pattern's numbers through an "add 0" they share, so any of them can be wired): that value. Nothing for a wire that
+// varies over the surface, or a node not worked out here: its register is read instead.
+std::optional<VtValue> WiredConstant(HdMaterialNetwork const &net, HdMaterialRelationship const &wire, int depth = 0);
+
+// `node`'s input `name` when it is fixed, wired or typed; `unset` when it is neither.
+std::optional<VtValue> FixedInput(HdMaterialNetwork const &net, HdMaterialNode const &node, char const *name,
+                                  VtValue const &unset, int depth)
+{
+    std::string const target = Lower(name);
+    for (HdMaterialRelationship const &r : net.relationships) {
+        if (r.outputId == node.path && Lower(r.outputName.GetString()) == target) return WiredConstant(net, r, depth + 1);
+    }
+    if (VtValue const *v = NodeParams{node.parameters}.FindCI(name)) return *v;
+    return unset;
+}
+
+std::optional<VtValue> WiredConstant(HdMaterialNetwork const &net, HdMaterialRelationship const &wire, int depth)
+{
+    if (depth > 8) return std::nullopt;
+    HdMaterialNode const *src = FindNode(net, wire.inputId);
+    if (!src) return std::nullopt;
+    std::string const id = Lower(src->identifier.GetString());
+    NodeParams const p{src->parameters};
+    auto const number = [&](char const *name, float unset) -> std::optional<float> {
+        std::optional<VtValue> const v = FixedInput(net, *src, name, VtValue(unset), depth);
+        if (!v) return std::nullopt;
+        std::map<TfToken, VtValue> const one{{TfToken("v"), *v}};
+        return NodeParams{one}.Float("v", unset);
+    };
+    auto const vec = [&](char const *name, GfVec3f unset) -> std::optional<GfVec3f> {
+        std::optional<VtValue> const v = FixedInput(net, *src, name, VtValue(unset), depth);
+        if (!v) return std::nullopt;
+        std::map<TfToken, VtValue> const one{{TfToken("v"), *v}};
+        return NodeParams{one}.Color("v", unset);
+    };
+
+    if (id == "cycles_combine_xyz") {
+        auto const x = number("x", 0.0f), y = number("y", 0.0f), z = number("z", 0.0f);
+        if (!x || !y || !z) return std::nullopt;
+        return VtValue(GfVec3f(*x, *y, *z));
+    }
+    if (id == "cycles_value") {
+        auto const v = number("value", 0.0f);
+        return v ? std::optional<VtValue>(VtValue(*v)) : std::nullopt;
+    }
+    if (id == "cycles_vector_math") {
+        if (Lower(wire.inputName.GetString()) == "value") return std::nullopt;
+        std::string const op = Lower(p.String("math_type", "add"));
+        auto const a = vec("vector1", GfVec3f(0.0f));
+        if (!a) return std::nullopt;
+        if (op == "scale") {
+            auto const s = number("scale", 1.0f);
+            return s ? std::optional<VtValue>(VtValue(*a * *s)) : std::nullopt;
+        }
+        auto const b = vec("vector2", GfVec3f(0.0f));
+        if (!b) return std::nullopt;
+        if (op == "add") return VtValue(*a + *b);
+        if (op == "subtract") return VtValue(*a - *b);
+        if (op == "multiply") return VtValue(GfCompMult(*a, *b));
+        return std::nullopt;
+    }
+    if (id == "cycles_math") {
+        std::string const op = Lower(p.String("math_type", "add"));
+        auto const a = number("value1", 0.0f), b = number("value2", 0.0f);
+        if (!a || !b) return std::nullopt;
+        float v = 0.0f;
+        if (op == "add") v = *a + *b;
+        else if (op == "subtract") v = *a - *b;
+        else if (op == "multiply") v = *a * *b;
+        else if (op == "divide") v = *b != 0.0f ? *a / *b : 0.0f;
+        else return std::nullopt;
+        if (p.Float("use_clamp", 0.0f) > 0.5f) v = std::clamp(v, 0.0f, 1.0f);
+        return VtValue(v);
+    }
+    if (id == "cycles_mix_color") {
+        auto const fac = number("fac", 0.5f);
+        if (!fac || *fac > 0.0f) return std::nullopt;   // only the pass node: all of "a"
+        auto const a = vec("a", GfVec3f(0.0f));
+        return a ? std::optional<VtValue>(VtValue(*a)) : std::nullopt;
+    }
+    return std::nullopt;
+}
+
+// `n`'s settings with every input a wire holds fixed at its wired value, so a setting read as a number is the same
+// typed in or wired.
+std::map<TfToken, VtValue> SettledParams(HdMaterialNetwork const &net, HdMaterialNode const &n)
+{
+    std::map<TfToken, VtValue> out = n.parameters;
+    for (HdMaterialRelationship const &r : net.relationships) {
+        if (r.outputId != n.path) continue;
+        if (std::optional<VtValue> v = WiredConstant(net, r)) out[r.outputName] = *v;
+    }
+    return out;
+}
+
 bool HasTextureParam(HdMaterialNode const &n)
 {
     for (char const *key : {"filename", "file"}) {
@@ -852,6 +948,71 @@ struct SvmCompiler {
         return nullptr;
     }
 
+    // How far each axis of the place wired to `dst`'s input moves over a metre of the surface, at most: 1 for an item's
+    // own or the world's place, times what multiplies it on the way, each axis followed through Separate / Combine (Box
+    // projection swaps them). Nothing for a place not in metres (UVs) or a node not followed: a pattern read there is
+    // left as it is. A wobble added to a place (Distort's noise) is small against it and isn't counted.
+    static std::optional<GfVec3f> PlaceRate(HdMaterialNetwork const &net, HdMaterialNode const &dst,
+                                            std::initializer_list<char const *> socks, int depth = 0)
+    {
+        HdMaterialRelationship const *rel = FindRelAny(net, dst.path, socks);
+        HdMaterialNode const *src = rel && depth <= 32 ? FindNode(net, rel->inputId) : nullptr;
+        if (!src) return std::nullopt;
+        std::string const id = Lower(src->identifier.GetString()), out = Lower(rel->inputName.GetString());
+        std::map<TfToken, VtValue> const settled = SettledParams(net, *src);
+        NodeParams const p{settled};
+        auto const size = [](GfVec3f const &v) { return GfVec3f(std::abs(v[0]), std::abs(v[1]), std::abs(v[2])); };
+        // one input's fixed value; nothing when it varies over the surface
+        auto const fixed = [&](char const *name, GfVec3f unset) -> std::optional<GfVec3f> {
+            HdMaterialRelationship const *w = FindRel(net, src->path, name);
+            if (w && !WiredConstant(net, *w)) return std::nullopt;
+            return p.Color(name, unset);
+        };
+        if (id.find("texture_coordinate") != std::string::npos || id.find("tex_coord") != std::string::npos)
+            return out == "object" || out == "position" || out == "world" ? std::optional<GfVec3f>(GfVec3f(1)) : std::nullopt;
+        if (id.find("geometry") != std::string::npos)
+            return out == "position" ? std::optional<GfVec3f>(GfVec3f(1)) : std::nullopt;
+        if (id.find("mapping") != std::string::npos) {
+            auto const in = PlaceRate(net, *src, {"vector", "in"}, depth + 1);
+            auto const scale = fixed("scale", GfVec3f(1)), turn = fixed("rotation", GfVec3f(0));
+            std::string const kind = Lower(p.String("vector_type", "point"));
+            if (!in || !scale || !turn || (kind != "point" && kind != "vector")) return std::nullopt;
+            GfVec3f const r = GfCompMult(*in, size(*scale));
+            return *turn == GfVec3f(0) ? r : GfVec3f(std::max({r[0], r[1], r[2]}));   // turned: any axis may be the fastest
+        }
+        if (id.find("vector_math") != std::string::npos && out != "value") {
+            std::string const op = Lower(p.String("math_type", "add"));
+            auto const a = PlaceRate(net, *src, {"vector1", "a"}, depth + 1);
+            if (op == "scale") {
+                auto const s = fixed("scale", GfVec3f(1));
+                return a && s ? std::optional<GfVec3f>(*a * std::abs((*s)[0])) : std::nullopt;
+            }
+            auto const b = PlaceRate(net, *src, {"vector2", "b"}, depth + 1);
+            if (op == "add" || op == "subtract") return a && b ? std::optional<GfVec3f>(*a + *b) : a ? a : b;
+            if (op == "multiply") {
+                auto const by = a ? fixed("vector2", GfVec3f(0)) : fixed("vector1", GfVec3f(0));
+                return (a || b) && by ? std::optional<GfVec3f>(GfCompMult(a ? *a : *b, size(*by))) : std::nullopt;
+            }
+            return std::nullopt;
+        }
+        if (id.find("combine") != std::string::npos) {
+            GfVec3f r(0);
+            char const *const axes[3] = {"x", "y", "z"};
+            for (int k = 0; k < 3; ++k) {
+                HdMaterialRelationship const *w = FindRel(net, src->path, axes[k]);
+                if (!w || WiredConstant(net, *w)) continue;    // a fixed number doesn't move
+                HdMaterialNode const *from = FindNode(net, w->inputId);
+                if (!from || Lower(from->identifier.GetString()).find("separate") == std::string::npos) return std::nullopt;
+                auto const of = PlaceRate(net, *from, {"vector"}, depth + 1);
+                std::string const axis = Lower(w->inputName.GetString());
+                if (!of || (axis != "x" && axis != "y" && axis != "z")) return std::nullopt;
+                r[k] = (*of)[axis[0] - 'x'];
+            }
+            return r;
+        }
+        return std::nullopt;
+    }
+
     static Regs PackRegs(Reg r0, Reg r1 = kNoReg, Reg r2 = kNoReg, Reg r3 = kNoReg) { return Regs{r0, r1, r2, r3}; }
 
     // An instruction's sub-op and data word: the sub-op lands in op.y's high 16 bits (op.y's low 16 hold the two
@@ -925,7 +1086,8 @@ struct SvmCompiler {
     Reg CompileNodeOutput(HdMaterialNode const &n, std::string const &outSock, bool srgb, int depth)
     {
         std::string id = Lower(n.identifier.GetString());
-        NodeParams p{n.parameters};
+        std::map<TfToken, VtValue> const settled = SettledParams(net, n);
+        NodeParams p{settled};
 
         // Texture Coordinate / UVMap
         if (id.find("tex_coord") != std::string::npos || id.find("uvmap") != std::string::npos ||
@@ -948,13 +1110,19 @@ struct SvmCompiler {
             GfVec3f loc = p.Color("location", GfVec3f(0));
             GfVec3f rot = p.Color("rotation", GfVec3f(0));
             GfVec3f scl = p.Color("scale", GfVec3f(1));
+            // one that varies over the surface (an Object info's Random moving each board's grain): its register
+            auto const varying = [&](char const *name) {
+                HdMaterialRelationship const *w = FindRelAny(net, n.path, {name});
+                return w && !WiredConstant(net, *w) ? CompileSocket(n, {name}, false, depth) : kNoReg;
+            };
+            Reg rLoc = varying("location"), rRot = varying("rotation"), rScl = varying("scale");
             std::string vt = Lower(p.String("vector_type", "point"));
             float vtype = (vt == "texture") ? 1.0f : (vt == "vector") ? 2.0f : (vt == "normal") ? 3.0f : 0.0f;
             uint32_t off = PushData4(GfVec4f(loc[0], loc[1], loc[2], vtype));
             PushData4(GfVec4f(rot[0], rot[1], rot[2], 0.0f));
             PushData4(GfVec4f(scl[0], scl[1], scl[2], 0.0f));
             Reg d = AllocReg();
-            Emit(SVM_MAPPING, d, kNoReg, PackRegs(rVec), PackAux(0, off), GfVec4f(0));
+            Emit(SVM_MAPPING, d, kNoReg, PackRegs(rVec, rLoc, rRot, rScl), PackAux(0, off), GfVec4f(0));
             return d;
         }
 
@@ -1076,6 +1244,8 @@ struct SvmCompiler {
                               p.Float("row_height", 0.25f)));
             PushData4(GfVec4f(p.Float("offset", 0.5f), p.Float("bias", 0.0f), p.Float("mortar_smooth", 0.0f),
                               p.Float("offset_frequency", 2.0f)));
+            GfVec3f const rate = PlaceRate(net, n, {"vector"}).value_or(GfVec3f(0));
+            PushData4(GfVec4f(rate[0], rate[1], 0.0f, 0.0f));   // what the pixel's width is measured by (svm.slang)
             Reg dCol = AllocReg(), dFac = AllocReg();
             Emit(SVM_BRICK_TEX, dCol, dFac, PackRegs(rVec, rC1, rC2), PackAux(0, off),
                  GfVec4f(c1[0], c1[1], c1[2], 1.0f), GfVec4f(c2[0], c2[1], c2[2], 1.0f));
@@ -2578,8 +2748,8 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
 
         std::lock_guard<std::mutex> g(_scene->lock);
         _lookDev = std::move(ld);
+        m.version = ++_scene->materialsVersion;
         _scene->materials[GetId()] = std::move(m);
-        ++_scene->materialsVersion;
     }
     *bits = Clean;
 }

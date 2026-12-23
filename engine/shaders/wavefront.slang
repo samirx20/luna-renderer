@@ -469,6 +469,25 @@ float2 wfUnpackBary(uint p) {
     return float2(float(p & 0xFFFFu), float(p >> 16u)) * (1.0 / 65535.0);
 }
 
+// A hit's barycentrics worked out again from its ray. The hit record keeps them in 16 bits each, a lattice of 1/65535 of
+// the triangle: nothing on a mesh, but 3 mm on a floor of one 200 m square, where every shadow ray left from the nearest
+// lattice point and a contact shadow's edge came out as a row of teeth (a mouse, a kettle: its foot 1 mm over the
+// start scene's ground), and textures stepped with it. The record only says which triangle it was, and roughly where:
+// a ray that meets it elsewhere (its triangle has moved since) keeps what was recorded.
+float2 wfRefineBary(uint instIdx, uint primIdx, float2 bary, float3 origin, float3 dir, float t) {
+    GpuInstance inst = gInstances[instIdx];
+    if (instIsCurves(inst)) return bary;
+    float3 v0 = gVertices[inst.vertexOffset + gIndices[inst.indexOffset + primIdx * 3u + 0u]].pos;
+    float3 e1 = gVertices[inst.vertexOffset + gIndices[inst.indexOffset + primIdx * 3u + 1u]].pos - v0;
+    float3 e2 = gVertices[inst.vertexOffset + gIndices[inst.indexOffset + primIdx * 3u + 2u]].pos - v0;
+    float3 n = cross(e1, e2);
+    float nn = dot(n, n);
+    if (!(nn > 0.0)) return bary;
+    float3 p = instWorldToObjectPoint(inst, origin + dir * t) - v0;
+    float2 b = float2(dot(cross(p, e2), n), dot(cross(e1, p), n)) / nn;
+    return all(abs(b - bary) < 3.0 / 65535.0) ? b : bary;
+}
+
 uint wfPackFrac10(float3 f) {
     uint r = uint(clamp(f.r, 0.0, 1.0) * 1023.0 + 0.5);
     uint g = uint(clamp(f.g, 0.0, 1.0) * 1023.0 + 0.5);
@@ -1899,11 +1918,19 @@ WfTp wfEvalEquiangularFog(
         uint nPicks = 0u;
         if (numLocal <= 64u) {
             // Exact Kulla-Fajardo ray-segment weights (power x (thB - thA) / D over the lit part of the segment)
+            // A quarter of the picks go evenly to every light that lights the segment (a defensive mixture): the weights
+            // don't know what is in the way, so inside the cone of a strong spot shaded by its own lamp nearly every pick
+            // was that spot, and the haze the other lights make there was all but never sampled: a dark wedge.
             float totalW = 0.0;
+            uint nLit = 0u;
             for (uint i = 0u; i < numLocal; ++i) {
-                totalW += wfFogLightWeight(gLights[firstLocal + i], ro, rd, segT);
+                float wi = wfFogLightWeight(gLights[firstLocal + i], ro, rd, segT);
+                totalW += wi;
+                nLit += (wi > 0.0) ? 1u : 0u;
             }
             if (totalW > 1e-12) {
+                float evenW = totalW / (3.0 * float(max(nLit, 1u)));
+                totalW += evenW * float(nLit);
                 for (uint s = 0u; s < vSamples; ++s) {
                     float uRaw = sobolBurley1D(qmcSample, qmcDimSeed(px, vDim + s, 0x6011u + s * 41u));
                     float target = ((float(s) + uRaw) / float(vSamples)) * totalW;
@@ -1912,6 +1939,7 @@ WfTp wfEvalEquiangularFog(
                     float accW = 0.0;
                     for (uint i = 0u; i < numLocal; ++i) {
                         float wi = wfFogLightWeight(gLights[firstLocal + i], ro, rd, segT);
+                        wi += (wi > 0.0) ? evenW : 0.0;
                         accW += wi;
                         if (wi > 0.0) {
                             li = firstLocal + i;
@@ -3108,11 +3136,30 @@ static float3 gWfHairAxisT = float3(1.0, 0.0, 0.0);  // unit axis direction (wor
 static float3 gWfHairNOut = float3(0.0, 0.0, 1.0);   // outward normal of the hit face (away from the axis)
 static float gWfHairR = 0.0;                         // prism circumradius (world units)
 
-// The fibre around a hair triangle hit (instIdx / primIdx of the prism face): its axis, radius and the face's outward
-// normal. Leaves gWfHairFiber false for anything that is not a usable prism face (no tangent, degenerate edges).
-void wfHairFiberSetup(uint instIdx, uint primIdx) {
+// The fibre around a hair hit: its axis, radius and the outward normal there. A curve hit's come from its own segment
+// (primIdx counts segments there, not triangles); a flat ribbon has no far side. A prism hit's come from the face;
+// gWfHairFiber stays false for anything that is not a usable one (no tangent, degenerate edges).
+void wfHairFiberSetup(HitSurface hit) {
+    uint instIdx = hit.instanceIdx;
+    uint primIdx = hit.primIdx;
     gWfHairFiber = false;
     GpuInstance inst = gInstances[instIdx];
+    if (instIsCurves(inst)) {
+        GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+        if ((s.flags & CV_FLAG_SHAPE_MASK) == CV_SHAPE_RIBBON) return;
+        float4 P;
+        float3 Tobj;
+        cvSegmentAt(s, saturate(hit.bary.x), P, Tobj);
+        float3 axisP = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, P.xyz);
+        float rc = length(hit.pos - axisP);
+        if (!(rc > 1e-12)) return;
+        gWfHairAxisP = axisP;
+        gWfHairAxisT = hit.tangent;
+        gWfHairNOut = hit.geomNormal;
+        gWfHairR = rc;
+        gWfHairFiber = true;
+        return;
+    }
     uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
     uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
     uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];
@@ -3182,7 +3229,14 @@ void wfHairFiberSetup(uint instIdx, uint primIdx) {
 // distance from the axis along the frame's y (every point of the ray shares it); over the prism's silhouette
 // half-width along y it is Cycles' uniform h, and the round normal h y + sqrt(1 - h^2) z carries it into
 // hairChiangParamsOf (hairOffsetH). evalHairBsdf divides out and NEE multiplies back the same hairCosFactor of it.
-float3 wfHairRoundNormal(float3 p, float3 wo, float3 nFallback) {
+// A curve hit carries that h itself (reconstructCurveHit's bary.y), a flat ribbon's too.
+float3 wfHairRoundNormal(HitSurface hit, float3 wo, float3 nFallback) {
+    if (instIsCurves(gInstances[hit.instanceIdx])) {
+        HairFrame cf = hairFrame(hit.tangent, wo);
+        float ch = clamp(hit.bary.y, -1.0, 1.0);
+        return normalize(ch * cf.y + sqrt(max(1.0 - ch * ch, 0.0)) * cf.z);
+    }
+    float3 p = hit.pos;
     if (!gWfHairFiber) return nFallback;
     float3 T = gWfHairAxisT;
     HairFrame f = hairFrame(T, wo);
@@ -3929,7 +3983,8 @@ void wfShadeOne(uint i) {
     // that is not a guided-eligible BSDF bounce carries "no vertex"
     WfPathState stIn = st;
     wfSetSlotNormalBin(st, WF_SPX_NBIN_NONE);
-    HitSurface hit = reconstructHit(hr.instIdx, hr.primIdx, wfUnpackBary(hr.baryPacked), hr.t, rayDir);
+    float2 hitBary = wfRefineBary(hr.instIdx, hr.primIdx, wfUnpackBary(hr.baryPacked), st.originRng.xyz, rayDir, hr.t);
+    HitSurface hit = reconstructHit(hr.instIdx, hr.primIdx, hitBary, hr.t, rayDir);
     float3 hitPosIn = hit.pos;  // Wave 6 guiding propagation: the ray's end, before an SSS walk moves the vertex
     // Ray-cone footprint at the hit (RTG I eq. 34): texture mip LOD per texture (hitTexLod) + SVM octave fade
     RayCone cone = unpackRayCone(st.slotPx.z);
@@ -4245,10 +4300,10 @@ void wfShadeOne(uint i) {
         && (firstLocal > 0u || numLocal > 0u);
     // Wave 15: the fibre this hair hit lies on (NEE and the bounce below start past it); nothing for other surfaces
     if (mat.isHair) {
-        wfHairFiberSetup(hr.instIdx, hr.primIdx);
+        wfHairFiberSetup(hit);
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
         // Wave 21: Chiang's h from the ray's offset across the round fibre, as Cycles (wfHairRoundNormal)
-        mat.normal = wfHairRoundNormal(hit.pos, wo, mat.normal);
+        mat.normal = wfHairRoundNormal(hit, wo, mat.normal);
 #endif
     } else {
         gWfHairFiber = false;
@@ -4460,6 +4515,27 @@ void wfShadeOne(uint i) {
 // spread at the bounce), from the three world-space vertices.
 void wfTriConeData(uint instIdx, uint primIdx, out float triUvAreaLog2, out float curvature) {
     GpuInstance inst = gInstances[instIdx];
+    if (instIsCurves(inst)) {
+        // a curve segment: one face of the 3-sided tube around it (curves.rs tubes), a third of the way round in u and
+        // the segment's part of the strand in v
+        GpuCurveSegment s = gCvSegments[instCurveBase(inst) + primIdx];
+        float4 A, B;
+        float3 T, Tb, x, y;
+        cvSegmentAt(s, 0.0, A, T);
+        cvSegmentAt(s, 1.0, B, Tb);
+        buildOnb(T, x, y);
+        float3 side = -0.5 * x + 0.8660254 * y;
+        float3 m0 = transformDir3x3(inst.normalRow0, inst.normalRow1, inst.normalRow2, x);
+        float3 m1 = transformDir3x3(inst.normalRow0, inst.normalRow1, inst.normalRow2, side);
+        float3 q0 = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, A.xyz + x * A.w);
+        float3 q1 = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, A.xyz + side * A.w);
+        float3 q2 = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, B.xyz + side * B.w);
+        float2 range = cvStrandRange(s.flags);
+        triUvAreaLog2 = computeTriUvAreaRatio(q0, q1, q2, float2(0.0, range.x), float2(1.0 / 3.0, range.x),
+                                              float2(1.0 / 3.0, range.y));
+        curvature = triCurvatureEstimate(q0, q1, q2, m0, m1, m1);
+        return;
+    }
     uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
     uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
     uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];

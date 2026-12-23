@@ -26,6 +26,32 @@ pub fn rt_forced_off() -> bool {
 /// never reset: without a limit the caller (the live view's drawing thread) would wait for ever. 10 s leaves room
 /// for slow but working submissions (a 200k-vertex sculpt step, a first BLAS build on a 4 GB card).
 pub const GPU_WAIT_TIMEOUT_SECS: u64 = 10;
+/// The longest a final render waits at one point: nobody's window hangs on it, and a card shared with another program
+/// that is over its memory moves gigabytes between two pieces of work (2026-12-23: a final with a look beside it passed
+/// 10 s on a device the driver never called lost, and threw 7 minutes of samples away). Cycles waits without a limit.
+pub const FINAL_WAIT_TIMEOUT_SECS: u64 = 120;
+
+/// Bytes of the card this process may hold in all, beside what other programs hold there (`rt_set_card_room`); 0 = not
+/// told. Windows' budget (VK_EXT_memory_budget) is this process's alone: it stays the same however full others make the
+/// card.
+static CARD_ROOM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn set_card_room(bytes: u64) {
+    CARD_ROOM.store(bytes, std::sync::atomic::Ordering::Release);
+}
+
+/// What this process may still allocate: the budget, or its room on the card when that is less, minus what it holds.
+pub fn headroom(budget: u64, usage: u64, card_room: u64) -> u64 {
+    let most = if card_room > 0 { budget.min(card_room) } else { budget };
+    most.saturating_sub(usage)
+}
+
+/// Why the last context of this process was lost: the call, its exact result and the card's memory then (`mark_lost`).
+static LOST_WHY: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn lost_why() -> String {
+    LOST_WHY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// The error every call returns once a context is lost (a wait timed out, or the driver said VK_ERROR_DEVICE_LOST).
 pub const GPU_LOST_ERROR: &str = "the graphics card stopped answering (Luna's GPU device is lost)";
@@ -271,7 +297,7 @@ pub struct VkContext {
     /// Driver pipeline cache used for every compute pipeline (null = none). Filled from / saved to
     /// disk by `pipeline_cache::PersistentPipelineCache`; destroyed with the device.
     pub pipeline_cache: vk::PipelineCache,
-    /// Guards `vkMergePipelineCaches` and `get_pipeline_cache_data` on `pipeline_cache` when background prewarm runs.
+    /// Guards `get_pipeline_cache_data` on `pipeline_cache` (the kernel workers have caches of their own: kernel_bank.rs).
     pub pipeline_cache_lock: std::sync::Arc<std::sync::Mutex<()>>,
     pub gipa: *const std::ffi::c_void,
     pub gdpa: *const std::ffi::c_void,
@@ -282,6 +308,8 @@ pub struct VkContext {
     /// The GPU stopped answering here: a wait passed `GPU_WAIT_TIMEOUT_SECS`, or the driver said device lost. Every
     /// later submit or wait returns `GPU_LOST_ERROR` at once (`check_alive`); nothing is waited for again.
     pub lost: std::sync::atomic::AtomicBool,
+    /// The longest a wait takes here now, in seconds (`set_wait_limit`): GPU_WAIT_TIMEOUT_SECS, or a final render's.
+    pub wait_limit_secs: std::sync::atomic::AtomicU64,
     /// `async_fence` belongs to a submission that was queued and not yet waited for (`wait_async`).
     pub async_pending: std::sync::atomic::AtomicBool,
     /// The images whose memory another Vulkan device imports (GpuImage with a Win32 handle: the shared presentation
@@ -888,6 +916,7 @@ impl VkContext {
             gdpa,
             pending_uploads: std::sync::Mutex::new(Vec::new()),
             lost: std::sync::atomic::AtomicBool::new(false),
+            wait_limit_secs: std::sync::atomic::AtomicU64::new(GPU_WAIT_TIMEOUT_SECS),
             async_pending: std::sync::atomic::AtomicBool::new(false),
             exported_images: std::sync::Mutex::new(Vec::new()),
         };
@@ -1041,7 +1070,7 @@ impl VkContext {
 
     pub fn vram_free_headroom(&self) -> u64 {
         let (_, usage, budget) = self.query_vram_budget();
-        budget.saturating_sub(usage)
+        headroom(budget, usage, CARD_ROOM.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// LUNA-NEXT rank 4 (out-of-core geometry): bytes the driver's memory budget still allows in the heaps that are
@@ -1109,27 +1138,55 @@ impl VkContext {
         }
     }
 
-    /// Marks the context lost (and the process: `any_device_lost`); `why` is printed the first time only.
+    /// The longest each later wait may take (a final's FINAL_WAIT_TIMEOUT_SECS, the live view's GPU_WAIT_TIMEOUT_SECS).
+    pub fn set_wait_limit(&self, secs: u64) {
+        self.wait_limit_secs.store(secs, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The card's memory in words, for an error: what this process holds, its budget, its room beside other programs.
+    pub fn memory_words(&self) -> String {
+        let (total, usage, budget) = self.query_vram_budget();
+        let room = match CARD_ROOM.load(std::sync::atomic::Ordering::Acquire) {
+            0 => String::new(),
+            b => format!(", {} MB of the card was free for it beside other programs", b >> 20),
+        };
+        format!("Luna held {} MB, its budget {} MB of the card's {} MB{room}", usage >> 20, budget >> 20, total >> 20)
+    }
+
+    /// Marks the context lost (and the process: `any_device_lost`); `why` is printed the first time only, with the
+    /// card's memory, and kept for the refusal (`lost_why`).
     pub fn mark_lost(&self, why: &str) {
         if !self.lost.swap(true, std::sync::atomic::Ordering::AcqRel) {
             LOST_CONTEXTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let why = format!("{why}; {}", self.memory_words());
+            *LOST_WHY.lock().unwrap_or_else(|e| e.into_inner()) = why.clone();
             eprintln!("[rostrum-rt] {why}; this device's work stops here (every later call fails at once)");
         }
     }
 
-    /// The bounded form of `vkWaitForFences(all)`: at most `GPU_WAIT_TIMEOUT_SECS`. A timeout or a lost device marks
-    /// the context lost (printed once: "GPU wait timed out after N s at <site>") and returns Err; a lost context
-    /// returns Err at once without waiting.
+    /// The bounded form of `vkWaitForFences(all)`: at most the wait limit (`set_wait_limit`), a line in the log each
+    /// GPU_WAIT_TIMEOUT_SECS it is not done. A timeout or a lost device marks the context lost (printed once: "GPU wait
+    /// timed out after N s (VK_TIMEOUT) at <site>") and returns Err; a lost context returns Err at once without waiting.
     pub fn wait_fences_at(&self, fences: &[vk::Fence], site: &str) -> Result<(), String> {
         self.check_alive()?;
         if fences.is_empty() {
             return Ok(());
         }
-        let r = unsafe { self.device.wait_for_fences(fences, true, GPU_WAIT_TIMEOUT_SECS * 1_000_000_000) };
+        let limit = self.wait_limit_secs.load(std::sync::atomic::Ordering::Acquire).max(GPU_WAIT_TIMEOUT_SECS);
+        let mut waited = 0u64;
+        let r = loop {
+            let slice = (limit - waited).min(GPU_WAIT_TIMEOUT_SECS);
+            let r = unsafe { self.device.wait_for_fences(fences, true, slice * 1_000_000_000) };
+            waited += slice;
+            if r != Err(vk::Result::TIMEOUT) || waited >= limit {
+                break r;
+            }
+            eprintln!("[rostrum-rt] the GPU is still at work after {waited} s at {site}, waiting up to {limit} s; {}", self.memory_words());
+        };
         match wait_outcome(r) {
             WaitOutcome::Done => Ok(()),
             WaitOutcome::TimedOut => {
-                self.mark_lost(&format!("GPU wait timed out after {GPU_WAIT_TIMEOUT_SECS} s at {site}"));
+                self.mark_lost(&format!("GPU wait timed out after {limit} s (VK_TIMEOUT) at {site}"));
                 Err(GPU_LOST_ERROR.to_string())
             }
             WaitOutcome::DeviceLost => {
@@ -2213,6 +2270,16 @@ mod tests {
         assert!(!s.contains("shade_svm"));
     }
 
+    /// Another program's memory is not in Windows' budget: told the room beside it, Luna plans inside that.
+    #[test]
+    fn headroom_is_the_room_beside_other_programs() {
+        let mb = 1u64 << 20;
+        assert_eq!(headroom(3367 * mb, 36 * mb, 0), 3331 * mb); // not told: the budget
+        assert_eq!(headroom(3367 * mb, 36 * mb, 1600 * mb), 1564 * mb);
+        assert_eq!(headroom(3367 * mb, 36 * mb, 4000 * mb), 3331 * mb); // never over the budget
+        assert_eq!(headroom(3367 * mb, 1700 * mb, 1600 * mb), 0);
+    }
+
     #[test]
     fn gpu_waits_are_bounded_and_say_where() {
         assert_eq!(wait_outcome(Ok(())), WaitOutcome::Done);
@@ -2224,6 +2291,7 @@ mod tests {
         );
         // above Windows' own GPU timeout (2 s), well under "the window is frozen"
         assert!(GPU_WAIT_TIMEOUT_SECS > 2 && GPU_WAIT_TIMEOUT_SECS <= 30);
+        assert!(FINAL_WAIT_TIMEOUT_SECS > GPU_WAIT_TIMEOUT_SECS);
         let here = site_of(std::panic::Location::caller());
         assert!(here.starts_with("vk_ctx.rs:"), "{here}");
         assert!(GPU_LOST_ERROR.contains("lost")); // renderer.rs refine keeps a lost device's error as it is

@@ -17,47 +17,47 @@ use crate::vk_ctx::VkContext;
 const HEADER_BYTES: usize = 32; // VkPipelineCacheHeaderVersionOne
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Pipeline families cached separately on disk so background prewarm compiles and saves one family at a time
-/// without ever blocking a look or invalidating already-warm families.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ShaderFamily {
-    Raster,
-    CorePath,
-    ExtBsdf,
-    SssHair,
-    AovMedia,
+/// The path tracer's kernels on disk, one file each, so a kernel compiled once is never compiled again on this GPU,
+/// driver and shader build, wherever the window or the program that compiled it was stopped (kernel_bank.rs's workers).
+#[derive(Clone, Debug)]
+pub struct KernelFiles {
+    dir: Option<PathBuf>,
+    key_prefix: String,
 }
 
-impl ShaderFamily {
-    pub const ALL: [ShaderFamily; 5] = [
-        ShaderFamily::Raster,
-        ShaderFamily::CorePath,
-        ShaderFamily::ExtBsdf,
-        ShaderFamily::SssHair,
-        ShaderFamily::AovMedia,
-    ];
-
-    pub const COMPUTE_FAMILIES: [ShaderFamily; 4] = [
-        ShaderFamily::CorePath,
-        ShaderFamily::ExtBsdf,
-        ShaderFamily::SssHair,
-        ShaderFamily::AovMedia,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ShaderFamily::Raster => "raster",
-            ShaderFamily::CorePath => "core_path",
-            ShaderFamily::ExtBsdf => "ext_bsdf",
-            ShaderFamily::SssHair => "sss_hair",
-            ShaderFamily::AovMedia => "aov_media",
-        }
+impl KernelFiles {
+    fn path(&self, kernel: &str) -> Option<PathBuf> {
+        Some(self.dir.as_ref()?.join(format!("{}-k-{kernel}.bin", self.key_prefix)))
     }
-}
 
-/// Deterministic filename for a per-family pipeline cache file under `dir`.
-pub fn family_cache_path(dir: &Path, key_prefix: &str, family: ShaderFamily) -> PathBuf {
-    dir.join(format!("{key_prefix}-{}.bin", family.as_str()))
+    pub fn has(&self, kernel: &str) -> bool {
+        self.path(kernel).is_some_and(|p| p.exists())
+    }
+
+    /// Calls `make` with a driver cache holding what the disk has of `kernel`, and writes the cache back when `make`
+    /// compiled something new into it. (The file's name carries the GPU, the driver and the shaders; a file the driver
+    /// can't read counts as none.)
+    pub fn with_cache<T>(&self, device: &ash::Device, kernel: &str, make: impl FnOnce(vk::PipelineCache) -> Result<T, String>) -> Result<T, String> {
+        let path = self.path(kernel);
+        let had = path.as_ref().and_then(|p| std::fs::read(p).ok()).filter(|b| b.len() > HEADER_BYTES).unwrap_or_default();
+        let empty = vk::PipelineCacheCreateInfo::default();
+        let cache = unsafe { device.create_pipeline_cache(&empty.initial_data(&had), None) }
+            .or_else(|_| unsafe { device.create_pipeline_cache(&empty, None) })
+            .unwrap_or(vk::PipelineCache::null());
+        let made = make(cache);
+        if cache != vk::PipelineCache::null() {
+            if let (Ok(_), Some(p)) = (&made, path.as_ref()) {
+                match unsafe { device.get_pipeline_cache_data(cache) } {
+                    Ok(now) if now.len() > HEADER_BYTES && now != had => {
+                        write_atomic(p, &now);
+                    }
+                    _ => {}
+                }
+            }
+            unsafe { device.destroy_pipeline_cache(cache, None) };
+        }
+        made
+    }
 }
 
 pub struct PersistentPipelineCache {
@@ -80,6 +80,7 @@ fn fnv1a64(h: &mut u64, bytes: &[u8]) {
 pub fn shader_set_hash(spvs: &[&[u8]]) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     fnv1a64(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
+    fnv1a64(&mut h, b"a file for each kernel"); // how the folder is laid out: other files are another build's
     for s in spvs {
         fnv1a64(&mut h, &(s.len() as u64).to_le_bytes());
         fnv1a64(&mut h, s);
@@ -106,8 +107,8 @@ fn write_atomic(path: &Path, data: &[u8]) -> bool {
 }
 
 impl PersistentPipelineCache {
-    /// Create `ctx.pipeline_cache`, seeded from the monolithic disk cache AND any per-family caches for this
-    /// exact GPU/driver/shader set. Never fails: any problem just means an empty in-memory cache.
+    /// Create `ctx.pipeline_cache` (every pipeline but the path tracer's kernels), seeded from its file for this exact
+    /// GPU/driver/shader set. Never fails: any problem just means an empty in-memory cache.
     pub fn open(ctx: &mut VkContext, shader_hash: u64) -> Self {
         let disabled = std::env::var_os("ROSTRUM_RT_NO_PIPELINE_CACHE").map_or(false, |v| v != "0");
         let props = unsafe { ctx.instance.get_physical_device_properties(ctx.physical_device) };
@@ -140,7 +141,7 @@ impl PersistentPipelineCache {
         }
         let cache = unsafe { ctx.device.create_pipeline_cache(&ci, None) }
             .or_else(|_| unsafe { ctx.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) });
-        let mut loaded_len = match cache {
+        let loaded_len = match cache {
             Ok(c) => {
                 ctx.pipeline_cache = c;
                 initial.len()
@@ -151,54 +152,15 @@ impl PersistentPipelineCache {
             }
         };
 
-        // Merge any per-family caches compiled earlier (by background prewarm) into ctx.pipeline_cache.
-        if ctx.pipeline_cache != vk::PipelineCache::null() {
-            if let Some(d) = dir.as_ref() {
-                let mut merged_kb = 0usize;
-                for fam in ShaderFamily::ALL {
-                    let fp = family_cache_path(d, &key_prefix, fam);
-                    let bytes = read_valid(&fp);
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    let fci = vk::PipelineCacheCreateInfo::default().initial_data(&bytes);
-                    if let Ok(fc) = unsafe { ctx.device.create_pipeline_cache(&fci, None) } {
-                        let _g = ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = unsafe { ctx.device.merge_pipeline_caches(ctx.pipeline_cache, &[fc]) };
-                        unsafe { ctx.device.destroy_pipeline_cache(fc, None) };
-                        merged_kb += bytes.len() / 1024;
-                        loaded_len += bytes.len();
-                    }
-                }
-                if merged_kb > 0 {
-                    eprintln!("[rostrum-rt] pipeline cache: merged {merged_kb} KB of per-family caches");
-                }
-            }
-        }
         if initial.len() > 0 {
             eprintln!("[rostrum-rt] pipeline cache: loaded {} KB", initial.len() / 1024);
         }
         Self { path, dir, key_prefix, shader_hash, loaded_len }
     }
 
-    pub fn family_cached(&self, family: ShaderFamily) -> bool {
-        let Some(d) = self.dir.as_ref() else { return true };
-        family_cache_path(d, &self.key_prefix, family).exists()
-    }
-
-    /// Saves a private per-family `VkPipelineCache` atomically to disk (never pruning sibling family files).
-    pub fn save_family_raw(device: &ash::Device, dir: &Path, key_prefix: &str, family: ShaderFamily, cache: vk::PipelineCache) -> bool {
-        if cache == vk::PipelineCache::null() {
-            return false;
-        }
-        let Ok(data) = (unsafe { device.get_pipeline_cache_data(cache) }) else {
-            return false;
-        };
-        if data.len() <= HEADER_BYTES {
-            return false;
-        }
-        let path = family_cache_path(dir, key_prefix, family);
-        write_atomic(&path, &data)
+    /// The kernels' own files, beside this one.
+    pub fn kernel_files(&self) -> KernelFiles {
+        KernelFiles { dir: self.dir.clone(), key_prefix: self.key_prefix.clone() }
     }
 
     fn header_matches(bytes: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
@@ -217,7 +179,7 @@ impl PersistentPipelineCache {
     }
 
     /// Write the driver's cache data to disk (atomically: temp file + rename) when it changed since load.
-    /// Older files for another GPU/driver/shader key in the same folder are removed (preserving current family files).
+    /// Older files for another GPU/driver/shader key in the same folder are removed (keeping this build's kernel files).
     pub fn save(&mut self, ctx: &VkContext) {
         let Some(path) = self.path.as_ref() else { return };
         if ctx.pipeline_cache == vk::PipelineCache::null() {
@@ -241,7 +203,7 @@ impl PersistentPipelineCache {
             return;
         }
         self.loaded_len = data.len();
-        // Only files for another GPU/driver/shader build are pruned (keep current monolithic + per-family caches).
+        // Only files for another GPU/driver/shader build are pruned (this build's kernel files stay).
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
@@ -262,24 +224,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn family_cache_paths_are_distinct_and_share_prefix() {
-        let dir = Path::new("/cache/luna-pipelines");
-        let prefix = "10de-2504-00000001-deadbeef-0123456789abcdef";
-        let mut names = std::collections::HashSet::new();
-        for fam in ShaderFamily::ALL {
-            let p = family_cache_path(dir, prefix, fam);
-            let s = p.file_name().unwrap().to_str().unwrap().to_string();
-            assert!(s.starts_with(prefix));
-            assert!(s.ends_with(".bin"));
-            assert!(names.insert(s));
-        }
-        assert_eq!(names.len(), ShaderFamily::ALL.len());
+    fn each_kernel_has_its_own_file_that_a_save_keeps() {
+        let dir = std::env::temp_dir().join(format!("rostrum-pc-kernels-{}", std::process::id()));
+        let files = KernelFiles { dir: Some(dir.clone()), key_prefix: "10de-2504-00000001-deadbeef-0123456789abcdef".into() };
+        let (a, b) = (files.path("wf_exit").unwrap(), files.path("wf_exit_af").unwrap());
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(&files.key_prefix) && name.ends_with(".bin"), "save() removes only other builds' files: {name}");
+        assert!(!files.has("wf_exit"));
+        assert!(write_atomic(&a, b"compiled"));
+        assert!(files.has("wf_exit") && !files.has("wf_exit_af"));
+        assert!(!KernelFiles { dir: None, key_prefix: String::new() }.has("wf_exit"), "the cache switched off: nothing on disk");
     }
 
     #[test]
     fn write_atomic_round_trips_bytes() {
         let dir = std::env::temp_dir().join(format!("rostrum-pc-test-{}", std::process::id()));
-        let p = family_cache_path(&dir, "pref", ShaderFamily::CorePath);
+        let p = dir.join("pref.bin");
         assert!(write_atomic(&p, b"pipeline-cache-payload"));
         assert_eq!(std::fs::read(&p).unwrap(), b"pipeline-cache-payload");
         // Note: per team rules we do not delete temp dir artifacts during checks.

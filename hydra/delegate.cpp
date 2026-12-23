@@ -161,6 +161,10 @@ void HdRostrumRTDelegate::SetRenderSetting(TfToken const &key, VtValue const &va
                            : value.IsHolding<double>() ? value.UncheckedGet<double>()
                                                        : 1.0;
         if (mpu > 0.0 && std::isfinite(mpu)) _scene.metersPerUnit.store(float(mpu));
+    } else if (key == TfToken("rostrum:rt:card_room_mb")) {
+        // read before the sync: geometry and textures plan inside it too
+        int const mb = value.IsHolding<int>() ? value.UncheckedGet<int>() : 0;
+        rt_set_card_room(uint64_t(mb > 0 ? mb : 0) << 20);
     } else if (key == TfToken("rostrum:rt:mtlx_units")) {
         std::map<std::string, std::map<std::string, std::string>> next;
         if (value.IsHolding<VtStringArray>()) {
@@ -192,6 +196,7 @@ VtDictionary HdRostrumRTDelegate::GetRenderStats() const
     d[TfToken("rostrum:rt:supportsRt")] = VtValue(_supportsRt);
     d[TfToken("rostrum:rt:tracePath")] = VtValue(_tracePath);
     d[TfToken("rostrum:rt:supportsDlssRr")] = VtValue(_supportsDlssRr);
+    d[TfToken("rostrum:rt:matcapUnread")] = VtValue(_matcapUnread);
     d[TfToken("rostrum:rt:pick")] = VtValue(_pickResult);
     // the native view's picture (renderPass.cpp _ExecuteRhi), empty when the live pass drew none
     d[TfToken("rostrum:rt:rhi")] = VtValue(_rhiFrame);

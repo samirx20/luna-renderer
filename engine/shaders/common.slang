@@ -754,7 +754,17 @@ float2 vertexUv1(GpuInstance inst, uint localVertIdx, float2 fallbackUv0) {
 }
 
 // Generic custom primvar lookup (bindings 82 / 83, FNV-1a-64 hash of name).
-// Domains: 0=Constant, 1=PerVertex (welded gVertices order), 2=PerTriangle, 3=PerCurveSegVertex, 4=PerCurveSegUniform.
+// Domains: 0=Constant, 1=PerVertex (welded gVertices order), 2=PerTriangle, one float4 each; 3=along each strand (one
+// more value than the strand has segments), 4=PerStrand, their `comps` floats each back to back (rostrum_rt_ffi.h).
+float4 strandValue(uint off, uint i, uint comps) {
+    float4 v = float4(0.0, 0.0, 0.0, 1.0);
+    for (uint c = 0u; c < min(comps, 4u); ++c) {
+        uint f = i * comps + c;
+        v[c] = gAttrData[off + (f >> 2u)][f & 3u];
+    }
+    return comps == 1u ? float4(v.xxx, 1.0) : v;
+}
+
 bool sampleMeshAttribute(HitSurface hit, uint hashLo, uint hashHi, out float4 val, out uint comps) {
     val = float4(0.0, 0.0, 0.0, 1.0);
     comps = 0u;
@@ -782,9 +792,11 @@ bool sampleMeshAttribute(HitSurface hit, uint hashLo, uint hashHi, out float4 va
         } else if (domain == 2u) {
             val = gAttrData[off + hit.primIdx];
         } else if (domain == 3u) {
-            val = lerp(gAttrData[off + hit.primIdx * 2u], gAttrData[off + hit.primIdx * 2u + 1u], saturate(hit.bary.x));
+            // every strand before this one has one value more than segments
+            uint at = hit.strandSeg + hit.strand;
+            val = lerp(strandValue(off, at, comps), strandValue(off, at + 1u, comps), saturate(hit.strandU));
         } else {
-            val = gAttrData[off + hit.primIdx];
+            val = strandValue(off, hit.strand, comps);
         }
         return true;
     }
@@ -806,6 +818,10 @@ struct HitSurface {
     float t;
     uint instanceIdx;
     uint primIdx;
+    // hair only: the segment in its mesh, the strand it is of (cvSegStrand) and the place along it, 0..1 (custom primvars)
+    uint strandSeg;
+    uint strand;
+    float strandU;
     uint materialIdx;
     uint objectId;
     bool frontFace;
@@ -865,39 +881,33 @@ uint sparseCellOf(float2 uv, uint2 g) {
     uint2 c = min(uint2(max(uv, 0.0) * float2(g)), g - 1u);
     return c.y * g.x + c.x;
 }
+
+// The finest level a lookup of streamed slot texId (< gTexResidency[0]) at uv may sample, whole-level or tiled; a finer
+// `want` is reported to the host. The ONE reader of a slot's word: a tiled one is a flag and an offset, never a level.
+uint sparseFinest(uint slots, uint texId, float2 uv, uint want) {
+    uint word = gTexResidency[1u + texId];
+    if ((word & 0x80000000u) == 0u) {
+        // only a level the texture lacks is news to the host (keeps the atomics off the common path)
+        if (want < word) InterlockedMin(gTexFeedback[texId], want);
+        return word;
+    }
+    uint at = word & 0x7FFFFFFFu;
+    uint head = gTexResidency[1u + slots + at];
+    uint2 g = uint2(max(head >> 16, 1u), max(head & 0xFFFFu, 1u));
+    uint cw = sparseCellOf(uv - floor(uv), g);
+    uint cc = sparseCellOf(saturate(uv), g);
+    uint fw = gTexResidency[2u + slots + at + cw];
+    uint fc = gTexResidency[2u + slots + at + cc];
+    if (want < fw) InterlockedMin(gTexFeedback[slots + at + 1u + cw], want);
+    if (cc != cw && want < fc) InterlockedMin(gTexFeedback[slots + at + 1u + cc], want);
+    return max(fw, fc);
+}
 #endif
 
 float4 sampleSparseTex(uint texId, float2 uv, float lod) {
 #if RT_SPARSE_TEX
     uint slots = gTexResidency[0];
-    if (texId < slots) {
-        uint word = gTexResidency[1u + texId];
-        uint want = uint(max(floor(lod), 0.0));
-        if ((word & 0x80000000u) != 0u) {
-            uint at = word & 0x7FFFFFFFu;
-            uint head = gTexResidency[1u + slots + at];
-            uint2 g = uint2(max(head >> 16, 1u), max(head & 0xFFFFu, 1u));
-            float2 wrapped = uv - floor(uv);
-            uint cw = sparseCellOf(wrapped, g);
-            uint cc = sparseCellOf(saturate(uv), g);
-            uint fw = gTexResidency[2u + slots + at + cw];
-            uint fc = gTexResidency[2u + slots + at + cc];
-            if (want < fw) {
-                InterlockedMin(gTexFeedback[slots + at + 1u + cw], want);
-            }
-            if (cc != cw && want < fc) {
-                InterlockedMin(gTexFeedback[slots + at + 1u + cc], want);
-            }
-            lod = max(lod, float(max(fw, fc)));
-        } else {
-            uint finest = word;
-            if (want < finest) {
-                // only a level the texture lacks is news to the host (keeps the atomics off the common path)
-                InterlockedMin(gTexFeedback[texId], want);
-            }
-            lod = max(lod, float(finest));
-        }
-    }
+    if (texId < slots) lod = max(lod, float(sparseFinest(slots, texId, uv, uint(max(floor(lod), 0.0)))));
 #endif
     return gTextures[NonUniformResourceIndex(texId)].SampleLevel(uv, lod);
 }
@@ -910,8 +920,7 @@ float4 sampleSparseTexGrad(uint texId, float2 uv, float2 dUVdx, float2 dUVdy) {
 #if RT_SPARSE_TEX
     uint slots = gTexResidency[0];
     if (texId < slots) {
-        uint finest = gTexResidency[1u + texId];
-        if (finest > 0u) {
+        if (gTexResidency[1u + texId] > 0u) {
             uint tw, th, levels;
             gTextures[NonUniformResourceIndex(texId)].GetDimensions(0u, tw, th, levels);
             float2 size = float2(float(tw), float(th));
@@ -920,8 +929,8 @@ float4 sampleSparseTexGrad(uint texId, float2 uv, float2 dUVdx, float2 dUVdy) {
             float lod = log2(max(max(min(a, b), max(a, b) * 0.125), 1e-8));
             lod = clamp(rcFinite(lod, 0.0), 0.0, max(float(levels) - 1.0, 0.0));
             uint want = uint(floor(lod));
-            if (want < finest) InterlockedMin(gTexFeedback[texId], want);
-            if (want <= finest) return gTextures[NonUniformResourceIndex(texId)].SampleLevel(uv, max(lod, float(finest)));
+            uint finest = sparseFinest(slots, texId, uv, want);
+            if (finest > 0u && want <= finest) return gTextures[NonUniformResourceIndex(texId)].SampleLevel(uv, max(lod, float(finest)));
         }
     }
 #endif
@@ -1012,12 +1021,12 @@ float3 ensureValidReflection(float3 Ng, float3 I, float3 N) {
 }
 
 // ---- LUNA-NEXT rank 5: curve instances ----
-// A hair / fur mesh whose strands the host sent as analytic segments (rt_set_mesh_curves) has a BLAS of its segments
-// instead of its prism tubes: hardware linear swept spheres (VK_NV_ray_tracing_linear_swept_spheres; the hit is
-// committed like a triangle) or procedural AABBs whose candidates the ray-query loops intersect (CV_PROCEDURAL). Its
-// GpuInstance carries INST_FLAG_CURVES in normalRow1.w (a float of flag bits, raster.slang instanceFlags) and its
-// first segment in gCvSegments as displayColor.w's bits (renderer.rs build_instance_lists). A curve hit's "barycentrics"
-// are (u, h * 0.5 + 0.5): the curve parameter and the signed offset across the strand (curves.slang CurveHit.u / v).
+// A hair / fur mesh is analytic segments (rt_set_mesh_curves) and has a BLAS of them, no triangles: hardware linear
+// swept spheres (VK_NV_ray_tracing_linear_swept_spheres; the hit is committed like a triangle) or procedural AABBs
+// whose candidates the ray-query loops intersect (CV_PROCEDURAL). Its GpuInstance carries INST_FLAG_CURVES in
+// normalRow1.w (a float of flag bits, raster.slang instanceFlags) and its first segment in gCvSegments as
+// displayColor.w's bits (renderer.rs build_instance_lists). A curve hit's "barycentrics" are (u, h * 0.5 + 0.5): the
+// curve parameter and the signed offset across the strand (curves.slang CurveHit.u / v).
 static const uint INST_FLAG_CURVES = 2u;
 static const uint INST_FLAG_PRIM_COLOR = 4u;
 
@@ -1067,7 +1076,7 @@ float2 cvHitParams(uint instIdx, uint primIdx, float3 worldOrigin, float3 worldD
 // A curve segment's position (xyz) and radius (w) and its tangent at u, in object space.
 void cvSegmentAt(GpuCurveSegment s, float u, out float4 P, out float3 T) {
     float4 c0 = s.p[0], c1 = s.p[1], c2 = s.p[2], c3 = s.p[3];
-    cvToBezier(s.basis, c0, c1, c2, c3);
+    cvToBezier(cvSegBasis(s), c0, c1, c2, c3);
     P = cvBezier(c0, c1, c2, c3, u);
     float3 d = cvBezierD(c0, c1, c2, c3, u).xyz;
     float dl = length(d);
@@ -1127,6 +1136,9 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     h.uv = float2(hh * 0.5 + 0.5, lerp(range.x, range.y, u));
     h.uv1 = h.uv;
     h.bary = float2(u, hh);
+    h.strandSeg = primIdx;
+    h.strand = cvSegStrand(s);
+    h.strandU = u;
     float4 vcol = lerp(unpackVertexColor(s.color0), unpackVertexColor(s.color1), u);
     h.vertexColor = vcol;
     h.t = rayT;
@@ -1140,6 +1152,8 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     h.displayColor = inst.displayColor.rgb * vcol.rgb;
     h.coneWidth = 0.0;
     h.texLodBase = 0.0;
+    h.dUdP = float3(0.0, 0.0, 0.0);
+    h.dVdP = float3(0.0, 0.0, 0.0);
     return h;
 }
 
@@ -1244,6 +1258,18 @@ HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, f
     h.materialIdx = inst.materialIndex;
     h.objectId = inst.objectId & OBJ_ID_MASK;
     h.isHair = (inst.objectId & 0x80000000u) != 0u;
+    h.strandSeg = 0u;
+    h.strand = 0u;
+    h.strandU = 0.0;
+#ifndef LUNA_RASTER
+    if (h.isHair) {
+        // a strand traced as a tube (curves.rs tubes): 6 triangles a segment, the last corner of each at the segment's
+        // end, and the middle one of every other
+        h.strandSeg = primIdx / 6u;
+        h.strand = cvSegStrand(gCvSegments[instCurveBase(inst) + h.strandSeg]);
+        h.strandU = (primIdx & 1u) == 0u ? bary.y : bary.x + bary.y;
+    }
+#endif
     h.isShadowCatcher = (inst.objectId & 0x40000000u) != 0u;
     h.isHoldout = (inst.objectId & OBJ_TAG_HOLDOUT) != 0u;
     h.displayColor = inst.displayColor.rgb * vcol.rgb;
@@ -1255,9 +1281,15 @@ HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, f
 }
 
 // The hit triangle's UV map (uv0) as world-space gradients (rayConeUvJacobian); zero for a degenerate triangle.
-// Callers that carry a ray cone set HitSurface.dUdP / dVdP from it (wavefront.slang, with coneWidth).
+// Callers that carry a ray cone set HitSurface.dUdP / dVdP from it (wavefront.slang, with coneWidth). Zero on a curve,
+// which has no triangles: its textures take the cone's isotropic mip.
 void hitUvJacobian(uint instIdx, uint primIdx, out float3 dUdP, out float3 dVdP) {
     GpuInstance inst = gInstances[instIdx];
+    if (instIsCurves(inst)) {
+        dUdP = float3(0.0, 0.0, 0.0);
+        dVdP = float3(0.0, 0.0, 0.0);
+        return;
+    }
     uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
     uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
     uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];

@@ -14,15 +14,19 @@
 //   - color is premultiplied RGBA (GL composites ONE, ONE_MINUS_SRC_ALPHA), background (0, 0, 0, 0).
 // Pick target (R32G32B32A32_UINT): x = GpuInstance.objectId (Luna's mesh id + hair / shadow-catcher / holdout tags),
 // y = instance within the mesh, z = triangle within the mesh, w = the surface's smooth shading normal, octahedral
-// 16:16 (packDecalNormal; 0 = none: Solid / wireframe, hair, holdouts), read by the deferred decals only (the host's
+// 16:16 (packDecalNormal; 0 = none: wireframe, hair, holdouts), read by the deferred decals only (the host's
 // pick readback, raster.rs map_pick_elements, overwrites w with the triangle); background x = 0xFFFFFFFF. While the
 // Line Style's pass runs (gRU.line.x = 1; line_gpu.rs, line_style.slang): z holds the material + 1 instead of the
-// triangle (such a frame is never read back as a pick), and Solid writes w too (the pass's creases), which the decals
-// ignore there, so they see exactly what they see with the Line Style off (line_pick.slang).
+// triangle (such a frame is never read back as a pick) (line_pick.slang).
 //
 // Render pass (raster.rs): subpass 0 draws the surfaces (meshes, hair ribbons) into colour, depth-out,
 // pick and D32; subpass 1 reads depth-out, pick and colour back as input attachments for the deferred layers: the
 // dome behind (material mode), depth decals, VDB volume proxies.
+//
+// Reflect target (R32G32_UINT; material mode, 0 = nothing mirrors there): x = the normal the surface mirrors about, as
+// pick w; y = how much of each colour it mirrors, 8 bits each, and its roughness in the top 8 (packReflect). Read by
+// fsReflect after the pass: what a smooth surface mirrors is the scene in the picture, and the dome only where nothing
+// stands in the way.
 
 #define LUNA_RASTER 1
 // Luna M5 Slice B: the raster pipeline has its own descriptor layout (no 52 / 53) and samples ordinary textures
@@ -47,7 +51,10 @@ struct RasterUniforms {
     uint4 counts;          // x = analytic lights, y = decals, z = volumes, w = ENV_* bits
     float4 look;           // x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity
     uint4 line;            // x = 1: the Line Style's pass runs on this frame (pick z = material + 1); y = frame index
-                           // (the shadow filter's rotation), z = 1: the lights' shadow maps are drawn (raster_shadow.slang)
+                           // (the shadow filter's rotation), z = 1: the lights' shadow maps are drawn (raster_shadow.slang),
+                           // w = Solid's MatCap picture, its texture id + 1 (0 = the studio light)
+    float4 clip[6];        // the clipping region (the view's Alt+B), world planes: dot(xyz, P) + w >= 0 is drawn; one
+                           // not used is (0, 0, 0, 1), which keeps everything
 };
 
 static const uint SHADE_SOLID = 0u;
@@ -56,10 +63,13 @@ static const uint SHADE_MATERIAL = 2u;
 
 static const uint FLAG_XRAY = 1u;          // wireframe: every edge, hidden ones too
 static const uint FLAG_CAVITY = 2u;        // screen-space curvature: ridges lighter, valleys darker
-static const uint FLAG_WIRE_OVERLAY = 4u;  // solid: edges drawn over the shading
+static const uint FLAG_WIRE_OVERLAY = 4u;  // solid and material: edges drawn over the shading
 static const uint FLAG_HAS_MASK = 8u;      // gMaskShade holds per-vertex clay mask shade (1 = none)
 static const uint FLAG_TEXTURED = 16u;     // solid: base colour texture
 static const uint FLAG_SINGLE_COLOR = 32u; // solid: one clay colour instead of the materials' base colours
+// (64 = raster.rs FLAG_REFLECT: no shader reads it)
+static const uint FLAG_FLAT = 256u;        // solid: every surface its own colour, unshaded (Blender's Solid > Lighting > Flat)
+static const uint FLAG_FLIPPED = 128u;     // solid and material: a face seen from its back is red (Blender's Face Orientation)
 
 static const uint ENV_PREFILTERED = 1u;    // gEnvPre holds the prefiltered dome (csPrefilterEnv ran for this dome)
 static const uint ENV_SHOW_DOME = 2u;      // material mode: the dome drawn behind (the dome light's camera visibility)
@@ -92,18 +102,33 @@ struct GpuRasterDecal {
 [[vk::binding(47, 0)]] [[vk::input_attachment_index(0)]] SubpassInput<float> gInDepth;
 [[vk::binding(48, 0)]] [[vk::input_attachment_index(1)]] SubpassInput<uint4> gInPick;
 [[vk::binding(49, 0)]] [[vk::input_attachment_index(2)]] SubpassInput<float4> gInColor;
+[[vk::binding(56, 0)]] Texture2D<uint2> gSampledReflect;  // fsReflect: the reflect target,
+[[vk::binding(57, 0)]] Texture2D<float4> gSampledColor;   // and the finished colour, copied (it writes the colour);
+                                                          // fsMaterial's glass: the picture behind it (GLASS_BIT)
 [[vk::binding(58, 0)]] Texture2D<float> gSampledDepth;
 [[vk::binding(59, 0)]] Texture2D<uint4> gSampledPick;
+[[vk::binding(CV_BIND_SEGMENTS, 0)]] StructuredBuffer<GpuCurveSegment> gCvSegments;  // the strands vsRibbon draws
 
 struct RasterPush {
     uint firstInstance;  // this draw's first gInstances index (draw's own firstInstance is 0); deferred: item index
-    uint shadowLayer;    // vsShadow: the shadow map layer drawn
+    uint shadowLayer;    // vsShadow: the shadow map layer drawn; vsRaster and vsDecal: 1 = the glass over the finished picture;
+                         // vsRaster and vsRibbon: 2 = In front (FRONT_BIT)
     uint shadowLight;    // vsShadow: its light (gLights index)
-    uint pad2;
+    uint every;          // vsShadowRibbon: one of so many segments is drawn, that much wider; vsRaster: one of so many
+                         // instances (raster.rs instance_step), 0 = every one
 };
 [[vk::push_constant]] ConstantBuffer<RasterPush> gPush;
 
 static const uint PRIM_RIBBON = 1u;
+
+// VsOut.localInst's top bit (and so pick y's, until raster.rs read_region takes it off): drawn over the finished picture
+// of everything else, which gSampledColor holds (raster.rs record: what lets light through comes last).
+static const uint GLASS_BIT = 0x80000000u;
+// VsOut.localInst's next bit (and so pick y's, taken off with the other): an item shown In front (Blender's). It is drawn
+// into the nearest FRONT_DEPTH of the depth buffer (raster.rs's viewport for its draw), so it stands before everything
+// else and still hides itself rightly; the depth written out is its own place's.
+static const uint FRONT_BIT = 0x40000000u;
+static const float FRONT_DEPTH = 0.01;     // raster.rs FRONT_DEPTH
 
 struct VsOut {
     float4 pos : SV_Position;
@@ -124,10 +149,21 @@ struct VsOut {
 
 // OBJ_TAG_HOLDOUT and OBJ_ID_MASK come from common.slang.
 
+// localInst's marks for this draw (gPush.shadowLayer: 1 glass, 2 In front).
+uint drawMarks() {
+    return ((gPush.shadowLayer & 1u) != 0u ? GLASS_BIT : 0u) | ((gPush.shadowLayer & 2u) != 0u ? FRONT_BIT : 0u);
+}
+
+// The surface's window depth where it stands.
+float surfaceDepth(VsOut i) {
+    return (i.localInst & FRONT_BIT) != 0u ? saturate(i.pos.z / FRONT_DEPTH) : i.pos.z;
+}
+
 struct FsOut {
     float4 color : SV_Target0;
     float depth : SV_Target1;
     uint4 pick : SV_Target2;
+    uint2 reflect : SV_Target3;
 };
 
 float3 xformPoint(float4 r0, float4 r1, float4 r2, float3 p) {
@@ -148,7 +184,9 @@ uint instanceFlags(GpuInstance inst) {
 // of triangleCount * 3 vertices: vertex k is corner k % 3 of triangle k / 3, pulled through
 // gIndices exactly as the path tracer's reconstructHit does (so triIdx == the RT primitive index).
 [shader("vertex")]
-VsOut vsRaster(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
+VsOut vsRaster(uint vid : SV_VulkanVertexID, uint drawn : SV_VulkanInstanceID) {
+    // thinned: one of each `step`, not always the same, so copies laid in rows are never left out by the row
+    uint iid = gPush.every > 1u ? drawn * gPush.every + ((drawn * 2654435769u) >> 16u) % gPush.every : drawn;
     uint instIdx = gPush.firstInstance + iid;
     GpuInstance inst = gInstances[instIdx];
     uint vi = gIndices[inst.indexOffset + vid];
@@ -168,7 +206,7 @@ VsOut vsRaster(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     o.bary = float3(corner == 0u ? 1.0 : 0.0, corner == 1u ? 1.0 : 0.0, corner == 2u ? 1.0 : 0.0);
     o.mask = ((gRU.params.y & FLAG_HAS_MASK) != 0u) ? gMaskShade[inst.vertexOffset + vi] : 1.0;
     o.instIdx = instIdx;
-    o.localInst = iid;
+    o.localInst = iid | drawMarks();
     o.triIdx = vid / 3u;
     o.localPos = v.pos;
     o.worldTangent = xformDir(inst.modelRow0, inst.modelRow1, inst.modelRow2, unpackVertexTangent(v.tangentOctSign).xyz);
@@ -192,34 +230,45 @@ float worldPixel(float dist) {
     return (gRU.eyeOrtho.w > 0.5 ? 1.0 : max(dist, 1e-4)) * 2.0 / (h * yy);
 }
 
-// BasisCurves hair / fur as camera-facing ribbons (the old quick look's ribbons, no prism tubes in raster). The strands
-// are already uploaded as hydra/mesh.cpp's 3-sided prisms: segment s owns 18 indices from indexOffset + 18 s whose
-// first index is its 6 vertices' base (k = 0..2 around, each with end 0 then end 1). Its centre line and radius come
-// back out of those 6 vertices, so curves need no buffer of their own and the path tracer's tubes stay its own.
-// Draw: segments * 6 vertices (2 triangles a segment); pick element = the segment's first prism triangle (6 s).
+// BasisCurves hair / fur as camera-facing ribbons, read from the segments the path tracer traces (gCvSegments, from
+// the instance's instCurveBase): no triangles are made for them. A Bezier span is drawn as 3 straight pieces, any other
+// segment as one (curves.rs ribbon_steps). Draw: segments * pieces * 6 vertices (2 triangles a piece); pick element =
+// 6 x the segment.
 [shader("vertex")]
 VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     uint instIdx = gPush.firstInstance + iid;
     GpuInstance inst = gInstances[instIdx];
-    uint seg = vid / 6u;
+    uint segBase = instCurveBase(inst);
+    uint steps = (cvSegBasis(gCvSegments[segBase]) == CV_BASIS_BEZIER) ? 3u : 1u;
+    uint piece = vid / 6u;
+    uint seg = piece / steps;
     uint c = vid % 6u;
     // quad corners (end, side): (0,-) (1,-) (0,+) | (0,+) (1,-) (1,+)
     uint endSel = (c == 1u || c == 4u || c == 5u) ? 1u : 0u;
     float side = (c == 2u || c == 3u || c == 5u) ? 1.0 : -1.0;
 
-    uint base = inst.vertexOffset + gIndices[inst.indexOffset + seg * 18u];
-    GpuVertex a0 = gVertices[base + 0u];
-    GpuVertex a1 = gVertices[base + 1u];
-    GpuVertex b0 = gVertices[base + 2u];
-    GpuVertex b1 = gVertices[base + 3u];
-    GpuVertex c0 = gVertices[base + 4u];
-    GpuVertex c1 = gVertices[base + 5u];
-    float3 l0 = (a0.pos + b0.pos + c0.pos) * (1.0 / 3.0);
-    float3 l1 = (a1.pos + b1.pos + c1.pos) * (1.0 / 3.0);
+    GpuCurveSegment sgm = gCvSegments[segBase + seg];
+    float4 p0 = sgm.p[0], p1 = sgm.p[1], p2 = sgm.p[2], p3 = sgm.p[3];
+    cvToBezier(cvSegBasis(sgm), p0, p1, p2, p3);
+    float u0 = float(piece % steps) / float(steps);
+    float u1 = float(piece % steps + 1u) / float(steps);
+    float4 e0 = cvBezier(p0, p1, p2, p3, u0);
+    float4 e1 = cvBezier(p0, p1, p2, p3, u1);
+    float3 l0 = e0.xyz;
+    float3 l1 = e1.xyz;
     float3 w0 = xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, l0);
     float3 w1 = xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, l1);
-    float r0 = length(xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, a0.pos) - w0);
-    float r1 = length(xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, a1.pos) - w1);
+    // the radius under the instance's scale, measured across the strand
+    float3 ld = l1 - l0;
+    float ldl = length(ld);
+    float3 across, across2;
+    buildOnb(ldl > 1e-12 ? ld / ldl : float3(0.0, 1.0, 0.0), across, across2);
+    float scale = length(xformDir(inst.modelRow0, inst.modelRow1, inst.modelRow2, across));
+    float r0 = max(e0.w, 0.0) * scale;
+    float r1 = max(e1.w, 0.0) * scale;
+    // the strand parameter at the segment's ends (common.slang cvStrandRange)
+    float2 range = float2(float((sgm.flags >> 2u) & 0x7FFFu), float((sgm.flags >> 17u) & 0x7FFFu)) * (1.0 / 32767.0);
+    float uEnd = endSel == 0u ? u0 : u1;
 
     float3 wc = endSel == 0u ? w0 : w1;
     float rad = (endSel == 0u ? r0 : r1) * max(gRU.look.z, 0.0);
@@ -245,13 +294,13 @@ VsOut vsRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     o.pos = mul(gRU.viewProj, float4(wp, 1.0));
     o.worldPos = wp;
     o.worldNormal = s * side;  // interpolates to s * across; fsRaster rounds it into a cylinder's normal
-    o.uv = float2(0.5, endSel == 0u ? a0.uv0.y : a1.uv0.y);
-    o.vcolor = unpackVertexColor(endSel == 0u ? a0.colorRgba8 : a1.colorRgba8);
+    o.uv = float2(0.5, lerp(range.x, range.y, uEnd));
+    o.vcolor = lerp(unpackVertexColor(sgm.color0), unpackVertexColor(sgm.color1), uEnd);
     o.uv1 = o.uv;
-    o.bary = float3(1.0 - float(endSel), float(endSel), 0.0);
+    o.bary = float3(1.0 - uEnd, uEnd, 0.0);  // (.y = the segment's parameter, as a curve hit's bary.x)
     o.mask = 1.0;
     o.instIdx = instIdx;
-    o.localInst = iid;
+    o.localInst = iid | drawMarks();
     o.triIdx = seg * 6u;
     o.localPos = endSel == 0u ? l0 : l1;
     o.worldTangent = d;
@@ -291,6 +340,21 @@ float3 studioShade(float3 base, float rough, float3 Nv, float3 Vv, float rimStre
     return base * (hemi + 0.52 * dk + 0.10 * df + 0.14 * dr) + spec + fres * 0.15;
 }
 
+// Solid's light on a surface of this colour: the studio, a MatCap, or none (Flat).
+// The MatCap is a picture of a lit ball: the point of it that faces as the surface does, seen from the eye. The normal
+// is read in the axes square to this pixel's own eye direction, not the view's: through a wide lens a ball at the
+// picture's side shows the whole ball of the MatCap too. It tints the colour, as Blender's does.
+float3 solidShade(float3 base, float rough, float3 Nv, float3 Vv) {
+    if ((gRU.params.y & FLAG_FLAT) != 0u) return base;
+    if (gRU.line.w == 0u) return studioShade(base, rough, Nv, Vv, gRU.tuning.w);
+    float k = 1.0 / (1.0 + max(Vv.z, -0.999));
+    float xy = -Vv.x * Vv.y * k;
+    float2 p = float2(dot(float3(1.0 - Vv.x * Vv.x * k, xy, -Vv.x), Nv), dot(float3(xy, 1.0 - Vv.y * Vv.y * k, -Vv.y), Nv));
+    // just inside the ball's edge, where the picture may already be mixed with what is round the ball. Luna loads
+    // pictures bottom row first, so up on the ball is a greater v
+    return base * gTextures[NonUniformResourceIndex(gRU.line.w - 1u)].SampleLevel(p * 0.496 + 0.5, 0.0).rgb;
+}
+
 // Barycentric edge factor (1 on an edge, 0 inside), width in pixels; a ribbon is all edge in wireframe, none in solid.
 float edgeFactor(VsOut i, bool wireMode) {
     if (i.prim == PRIM_RIBBON) return wireMode ? 1.0 : 0.0;
@@ -315,6 +379,16 @@ bool alphaCut(GpuMaterial mat, float2 uv) {
     return false;
 }
 
+// Is the point cut away by the clipping region? Such a pixel is not drawn at all (no depth, no pick id), so what is
+// behind it shows and is what a click picks, as Blender's.
+bool clippedAway(float3 P) {
+    [unroll]
+    for (uint k = 0u; k < 6u; ++k) {
+        if (dot(gRU.clip[k].xyz, P) + gRU.clip[k].w < 0.0) return true;
+    }
+    return false;
+}
+
 // The Line Style's pass reads this frame's pick (line_pick.slang): z = material + 1, w = the normal in Solid too.
 bool lineOn() {
     return gRU.line.x != 0u;
@@ -322,6 +396,7 @@ bool lineOn() {
 
 [shader("fragment")]
 FsOut fsRaster(VsOut i) {
+    if (clippedAway(i.worldPos)) discard;
     uint flags = gRU.params.y;
     bool wireMode = gRU.params.x == SHADE_WIRE;
     bool xray = wireMode && (flags & FLAG_XRAY) != 0u;
@@ -336,7 +411,8 @@ FsOut fsRaster(VsOut i) {
     if (!xray && alphaCut(mat, i.uv)) discard;
 
     FsOut o;
-    o.depth = i.pos.z;
+    o.reflect = uint2(0u);
+    o.depth = surfaceDepth(i);
     o.pick = uint4(inst.objectId, i.localInst, i.triIdx, 0u);
 
     if (wireMode) {
@@ -357,7 +433,9 @@ FsOut fsRaster(VsOut i) {
     float3 Nv = normalize(mul(gRU.viewMat, float4(Nw, 0.0)).xyz);
     bool ortho = gRU.eyeOrtho.w > 0.5;
     float3 Vv = ortho ? float3(0.0, 0.0, 1.0) : normalize(-Pv);
-    if (dot(Nv, Vv) < 0.0) Nv = -Nv;  // double-sided: back faces lit as seen
+    float3 Ns = Nv;  // the surface's own side: what its curvature is read from (a flip inside a pixel block is no crease)
+    float side = dot(Nv, Vv) < 0.0 ? -1.0 : 1.0;
+    Nv *= side;  // double-sided: back faces lit as seen
 
     float3 base;
     if ((flags & FLAG_SINGLE_COLOR) != 0u) {
@@ -373,27 +451,31 @@ FsOut fsRaster(VsOut i) {
             base *= gTextures[NonUniformResourceIndex(btex)].SampleGrad(buv, ddx(i.uv), ddy(i.uv)).rgb;
         }
     }
-    float3 lit = studioShade(base, mat.roughMetalIorSpec.x, Nv, Vv, gRU.tuning.w);
+    float3 lit = solidShade(base, mat.roughMetalIorSpec.x, Nv, Vv);
 
     if ((flags & FLAG_CAVITY) != 0u && i.prim != PRIM_RIBBON) {
-        // Curvature from the shading normal's screen derivatives: > 0 convex (ridge), < 0 concave (valley).
+        // Curvature from the shading normal's screen derivatives: > 0 convex (ridge), < 0 concave (valley), as the turn
+        // over one pixel of the view (worldPixel, not the surface's own step: that grows without end where it turns
+        // away). Faded out toward a silhouette, where the derivatives are the triangle's plane carried past its edge:
+        // they drew a dark and light pixel line round everything that no averaging smoothed. A ridge scales the
+        // surface's colour; it adds no light (0.25 added over a thin tube drew near-black paint as mid grey).
         float3 dpx = ddx(Pv);
         float3 dpy = ddy(Pv);
-        float3 dnx = ddx(Nv);
-        float3 dny = ddy(Nv);
-        float curv = 0.5 * (dot(dnx, dpx) / max(dot(dpx, dpx), 1e-12) + dot(dny, dpy) / max(dot(dpy, dpy), 1e-12));
-        float px = 0.5 * (length(dpx) + length(dpy));
-        float k = curv * px * 8.0 * gRU.tuning.z;
-        lit *= 1.0 - saturate(-k) * 0.6;
-        lit += saturate(k) * 0.25;
+        float3 dnx = ddx(Ns);
+        float3 dny = ddy(Ns);
+        float curv = 0.5 * side * (dot(dnx, dpx) / max(dot(dpx, dpx), 1e-12) + dot(dny, dpy) / max(dot(dpy, dpy), 1e-12));
+        float k = curv * worldPixel(length(Pv)) * 8.0 * gRU.tuning.z * smoothstep(0.25, 0.6, dot(Nv, Vv));
+        lit *= 1.0 - saturate(-k) * 0.6 + saturate(k) * 0.35;
     }
 
     lit *= saturate(i.mask);  // clay sculpt mask (1 - darken * mask), primvars:rostrumMaskShade
+    if ((flags & FLAG_FLIPPED) != 0u && seenFromBack(i, inst, Vw)) lit = flippedRed(lit);
 
     if ((flags & FLAG_WIRE_OVERLAY) != 0u) {
         lit = lerp(lit, gRU.wireColor.rgb, edge * saturate(gRU.wireColor.a));
     }
-    if (lineOn()) o.pick = uint4(o.pick.x, o.pick.y, inst.materialIndex + 1u, packDecalNormal(Nw));
+    o.pick.w = packDecalNormal(Nw * side);  // toward the eye, as Material's: the decals' angle fade and the Line Style's creases
+    if (lineOn()) o.pick.z = inst.materialIndex + 1u;
     o.color = float4(max(lit, float3(0.0)), 1.0);
     return o;
 }
@@ -435,7 +517,35 @@ float ign(float2 p) {
     return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
+// A surface rougher than this mirrors only the dome: a reflection that blurred is the dome's, near enough.
+static const float REFLECT_ROUGH = 0.5;
+
+// What fsReflect reads of a surface: how much it mirrors (0..1 a colour) and its roughness; 0 for next to nothing.
+uint packReflect(float3 share, float roughness) {
+    uint3 q = uint3(round(saturate(share) * 255.0));
+    if (roughness >= REFLECT_ROUGH || all(q == uint3(0u))) return 0u;
+    return q.x | (q.y << 8u) | (q.z << 16u) | (uint(round(saturate(roughness) * 255.0)) << 24u);
+}
+
 #include "raster_shadow.slang"
+
+// Whether the eye sees the back of this triangle: its corners' own order, carried by the normal rows alone, so a mirrored
+// item (a negative scale) still shows its fronts. Strands have no back.
+bool seenFromBack(VsOut i, GpuInstance inst, float3 Vw) {
+    if (i.prim == PRIM_RIBBON) return false;
+    uint at = inst.indexOffset + i.triIdx * 3u;
+    float3 a = gVertices[inst.vertexOffset + gIndices[at]].pos;
+    float3 b = gVertices[inst.vertexOffset + gIndices[at + 1u]].pos;
+    float3 c = gVertices[inst.vertexOffset + gIndices[at + 2u]].pos;
+    float3 n = xformDir(inst.normalRow0, inst.normalRow1, inst.normalRow2, cross(b - a, c - a));
+    return dot(n, Vw) < 0.0;
+}
+
+// The flipped faces' red over a shaded colour, its light and dark kept (linear Rec.709).
+float3 flippedRed(float3 lit) {
+    float y = saturate(dot(lit, float3(0.2126, 0.7152, 0.0722)));
+    return lerp(lit, float3(0.80, 0.03, 0.03) * (0.35 + 0.65 * sqrt(y)), 0.8);
+}
 
 // The raster fragment as the path tracer's HitSurface (reconstructHit's conventions: incoming = towards the eye,
 // geomNormal / shadeNormal on the eye's side, frontFace = the triangle faces the eye).
@@ -467,6 +577,9 @@ HitSurface rasterHit(VsOut i, GpuInstance inst, float3 Vw, bool isFront) {
     h.t = length(gRU.eyeOrtho.xyz - i.worldPos);
     h.instanceIdx = i.instIdx;
     h.primIdx = (i.prim == PRIM_RIBBON) ? (i.triIdx / 6u) : i.triIdx;
+    h.strandSeg = h.primIdx;
+    h.strand = (i.prim == PRIM_RIBBON) ? cvSegStrand(gCvSegments[instCurveBase(inst) + h.primIdx]) : 0u;
+    h.strandU = h.bary.x;
     h.materialIdx = inst.materialIndex;
     h.objectId = inst.objectId & OBJ_ID_MASK;
     h.isHair = (inst.objectId & 0x80000000u) != 0u;
@@ -478,8 +591,29 @@ HitSurface rasterHit(VsOut i, GpuInstance inst, float3 Vw, bool isFront) {
     return h;
 }
 
+// How far the bent ray goes on inside a clear thing before it leaves: this share of the picture's height, as large as the
+// view shows it there (the pass knows no thickness). Seen straight on nothing moves; toward a rim it bends more and more.
+static const float GLASS_DEEP = 0.25;
+
+// The picture behind a clear surface along the bent ray `T`, blurred by its roughness as fsReflect blurs a mirror: one
+// ray a frame, which the live view's and a still's mean make the blur. Premultiplied, a = 0 where nothing was drawn.
+float4 pictureThrough(float3 P, float3 T, float roughness, float dist, float2 fragXY) {
+    float2 jitter = frac(float2(ign(fragXY), ign(fragXY + float2(23.0, 47.0)))
+                         + float(gRU.line.y) * float2(0.75487767, 0.56984029));
+    float turn = jitter.y * 2.0 * PI;
+    float3 side, up;
+    buildOnb(T, side, up);
+    float3 ray = normalize(T + (side * cos(turn) + up * sin(turn)) * (roughness * roughness * sqrt(jitter.x)));
+    int2 dims = int2(int(gRU.params.z), int(gRU.params.w));
+    float4 cp = mul(gRU.viewProj, float4(P + ray * (GLASS_DEEP * float(dims.y) * worldPixel(dist)), 1.0));
+    int2 at = int2(fragXY);
+    if (cp.w > 1e-6) at = int2((cp.xy / cp.w * 0.5 + 0.5) * float2(dims));
+    return gSampledColor.Load(int3(clamp(at, int2(0, 0), dims - int2(1, 1)), 0));
+}
+
 [shader("fragment")]
 FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
+    if (clippedAway(i.worldPos)) discard;
     GpuInstance inst = gInstances[i.instIdx];
     if (alphaCut(gMaterials[inst.materialIndex], i.uv)) discard;
 
@@ -487,9 +621,10 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
     // still hides what is behind it (as the path tracer's camera rays end on it).
     if ((inst.objectId & OBJ_TAG_HOLDOUT) != 0u) {
         FsOut ho;
-        ho.depth = i.pos.z;
+        ho.depth = surfaceDepth(i);
         ho.pick = uint4(inst.objectId, i.localInst, lineOn() ? inst.materialIndex + 1u : i.triIdx, 0u);
         ho.color = float4(0.0);
+        ho.reflect = uint2(0u);
         return ho;
     }
 
@@ -529,58 +664,101 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
             if (!sampleAnalyticLight(li, hit.pos, u, ls)) continue;
             if (ls.isDelta) taken = 1.0;
             float NoL = dot(N, ls.dir);
-            if (NoL > 0.0 || m.transmission > 0.0) {
+            float cosine = abs(NoL);
+            bool reached = NoL > 0.0 || m.transmission > 0.0;
+#if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
+            // a hair fibre scatters all round, light from behind through it too: its BSDF carries its own cosine
+            // (hairCosFactor), as Luna Path's light sampling has it
+            if (m.isHair) {
+                reached = true;
+                cosine = hairCosFactor(m, ls.dir);
+            }
+#endif
+            if (reached) {
                 if (vis < 0.0) vis = ls.castShadow && shadowsOn()
                                      ? shadowVisibility(li, hit.pos, hit.geomNormal, hit.shadeNormal, ls.dir, i.pos.xy) : 1.0;
                 if (vis <= 0.0) break;
                 BsdfEval e = evalBsdf(m, Vw, ls.dir);
                 float w = ls.isDelta ? 1.0 : 1.0 / max(ls.pdf, 1e-8);
-                sum += (e.diffuse + e.specular) * ls.radiance * (abs(NoL) * w);
+                sum += (e.diffuse + e.specular) * ls.radiance * (cosine * w);
             }
             if (ls.isDelta) break;
         }
         if (vis > 0.0) Lo += sum * (vis / taken);
     }
 
-    // Dome: split-sum (prefiltered radiance x the GGX environment BRDF) and cosine irradiance.
+    // What it mirrors, for fsReflect: its coat's where that is the smoother, else its own.
+    float3 F0d = dielectricF0(m);
+    float3 F0 = lerp(F0d, m.baseColor, m.metallic);
+    float2 ab = ggxSplitSum(NoV, m.roughness);
+    float3 mirrors = F0 * ab.x + ab.y;
+    float mirrorRough = m.roughness;
+
     float iblK = max(gRU.look.x, 0.0);
+
+    // What a clear material lets through: all that its Fresnel doesn't mirror, in its colour. The picture behind it, and
+    // the dome along the bent ray where nothing stands there; with no dome the backdrop itself (its alpha), never black.
+    float alpha = 1.0;
+    if (m.transmission > 0.0 && i.prim != PRIM_RIBBON) {
+        float3 T = m.isThinWalled ? -Vw : refract(-Vw, N, 1.0 / max(m.ior, 1.0001));
+        if (dot(T, T) < 1e-6) T = -Vw;
+        float4 behind = float4(0.0);
+        if ((i.localInst & GLASS_BIT) != 0u) behind = pictureThrough(hit.pos, T, m.roughness, hit.t, i.pos.xy);
+        if (iblK > 0.0 && gCam.domeColorIntensity.w > 0.0)
+            behind += float4(envSpecular(T, m.roughness) * iblK, 1.0) * (1.0 - saturate(behind.a));
+        float mirrored = saturate(dot(mirrors, float3(0.2126, 0.7152, 0.0722)));
+        float3 through = saturate(m.baseColor) * (m.transmission * (1.0 - m.metallic) * (1.0 - mirrored));
+        Lo += behind.rgb * through;
+        alpha = 1.0 - saturate(dot(through, float3(0.2126, 0.7152, 0.0722))) * (1.0 - saturate(behind.a));
+    }
+
+    // Dome: split-sum (prefiltered radiance x the GGX environment BRDF) and cosine irradiance.
     if (iblK > 0.0 && gCam.domeColorIntensity.w > 0.0) {
-        float3 F0d = dielectricF0(m);
-        float3 F0 = lerp(F0d, m.baseColor, m.metallic);
-        float2 ab = ggxSplitSum(NoV, m.roughness);
         float3 R = reflect(-Vw, N);
         float3 spec = envSpecular(R, m.roughness) * (F0 * ab.x + ab.y);
         float specAlbedo = dot(F0 * ab.x + ab.y, float3(0.2126, 0.7152, 0.0722));
         float dielectric = (1.0 - m.metallic) * (1.0 - m.transmission);
         float3 diff = envDiffuse(N) * m.baseColor * dielectric * (1.0 - saturate(specAlbedo * (1.0 - m.metallic)));
-        float3 trans = float3(0.0);
-        if (m.transmission > 0.0) {
-            float eta = 1.0 / max(m.ior, 1.0001);
-            float3 T = refract(-Vw, N, eta);
-            if (dot(T, T) < 1e-6) T = R;
-            trans = envSpecular(T, m.roughness) * m.baseColor * (m.transmission * (1.0 - m.metallic)) * (1.0 - ab.x);
-        }
         float3 coat = float3(0.0);
         if (m.coatWeight > 0.0) {
             float2 cab = ggxSplitSum(NoV, m.coatRoughness);
             float cf = (m.coatIor - 1.0) / (m.coatIor + 1.0);
             cf *= cf;
-            coat = envSpecular(R, m.coatRoughness) * (m.coatWeight * (cf * cab.x + cab.y));
+            float coatShare = m.coatWeight * (cf * cab.x + cab.y);
+            coat = envSpecular(R, m.coatRoughness) * coatShare;
+            if (m.coatRoughness < mirrorRough) {
+                mirrors = float3(coatShare);
+                mirrorRough = m.coatRoughness;
+            }
             float tintK = m.coatWeight;
             spec *= lerp(float3(1.0), m.coatTint, tintK);
             diff *= lerp(float3(1.0), m.coatTint, tintK);
         }
         float3 sheen = m.sheenWeight > 0.0 ? envDiffuse(N) * m.sheenTint * (m.sheenWeight * 0.25 * pow(1.0 - NoV, 3.0)) : float3(0.0);
-        Lo += (spec + diff + trans + coat + sheen) * iblK;
+        Lo += (spec + diff + coat + sheen) * iblK;
     }
 
     FsOut o;
-    o.depth = i.pos.z;
+    o.reflect = uint2(0u);
+    o.depth = surfaceDepth(i);
     // w: the smooth shading normal (facing the eye, as Cycles' Geometry Normal) for the deferred decals' angle fade
     bool hairInst = (inst.objectId & 0x80000000u) != 0u;
     uint pickW = hairInst ? 0u : packDecalNormal(hit.shadeNormal);
     o.pick = uint4(inst.objectId, i.localInst, lineOn() ? inst.materialIndex + 1u : i.triIdx, pickW);
-    o.color = float4(max(Lo, float3(0.0)), 1.0);
+    uint share = hairInst ? 0u : packReflect(mirrors, mirrorRough);
+    if ((gRU.params.y & FLAG_FLIPPED) != 0u && seenFromBack(i, inst, Vw)) {
+        Lo = flippedRed(Lo);
+        alpha = 1.0;
+        share = 0u;  // nothing mirrored over the red
+    }
+    if ((gRU.params.y & FLAG_WIRE_OVERLAY) != 0u) {  // the edges on top, as Solid's
+        float edge = edgeFactor(i, false) * saturate(gRU.wireColor.a);
+        Lo = lerp(Lo, gRU.wireColor.rgb, edge);
+        alpha = lerp(alpha, 1.0, edge);
+        if (edge > 0.5) share = 0u;
+    }
+    if (share != 0u) o.reflect = uint2(packDecalNormal(N), share);
+    o.color = float4(max(Lo, float3(0.0)), alpha);
     return o;
 }
 
@@ -755,7 +933,7 @@ DeferredOut vsDecal(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID
     decalWorldBounds(gDecals[di], bmin, bmax);
     DeferredOut o;
     o.pos = boxRectCorner(bmin, bmax, vid % 6u);
-    o.item = di;
+    o.item = di | ((gPush.shadowLayer & 1u) != 0u ? GLASS_BIT : 0u);
     return o;
 }
 
@@ -771,11 +949,13 @@ DeferredOut vsDecal(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID
 float4 fsDecal(DeferredOut i) : SV_Target0 {
     float d = gInDepth.SubpassLoad();
     if (d >= 1.0) discard;
-    GpuRasterDecal dc = gDecals[i.item];
+    GpuRasterDecal dc = gDecals[i.item & ~GLASS_BIT];
     uint tex = dc.meta.x;
     if (tex == TEX_NONE) discard;
     uint4 pk = gInPick.SubpassLoad();
     if ((pk.x & 0x80000000u) != 0u) discard;  // hair / curves (the decal's own cage among them): not a surface
+    // the glass's turn: every other surface has its picture already
+    if ((i.item & GLASS_BIT) != 0u && (pk.y & GLASS_BIT) == 0u) discard;
     uint nt = min(dc.meta.y, 4u);
     if (nt > 0u) {
         uint obj = pk.x & OBJ_ID_MASK;
@@ -790,8 +970,7 @@ float4 fsDecal(DeferredOut i) : SV_Target0 {
     float3 b = float3(dot(dc.toBox0.xyz, P) + dc.toBox0.w, dot(dc.toBox1.xyz, P) + dc.toBox1.w, dot(dc.toBox2.xyz, P) + dc.toBox2.w);
     if (any(abs(b) > float3(0.5))) discard;
     float3 n;
-    // Solid writes w only for the Line Style's pass: the decals read none there, as with it off
-    bool hasN = (lineOn() && gRU.params.x == SHADE_SOLID) ? false : unpackDecalNormal(pk.w, n);
+    bool hasN = unpackDecalNormal(pk.w, n);
     if (!hasN) n = dc.facingCosA.xyz;  // no normal written there: taken as facing it (no fade)
     float fadeK = dc.params.y;
     float fade = fadeK == 0.0 ? 1.0 : saturate((dot(n, dc.facingCosA.xyz) - dc.facingCosA.w) * fadeK);
@@ -802,7 +981,16 @@ float4 fsDecal(DeferredOut i) : SV_Target0 {
     // Multiply (decalBlend): the lit colour x lerp(1, picture, cover), as Cycles' multiply mix of the base colour
     // (light is linear in the base colour, so multiplying the lit colour is the same picture)
     if (dc.params.z > 0.5) return float4(c.rgb * lerp(float3(1.0), pic.rgb, a), c.a);
+    if (gRU.params.x == SHADE_SOLID) {  // the picture's own colour under Solid's light, whatever colour lies under it
+        float3 Nv = normalize(mul(gRU.viewMat, float4(n, 0.0)).xyz);
+        float3 Vv = normalize(mul(gRU.viewMat, float4(towardEye(P), 0.0)).xyz);
+        return float4(lerp(c.rgb, solidShade(pic.rgb, 0.6, Nv, Vv), a), c.a);
+    }
+    // as lit as the surface reads; under the sky or the studio alone, the light that falls there, so a label on black
+    // paint isn't black
     float shade = clamp(dot(c.rgb, float3(0.2126, 0.7152, 0.0722)) * 2.0, 0.0, 8.0);
+    if (gRU.counts.x == 0u && gCam.domeColorIntensity.w > 0.0)
+        shade = dot(envDiffuse(n), float3(0.2126, 0.7152, 0.0722)) * max(gRU.look.x, 0.0);
     return float4(lerp(c.rgb, pic.rgb * shade, a), c.a);
 }
 
@@ -834,6 +1022,15 @@ float4 fsVolume(DeferredOut i) : SV_Target0 {
     if (d < 1.0) {
         float3 P = pixelToWorld(i.pos.xy, d);
         t1 = min(t1, dot(P - ro, rd));
+    }
+    // only the stretch of the ray inside the clipping region
+    [unroll]
+    for (uint ck = 0u; ck < 6u; ++ck) {
+        float along = dot(gRU.clip[ck].xyz, rd);
+        float at = dot(gRU.clip[ck].xyz, ro) + gRU.clip[ck].w;
+        if (along > 1e-9) t0 = max(t0, -at / along);
+        else if (along < -1e-9) t1 = min(t1, -at / along);
+        else if (at < 0.0) discard;
     }
     if (t1 <= t0) discard;
 
@@ -883,6 +1080,111 @@ float4 fsVolume(DeferredOut i) : SV_Target0 {
 float3 loadViewPos(int2 px, float d) {
     float3 wp = pixelToWorld(float2(px) + 0.5, d);
     return mul(gRU.viewMat, float4(wp, 1.0)).xyz;
+}
+
+// ---- Reflections in the picture (fsReflect), before the occlusion pass: a smooth surface (still water, a wet floor, a
+// mirror) shows what stands in the way of the dome it mirrored. Without it a lake seen from its shore was as white as
+// the sky at the horizon, for a mirrored ray that ends on a mountain took the dome behind the mountain. The mirrored ray
+// is followed over the finished depth in the picture's own space (a straight line there, its depth too); where it goes
+// behind a surface, that pixel's colour takes the dome's place. What the picture doesn't hold (past its border, behind a
+// nearer thing, a side turned away) stays the dome's, as Eevee's screen tracing falls back to its probe.
+
+// Is the ray behind what the picture shows, at `s` of its way from `a` to `b` (picture 0..1, depth)?
+bool behindPicture(float3 a, float3 b, float s, int2 dims, out int2 at, out float seen, out float ray) {
+    float3 p = lerp(a, b, s);
+    at = clamp(int2(p.xy * float2(dims)), int2(0, 0), dims - int2(1, 1));
+    seen = gSampledDepth.Load(int3(at, 0));
+    ray = p.z;
+    return seen < 1.0 && ray > seen;
+}
+
+[shader("fragment")]
+float4 fsReflect(DeferredOut i) : SV_Target0 {
+    int2 dims = int2(int(gRU.params.z), int(gRU.params.w));
+    int2 px = clamp(int2(i.pos.xy), int2(0, 0), dims - int2(1, 1));
+    uint2 target = gSampledReflect.Load(int3(px, 0));
+    float3 N;
+    if (target.y == 0u || !unpackDecalNormal(target.x, N)) return float4(0.0);
+    float d = gSampledDepth.Load(int3(px, 0));
+    if (d >= 1.0) return float4(0.0);
+    float3 share = float3(float(target.y & 0xFFu), float((target.y >> 8u) & 0xFFu), float((target.y >> 16u) & 0xFFu)) / 255.0;
+    float rough = float(target.y >> 24u) / 255.0;
+
+    float3 P = pixelToWorld(float2(px) + 0.5, d);
+    float3 V = towardEye(P);
+    float3 R = reflect(-V, N);
+    // a mirrored ray turned back at the eye meets sides the picture doesn't show
+    float keep = (1.0 - smoothstep(0.3, REFLECT_ROUGH, rough)) * (1.0 - smoothstep(0.25, 0.75, dot(R, V)));
+    if (keep <= 0.0) return float4(0.0);
+    float3 dome = max(gRU.look.x, 0.0) > 0.0 && gCam.domeColorIntensity.w > 0.0 ? envSpecular(R, rough) * gRU.look.x : float3(0.0);
+
+    // a rough surface's rays spread: one a frame, the live view's and a still's mean make them the blur
+    float2 jitter = frac(float2(ign(float2(px)), ign(float2(px) + float2(23.0, 47.0)))
+                         + float(gRU.line.y) * float2(0.75487767, 0.56984029));
+    float spread = rough * rough;
+    float turn = jitter.y * 2.0 * PI;
+    float3 side = normalize(cross(abs(R.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), R));
+    float3 ray = normalize(R + (side * cos(turn) + cross(R, side) * sin(turn)) * spread * sqrt(jitter.x));
+
+    // the ray's two ends in the picture: where it leaves the surface, and where it goes on without end (or, coming
+    // toward the eye's plane or in a view without perspective, where it stops)
+    bool ortho = gRU.eyeOrtho.w > 0.5;
+    float viewDist = ortho ? 1.0 : length(gRU.eyeOrtho.xyz - P);
+    float4 from = mul(gRU.viewProj, float4(P + N * worldPixel(viewDist), 1.0));
+    float4 way = mul(gRU.viewProj, float4(ray, 0.0));
+    float4 end;
+    if (ortho) {
+        end = from + way * (4.0 / max(max(abs(way.x), abs(way.y)), 1e-6));
+    } else if (way.w > 1e-4) {
+        end = way;
+    } else {
+        end = from + way * (0.95 * from.w / max(-way.w, 1e-4));
+    }
+    if (from.w <= 1e-6 || end.w <= 1e-6) return float4(0.0);
+    float3 a = float3(from.xy / from.w * 0.5 + 0.5, from.z / from.w);
+    float3 b = float3(end.xy / end.w * 0.5 + 0.5, end.z / end.w);
+    // no farther than the picture's border
+    float2 step2 = b.xy - a.xy;
+    float reach = 1.0;
+    for (int k = 0; k < 2; ++k) {
+        if (abs(step2[k]) > 1e-7) reach = min(reach, ((step2[k] > 0.0 ? 1.0 : 0.0) - a[k]) / step2[k]);
+    }
+    float pixels = length(step2 * float2(dims)) * reach;
+    if (!(pixels > 1.0)) return float4(0.0);
+
+    // short steps near the surface, longer farther on; found behind, the place between the last two by halves
+    const int STEPS = 48;
+    int2 at;
+    float seen, own;
+    float before = 0.0;
+    bool front = false;
+    for (int k = 0; k < STEPS; ++k) {
+        float t = k == STEPS - 1 ? 1.0 : (float(k) + 0.25 + 0.75 * jitter.x) / float(STEPS);  // the last at the very end: far hills
+        float s = reach * max(t * sqrt(t), float(k + 1) / pixels);
+        if (s > reach) break;
+        if (!behindPicture(a, b, s, dims, at, seen, own)) {
+            front = true;
+            before = s;
+            continue;
+        }
+        if (!front) continue;
+        float lo = before, hi = s;
+        for (int h = 0; h < 8; ++h) {
+            float mid = 0.5 * (lo + hi);
+            if (behindPicture(a, b, mid, dims, at, seen, own)) hi = mid; else lo = mid;
+        }
+        behindPicture(a, b, hi, dims, at, seen, own);
+        // it went through the surface there, or only behind a nearer thing's edge
+        float seenAt = -loadViewPos(at, seen).z, ownAt = -loadViewPos(at, own).z;
+        if (own < 1.0 && ownAt - seenAt < 0.03 * (ortho ? 10.0 : abs(ownAt)) + 0.02) {
+            float2 uv = (float2(at) + 0.5) / float2(dims);
+            float2 inside = smoothstep(float2(0.0), float2(0.06), min(uv, 1.0 - uv));
+            float3 hit = gSampledColor.Load(int3(at, 0)).rgb;
+            return float4(share * (hit - dome) * (keep * inside.x * inside.y), 0.0);
+        }
+        front = false;
+    }
+    return float4(0.0);
 }
 
 float gtaoSliceIntegral(float h1, float h2, float n) {
@@ -950,8 +1252,11 @@ float4 fsGtao(DeferredOut i) : SV_Target0 {
     // Horizon-based GTAO across 6 rotated slices x 4 steps each way.
     const uint DIRS = 6u;
     const uint STEPS = 4u;
-    float rot = ign(float2(px)) * PI;
-    float jitter = frac(ign(float2(px) + float2(17.0, 31.0)));
+    // The noise turns with the frame, as the shadow filter's and the area lights' do: the live view's and a still's mean
+    // make it the smooth shade it stands for. The same noise in every frame was still there in the mean: a woven
+    // pattern in the shade beside a chair's leg, stripes along a thin rail.
+    float rot = frac(ign(float2(px)) + float(gRU.line.y) * 0.75487767) * PI;
+    float jitter = frac(ign(float2(px) + float2(17.0, 31.0)) + float(gRU.line.y) * 0.56984029);
     float aoSum = 0.0;
     float wSum = 0.0;
 
@@ -1038,22 +1343,28 @@ float4 fsGtao(DeferredOut i) : SV_Target0 {
     float ao = wSum > 1e-4 ? saturate(aoSum / wSum) : 1.0;
     ao = max(lerp(1.0, pow(max(ao, 0.0), 1.25), strength), 0.15);
 
-    // Short-range screen-space contact shadow toward the brightest shadow-casting analytic light.
+    // Short-range screen-space contact shadow toward the brightest shadow-casting analytic light that has no shadow map
+    // (past the maps' cap, a triangle, the maps not drawn). A light with a map has its whole shadow already, from its
+    // whole size: this one, taken from the light's middle and as thick as the pass guesses a thing to be, laid a second
+    // one beside it, wider than the rail that threw it. It dims the picture by that light's share of the light here.
     float contact = 1.0;
     uint nl = min(gRU.counts.x, 64u);
     float bestScore = 0.0;
     float3 bestDir = float3(0.0);
     float bestDist = 0.0;
+    float allScore = 0.0;
     for (uint li = 0u; li < nl; ++li) {
         if (asuint(gLights[li].posType.w) == LIGHT_EMISSIVE_MESH) continue;
         LightSample ls;
         if (!sampleAnalyticLight(li, P, float2(0.5, 0.5), ls)) continue;
-        if (!ls.castShadow) continue;
         float3 lv = mul(gRU.viewMat, float4(ls.dir, 0.0)).xyz;
         float NoL = dot(Nv, lv);
         if (NoL <= 0.0) continue;
         float w = ls.isDelta ? 1.0 : 1.0 / max(ls.pdf, 1e-8);
         float score = dot(ls.radiance, float3(0.2126, 0.7152, 0.0722)) * w * NoL;
+        allScore += score;
+        if (!ls.castShadow) continue;
+        if (shadowsOn() && gShadowLights[li].head.x != SHADOW_KIND_NONE && gShadowLights[li].head.z != 0u) continue;
         if (score > bestScore) {
             bestScore = score;
             bestDir = ls.dir;
@@ -1068,7 +1379,7 @@ float4 fsGtao(DeferredOut i) : SV_Target0 {
         const uint CS_STEPS = 8u;
         float shadow = 1.0;
         for (uint ci = 1u; ci <= CS_STEPS; ++ci) {
-            float t = (float(ci) - 0.5 + 0.5 * jitter) / float(CS_STEPS);
+            float t = (float(ci) - 1.0 + jitter) / float(CS_STEPS);  // anywhere in its step: half of it left teeth along the edge
             float3 rayW = P + bestDir * (bias + t * csLen);
             float4 cp = mul(gRU.viewProj, float4(rayW, 1.0));
             if (cp.w <= 1e-5) break;
@@ -1086,7 +1397,7 @@ float4 fsGtao(DeferredOut i) : SV_Target0 {
                 if (shadow <= 0.3) break;
             }
         }
-        contact = lerp(1.0, shadow, 0.65 * strength);
+        contact = lerp(1.0, shadow, 0.65 * strength * bestScore / max(allScore, 1e-8));
     }
 
     float k = saturate(ao * contact);

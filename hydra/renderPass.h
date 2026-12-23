@@ -11,11 +11,13 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 
 #include <vector>
 
+#include "material_table.h"
 #include "rostrum_rt_ffi.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -25,6 +27,7 @@ struct RtIesProfile;
 struct RtTexPrefetch;
 struct RtSubdivCamera;
 struct RtMeshData;
+struct RtMaterialData;
 
 // A picture file as the texture caches know it: last write time and size (-1 / 0 when it can't be read, e.g. a path
 // inside a package), so a picture overwritten at the same path loads again instead of the stale copy.
@@ -35,6 +38,42 @@ struct RtFileStamp {
     bool operator!=(RtFileStamp const &o) const { return !(*this == o); }
 };
 RtFileStamp RtStampOf(std::string const &path);
+
+// Sculpt fast path (RtWriteMeshRows -> rt_update_mesh_verts): what each mesh's engine copy holds. `version` =
+// the geomVersion uploaded; `base` / `cursor` = the mesh's rowsBase then and how many of its rowsDirty entries
+// were already in that upload; `vertexCount` / `plain` = the upload was m.vertices one-to-one (no camera dicing,
+// no displacement), so a welded vertex index is the engine's vertex index. Set by every upload.
+struct MeshRowsSync {
+    uint32_t version = 0;
+    uint32_t base = 0;
+    size_t cursor = 0;
+    size_t vertexCount = 0;
+    bool plain = false;
+};
+// What the engine holds of each mesh of the scene: its id, and the versions it was last sent with (none: not sent,
+// or to be sent again). One entry a mesh, in RtScene::meshes' order, so _SyncScene walks the two side by side: a
+// mesh that didn't change costs a pointer compare, no search by path.
+struct MeshSync {
+    uint64_t id = 0;
+    std::optional<uint32_t> geom, xform;
+    uint32_t diced = 0;  // M5-B §3: RtSubdivDiced::version (0 = its plain triangulation)
+    std::optional<MeshRowsSync> rows;
+    void Resend() { geom.reset(); xform.reset(); }
+};
+
+// What _rhiMask was made from. The same again (a refining still, a light or a colour being changed): the mask stays,
+// no id picture is drawn or read back. `scene` is rt_pick_scene_key.
+struct MaskKey {
+    uint32_t w = 0, h = 0;
+    uint64_t scene = 0;
+    GfMatrix4f view{1.0f}, proj{1.0f};
+    SdfPathVector selected, hovered;
+    bool operator==(MaskKey const &o) const
+    {
+        return w == o.w && h == o.h && scene == o.scene && view == o.view && proj == o.proj &&
+               selected == o.selected && hovered == o.hovered;
+    }
+};
 
 class HdRostrumRTRenderPass final : public HdRenderPass {
 public:
@@ -79,6 +118,7 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> _LoadUdimTextures(std::string const &patternPath, bool srgb);
     // Releases (rt_release_textures) every owned texture no user references and forgets its cache entries.
     void _ReleaseUnusedTextures();
+    void _ObjectsUnder(pxr::SdfPathVector const &paths, std::vector<uint32_t> *objects, std::vector<RtHiddenPlace> *places) const;
     // A cached picture (texture, light texture, dome HDRI) changed on disk: marks its users for a re-sync.
     void _CheckTextureFiles();
 
@@ -90,6 +130,8 @@ private:
     std::vector<uint8_t> _rhiMask;
     std::vector<uint32_t> _rhiIds;
     std::vector<uint32_t> _rhiAlone;  // the same with only the selected and hovered items drawn (rhi_mask.h)
+    std::optional<MaskKey> _rhiMaskKey;  // none: not made, or a part of it failed
+    bool _rhiMaskShows = false;          // whether _rhiMask has an item in it
     int64_t _rhiSerial = 0;
     bool _rhiShareFailed = false;  // Luna's images can't be shared here: every picture is the processor copy
     // The shared picture out (its serial; 0 none): Luna signalled its semReady once, and exactly one wait follows --
@@ -109,28 +151,19 @@ private:
     // Whether a mesh is drawn by this pass: visible, and not a guide unless the pass's render tags ask for guides.
     bool _Drawn(RtMeshData const &m) const;
 
-    std::map<SdfPath, uint64_t> _meshIds;
-    std::map<SdfPath, uint32_t> _meshGeomVersions;
-    std::map<SdfPath, uint32_t> _meshXformVersions;
-    // M5-B §3: RtSubdivDiced::version each mesh was last uploaded with (0 = its plain triangulation)
-    std::map<SdfPath, uint32_t> _meshDicedVersions;
-    // Sculpt fast path (RtWriteMeshRows -> rt_update_mesh_verts): what each mesh's engine copy holds. `version` =
-    // the geomVersion uploaded; `base` / `cursor` = the mesh's rowsBase then and how many of its rowsDirty entries
-    // were already in that upload; `vertexCount` / `plain` = the upload was m.vertices one-to-one (no camera dicing,
-    // no displacement), so a welded vertex index is the engine's vertex index. Set by every upload, erased with
-    // the mesh.
-    struct MeshRowsSync {
+    std::map<SdfPath, MeshSync> _meshSync;
+    // Each material as the engine holds it: made again only when its RtMaterialData::version is another
+    struct MatSlot {
         uint32_t version = 0;
-        uint32_t base = 0;
-        size_t cursor = 0;
-        size_t vertexCount = 0;
-        bool plain = false;
+        rostrum_mat::Lowered lowered;
+        rostrum_mat::Place place;
+        std::set<uint32_t> textures;  // every texture id it shows
+        uint64_t dispHash = 0;
+        bool opaque = true;  // meshes bound to it upload as an opaque BLAS (alpha / opacity / transmission off)
     };
-    std::map<SdfPath, MeshRowsSync> _meshRowsSync;
-    std::map<SdfPath, uint32_t> _matIndices;
-    std::map<SdfPath, uint64_t> _matDispHashes;
-    /// Per material: true = meshes bound to it upload as an opaque BLAS (alpha / opacity / transmission off)
-    std::map<SdfPath, bool> _matOpaque;
+    std::map<SdfPath, MatSlot> _matSlots;
+    rostrum_mat::Table _matTable;
+    void _LowerMaterial(SdfPath const &path, RtMaterialData const &m, rostrum_mat::Lowered &out);
     struct FloatHeightImage {
         int width = 0;
         int height = 0;
@@ -149,8 +182,9 @@ private:
     // Every texture id the caches made and the engine still holds; what each user references now (materials incl.
     // SVM images / UDIM tiles, Luna Raster decals, lights' emission / gobo / IES). An owned id in none is released.
     std::set<uint32_t> _texOwned;
-    std::set<uint32_t> _matTexIds, _decalTexIds, _lightTexIds;
+    std::set<uint32_t> _matTexIds, _decalTexIds, _lightTexIds, _matcapTexIds;
     std::set<uint32_t> *_texCollect = nullptr;  // where _LoadTexture2D records the ids it hands out (a user's set)
+    bool _texReloaded = false;  // a picture was loaded again at the same path: the materials look theirs up again
     RtTexPrefetch *_texPrefetch = nullptr;      // pictures being decoded ahead during a material sync (renderPass.cpp)
     std::chrono::steady_clock::time_point _texStampCheck{};
     RtFileStamp _syncedDomeStamp;
@@ -160,6 +194,7 @@ private:
         SdfPath meshPath;
         SdfPath materialPath;
         int32_t hydraPrimId = -1;
+        SdfPathVector places;  // RtMeshData::places: items drawn as one mesh, each an instance
     };
     std::map<uint32_t, ObjMeta> _objMeta;
     std::map<std::string, uint32_t> _lightGroupSlots;
@@ -167,6 +202,7 @@ private:
     uint32_t _syncedMatVer = 0;
     uint32_t _syncedLightVer = 0;
     std::string _syncedDomeFile;
+    std::string _syncedStudio;  // the viewport's studio last synced: its strength and picture ("" = a scene dome)
     uint64_t _syncedVolHash = 0;
     // adaptive dicing's per-mesh triangle cap (RtSubdivCamera::TriangleBudget of the free VRAM at the first final
     // render), held so the diced-mesh cache keys stay put while the free memory moves; 0 = not measured yet

@@ -75,7 +75,7 @@ static const float CV_INV_TWO_PI = 0.15915494309189533577;
 static const float CV_SQRT_PI_OVER_8 = 0.62665706865775012560;
 static const float CV_INF = 1e30;
 
-// Curve bases (GpuCurveSegment.basis)
+// Curve bases (cvSegBasis)
 static const uint CV_BASIS_BEZIER = 0u;
 static const uint CV_BASIS_BSPLINE = 1u;
 static const uint CV_BASIS_CATMULL_ROM = 2u;
@@ -950,31 +950,36 @@ HairChiangSample sampleHairChiangWorld(HairChiangParams hp, float3 tangent, floa
 // ---------------------------------------------------------------------------------------------------------------
 struct GpuCurveSegment {
     float4 p[4];     // control points, w = radius (Bezier / B-spline / Catmull-Rom / linear per `basis`)
-    uint basis;      // CV_BASIS_*
+    uint basisStrand;  // CV_BASIS_* in bits 0..1 (cvSegBasis), the segment's strand in the rest (cvSegStrand)
     uint flags;      // CV_SHAPE_* in bit 0; bits 2..16 / 17..31 the strand parameter at the ends (common.slang cvStrandRange)
     uint color0;     // the strand colour at u = 0 / 1 (GpuVertex colorRgba8 encoding)
     uint color1;
 };
 
+uint cvSegBasis(GpuCurveSegment s) { return s.basisStrand & 3u; }
+
+// Which of its mesh's strands the segment is of, counting those with a segment (scene.h RtCurveSegment::basisStrand).
+uint cvSegStrand(GpuCurveSegment s) { return s.basisStrand >> 2u; }
+
 CurveHit intersectCurveSegment(GpuCurveSegment sgm, float3 ro, float3 rd, float tMin, float tMax) {
     if ((sgm.flags & CV_FLAG_SHAPE_MASK) == CV_SHAPE_RIBBON) {
-        return intersectRibbonCurve(ro, rd, tMin, tMax, sgm.p[0], sgm.p[1], sgm.p[2], sgm.p[3], sgm.basis);
+        return intersectRibbonCurve(ro, rd, tMin, tMax, sgm.p[0], sgm.p[1], sgm.p[2], sgm.p[3], cvSegBasis(sgm));
     }
-    if (sgm.basis == CV_BASIS_LINEAR) {
+    if (cvSegBasis(sgm) == CV_BASIS_LINEAR) {
         return intersectLinearCurve(ro, rd, tMin, tMax, sgm.p[0].xyz, sgm.p[0].w, sgm.p[1].xyz, sgm.p[1].w);
     }
-    return intersectCubicCurveBasis(ro, rd, tMin, tMax, sgm.p[0], sgm.p[1], sgm.p[2], sgm.p[3], sgm.basis);
+    return intersectCubicCurveBasis(ro, rd, tMin, tMax, sgm.p[0], sgm.p[1], sgm.p[2], sgm.p[3], cvSegBasis(sgm));
 }
 
 // Conservative world AABB of a segment (what accel.rs should feed the procedural BLAS).
 void curveSegmentBounds(GpuCurveSegment sgm, out float3 lo, out float3 hi) {
     float4 c0 = sgm.p[0], c1 = sgm.p[1], c2 = sgm.p[2], c3 = sgm.p[3];
-    if (sgm.basis == CV_BASIS_LINEAR) {
+    if (cvSegBasis(sgm) == CV_BASIS_LINEAR) {
         c2 = c1;
         c3 = c1;
         c1 = c0;
     } else {
-        cvToBezier(sgm.basis, c0, c1, c2, c3);
+        cvToBezier(cvSegBasis(sgm), c0, c1, c2, c3);
     }
     float r = max(max(c0.w, c1.w), max(c2.w, c3.w));
     lo = min(min(c0.xyz, c1.xyz), min(c2.xyz, c3.xyz)) - r;

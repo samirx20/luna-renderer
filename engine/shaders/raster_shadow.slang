@@ -71,21 +71,24 @@ struct ShadowVsOut {
     nointerpolation uint material : TEXCOORD1;
 };
 
+// What casts follows Luna Path's shadow rays: the instance's shadow visibility (rostrumRayVisibility, the TLAS mask
+// bit 2 = normalRow0.w) and the light's shadow linking (shadowLinkBlocks).
+bool shadowCasts(GpuInstance inst) {
+    if (inst.normalRow0.w <= 0.5) return false;
+    uint2 sm = gLights[gPush.shadowLight].link.zw;
+    if ((sm.x | sm.y) == 0u) return true;
+    return ((inst.linkMasks.z & sm.x) | (inst.linkMasks.w & sm.y)) != 0u;
+}
+
 // One layer's casters: gPush.firstInstance as vsRaster's, gPush.shadowLayer = the layer, gPush.shadowLight = its
-// light. What casts follows Luna Path's shadow rays: the instance's shadow visibility (rostrumRayVisibility, the
-// TLAS mask bit 2 = normalRow0.w) and the light's shadow linking (shadowLinkBlocks).
+// light.
 [shader("vertex")]
 ShadowVsOut vsShadow(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
     GpuInstance inst = gInstances[gPush.firstInstance + iid];
     ShadowVsOut o;
     o.material = inst.materialIndex;
     o.uv = float2(0.0, 0.0);
-    bool casts = inst.normalRow0.w > 0.5;
-    uint2 sm = gLights[gPush.shadowLight].link.zw;
-    if (casts && (sm.x | sm.y) != 0u) {
-        casts = ((inst.linkMasks.z & sm.x) | (inst.linkMasks.w & sm.y)) != 0u;
-    }
-    if (!casts) {
+    if (!shadowCasts(inst)) {
         o.pos = float4(0.0, 0.0, -2.0, 1.0); // behind the near plane: the triangle is clipped away
         return o;
     }
@@ -95,6 +98,47 @@ ShadowVsOut vsShadow(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceI
     GpuShadowLayer L = gShadowLayers[gPush.shadowLayer];
     o.pos = float4(dot(L.vp0, wp), dot(L.vp1, wp), dot(L.vp2, wp), dot(L.vp3, wp));
     o.uv = v.uv0;
+    return o;
+}
+
+// A groom's strands into one layer (as Luna Path's shadow rays meet them): each a ribbon turned to the light, its own
+// width however thin, so of a texel a coat covers half the shadow's taps see it half the time. gPush.every: only
+// one of so many segments is drawn, that much wider, the same cover for less (Cook et al. 2007, stochastic
+// simplification; raster_shadow.rs strand_step).
+[shader("vertex")]
+ShadowVsOut vsShadowRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
+    GpuInstance inst = gInstances[gPush.firstInstance + iid];
+    ShadowVsOut o;
+    o.material = inst.materialIndex;
+    o.uv = float2(0.0, 0.0);
+    o.pos = float4(0.0, 0.0, -2.0, 1.0);
+    if (!shadowCasts(inst)) return o;
+    uint widen = max(gPush.every, 1u);
+    // one of each `widen` segments, not always the same: strands of 7 segments, every 7th drawn, would be all roots
+    uint run = vid / 6u;
+    GpuCurveSegment s = gCvSegments[instCurveBase(inst) + run * widen + ((run * 2654435769u) >> 16u) % widen];
+    float4 p0 = s.p[0], p1 = s.p[1], p2 = s.p[2], p3 = s.p[3];
+    cvToBezier(cvSegBasis(s), p0, p1, p2, p3);
+    float3 a = xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, p0.xyz);
+    float3 b = xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, p3.xyz);
+    uint c = vid % 6u;
+    bool end = c == 1u || c == 4u || c == 5u;
+    float side = (c == 2u || c == 3u || c == 5u) ? 1.0 : -1.0;
+    float3 at = end ? b : a;
+    GpuShadowLayer L = gShadowLayers[gPush.shadowLayer];
+    // towards the light: the view's own axis (a sun's), or the light's place
+    float3 toLight = L.view2.xyz;
+    if (L.proj.x < 0.5) toLight = gLights[gPush.shadowLight].posType.xyz - at;
+    float3 across = cross(b - a, toLight);
+    float al = length(across);
+    if (!(al > 1e-20)) return o;
+    // the radius under the instance's scale, measured across the strand (as vsRibbon)
+    float3 u, v;
+    buildOnb(normalize(p3.xyz - p0.xyz), u, v);
+    float scale = length(xformDir(inst.modelRow0, inst.modelRow1, inst.modelRow2, u));
+    float r = max(end ? p3.w : p0.w, 0.0) * scale * float(widen);
+    float4 wp = float4(at + across * (side * r / al), 1.0);
+    o.pos = float4(dot(L.vp0, wp), dot(L.vp1, wp), dot(L.vp2, wp), dot(L.vp3, wp));
     return o;
 }
 

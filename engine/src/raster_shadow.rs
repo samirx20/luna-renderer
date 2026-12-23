@@ -27,6 +27,7 @@ use crate::types::{GpuLight, LIGHT_DISK, LIGHT_DISTANT, LIGHT_RECT, LIGHT_SPHERE
 use crate::vk_ctx::VkContext;
 
 const SPV_SHADOW_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_shadow_vs.spv"));
+const SPV_SHADOW_RIBBON_VS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_shadow_ribbon_vs.spv"));
 const SPV_SHADOW_FS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_shadow_fs.spv"));
 
 /// Layers in the shadow atlas at most (one D32 2D array).
@@ -44,6 +45,24 @@ pub const DEPTH_BIAS_CONSTANT: f32 = 2.0;
 /// from the light got a bias that grows without bound, pushed back past the ground at its contact (striped acne under
 /// the ball, round 28); the normal offset and the receiver-plane depth per tap (raster_shadow.slang) do the rest.
 pub const DEPTH_BIAS_SLOPE: f32 = 1.0;
+
+/// A groom's segments drawn into one map at most: a map is drawn again at every step of a light or a pose dragged, and
+/// past this many a texel already holds several.
+pub const SHADOW_SEGMENTS_MAX: u32 = 250_000;
+
+/// Of how many of a groom's `segments` its shadow draws one, that much wider (vsShadowRibbon).
+pub fn strand_step(segments: u32) -> u32 {
+    segments.div_ceil(SHADOW_SEGMENTS_MAX).max(1)
+}
+
+/// What a map draws: `count` = a mesh's triangle vertices, or a groom's segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caster {
+    pub first_instance: u32,
+    pub instances: u32,
+    pub count: u32,
+    pub strands: bool,
+}
 
 /// GpuShadowLight.head.x
 pub const KIND_NONE: u32 = 0;
@@ -564,7 +583,9 @@ impl ShadowAtlas {
 pub struct ShadowGpu {
     pass: vk::RenderPass,
     pipe: vk::Pipeline,
-    modules: [vk::ShaderModule; 2],
+    /// strands (vsShadowRibbon)
+    ribbon_pipe: vk::Pipeline,
+    modules: [vk::ShaderModule; 3],
     pub sampler: vk::Sampler,
     atlas: Option<ShadowAtlas>,
     lights_buf: GpuBuffer,
@@ -629,10 +650,10 @@ fn shadow_pipeline(
     ctx: &VkContext,
     layout: vk::PipelineLayout,
     pass: vk::RenderPass,
-    vs: vk::ShaderModule,
+    (vs, vs_entry): (vk::ShaderModule, &str),
     fs: vk::ShaderModule,
 ) -> Result<vk::Pipeline, String> {
-    let (n_vs, n_fs) = (CString::new("vsShadow").unwrap(), CString::new("fsShadow").unwrap());
+    let (n_vs, n_fs) = (CString::new(vs_entry).unwrap(), CString::new("fsShadow").unwrap());
     let stages = [
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(&n_vs),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(&n_fs),
@@ -803,7 +824,9 @@ impl ShadowGpu {
         let pass = shadow_render_pass(ctx)?;
         let vs = shader_module(ctx, SPV_SHADOW_VS, "vsShadow")?;
         let fs = shader_module(ctx, SPV_SHADOW_FS, "fsShadow")?;
-        let pipe = shadow_pipeline(ctx, layout, pass, vs, fs)?;
+        let ribbon_vs = shader_module(ctx, SPV_SHADOW_RIBBON_VS, "vsShadowRibbon")?;
+        let pipe = shadow_pipeline(ctx, layout, pass, (vs, "vsShadow"), fs)?;
+        let ribbon_pipe = shadow_pipeline(ctx, layout, pass, (ribbon_vs, "vsShadowRibbon"), fs)?;
         // bilinear PCF where the GPU filters D32 (each tap then weighs 2x2 comparisons)
         let props =
             unsafe { ctx.instance.get_physical_device_format_properties(ctx.physical_device, SHADOW_FORMAT) };
@@ -829,7 +852,8 @@ impl ShadowGpu {
         Ok(Self {
             pass,
             pipe,
-            modules: [vs, fs],
+            ribbon_pipe,
+            modules: [vs, ribbon_vs, fs],
             sampler,
             atlas: Some(atlas),
             lights_buf,
@@ -900,8 +924,8 @@ impl ShadowGpu {
         }
     }
 
-    /// Draws `layers` (outside any render pass, before Luna Raster's): each a depth-only pass over the mesh draws,
-    /// push constants [first instance, layer, light, 0] (vsShadow).
+    /// Draws `layers` (outside any render pass, before Luna Raster's): each a depth-only pass over the
+    /// meshes, then the grooms, push constants [first instance, layer, light, strand step] (vsShadow, vsShadowRibbon).
     ///
     /// # Safety
     /// `cmd` is recording; `set` is Luna Raster's set, bound to this frame's buffers and this atlas.
@@ -911,7 +935,7 @@ impl ShadowGpu {
         cmd: vk::CommandBuffer,
         layout: vk::PipelineLayout,
         set: vk::DescriptorSet,
-        draws: &[(u32, u32, u32)],
+        casters: &[Caster],
         layers: &[u32],
         layer_light: &[u32],
     ) {
@@ -939,12 +963,19 @@ impl ShadowGpu {
             dev.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
             dev.cmd_set_viewport(cmd, 0, &viewport);
             dev.cmd_set_scissor(cmd, 0, &[area]);
-            dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipe);
             dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, layout, 0, &[set], &[]);
-            for &(first, instances, vertices) in draws {
-                let p = [first, layer, light, 0u32];
-                dev.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&p));
-                dev.cmd_draw(cmd, vertices, instances, 0, 0);
+            for (strands, pipe) in [(false, self.pipe), (true, self.ribbon_pipe)] {
+                if !casters.iter().any(|c| c.strands == strands) {
+                    continue;
+                }
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
+                for c in casters.iter().filter(|c| c.strands == strands) {
+                    let step = if strands { strand_step(c.count) } else { 1 };
+                    let vertices = if strands { c.count / step * 6 } else { c.count };
+                    let p = [c.first_instance, layer, light, step];
+                    dev.cmd_push_constants(cmd, layout, vk::ShaderStageFlags::VERTEX, 0, bytemuck::bytes_of(&p));
+                    dev.cmd_draw(cmd, vertices, c.instances, 0, 0);
+                }
             }
             dev.cmd_end_render_pass(cmd);
         }
@@ -958,6 +989,7 @@ impl ShadowGpu {
         self.layers_buf.destroy(ctx);
         unsafe {
             ctx.device.destroy_pipeline(self.pipe, None);
+            ctx.device.destroy_pipeline(self.ribbon_pipe, None);
             for m in self.modules {
                 ctx.device.destroy_shader_module(m, None);
             }
@@ -985,6 +1017,11 @@ mod tests {
     fn gpu_structs_match_the_shader() {
         assert_eq!(std::mem::size_of::<GpuShadowLight>(), 112);
         assert_eq!(std::mem::size_of::<GpuShadowLayer>(), 144);
+    }
+
+    #[test]
+    fn a_big_groom_casts_a_share_of_its_segments() {
+        assert_eq!([0, 1, 250_000, 250_001, 7_000_000].map(strand_step), [1, 1, 1, 2, 28]);
     }
 
     #[test]

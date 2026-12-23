@@ -302,7 +302,9 @@ pub const MAT2_BASE_COLOR_WIRED: u32 = 1 << 4;
 pub const PRIMVAR_CONSTANT: u32 = 0;
 pub const PRIMVAR_VERTEX: u32 = 1;
 pub const PRIMVAR_TRIANGLE: u32 = 2;
+/// along each strand: a value at every segment's start and one at the strand's end, `components` floats each
 pub const PRIMVAR_CURVE_VERTEX: u32 = 3;
+/// one value a strand, `components` floats each
 pub const PRIMVAR_CURVE_UNIFORM: u32 = 4;
 
 /// FFI descriptor of one custom primvar uploaded via `rt_set_mesh_primvars`.
@@ -398,6 +400,22 @@ pub fn svm_needs_ext_bsdf(nodes: &[SvmNode]) -> bool {
         let sub = n.op[1] >> 16;
         (n.op[0] == SVM_OP_SET_BSDF && matches!(sub, 11..=14 | 19)) || (n.op[0] == SVM_OP_MIX_CLOSURE && sub == 1)
     })
+}
+
+/// Whether light goes through a material: its own transmission, or a graph of its own that sets it (SET_BSDF 11, a
+/// MIX_CLOSURE with a Glass BSDF). Hair scatters: it is never clear. `nodes`: the scene's (Renderer.svm_nodes).
+pub fn material_is_clear(m: &GpuMaterial, nodes: &[SvmNode]) -> bool {
+    const SVM_OP_SET_BSDF: u32 = 25;
+    const SVM_OP_MIX_CLOSURE: u32 = 26;
+    let hair = m.tex_ids1[2] & 8 != 0;
+    let (from, count) = (m.svm_span[0] as usize, m.svm_span[1] as usize);
+    let graph = nodes.get(from..from.saturating_add(count).min(nodes.len())).unwrap_or(&[]);
+    !hair
+        && (m.coat_params[3] > 1e-4
+            || graph.iter().any(|n| {
+                let sub = n.op[1] >> 16;
+                (n.op[0] == SVM_OP_SET_BSDF && sub == 11) || (n.op[0] == SVM_OP_MIX_CLOSURE && sub == 1)
+            }))
 }
 
 /// SVM opcodes (svm.slang) the M3 analytic bump (svmRunBumpDual) differentiates.
@@ -731,6 +749,13 @@ mod tests {
         assert!(material_needs_ext_bsdf(&leaf));
         let set = |sub: u32| SvmNode { op: [25, 0xFF | (sub << 16), 0, 0], p0: [0.0; 4], p1: [0.0; 4] };
         assert!(!svm_needs_ext_bsdf(&[set(0), set(7)]));
+        // clear: its own transmission, or its own graph's; another material's graph is not its
+        assert!(material_is_clear(&glass, &[]) && !material_is_clear(&plain, &[set(11)]));
+        let mut graph = plain;
+        graph.svm_span = [1, 1, 0, 0];
+        assert!(material_is_clear(&graph, &[set(0), set(11)]) && !material_is_clear(&graph, &[set(11), set(0)]));
+        graph.svm_span = [9, 3, 0, 0];
+        assert!(!material_is_clear(&graph, &[set(11)]), "a span past the nodes is none");
         assert!(svm_needs_ext_bsdf(&[set(0), set(12)]));
     }
 

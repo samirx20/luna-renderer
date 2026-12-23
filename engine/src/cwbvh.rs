@@ -602,7 +602,7 @@ fn world_box(local: &Aabb, m: &Mat4) -> Aabb {
 
 /// The whole buffer: header, TLAS over `instances`, instance records, then every non-empty BLAS block. Instances
 /// with mask 0, an empty BLAS, a singular or non-finite transform are left out (nothing can hit them).
-pub fn build_scene(blases: &[BlasBlock], instances: &[SoftInstance]) -> Vec<[u32; 4]> {
+pub fn build_scene(blases: &[&BlasBlock], instances: &[SoftInstance]) -> Vec<[u32; 4]> {
     let mut live: Vec<(SoftInstance, Mat4, Mat4)> = Vec::new();
     let mut boxes: Vec<Aabb> = Vec::new();
     for inst in instances {
@@ -628,10 +628,12 @@ pub fn build_scene(blases: &[BlasBlock], instances: &[SoftInstance]) -> Vec<[u32
     let tlas_nodes = tlas.len() as u32;
     let inst_base = 1 + NODE_U4 * tlas_nodes;
     // each BLAS block's start
+    let mut used = vec![false; blases.len()];
+    live.iter().for_each(|l| used[l.0.blas as usize] = true);
     let mut blas_at: Vec<u32> = vec![NONE; blases.len()];
     let mut at = inst_base + INST_U4 * order.len() as u32;
     for (i, b) in blases.iter().enumerate() {
-        if !b.is_empty() && live.iter().any(|l| l.0.blas as usize == i) {
+        if !b.is_empty() && used[i] {
             blas_at[i] = at;
             at += b.words.len() as u32;
         }
@@ -1020,7 +1022,7 @@ mod tests {
     fn one_mesh_scene(p: &[[f32; 3]], idx: &[u32], opaque: bool) -> Vec<[u32; 4]> {
         let blas = build_blas(p, idx);
         build_scene(
-            &[blas],
+            &[&blas],
             &[SoftInstance {
                 blas: 0,
                 object_to_world: identity_rows(),
@@ -1227,7 +1229,7 @@ mod tests {
                 world_tris.push((k, t as u32, v, mask));
             }
         }
-        let scene = build_scene(&blases, &instances);
+        let scene = build_scene(&blases.iter().collect::<Vec<_>>(), &instances);
         assert_eq!(scene[0][1], 12);
         for ray_mask in [0x01u8, 0x02, 0xFF] {
             let mut hits = 0;

@@ -117,6 +117,9 @@ bool IsBuiltinPrimvarName(TfToken const &name)
 {
     std::string const &s = name.GetString();
     if (s.rfind("rostrum:volume", 0) == 0) return true;
+    // the bones' weights the core keeps on a bent mesh (skin.cpp: several a point, for the Weights brush and the
+    // skeleton's export): no material reads them
+    if (s.rfind("rostrum:weight", 0) == 0 || s.rfind("rostrum:skel:", 0) == 0) return true;
     static char const *const kSkip[] = {
         "points", "normals", "st", "uv", "UVMap", "st1", "uv1", "UVMap.001", "st_1",
         "displayColor", "displayOpacity", "widths", "velocities", "accelerations",
@@ -225,9 +228,10 @@ struct RawCustomPrimvar {
     std::vector<float> rawF4;
 };
 
-void CollectCustomPrimvars(HdSceneDelegate *sd, SdfPath const &id, std::vector<RawCustomPrimvar> &out)
+// `take(RawCustomPrimvar)` for each of the prim's own primvars, one read at a time
+template <class Take>
+void EachCustomPrimvar(HdSceneDelegate *sd, SdfPath const &id, Take const &take)
 {
-    out.clear();
     for (int i = 0; i < HdInterpolationCount; ++i) {
         auto interp = HdInterpolation(i);
         if (interp == HdInterpolationInstance) continue;
@@ -237,9 +241,15 @@ void CollectCustomPrimvars(HdSceneDelegate *sd, SdfPath const &id, std::vector<R
             uint32_t comps = 1;
             std::vector<float> raw;
             if (!ReadPrimvarAsFloat4(val, comps, raw)) continue;
-            out.push_back({pd.name.GetString(), interp, comps, std::move(raw)});
+            take(RawCustomPrimvar{pd.name.GetString(), interp, comps, std::move(raw)});
         }
     }
+}
+
+void CollectCustomPrimvars(HdSceneDelegate *sd, SdfPath const &id, std::vector<RawCustomPrimvar> &out)
+{
+    out.clear();
+    EachCustomPrimvar(sd, id, [&](RawCustomPrimvar &&rp) { out.push_back(std::move(rp)); });
 }
 
 uint32_t HashCornerCustomPrimvars(std::vector<RawCustomPrimvar> const &rawPvs, uint32_t corner)
@@ -421,6 +431,56 @@ void PopulateShutterNormals(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &
     }
 }
 
+// One triangle's share of its corners' tangents (ComputeTangents): each corner's UV tangent in its normal's plane, times
+// its weight, into `out`; returns the handedness of the triangle's UV mapping.
+float TriangleTangents(GfVec3f const P[3], GfVec3f const N[3], GfVec2f const UV[3], GfVec3f out[3])
+{
+    GfVec3f e1 = P[1] - P[0], e2 = P[2] - P[0];
+    GfVec2f d1 = UV[1] - UV[0], d2 = UV[2] - UV[0];
+    GfVec3f ng = GfCross(e1, e2);
+    float det = d1[0] * d2[1] - d2[0] * d1[1];
+    bool uvOk = std::fabs(det) > 1e-20f && std::isfinite(det);
+    GfVec3f T(0.0f), B(0.0f);
+    if (uvOk) {
+        float inv = 1.0f / det;
+        T = (e1 * d2[1] - e2 * d1[1]) * inv;
+        B = (e2 * d1[0] - e1 * d2[0]) * inv;
+        uvOk = T.GetLength() > 1e-20f && std::isfinite(T[0] + T[1] + T[2]);
+    }
+    float const weightScale = uvOk ? 1.0f : 1e-6f;  // a UV-less triangle only counts where nothing else does
+    if (!uvOk) {
+        GfVec3f n = ng.GetLength() > 1e-30f ? ng.GetNormalized() : N[0];
+        T = AnyPerpendicular(n);
+        B = GfCross(n, T);
+    }
+    float const w = GfDot(GfCross(ng, T), B) < 0.0f ? -1.0f : 1.0f;
+    T.Normalize();
+    for (int c = 0; c < 3; ++c) {
+        GfVec3f Tp = T - N[c] * GfDot(N[c], T);
+        float l = Tp.GetLength();
+        if (l > 1e-12f) Tp /= l;
+        GfVec3f a = P[(c + 1) % 3] - P[c], b = P[(c + 2) % 3] - P[c];
+        float la = a.GetLength(), lb = b.GetLength();
+        float angle = (la > 1e-30f && lb > 1e-30f)
+                          ? std::acos(std::min(1.0f, std::max(-1.0f, GfDot(a, b) / (la * lb))))
+                          : 0.0f;
+        out[c] = Tp * (angle * weightScale + 1e-12f);
+    }
+    return w;
+}
+
+// A vertex's tangent from the sum of its triangles' shares: into its normal's plane, normalised (its sign stays).
+void SetTangent(RtHostVertex &v, GfVec3f T)
+{
+    GfVec3f N(v.normal[0], v.normal[1], v.normal[2]);
+    T -= N * GfDot(N, T);
+    float l = T.GetLength();
+    T = l > 1e-12f ? T / l : AnyPerpendicular(N);
+    v.tangent[0] = T[0];
+    v.tangent[1] = T[1];
+    v.tangent[2] = T[2];
+}
+
 // MikkTSpace tangents (Morten Mikkelsen's method, as Blender / glTF / Unreal bake normal maps against): per triangle,
 // the UV-derived tangent and the handedness of its UV mapping; each corner takes the tangent projected into its
 // normal's plane, weighted by the corner angle, summed over every corner that shares the same position, normal, UV
@@ -446,36 +506,10 @@ void ComputeTangents(std::vector<Corner> &corners)
             N[c] = GfVec3f(v[c]->normal[0], v[c]->normal[1], v[c]->normal[2]);
             UV[c] = GfVec2f(v[c]->uv[0], v[c]->uv[1]);
         }
-        GfVec3f e1 = P[1] - P[0], e2 = P[2] - P[0];
-        GfVec2f d1 = UV[1] - UV[0], d2 = UV[2] - UV[0];
-        GfVec3f ng = GfCross(e1, e2);
-        float det = d1[0] * d2[1] - d2[0] * d1[1];
-        bool uvOk = std::fabs(det) > 1e-20f && std::isfinite(det);
-        GfVec3f T(0.0f), B(0.0f);
-        if (uvOk) {
-            float inv = 1.0f / det;
-            T = (e1 * d2[1] - e2 * d1[1]) * inv;
-            B = (e2 * d1[0] - e1 * d2[0]) * inv;
-            uvOk = T.GetLength() > 1e-20f && std::isfinite(T[0] + T[1] + T[2]);
-        }
-        float const weightScale = uvOk ? 1.0f : 1e-6f;  // a UV-less triangle only counts where nothing else does
-        if (!uvOk) {
-            GfVec3f n = ng.GetLength() > 1e-30f ? ng.GetNormalized() : N[0];
-            T = AnyPerpendicular(n);
-            B = GfCross(n, T);
-        }
-        float const w = GfDot(GfCross(ng, T), B) < 0.0f ? -1.0f : 1.0f;
-        T.Normalize();
+        GfVec3f share[3];
+        float const w = TriangleTangents(P, N, UV, share);
 
         for (int c = 0; c < 3; ++c) {
-            GfVec3f Tp = T - N[c] * GfDot(N[c], T);
-            float l = Tp.GetLength();
-            if (l > 1e-12f) Tp /= l;
-            GfVec3f a = P[(c + 1) % 3] - P[c], b = P[(c + 2) % 3] - P[c];
-            float la = a.GetLength(), lb = b.GetLength();
-            float angle = (la > 1e-30f && lb > 1e-30f)
-                              ? std::acos(std::min(1.0f, std::max(-1.0f, GfDot(a, b) / (la * lb))))
-                              : 0.0f;
             Key12 key;
             key.k[0] = Bits(P[c][0]);
             key.k[1] = Bits(P[c][1]);
@@ -486,23 +520,81 @@ void ComputeTangents(std::vector<Corner> &corners)
             key.k[6] = w < 0.0f ? 1u : 0u;
             auto [it, isNew] = groupOf.try_emplace(key, uint32_t(groupSum.size()));
             if (isNew) groupSum.push_back(GfVec3f(0.0f));
-            groupSum[it->second] += Tp * (angle * weightScale + 1e-12f);
+            groupSum[it->second] += share[c];
             cornerGroup[t * 3 + c] = it->second;
             v[c]->tangent[3] = w;
         }
     }
 
-    for (size_t i = 0; i < corners.size(); ++i) {
-        RtHostVertex &v = corners[i].v;
-        GfVec3f N(v.normal[0], v.normal[1], v.normal[2]);
-        GfVec3f T = groupSum[cornerGroup[i]];
-        T -= N * GfDot(N, T);
-        float l = T.GetLength();
-        T = l > 1e-12f ? T / l : AnyPerpendicular(N);
-        v.tangent[0] = T[0];
-        v.tangent[1] = T[1];
-        v.tangent[2] = T[2];
+    for (size_t i = 0; i < corners.size(); ++i) SetTangent(corners[i].v, groupSum[cornerGroup[i]]);
+}
+
+// Whether `m`'s held vertices can take these points and normals (one of each a point) as they are: the corners its weld
+// joined still lie together and still share a normal. A hard edge that was flat at rest opens as the mesh bends: that
+// mesh is made whole again.
+bool CanMovePoints(RtMeshData const &m, VtVec3fArray const &points, VtVec3fArray const &normals)
+{
+    size_t const np = points.size();
+    if (!m.normalByPoint || m.vertices.empty() || m.pointCount != np || normals.size() != np || m.IsCurves() ||
+        m.vertexPoint.size() != m.vertices.size() || !m.vertexVelocities.empty() || !m.pointsT0.empty())
+        return false;
+    for (uint32_t p : m.vertexPoint)
+        if (p >= np) return false;
+    if (m.indexPoint.empty()) return true;
+    if (m.indexPoint.size() != m.indices.size()) return false;
+    GfVec3f const *const P = points.cdata();
+    GfVec3f const *const N = normals.cdata();
+    for (size_t i = 0; i < m.indices.size(); ++i) {
+        uint32_t const p = m.indexPoint[i], q = m.vertexPoint[m.indices[i]];
+        if (p == q) continue;
+        if (p >= np || P[p] != P[q]) return false;
+        float const nn = N[p].GetLengthSq() * N[q].GetLengthSq(), d = GfDot(N[p], N[q]);
+        if (d < 0.0f || d * d < 0.99999f * nn) return false;  // 0.18 degrees
     }
+    return true;
+}
+
+// The next frame of a bent or animated mesh (CanMovePoints): the held vertices take the points, normals and tangents of
+// it; the triangles, weld, UVs and other values stay, and renderPass patches the vertices and refits the BLAS
+// (rt_update_mesh_verts) instead of building the mesh again. Standard: a game engine's skinned mesh.
+void MovePoints(RtMeshData &m, VtVec3fArray const &points, VtVec3fArray const &normals)
+{
+    GfVec3f const *const P = points.cdata();
+    GfVec3f const *const N = normals.cdata();
+    float const sign = m.normalsFlipped ? -1.0f : 1.0f;
+    size_t const nv = m.vertices.size();
+    for (size_t i = 0; i < nv; ++i) {
+        RtHostVertex &v = m.vertices[i];
+        uint32_t const p = m.vertexPoint[i];
+        GfVec3f n = N[p] * sign;
+        float const len = n.GetLength();
+        n = len > 1e-12f ? n / len : GfVec3f(0, 1, 0);
+        for (int k = 0; k < 3; ++k) {
+            v.pos[k] = P[p][k];
+            v.normal[k] = n[k];
+        }
+    }
+    std::vector<GfVec3f> sum(nv, GfVec3f(0.0f));
+    for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+        GfVec3f p[3], n[3], share[3];
+        GfVec2f uv[3];
+        for (int c = 0; c < 3; ++c) {
+            RtHostVertex const &v = m.vertices[m.indices[t + c]];
+            p[c] = GfVec3f(v.pos[0], v.pos[1], v.pos[2]);
+            n[c] = GfVec3f(v.normal[0], v.normal[1], v.normal[2]);
+            uv[c] = GfVec2f(v.uv[0], v.uv[1]);
+        }
+        TriangleTangents(p, n, uv, share);
+        for (int c = 0; c < 3; ++c) sum[m.indices[t + c]] += share[c];
+    }
+    for (size_t i = 0; i < nv; ++i) SetTangent(m.vertices[i], sum[i]);
+    if (m.subdivCage.points.size() == points.size()) m.subdivCage.points.assign(points.cbegin(), points.cend());
+    m.normalsT0.clear();
+    m.normalsT1.clear();
+    if (m.rowsBase == 0) m.rowsBase = m.geomVersion;  // renderPass's patch list starts at the version it holds
+    m.rowsAll = true;
+    std::vector<uint32_t>().swap(m.rowsDirty);
+    m.geomVersion = ++gMeshCounter;
 }
 
 // Auto-orient strictly closed, watertight meshes with inverted (negative-volume) winding (e.g., lathed glass
@@ -611,6 +703,8 @@ void MoveGeom(RtMeshData &from, RtMeshData &to)
     to.normalsT1 = std::move(from.normalsT1);
     to.vertexVelocities = std::move(from.vertexVelocities);
     to.vertexAccelerations = std::move(from.vertexAccelerations);
+    to.normalByPoint = from.normalByPoint;
+    to.indexPoint = std::move(from.indexPoint);
     to.pointCount = from.pointCount;
     to.normalsAuthored = from.normalsAuthored;
     to.normalsFlipped = from.normalsFlipped;
@@ -658,6 +752,12 @@ RtMeshData PartGeom(RtMeshData const &whole, rostrum_parts::Part const &p)
     g.indices = p.indices;
     g.faceOfTri.reserve(p.tris.size());
     for (uint32_t t : p.tris) g.faceOfTri.push_back(t < whole.faceOfTri.size() ? whole.faceOfTri[t] : 0u);
+    if (whole.indexPoint.size() == whole.indices.size()) {
+        g.indexPoint.reserve(p.tris.size() * 3);
+        for (uint32_t t : p.tris)
+            for (size_t c = 0; c < 3; ++c) g.indexPoint.push_back(whole.indexPoint[size_t(t) * 3 + c]);
+    }
+    g.normalByPoint = whole.normalByPoint;
     g.pointCount = whole.pointCount;
     g.normalsAuthored = false;
     g.normalsFlipped = whole.normalsFlipped;
@@ -728,14 +828,37 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
     std::vector<PartData> parts;
     SdfPath mainMaterial = _mainMaterial;
     bool reuseGeom = false;
-    if (!geomDirty) {
+    SampleShutterPoints(sd, id, d);
+    // A bent or animated mesh's next frame: only its points and normals moved, so the held mesh takes them in place.
+    // Not with samples over an open shutter or with velocities (their own values a vertex): made whole.
+    HdDirtyBits const kMoved = HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyNormals;
+    VtVec3fArray movedPoints, movedNormals;
+    bool moved = geomDirty && d.pointsT0.empty() &&
+                 (*bits & (HdChangeTracker::DirtyTopology | HdChangeTracker::DirtyPrimvar |
+                           HdChangeTracker::DirtyMaterialId | HdChangeTracker::DirtyVisibility |
+                           HdChangeTracker::DirtySubdivTags | HdChangeTracker::DirtyDisplayStyle |
+                           HdChangeTracker::DirtyRenderTag)) == 0 &&
+                 (*bits & kMoved) != 0;
+    if (moved) {
+        Primvar const n = FindPrimvar(sd, id, HdTokens->normals);
+        movedPoints = sd->Get(id, HdTokens->points).GetWithDefault<VtVec3fArray>();
+        moved = !movedPoints.empty() && n.value.IsHolding<VtVec3fArray>() && n.interp != HdInterpolationConstant &&
+                n.interp != HdInterpolationUniform;
+        if (moved) movedNormals = n.value.UncheckedGet<VtVec3fArray>();
+        VtVec3fArray const vel = moved ? sd->Get(id, TfToken("velocities")).GetWithDefault<VtVec3fArray>()
+                                       : VtVec3fArray();
+        for (size_t i = 0; moved && i < vel.size(); ++i) moved = vel.cdata()[i].GetLengthSq() <= 1e-12f;
+    }
+    if (!geomDirty || moved) {
         std::lock_guard<std::mutex> g(_scene->lock);
         auto it = _scene->meshes.find(id);
         bool kept = it != _scene->meshes.end() && !it->second.vertices.empty();
         for (MaterialPart const &p : _parts) {
             auto const pit = _scene->meshes.find(p.path);
             kept = kept && pit != _scene->meshes.end() && !pit->second.vertices.empty();
+            if (kept && moved) kept = CanMovePoints(pit->second, movedPoints, movedNormals);
         }
+        if (kept && moved) kept = CanMovePoints(it->second, movedPoints, movedNormals);
         if (kept) {
             MoveGeom(it->second, d);
             for (MaterialPart const &p : _parts) {
@@ -746,7 +869,10 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         }
     }
 
-    SampleShutterPoints(sd, id, d);
+    if (reuseGeom && moved) {
+        MovePoints(d, movedPoints, movedNormals);
+        for (PartData &p : parts) MovePoints(p.geom, movedPoints, movedNormals);
+    }
 
     if (!reuseGeom) {
         HdMeshTopology topo = GetMeshTopology(sd);
@@ -775,6 +901,11 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         std::vector<GfVec3f> smooth;
         if (normals.value.IsEmpty()) smooth = ComputeSmoothNormals(points.cdata(), points.size(), counts, idx, flip);
 
+        // the faces the stage leaves undrawn (UsdGeomMesh holeIndices: the sculpt view's hidden face sets)
+        VtIntArray const &holeIdx = topo.GetHoleIndices();
+        std::vector<bool> hole(holeIdx.empty() ? 0 : counts.size(), false);
+        for (int h : holeIdx) if (h >= 0 && size_t(h) < hole.size()) hole[size_t(h)] = true;
+
         size_t estTris = 0;
         for (int c : counts) if (c >= 3) estTris += size_t(c - 2);
         std::vector<Corner> corners;
@@ -784,6 +915,7 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         size_t const idxCount = idx.size();
         for (size_t f = 0, k = 0; f < counts.size(); k += counts[f++]) {
             if (k + size_t(std::max(counts[f], 0)) > idxCount) break;
+            if (!hole.empty() && hole[f]) continue;
             for (int j = 1; j + 1 < counts[f]; ++j) {
                 int cornerIdx[3] = {int(k), int(k + j), int(k + j + 1)};
                 if (flip) std::swap(cornerIdx[1], cornerIdx[2]);
@@ -916,6 +1048,16 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
             rowNormals = normals.interp == HdInterpolationVertex || normals.interp == HdInterpolationVarying;
         }
         d.normalsAuthored = rowNormals;
+        d.normalByPoint = rowNormals;
+        if (rowNormals) {
+            bool joined = false;  // the weld joined corners of different points: CanMovePoints looks at each
+            for (size_t i = 0; !joined && i < corners.size(); ++i)
+                joined = corners[i].point != d.vertexPoint[d.indices[i]];
+            if (joined) {
+                d.indexPoint.reserve(corners.size());
+                for (Corner const &c : corners) d.indexPoint.push_back(c.point);
+            }
+        }
         // Velocity-based deformation blur (liquids with changing topology, particles): read `velocities` & optional
         // `accelerations` and remap to welded vertices when non-zero.
         {
@@ -943,8 +1085,9 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         PopulateShutterNormals(sd, id, d, normals, counts, idx, flip, points.size(), keptCorners);
 
         // M5-B §3: a Catmull-Clark mesh also keeps its control cage (+ creases / corners + face-varying `st`), which
-        // RtDiceMeshForCamera dices for the render camera. The triangulation above stays the fallback (no camera).
-        if (topo.GetScheme() == PxOsdOpenSubdivTokens->catmullClark && !counts.empty() && !points.empty()) {
+        // RtDiceMeshForCamera dices for the render camera. The triangulation above stays the fallback (no camera, or a
+        // mesh with holes: the dicing would draw them).
+        if (hole.empty() && topo.GetScheme() == PxOsdOpenSubdivTokens->catmullClark && !counts.empty() && !points.empty()) {
             RtSubdivCage &cage = d.subdivCage;
             bool const cageUv = st.value.IsHolding<VtVec2fArray>() && !st.value.UncheckedGet<VtVec2fArray>().empty();
             cage.points.assign(points.cbegin(), points.cend());
@@ -1045,6 +1188,7 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
         if (auto *inst = static_cast<HdRostrumRTInstancer *>(sd->GetRenderIndex().GetInstancer(GetInstancerId()))) {
             for (GfMatrix4d const &m : inst->ComputeInstanceTransforms(id)) d.instances.push_back(d.xform * m);
             if (d.instances.empty()) d.visible = false;
+            d.places = inst->InstancePlaces(id);
         }
     }
 
@@ -1088,7 +1232,7 @@ bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t s
                      GfVec3f const *normals, size_t rowCount)
 {
     if (rows == 0 || m.pointCount != rows || !m.normalsAuthored || m.vertices.empty() ||
-        m.vertexPoint.size() != m.vertices.size() || !m.curveSegments.empty() || !spans || !points || !normals)
+        m.vertexPoint.size() != m.vertices.size() || m.IsCurves() || !spans || !points || !normals)
         return false;
     size_t total = 0;
     for (size_t r = 0; r < spanCount; ++r) {
@@ -1623,25 +1767,22 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam)
     return true;
 }
 
-// --- BasisCurves (hair / fur / strokes tessellated to camera-independent 3-sided prism strands) ---
+// --- BasisCurves (hair / fur / strokes) as analytic curve segments (M5-B §4): HdBasisCurves topology ->
+// RtCurveSegment (curves.slang GpuCurveSegment) ---
 //
-// Luna Raster reads this layout back (raster.slang vsRibbon): every kept segment appends exactly 6 vertices (k = 0..2
-// around the strand, each end 0 then end 1, at radius r0 / r1 from the centre line) and 18 indices whose first is
-// the segment's first vertex; the raster viewport recovers the centre line and the radii from those 6 vertices and
-// draws the segment as one camera-facing ribbon (2 triangles), picked as the segment's first prism triangle. These
-// vertices are never welded (vsRibbon needs the 6-per-segment layout); M5 replaces them with analytic curves.
-
-// --- analytic curve segments (M5-B §4): HdBasisCurves topology -> RtCurveSegment (curves.slang GpuCurveSegment) ---
+// The segments are all the engine gets: the path tracer traces them and the raster view draws them as camera-facing
+// ribbons (raster.slang vsRibbon). A segment takes 80 bytes, where a triangle tube around it took over 500 here alone.
 //
 // Standard: USD BasisCurves (UsdGeomBasisCurves) and Cycles' / Embree's curve primitives. Segment counts per curve
 // of n control vertices: linear nonperiodic n - 1, periodic n; cubic Bezier (vstep 3) nonperiodic (n - 4) / 3 + 1,
 // periodic n / 3; B-spline / Catmull-Rom (vstep 1) nonperiodic n - 3, periodic n. Pinned B-spline / Catmull-Rom add
 // one phantom point at each end, P(-1) = 2 P0 - P1 (Hydra's / USD's padding), so the curve starts at P0 and ends at
-// P(n-1) for both bases: (n + 2) - 3 = n - 1 segments. Pinned Bezier / linear = nonperiodic.
+// P(n-1) for both bases: (n + 2) - 3 = n - 1 segments. Pinned Bezier / linear = nonperiodic. A cubic curve with too few
+// points for one span is drawn as straight lines through them.
 namespace {
 
 // Per-control-vertex radius of curve `c` (vertices [first, first + n) of `points`): half the authored `widths`
-// (>= 0, 0.004 m wide when unauthored, as the prism strands). Interpolation: constant, uniform = per curve,
+// (>= 0, 0.004 m wide when unauthored). Interpolation: constant, uniform = per curve,
 // vertex = per control vertex, varying = per segment end (one per span boundary), spread onto the control vertices.
 void CurveRadii(Primvar const &widthsPv, int c, size_t first, int n, size_t varyingFirst, int nVarying,
                 bool bezier, bool window, bool periodic, std::vector<float> &out)
@@ -1698,7 +1839,7 @@ struct CurveSegSrc {
 };
 
 // Appends the analytic segments of every curve in `topo` to `out` (object space, radius in w), each with the strand
-// parameter at its ends and, with `pointColours` (one per point of `points`, as the prisms' vertex colours), the
+// parameter at its ends and, with `pointColours` (one per point of `points`), the
 // strand's colour there. Optionally records source indices per emitted segment for custom curve primvars.
 void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const &points, Primvar const &widthsPv,
                           bool ribbon, std::vector<GfVec3f> const *pointColours, std::vector<RtCurveSegment> &out,
@@ -1716,10 +1857,11 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
         if (basis == HdTokens->bezier) basisType = RT_CURVE_BASIS_BEZIER;
         else if (basis == HdTokens->bSpline) basisType = RT_CURVE_BASIS_BSPLINE;
         else if (basis == HdTokens->catmullRom) basisType = RT_CURVE_BASIS_CATMULL_ROM;
-        // an unknown cubic basis falls back to linear spans through the control points (what the prisms draw)
+        // an unknown cubic basis falls back to linear spans through the control points
     }
-    bool const bezier = basisType == RT_CURVE_BASIS_BEZIER;
-    bool const window = basisType == RT_CURVE_BASIS_BSPLINE || basisType == RT_CURVE_BASIS_CATMULL_ROM;
+    uint32_t const topoBasis = basisType;
+    bool const topoBezier = basisType == RT_CURVE_BASIS_BEZIER;
+    bool const topoWindow = basisType == RT_CURVE_BASIS_BSPLINE || basisType == RT_CURVE_BASIS_CATMULL_ROM;
     uint32_t const flags = ribbon ? RT_CURVE_SHAPE_RIBBON : RT_CURVE_SHAPE_ROUND;
 
     std::vector<float> radii;
@@ -1732,18 +1874,30 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
         float const rgba[4] = {c[0], c[1], c[2], 1.0f};
         return RtPackVertexColor(rgba);
     };
+    // room for every segment at once: a list grown by doubling holds up to three times its size while it moves
+    size_t room = 0;
+    for (int const n : counts) room += size_t(std::max(topoBezier ? n / 3 : (periodic ? n : n - 1), 0));
+    out.reserve(out.size() + room);
+    if (outSrc) outSrc->reserve(outSrc->size() + room);
     size_t pIdx = 0, vIdx = 0;
+    uint32_t strand = 0;  // the curves with a segment so far
     for (size_t c = 0; c < counts.size(); ++c) {
         int const n = counts[c];
+        size_t const before = out.size();
         // varying values on this curve: one per span boundary (USD): segments + 1, or segments when periodic
         int segs = 0;
         if (n >= 2) {
-            if (bezier) segs = periodic ? n / 3 : (n >= 4 ? (n - 4) / 3 + 1 : 0);
-            else if (window) segs = periodic ? n : (pinned ? n - 1 : std::max(n - 3, 0));
+            if (topoBezier) segs = periodic ? n / 3 : (n >= 4 ? (n - 4) / 3 + 1 : 0);
+            else if (topoWindow) segs = periodic ? n : (pinned ? n - 1 : std::max(n - 3, 0));
             else segs = periodic ? n : n - 1;
         }
         int const nVarying = periodic ? segs : (segs > 0 ? segs + 1 : 0);
-        if (n < 2 || pIdx + size_t(n) > points.size() || segs <= 0) {
+        bool const lines = segs <= 0 && n >= 2;  // too short for its basis
+        if (lines) segs = periodic ? n : n - 1;
+        bool const bezier = topoBezier && !lines;
+        bool const window = topoWindow && !lines;
+        basisType = lines ? uint32_t(RT_CURVE_BASIS_LINEAR) : topoBasis;
+        if (n < 2 || pIdx + size_t(n) > points.size()) {
             pIdx += size_t(std::max(n, 0));
             vIdx += size_t(std::max(nVarying, 0));
             continue;
@@ -1771,7 +1925,7 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
 
         for (int s = 0; s < segs; ++s) {
             RtCurveSegment g;
-            g.basisType = basisType;
+            g.basisStrand = basisType | (strand << 2);
             g.flags = RtPackCurveFlags(flags, float(s) / float(segs), float(s + 1) / float(segs));
             int const start = bezier ? s * 3 : s;
             // the segment's ends among the control points: a Bezier span's first and last, a B-spline / Catmull-Rom
@@ -1792,7 +1946,7 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
                 GfVec3f const d0(g.p[0][0], g.p[0][1], g.p[0][2]);
                 if (k > 0 && (GfVec3f(q[0], q[1], q[2]) - d0).GetLength() >= 1e-6f) degenerate = false;
             }
-            if (degenerate) continue;  // every control point on one spot: nothing to hit (the prisms skip it too)
+            if (degenerate) continue;  // every control point on one spot: nothing to draw or hit
             out.push_back(g);
             if (outSrc) {
                 auto mapPt = [&](int ce) -> uint32_t {
@@ -1808,6 +1962,7 @@ void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const 
                 outSrc->push_back({uint32_t(c), mapPt(e0), mapPt(e1), sv0, sv1});
             }
         }
+        if (out.size() > before) ++strand;
         pIdx += size_t(n);
         vIdx += size_t(nVarying);
     }
@@ -1839,7 +1994,7 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
 
     // The strands' own colours: the groom's `rostrumColor` (core stage_items.cpp build_groom: groom_from's / Root
     // colour's per-strand or per-point colours, vertex) else a `displayColor` that varies over the curves (uniform = per
-    // curve, vertex / varying = per point). They go in each prism vertex's colour (the curves' constant displayColor
+    // curve, vertex / varying = per point). They go in each segment's end colours (the curves' constant displayColor
     // turns white below, so hit.displayColor is the strand's colour), where a material's Attribute / Hair info › Colour
     // block reads them (material.cpp cycles_attribute -> SVM_OBJECT_INFO), as Cycles' Hydra hands the primvar to its
     // Attribute node; the solid raster view multiplies them in, as for a mesh's vertex colours.
@@ -1850,7 +2005,7 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     if (!hasRostrumColor) strandColor = FindPrimvar(sd, id, HdTokens->displayColor);
     bool const strandColors = hasRostrumColor || Varies<GfVec3f>(strandColor);
     GfVec3f const constColor = Constant<GfVec3f>(sd, id, "displayColor", GfVec3f(0.6f, 0.6f, 0.6f));
-    // varying values per curve (one per span boundary): the prisms run control point to control point, so a varying
+    // varying values per curve (one per span boundary) are wanted per control point, so a varying
     // colour is read at the nearest span boundary (segments + 1 values on a nonperiodic curve)
     auto colourAt = [&](size_t curve, size_t first, int n, int j, size_t varyingFirst, int nVarying) {
         GfVec3f col = constColor;
@@ -1870,77 +2025,8 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     bool const pinnedCurves = topo.GetCurveWrap() == HdTokens->pinned;
 
     RtMeshData d;
-    size_t pIdx = 0, vIdx = 0;
-    for (size_t c = 0; c < counts.size(); ++c) {
-        int n = counts[c];
-        // this curve's varying count (USD: one per span boundary; as ExtractCurveSegments counts the spans)
-        int segs = 0;
-        if (n >= 2) {
-            if (!cubicCurves) segs = periodicCurves ? n : n - 1;
-            else if (bezierCurves) segs = periodicCurves ? n / 3 : (n >= 4 ? (n - 4) / 3 + 1 : 0);
-            else segs = periodicCurves ? n : (pinnedCurves ? n - 1 : std::max(n - 3, 0));
-        }
-        int const nVarying = periodicCurves ? segs : (segs > 0 ? segs + 1 : 0);
-        size_t const varyingFirst = vIdx;
-        vIdx += size_t(std::max(nVarying, 0));
-        if (n < 2 || pIdx + size_t(n) > points.size()) {
-            pIdx += size_t(std::max(n, 0));
-            continue;
-        }
-        for (int i = 0; i + 1 < n; ++i) {
-            GfVec3f p0 = points[pIdx + i];
-            GfVec3f p1 = points[pIdx + i + 1];
-            GfVec3f seg = p1 - p0;
-            if (seg.GetLength() < 1e-6f) continue;
-            GfVec3f dir = seg.GetNormalized();
-            GfVec3f up = std::abs(dir[1]) < 0.95f ? GfVec3f(0, 1, 0) : GfVec3f(1, 0, 0);
-            GfVec3f uAxis = GfCross(dir, up).GetNormalized();
-            GfVec3f vAxis = GfCross(dir, uAxis).GetNormalized();
-
-            float w0 = 0.004f, w1 = 0.004f;
-            Fetch(widthsPv, int(c), int(pIdx + i), int(pIdx + i), &w0);
-            Fetch(widthsPv, int(c), int(pIdx + i + 1), int(pIdx + i + 1), &w1);
-            float r0 = std::max(w0 * 0.5f, 0.0f);
-            float r1 = std::max(w1 * 0.5f, 0.0f);
-            GfVec3f const c0 = colourAt(c, pIdx, n, i, varyingFirst, nVarying);
-            GfVec3f const c1 = colourAt(c, pIdx, n, i + 1, varyingFirst, nVarying);
-
-            // 3-sided prism tube per segment
-            constexpr float kA[3] = {0.0f, 2.0943951f, 4.1887902f};
-            uint32_t base = uint32_t(d.vertices.size());
-            for (int k = 0; k < 3; ++k) {
-                GfVec3f rad = uAxis * std::cos(kA[k]) + vAxis * std::sin(kA[k]);
-                GfVec3f q0 = p0 + rad * r0;
-                GfVec3f q1 = p1 + rad * r1;
-                RtHostVertex v0, v1;
-                v0.pos[0] = q0[0]; v0.pos[1] = q0[1]; v0.pos[2] = q0[2];
-                v0.normal[0] = rad[0]; v0.normal[1] = rad[1]; v0.normal[2] = rad[2];
-                v0.uv[0] = float(k) / 3.0f; v0.uv[1] = float(i) / float(n - 1);
-                v0.tangent[0] = dir[0]; v0.tangent[1] = dir[1]; v0.tangent[2] = dir[2]; v0.tangent[3] = 1.0f;
-                v1.pos[0] = q1[0]; v1.pos[1] = q1[1]; v1.pos[2] = q1[2];
-                v1.normal[0] = rad[0]; v1.normal[1] = rad[1]; v1.normal[2] = rad[2];
-                v1.uv[0] = float(k) / 3.0f; v1.uv[1] = float(i + 1) / float(n - 1);
-                v1.tangent[0] = dir[0]; v1.tangent[1] = dir[1]; v1.tangent[2] = dir[2]; v1.tangent[3] = 1.0f;
-                if (strandColors) {
-                    v0.color[0] = c0[0]; v0.color[1] = c0[1]; v0.color[2] = c0[2];
-                    v1.color[0] = c1[0]; v1.color[1] = c1[1]; v1.color[2] = c1[2];
-                }
-                d.vertices.push_back(v0);
-                d.vertices.push_back(v1);
-            }
-            for (uint32_t k = 0; k < 3; ++k) {
-                uint32_t kn = (k + 1) % 3;
-                uint32_t a0 = base + k * 2, a1 = a0 + 1;
-                uint32_t b0 = base + kn * 2, b1 = b0 + 1;
-                d.indices.insert(d.indices.end(), {a0, b0, b1, a0, b1, a1});
-            }
-        }
-        pIdx += size_t(n);
-    }
-
-    // M5-B §4: the same strands as analytic segments (the prisms above stay for Luna Raster and the legacy path).
     bool const ribbon = !FindPrimvar(sd, id, HdTokens->normals).value.IsEmpty();
-    // the strands' colours per point, as the prisms' vertices read them (colourAt)
+    // the strands' colours per point (colourAt)
     std::vector<GfVec3f> pointColours;
     if (strandColors) {
         pointColours.assign(points.size(), constColor);
@@ -1962,14 +2048,22 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
         }
     }
     std::vector<CurveSegSrc> segSrcs;
-    ExtractCurveSegments(topo, points, widthsPv, ribbon, strandColors ? &pointColours : nullptr, d.curveSegments,
+    auto segments = std::make_shared<std::vector<RtCurveSegment>>();
+    ExtractCurveSegments(topo, points, widthsPv, ribbon, strandColors ? &pointColours : nullptr, *segments,
                          &segSrcs);
-    // Custom primvars on curves (Constant, Uniform per curve, Vertex/Varying per segment end).
-    std::vector<RawCustomPrimvar> rawCurvePvs;
-    CollectCustomPrimvars(sd, id, rawCurvePvs);
-    for (auto const &rp : rawCurvePvs) {
+    size_t const strands = segSrcs.empty() ? 0 : size_t(segments->back().basisStrand >> 2) + 1;
+    d.curveSegments = std::move(segments);
+    // Custom primvars on curves (RT_PRIMVAR_*): one value a strand, or one at each segment's start and the strand's end,
+    // only the floats it has. A float4 at both ends of every segment, for each of a groom's five, was 112 bytes a
+    // segment: more than the segment, and held three times over.
+    EachCustomPrimvar(sd, id, [&](RawCustomPrimvar &&rp) {
         size_t const rawCount = rp.rawF4.size() / 4;
-        if (rawCount == 0) continue;
+        // (the strands' colours are in the segments)
+        if (rawCount == 0 || (hasRostrumColor && rp.name == "rostrumColor")) return;
+        auto put = [&](std::vector<float> &to, uint32_t i) {
+            size_t const at = (i < rawCount ? size_t(i) : 0) * 4;
+            to.insert(to.end(), rp.rawF4.begin() + at, rp.rawF4.begin() + at + rp.components);
+        };
         RtMeshData::CustomPrimvar cp;
         cp.name = rp.name;
         cp.components = rp.components;
@@ -1978,32 +2072,22 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
             cp.dataF4.assign(rp.rawF4.begin(), rp.rawF4.begin() + 4);
         } else if (rp.interp == HdInterpolationUniform) {
             cp.domain = RT_PRIMVAR_CURVE_UNIFORM;
-            cp.dataF4.reserve(segSrcs.size() * 4);
-            for (auto const &ss : segSrcs) {
-                size_t const idx = (ss.curve < rawCount ? size_t(ss.curve) : 0) * 4;
-                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + idx, rp.rawF4.begin() + idx + 4);
-            }
-        } else if (rp.interp == HdInterpolationVarying) {
-            cp.domain = RT_PRIMVAR_CURVE_VERTEX;
-            cp.dataF4.reserve(segSrcs.size() * 8);
-            for (auto const &ss : segSrcs) {
-                size_t const i0 = (ss.v0 < rawCount ? size_t(ss.v0) : 0) * 4;
-                size_t const i1 = (ss.v1 < rawCount ? size_t(ss.v1) : 0) * 4;
-                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i0, rp.rawF4.begin() + i0 + 4);
-                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i1, rp.rawF4.begin() + i1 + 4);
-            }
+            cp.dataF4.reserve((strands * rp.components + 3) & ~size_t(3));
+            for (size_t s = 0; s < segSrcs.size(); ++s)
+                if (s == 0 || segSrcs[s].curve != segSrcs[s - 1].curve) put(cp.dataF4, segSrcs[s].curve);
         } else {
+            bool const varying = rp.interp == HdInterpolationVarying;
             cp.domain = RT_PRIMVAR_CURVE_VERTEX;
-            cp.dataF4.reserve(segSrcs.size() * 8);
-            for (auto const &ss : segSrcs) {
-                size_t const i0 = (ss.p0 < rawCount ? size_t(ss.p0) : 0) * 4;
-                size_t const i1 = (ss.p1 < rawCount ? size_t(ss.p1) : 0) * 4;
-                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i0, rp.rawF4.begin() + i0 + 4);
-                cp.dataF4.insert(cp.dataF4.end(), rp.rawF4.begin() + i1, rp.rawF4.begin() + i1 + 4);
+            cp.dataF4.reserve(((segSrcs.size() + strands) * rp.components + 3) & ~size_t(3));
+            for (size_t s = 0; s < segSrcs.size(); ++s) {
+                CurveSegSrc const &ss = segSrcs[s];
+                put(cp.dataF4, varying ? ss.v0 : ss.p0);
+                if (s + 1 == segSrcs.size() || segSrcs[s + 1].curve != ss.curve) put(cp.dataF4, varying ? ss.v1 : ss.p1);
             }
         }
+        cp.dataF4.resize((cp.dataF4.size() + 3) & ~size_t(3), 0.0f);
         if (!cp.dataF4.empty()) d.customPrimvars.push_back(std::move(cp));
-    }
+    });
 
     d.xform = sd->GetTransform(id);
     SampleShutterXforms(sd, id, d);
@@ -2012,7 +2096,7 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     d.isHair = true;
     d.material = GetMaterialId();
     d.hydraPrimId = GetPrimId();
-    // per-strand colours live in the vertices (above): the constant is white, as a mesh with vertex colours
+    // per-strand colours live in the segments (above): the constant is white, as a mesh with vertex colours
     d.hasVertexColor = strandColors;
     d.hasPrimColor = strandColors;
     d.displayColor = strandColors ? GfVec3f(1.0f, 1.0f, 1.0f) : constColor;
@@ -2221,6 +2305,7 @@ void HdRostrumRTPoints::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
         if (auto *inst = static_cast<HdRostrumRTInstancer *>(sd->GetRenderIndex().GetInstancer(GetInstancerId()))) {
             for (GfMatrix4d const &m : inst->ComputeInstanceTransforms(id)) d.instances.push_back(d.xform * m);
             if (d.instances.empty()) d.visible = false;
+            d.places = inst->InstancePlaces(id);
         }
     }
 

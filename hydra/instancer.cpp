@@ -6,8 +6,10 @@
 #include <pxr/base/gf/rotation.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
+#include <pxr/imaging/hd/instancerTopologySchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
+#include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/tokens.h>
 
 PXR_NAMESPACE_OPEN_SCOPE
@@ -61,6 +63,21 @@ void HdRostrumRTInstancer::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBit
     std::lock_guard<std::mutex> g(_lock);
     for (HdPrimvarDescriptor const &d : sd->GetPrimvarDescriptors(id, HdInterpolationInstance))
         if (HdChangeTracker::IsPrimvarDirty(*bits, id, d.name)) _primvars[d.name] = sd->Get(id, d.name);
+}
+
+SdfPathVector HdRostrumRTInstancer::InstancePlaces(SdfPath const &prototype)
+{
+    HdSceneDelegate *sd = GetDelegate();
+    auto si = sd->GetRenderIndex().GetTerminalSceneIndex();
+    if (!si) return {};
+    HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(si->GetPrim(GetId()).dataSource);
+    HdPathArrayDataSourceHandle const places = topology ? topology.GetInstanceLocations() : nullptr;
+    if (!places) return {};
+    VtArray<SdfPath> const all = places->GetTypedValue(0.0f);
+    SdfPathVector out;
+    for (int i : sd->GetInstanceIndices(GetId(), prototype))
+        out.push_back(i >= 0 && size_t(i) < all.size() ? all[size_t(i)] : SdfPath());
+    return out;
 }
 
 VtMatrix4dArray HdRostrumRTInstancer::ComputeInstanceTransforms(SdfPath const &prototype)

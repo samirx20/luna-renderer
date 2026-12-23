@@ -287,6 +287,7 @@ float3 cvMirrorReflectance(GpuMaterial mat, float cosI) {
 
 float3 cvGeomNormal(uint instIdx, uint primIdx) {
     GpuInstance inst = gInstances[instIdx];
+    if (instIsCurves(inst)) return float3(0.0, 0.0, 1.0);  // a strand has no triangle to read
     uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
     uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
     uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];

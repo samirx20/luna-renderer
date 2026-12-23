@@ -45,6 +45,11 @@ int main()
     check(build_outline_mask(alone, front, 2, kNone, kIdMask, MaskFlags{{7u, uint8_t(1)}}, out) && out[0] == 5 && out[2] == 1,
           "behind something: flagged, not shown");
     check(!build_outline_mask(alone, all, 2, kNone, kIdMask, MaskFlags{{7u, uint8_t(1)}}, out), "wholly hidden: no mask");
+    // two items of one shape, instances 0 and 1 of object 7, the second picked: only it is outlined
+    uint32_t twins[8] = {7, 0, 0, 0, 7, 1, 0, 0};
+    check(build_outline_mask(twins, twins, 2, kNone, kIdMask, MaskFlags{{7u, uint8_t(1)}}, out, PlaceFlags{{7u, {0, 1}}}) &&
+              out[0] == 0 && out[2] == 5,
+          "an item that shares its shape: its own instance");
     if (failures) return EXIT_FAILURE;
     std::printf("rhi_mask_test: ok\n");
     return EXIT_SUCCESS;

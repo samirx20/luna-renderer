@@ -85,6 +85,9 @@ public:
     // Whether the live viewport's engine can use DLSS-RR (rt_engine_supports_dlss_rr, asked by the pass in Rendered):
     // GetRenderStats says "rostrum:rt:supportsDlssRr" (the window shows its AI denoise control only when it is 1)
     void SetSupportsDlssRr(bool supported) { _supportsDlssRr = supported ? 1 : 0; }
+    // Solid's MatCap picture (rostrum:rt:matcap) when it can't be read, "" when it was: GetRenderStats'
+    // "rostrum:rt:matcapUnread"
+    void SetMatcapUnread(std::string path) { _matcapUnread = std::move(path); }
     void ClearLivePass(HdRostrumRTRenderPass const *pass)
     {
         if (_livePass == pass) _livePass = nullptr;
@@ -101,6 +104,7 @@ private:
     int _supportsRt = -1;  // -1 = no live engine yet
     int _tracePath = -1;   // -1 = no live engine yet
     int _supportsDlssRr = -1;  // -1 = not asked yet (no live Rendered frame yet)
+    std::string _matcapUnread;
     VtDictionary _pickResult;
     VtDictionary _rhiFrame;
     RtTimings _timings;

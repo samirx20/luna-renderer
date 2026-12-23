@@ -57,6 +57,92 @@ fn retire_win32_handle(handle: &mut isize) {
     }
 }
 
+/// The staging memory `GpuBuffer::write_runs` holds at most.
+pub const RUNS_CHUNK: u64 = 64 * 1024 * 1024;
+
+/// A piece of run `run`: `len` bytes from its byte `from`, at `src` in the staging buffer, for `dst` in the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunCopy {
+    pub run: usize,
+    pub from: u64,
+    pub src: u64,
+    pub dst: u64,
+    pub len: u64,
+}
+
+/// Runs (offset in the buffer, length) as the copies of staging buffers of at most `chunk` bytes, a long run cut.
+pub fn run_chunks(runs: impl Iterator<Item = (u64, u64)>, chunk: u64) -> Vec<Vec<RunCopy>> {
+    let mut out: Vec<Vec<RunCopy>> = Vec::new();
+    let mut used = chunk;
+    for (run, (at, len)) in runs.enumerate() {
+        let mut from = 0;
+        while from < len {
+            if used == chunk {
+                out.push(Vec::new());
+                used = 0;
+            }
+            let n = (len - from).min(chunk - used);
+            if let Some(c) = out.last_mut() {
+                c.push(RunCopy { run, from, src: used, dst: at + from, len: n });
+            }
+            used += n;
+            from += n;
+        }
+    }
+    out
+}
+
+/// Where `data` differs from what a buffer holds, as (first element, count); all of it when `held` is empty.
+pub fn changed_runs<T: bytemuck::Pod>(held: &[T], data: &[T]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, d) in data.iter().enumerate() {
+        if held.get(i).is_some_and(|h| bytemuck::bytes_of(h) == bytemuck::bytes_of(d)) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some((at, n)) if *at + *n == i => *n += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    runs
+}
+
+/// Brings a storage buffer to `data`: only what differs from `held` (what it holds now) is written, a table that has
+/// outgrown it gets a new one with some room (scene_geometry.rs room_for; the exact size on a full card). Whether the
+/// buffer is another one. The caller has waited for whatever may read it.
+pub fn put_table<T: bytemuck::Pod>(
+    ctx: &VkContext,
+    buf: &mut Option<GpuBuffer>,
+    held: &mut Vec<T>,
+    data: &[T],
+) -> Result<bool, String> {
+    let unit = std::mem::size_of::<T>() as u64;
+    let need = data.len() as u64 * unit;
+    let new = !buf.as_ref().is_some_and(|b| b.size >= need);
+    if new {
+        if let Some(old) = buf.take() {
+            old.destroy(ctx);
+        }
+        held.clear();
+        let left = ctx.vram_free_headroom().saturating_sub(crate::vram_budget::render_floor_bytes(ctx.total_vram_bytes));
+        let roomy = crate::scene_geometry::room_for(need, left, ctx.max_storage_buffer_range) / unit * unit;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let make = |size: u64| GpuBuffer::new(ctx, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false);
+        *buf = Some(make(roomy).or_else(|_| make(need))?);
+    }
+    let runs: Vec<(u64, std::borrow::Cow<[u8]>)> = changed_runs(held, data)
+        .into_iter()
+        .map(|(at, n)| (at as u64 * unit, std::borrow::Cow::Borrowed(bytemuck::cast_slice(&data[at..at + n]))))
+        .collect();
+    // unknown until the write is done
+    held.clear();
+    if let Some(b) = buf.as_ref() {
+        b.write_runs(ctx, &runs)?;
+    }
+    held.extend_from_slice(data);
+    Ok(new)
+}
+
 pub struct GpuBuffer {
     pub buffer: vk::Buffer,
     pub memory: vk::DeviceMemory,
@@ -73,6 +159,9 @@ pub struct GpuBuffer {
 pub fn out_of_memory(e: &str) -> bool {
     [vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_OUT_OF_HOST_MEMORY].iter().any(|r| e.contains(&r.to_string()))
 }
+
+/// The most bytes an upload has waiting in system memory at a time (`GpuBuffer::new_device_with`).
+const STAGING_RUN: vk::DeviceSize = 32 << 20;
 
 impl GpuBuffer {
     pub fn new(
@@ -297,36 +386,60 @@ impl GpuBuffer {
         usage: vk::BufferUsageFlags,
         need_bda: bool,
     ) -> Result<Self, String> {
-        let size = (data.len() as vk::DeviceSize).max(16);
-        let staging = Self::new(
+        let mut left = data;
+        Self::new_device_with(ctx, data.len() as vk::DeviceSize, 1, usage, need_bda, |run| {
+            let (now, rest) = left.split_at(run.len());
+            run.copy_from_slice(now);
+            left = rest;
+        })
+    }
+
+    /// A device-local buffer of `size` bytes that `fill` writes, run after run in order (each a whole number of `unit`
+    /// bytes, at most `STAGING_RUN`): what is on its way to the card never takes more than one run of system memory.
+    pub fn new_device_with(
+        ctx: &VkContext,
+        size: vk::DeviceSize,
+        unit: usize,
+        usage: vk::BufferUsageFlags,
+        need_bda: bool,
+        mut fill: impl FnMut(&mut [u8]),
+    ) -> Result<Self, String> {
+        let dst = Self::new(
             ctx,
-            size,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            false,
-        )?;
-        if !data.is_empty() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), staging.mapped, data.len());
-            }
-        }
-        let dst = match Self::new(
-            ctx,
-            size,
+            size.max(16),
             usage | vk::BufferUsageFlags::TRANSFER_DST,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
             need_bda,
+        )?;
+        if size == 0 {
+            return Ok(dst);
+        }
+        let run = (STAGING_RUN - STAGING_RUN % unit.max(1) as vk::DeviceSize).min(size);
+        let staging = match Self::new(
+            ctx,
+            run,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
         ) {
             Ok(b) => b,
             Err(e) => {
-                staging.destroy(ctx);
+                dst.destroy(ctx);
                 return Err(e);
             }
         };
-        let copied = ctx.submit_one_shot(|cmd| unsafe {
-            let region = [vk::BufferCopy::default().size(size)];
-            ctx.device.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &region);
-        });
+        let mut at = 0;
+        let mut copied = Ok(());
+        while at < size && copied.is_ok() {
+            let n = run.min(size - at);
+            // SAFETY: `run` mapped bytes, and no copy from them is under way (submit_one_shot waits)
+            fill(unsafe { std::slice::from_raw_parts_mut(staging.mapped, n as usize) });
+            copied = ctx.submit_one_shot(|cmd| unsafe {
+                let region = [vk::BufferCopy::default().dst_offset(at).size(n)];
+                ctx.device.cmd_copy_buffer(cmd, staging.buffer, dst.buffer, &region);
+            });
+            at += n;
+        }
         staging.destroy(ctx);
         match copied {
             Ok(()) => Ok(dst),
@@ -338,16 +451,16 @@ impl GpuBuffer {
     }
 
     /// LUNA-NEXT rank 4 (out-of-core geometry): a buffer in system RAM the GPU reads in place (host-visible, coherent,
-    /// never a device-local type: `VkContext::find_memory_type_without`), `data` written straight into it; with
+    /// never a device-local type: `VkContext::find_memory_type_without`), written straight (`write_runs`); with
     /// TRANSFER_DST so it can be patched like a device buffer (flush_vert_patches' copies), and a device address when
     /// `need_bda` (BLAS build inputs). Err when the device has no such memory type or the RAM isn't there.
-    pub fn new_host_from_bytes(
+    pub fn new_host(
         ctx: &VkContext,
-        data: &[u8],
+        size: vk::DeviceSize,
         usage: vk::BufferUsageFlags,
         need_bda: bool,
     ) -> Result<Self, String> {
-        let alloc_size = (data.len() as vk::DeviceSize).max(16);
+        let alloc_size = size.max(16);
         let mut usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
         if need_bda {
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
@@ -394,9 +507,6 @@ impl GpuBuffer {
                 .device
                 .map_memory(memory, 0, alloc_size, vk::MemoryMapFlags::empty())
                 .map_err(|e| undo(format!("map_memory: {e}")))? as *mut u8;
-            if !data.is_empty() {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), mapped, data.len());
-            }
             Ok(Self { buffer, memory, size: alloc_size, device_address, mapped, win32_handle: 0, ext_fd: -1 })
         }
     }
@@ -424,6 +534,100 @@ impl GpuBuffer {
         });
         staging.destroy(ctx);
         copied
+    }
+
+    /// Writes `runs` (byte offset, bytes) into the buffer, the rest left as it is: straight into system RAM when it is
+    /// mapped, else through staging copies of at most `RUNS_CHUNK` bytes each, waited for. The runs must not
+    /// overlap. The caller has waited for whatever may read them, and made the buffer with TRANSFER_DST.
+    pub fn write_runs(&self, ctx: &VkContext, runs: &[(u64, std::borrow::Cow<[u8]>)]) -> Result<(), String> {
+        if let Some((at, b)) = runs.iter().find(|(at, b)| at + b.len() as u64 > self.size) {
+            return Err(format!("write_runs: {} bytes at {at} into a buffer of {}", b.len(), self.size));
+        }
+        if !self.mapped.is_null() {
+            for (at, b) in runs {
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), self.mapped.add(*at as usize), b.len()) };
+            }
+            return Ok(());
+        }
+        let total: u64 = runs.iter().map(|(_, b)| b.len() as u64).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let staging = Self::new(
+            ctx,
+            total.min(RUNS_CHUNK),
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
+        )?;
+        let mut done = Ok(());
+        for chunk in run_chunks(runs.iter().map(|(at, b)| (*at, b.len() as u64)), RUNS_CHUNK) {
+            let regions: Vec<vk::BufferCopy> = chunk
+                .iter()
+                .map(|c| {
+                    let from = &runs[c.run].1[c.from as usize..(c.from + c.len) as usize];
+                    unsafe { std::ptr::copy_nonoverlapping(from.as_ptr(), staging.mapped.add(c.src as usize), from.len()) };
+                    vk::BufferCopy { src_offset: c.src, dst_offset: c.dst, size: c.len }
+                })
+                .collect();
+            done = ctx.submit_one_shot(|cmd| unsafe {
+                ctx.device.cmd_copy_buffer(cmd, staging.buffer, self.buffer, &regions);
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+            });
+            if done.is_err() {
+                break;
+            }
+        }
+        staging.destroy(ctx);
+        done
+    }
+
+    /// As `write_runs` in one copy, without waiting for it: the queue runs it after every frame already submitted and
+    /// before every later one (the barriers), and the context frees the staging memory once it is done. The buffer is
+    /// freed only after a later frame's fence, which the copy, submitted earlier, is under.
+    pub fn write_runs_queued(&self, ctx: &VkContext, runs: &[(u64, &[u8])]) -> Result<(), String> {
+        if runs.is_empty() || runs.iter().any(|(at, b)| b.is_empty() || at + b.len() as u64 > self.size) {
+            return Err(format!("write_runs_queued: {} runs that don't fit a buffer of {}", runs.len(), self.size));
+        }
+        let mut data: Vec<u8> = Vec::new();
+        let mut region: Vec<vk::BufferCopy> = Vec::with_capacity(runs.len());
+        for (at, b) in runs {
+            region.push(vk::BufferCopy { src_offset: data.len() as u64, dst_offset: *at, size: b.len() as u64 });
+            data.extend_from_slice(b);
+        }
+        let bytes = data.len() as vk::DeviceSize;
+        let staging = Self::new(
+            ctx,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
+        )?;
+        staging.write_mapped(&data);
+        let queued = ctx.submit_upload_deferred(staging.buffer, staging.memory, true, bytes, |cmd| unsafe {
+            let all = vk::PipelineStageFlags::ALL_COMMANDS;
+            let copy = vk::PipelineStageFlags::TRANSFER;
+            let none = vk::DependencyFlags::empty();
+            let before = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            ctx.device.cmd_pipeline_barrier(cmd, all, copy, none, &before, &[], &[]);
+            ctx.device.cmd_copy_buffer(cmd, staging.buffer, self.buffer, &region);
+            let after = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
+            ctx.device.cmd_pipeline_barrier(cmd, copy, all, none, &after, &[], &[]);
+        });
+        match queued {
+            Ok(()) => std::mem::forget(staging), // the context's now
+            Err(_) => staging.destroy(ctx),
+        }
+        queued
     }
 
     pub fn write_mapped(&self, data: &[u8]) {
@@ -682,6 +886,39 @@ impl GpuImage {
 #[cfg(test)]
 mod handle_tests {
     use super::*;
+
+    /// Writing the changed runs alone gives the table written whole, whatever staging chunk they go through.
+    #[test]
+    fn changed_runs_in_chunks_make_the_new_table() {
+        let mut seed = 7u32;
+        let mut below = |n: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % n
+        };
+        for _ in 0..500 {
+            let held: Vec<u32> = (0..below(40)).map(|_| below(3)).collect();
+            let data: Vec<u32> = (0..below(40)).map(|i| if below(3) == 0 { 9 } else { held.get(i as usize).copied().unwrap_or(1) }).collect();
+            let runs = changed_runs(&held, &data);
+            let mut buf = held.clone();
+            buf.resize(held.len().max(data.len()), 77);
+            for chunk in run_chunks(runs.iter().map(|&(at, n)| (at as u64, n as u64)), 1 + below(7) as u64) {
+                let mut staging: Vec<u32> = Vec::new();
+                for c in &chunk {
+                    assert_eq!(c.src, staging.len() as u64);
+                    let from = runs[c.run].0 + c.from as usize;
+                    staging.extend_from_slice(&data[from..from + c.len as usize]);
+                }
+                for c in &chunk {
+                    buf[c.dst as usize..(c.dst + c.len) as usize].copy_from_slice(&staging[c.src as usize..(c.src + c.len) as usize]);
+                }
+            }
+            assert_eq!(&buf[..data.len()], &data[..]);
+        }
+        let held = vec![1u32; 3000];
+        let mut data = held.clone();
+        data[1500] = 2;
+        assert_eq!(changed_runs(&held, &data), vec![(1500, 1)], "one edit writes itself");
+    }
 
     #[test]
     fn out_of_memory_is_told_from_other_errors() {

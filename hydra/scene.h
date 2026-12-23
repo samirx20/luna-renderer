@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -213,7 +214,7 @@ struct RtSubdivDiced {
 
 // --- Luna v3 M5-B §4: analytic curve segments (mesh.cpp HdRostrumRTCurves::Sync -> engine curves.slang) ---
 
-// curves.slang CV_BASIS_* / CV_SHAPE_* (GpuCurveSegment.basis, .flags bit 0).
+// curves.slang CV_BASIS_* / CV_SHAPE_* (GpuCurveSegment.basisStrand bits 0..1, .flags bit 0).
 static constexpr uint32_t RT_CURVE_BASIS_BEZIER = 0u;
 static constexpr uint32_t RT_CURVE_BASIS_BSPLINE = 1u;
 static constexpr uint32_t RT_CURVE_BASIS_CATMULL_ROM = 2u;
@@ -222,24 +223,26 @@ static constexpr uint32_t RT_CURVE_SHAPE_ROUND = 0u;   // a tube (no authored `n
 static constexpr uint32_t RT_CURVE_SHAPE_RIBBON = 1u;  // a flat ribbon (`normals` authored, USD's rule)
 
 // One curve segment, byte-for-byte the engine's GpuCurveSegment (curves.slang / curves.rs, 80 bytes):
-//   float4 p[4]; uint basis; uint flags; uint color0; uint color1;
+//   float4 p[4]; uint basisStrand; uint flags; uint color0; uint color1;
 // p[k] = control point k in the curve prim's OBJECT space (metres; RtMeshData::xform / instances place it), with
 // p[k][3] = the radius there (half the authored `widths`, >= 1e-4 m). The control points are in the segment's own
-// basis (`basisType`): Bezier = the 4 Bezier points of one span; B-spline / Catmull-Rom = the 4-point window whose
+// basis (`basisStrand`): Bezier = the 4 Bezier points of one span; B-spline / Catmull-Rom = the 4-point window whose
 // middle span is the segment (pinned curves' phantom end points 2*P0 - P1 already added); linear = p[0] -> p[1].
 struct RtCurveSegment {
     float p[4][4] = {};                         // xyz = control point (object space, m), w = radius (m)
-    uint32_t basisType = RT_CURVE_BASIS_LINEAR;  // RT_CURVE_BASIS_* (GpuCurveSegment.basis)
+    // RT_CURVE_BASIS_* in bits 0..1; the rest = which of the prim's strands it is of, counting those with a segment:
+    // what the strands' custom primvars are laid by (RT_PRIMVAR_CURVE_*)
+    uint32_t basisStrand = RT_CURVE_BASIS_LINEAR;
     // RT_CURVE_SHAPE_* in bit 0; bits 2..16 / 17..31 = the strand parameter (0 root .. 1 tip) at the segment's start /
-    // end as 15-bit unorms (RtPackCurveFlags, curves.rs pack_flags): the hit's UV along the strand, as the prisms'
+    // end as 15-bit unorms (RtPackCurveFlags, curves.rs pack_flags): the hit's UV along the strand
     uint32_t flags = RT_CURVE_SHAPE_ROUND;
     // The strand colour at the segment's start / end in RtPackVertexColor's encoding (RT_VERTEX_COLOR_NONE = white),
-    // what the prisms' vertex colours carry (hit.vertexColor: Attribute / Hair info > Colour)
+    // the hit's and the ribbon's vertex colour (hit.vertexColor: Attribute / Hair info > Colour)
     uint32_t color0 = 0xFFFFFFFFu;
     uint32_t color1 = 0xFFFFFFFFu;
 };
 static_assert(sizeof(RtCurveSegment) == 80, "RtCurveSegment must match curves.slang GpuCurveSegment (80 bytes)");
-static_assert(offsetof(RtCurveSegment, basisType) == 64 && offsetof(RtCurveSegment, flags) == 68 &&
+static_assert(offsetof(RtCurveSegment, basisStrand) == 64 && offsetof(RtCurveSegment, flags) == 68 &&
                   offsetof(RtCurveSegment, color0) == 72 && offsetof(RtCurveSegment, color1) == 76,
               "RtCurveSegment field offsets must match curves.slang GpuCurveSegment");
 
@@ -300,6 +303,11 @@ struct RtMeshData {
     // welded vertices of each point (CSR, rowStart has pointCount + 1 entries), built by the first RtWriteMeshRows
     // after a Sync and dropped with the mesh's data on the next full one.
     std::vector<uint32_t> vertexPoint;
+    // Moved points taken in place (mesh.cpp MovePoints: a bent or animated mesh's next frame): `normalByPoint` = every
+    // vertex's normal is its point's own (a mesh drawn in parts keeps this too); `indexPoint` = the Hydra point of each
+    // entry of `indices`, kept only where the weld joined corners of different points (else empty).
+    bool normalByPoint = false;
+    std::vector<uint32_t> indexPoint;
     size_t pointCount = 0;
     bool normalsAuthored = false;
     bool normalsFlipped = false;
@@ -318,7 +326,7 @@ struct RtMeshData {
         std::string name;
         uint32_t domain = 0;      // RT_PRIMVAR_*
         uint32_t components = 1;  // 1..4
-        std::vector<float> dataF4;
+        std::vector<float> dataF4;  // laid by the domain (rostrum_rt_ffi.h), a whole number of float4
     };
     std::vector<CustomPrimvar> customPrimvars;
     // displayColor / displayOpacity vary over the mesh (Uniform / Vertex / Varying / FaceVarying): the colours live
@@ -335,6 +343,7 @@ struct RtMeshData {
     std::vector<uint32_t> faceOfTri;
     GfMatrix4d xform{1.0};
     std::vector<GfMatrix4d> instances;
+    SdfPathVector places;  // the scene prim each instance is (HdRostrumRTInstancer::InstancePlaces), or empty
     // Luna M5 Slice E: the prim's transform at shutter open / close (the delegate's first / last transform sample)
     // when they differ; in-engine motion blur (rt_set_mesh_motion_transforms) slices between them.
     bool hasMotion = false;
@@ -384,9 +393,11 @@ struct RtMeshData {
     // LRU cache (cap 8) of recent camera dicings for the current geomVersion (avoids re-dicing across shots/meters).
     mutable std::vector<RtSubdivDiced> subdivCache;
     // Curves only (M5-B §4): the analytic segments of every strand, for the procedural curve BLAS (curves.slang).
-    // `vertices` / `indices` above keep the 3-sided prism strands (Luna Raster's vsRibbon and the legacy triangle
-    // path); empty for meshes.
-    std::vector<RtCurveSegment> curveSegments;
+    // `vertices` / `indices` above are empty then: the engine draws and traces the segments, and makes tubes of them
+    // itself when it must (curves.rs). None for meshes. Shared with the engine, which reads this one list for as long
+    // as it needs it (rt_set_mesh_curves): a groom of a million strands is half a gigabyte of them.
+    std::shared_ptr<std::vector<RtCurveSegment> const> curveSegments;
+    bool IsCurves() const { return curveSegments && !curveSegments->empty(); }
 
     std::vector<GfMatrix4d> Matrices() const {
         return instances.empty() ? std::vector<GfMatrix4d>{xform} : instances;
@@ -419,6 +430,7 @@ struct SvmTexRef {
 };
 
 struct RtMaterialData {
+    uint32_t version = 0;  // RtScene::materialsVersion when it last changed
     GfVec3f baseColor{0.6f, 0.6f, 0.6f};
     float opacity = 1.0f;
     float roughness = 0.5f;

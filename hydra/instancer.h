@@ -17,6 +17,10 @@ public:
 
     void Sync(HdSceneDelegate *sd, HdRenderParam *rp, HdDirtyBits *bits) override;
     VtMatrix4dArray ComputeInstanceTransforms(SdfPath const &prototype);
+    // Native instances (two items of one shape draw as one mesh): the scene prim each of `prototype`'s instances is, in
+    // ComputeInstanceTransforms' order (with a parent instancer, instance i is place i % size). Empty for a point
+    // instancer's: those are no prims.
+    SdfPathVector InstancePlaces(SdfPath const &prototype);
 
 private:
     std::mutex _lock;

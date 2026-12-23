@@ -492,6 +492,9 @@ float4 svmRunGraph(
                 float4 d0 = gSvmData[dataOff];
                 float4 d1 = gSvmData[dataOff + 1u];
                 float4 d2 = gSvmData[dataOff + 2u];
+                if (r1 < SVM_REG_COUNT) d0.xyz = reg[r1].xyz;  // move, turn, scale wired to something that varies
+                if (r2 < SVM_REG_COUNT) d1.xyz = reg[r2].xyz;
+                if (r3 < SVM_REG_COUNT) d2.xyz = reg[r3].xyz;
                 uint vtype = uint(round(d0.w));
                 if (vtype == 1u) {
                     // Texture inverse mapping: invScale * rotateInv(v - loc)
@@ -576,6 +579,7 @@ float4 svmRunGraph(
                 float4 d0 = gSvmData[dataOff];
                 float4 d1 = gSvmData[dataOff + 1u];
                 float4 d2 = gSvmData[dataOff + 2u];
+                float2 perMetre = gSvmData[dataOff + 3u].xy;  // how far x and y move over a metre of wall (0: not known)
                 float3 mortarCol = d0.rgb;
                 float sc = max(d1.x, 0.05);
                 float mSize = max(d1.y, 0.0);
@@ -593,8 +597,21 @@ float4 svmRunGraph(
                 float mx = mSize / brickW;
                 bool isMortar = (fx < mx || fx > 1.0 - mx || fy < my || fy > 1.0 - my);
                 float h = clamp(svmHash31(float3(colIdx, row, 17.3)) + bias * 0.5, 0.0, 1.0);
-                float3 bc = isMortar ? mortarCol : lerp(c1, c2, h);
                 float mFac = isMortar ? 1.0 : 0.0;
+                // The mortar's share of the pixel (the ray cone's width), not a hard line hit or missed; courses and
+                // bricks fade to the wall's mean before they are finer than the pixels (rayConeOctaveWeight, as the
+                // noise's octaves): a far wall drew a plaid of beats (2026-12-23). The Quick view's Brick does the same.
+                float2 foot = gRcFootprint * sc * perMetre;
+                if (foot.x > 0.0 && foot.y > 0.0) {
+                    float wy = rayConeOctaveWeight(foot.y, 1.0 / rowH);
+                    float wx = rayConeOctaveWeight(foot.x, 1.0 / brickW);
+                    if (offset != 0.0) wx = min(wx, wy);  // rows moved along: no upright line runs through them
+                    float openX = lerp(max(1.0 - 2.0 * mx, 0.0), rayConeOpenShare(fx * brickW, brickW, mSize, foot.x), wx);
+                    float openY = lerp(max(1.0 - 2.0 * my, 0.0), rayConeOpenShare(fy * rowH, rowH, mSize, foot.y), wy);
+                    mFac = 1.0 - openX * openY;
+                    h = lerp(saturate(0.5 + bias * 0.5), h, min(wx, wy));
+                }
+                float3 bc = lerp(lerp(c1, c2, h), mortarCol, mFac);
                 res0 = float4(bc, 1.0);
                 res1 = float4(mFac, mFac, mFac, 1.0);
                 break;
@@ -1373,6 +1390,7 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 break;
             }
             case SVM_MAPPING: {
+                if (r1 < SVM_REG_COUNT || r2 < SVM_REG_COUNT || r3 < SVM_REG_COUNT) return false;  // wired: finite differences
                 float3 v = in0 ? rv[r0].xyz : ins.p0.xyz;
                 float3 dt = in0 ? rt[r0].xyz : float3(0.0);
                 float3 db = in0 ? rb[r0].xyz : float3(0.0);

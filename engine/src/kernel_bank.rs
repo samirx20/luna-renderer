@@ -1,0 +1,364 @@
+//! Luna's compute kernels, each compiled once, off the thread that draws.
+//!
+//! A kernel the driver hasn't compiled yet takes it seconds (the path tracer's shade kernels tens of seconds on a busy
+//! laptop), and the first Rendered of a new build needs about thirty: compiled inside the frame, on the window's drawing
+//! thread, they held the whole window for minutes. Here workers compile them. A frame asks for the ones it needs
+//! (`ask`): they go before the ones made ahead (`ahead`), one already being made is waited for and never started again,
+//! and the frame either waits (a render, an agent's look) or is told they aren't ready (the window's view, which keeps its
+//! last picture and asks again).
+//!
+//! Nothing here knows Vulkan: what makes a kernel is a `Maker` (renderer.rs `KernelMaker`), so the order and the waiting
+//! are tested without a card.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Makes one kernel (compiled, or read back from the disk cache) and keeps what it compiled on disk.
+pub trait Maker: Send + Sync + 'static {
+    type Made: Send + 'static;
+    fn make(&self, key: &str) -> Result<Self::Made, String>;
+    /// Compiled before and kept on disk: `make` reads it back in milliseconds.
+    fn on_disk(&self, key: &str) -> bool;
+    /// Made ahead with nobody asking: what it compiled is on disk, the kernel itself is let go.
+    fn discard(&self, made: Self::Made);
+}
+
+/// How long a frame waits for its kernels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Until every one is made.
+    ForAll,
+    /// Only for ones read back from disk, and no longer than `READ_BACK`; one still to compile isn't waited for at all.
+    Never,
+}
+
+/// The longest a frame that doesn't wait stays for kernels already on disk (each reads back in a few ms).
+const READ_BACK: Duration = Duration::from_millis(400);
+/// Workers: the first makes what is asked for and, between, the ones ahead; the second only what is asked for, so a
+/// frame never waits behind a long one made ahead.
+const WORKERS: usize = 2;
+
+struct State<M> {
+    asked: VecDeque<String>,
+    ahead: VecDeque<String>,
+    making: HashSet<String>,
+    /// being made ahead when a frame asked for it: kept, not discarded
+    keep: HashSet<String>,
+    made: HashMap<String, Result<M, String>>,
+    stop: bool,
+}
+
+struct Shared<K: Maker> {
+    state: Mutex<State<K::Made>>,
+    /// something to make, or stop
+    work: Condvar,
+    /// a kernel asked for was made
+    done: Condvar,
+    maker: K,
+}
+
+impl<K: Maker> Shared<K> {
+    fn lock(&self) -> MutexGuard<'_, State<K::Made>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn make(&self, key: &str) -> Result<K::Made, String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.maker.make(key)))
+            .unwrap_or_else(|_| Err(format!("compiling '{key}' panicked")))
+    }
+
+    fn work(&self, takes_ahead: bool) {
+        let mut st = self.lock();
+        loop {
+            if st.stop {
+                return;
+            }
+            let (key, wanted) = if let Some(k) = st.asked.pop_front() {
+                (k, true)
+            } else if takes_ahead && !st.ahead.is_empty() {
+                (st.ahead.pop_front().unwrap_or_default(), false)
+            } else {
+                st = self.work.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            st.making.insert(key.clone());
+            drop(st);
+            // one made ahead that is on disk already has nothing to do
+            let made = if wanted || !self.maker.on_disk(&key) { Some(self.make(&key)) } else { None };
+            st = self.lock();
+            st.making.remove(&key);
+            let kept = st.keep.remove(&key);
+            match made {
+                Some(m) if wanted || kept => {
+                    st.made.insert(key, m);
+                    self.done.notify_all();
+                }
+                Some(Ok(m)) => {
+                    drop(st);
+                    self.maker.discard(m);
+                    st = self.lock();
+                }
+                Some(Err(e)) => eprintln!("[rostrum-rt] kernel '{key}' made ahead: {e}"),
+                // asked for while its file was looked up: made now
+                None if kept => {
+                    st.asked.push_front(key);
+                    self.work.notify_all();
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+pub struct KernelBank<K: Maker> {
+    shared: Arc<Shared<K>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl<K: Maker> KernelBank<K> {
+    /// No worker runs until something is asked for or made ahead.
+    pub fn new(maker: K) -> Self {
+        let state = State {
+            asked: VecDeque::new(),
+            ahead: VecDeque::new(),
+            making: HashSet::new(),
+            keep: HashSet::new(),
+            made: HashMap::new(),
+            stop: false,
+        };
+        let shared = Arc::new(Shared { state: Mutex::new(state), work: Condvar::new(), done: Condvar::new(), maker });
+        Self { shared, workers: vec![] }
+    }
+
+    fn start(&mut self) {
+        while self.workers.len() < WORKERS {
+            let (shared, first) = (Arc::clone(&self.shared), self.workers.is_empty());
+            match std::thread::Builder::new().name("rostrum-rt-kernels".into()).spawn(move || shared.work(first)) {
+                Ok(h) => self.workers.push(h),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] kernel worker: {e}");
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Makes `keys` when nothing is asked for, in this order, so a later frame finds them on disk.
+    pub fn ahead(&mut self, keys: impl IntoIterator<Item = String>) {
+        self.start();
+        let mut st = self.shared.lock();
+        for k in keys {
+            if !st.ahead.contains(&k) && !st.asked.contains(&k) && !st.making.contains(&k) && !st.made.contains_key(&k) {
+                st.ahead.push_back(k);
+            }
+        }
+        self.shared.work.notify_all();
+    }
+
+    /// The kernels `keys`, each asked for once and handed over once, or None: not all made yet (`Wait::Never`); they go
+    /// on being made and the next ask takes them. Err: the first that failed (asked for again, it is tried again).
+    pub fn ask(&mut self, keys: &[String], wait: Wait) -> Result<Option<Vec<(String, K::Made)>>, String> {
+        self.start();
+        let mut each = HashSet::new();
+        let keys: Vec<&String> = keys.iter().filter(|k| each.insert(k.as_str())).collect();
+        if self.workers.is_empty() {
+            // no thread to be had: made here, as a frame that waits
+            return keys.into_iter().map(|k| Ok((k.clone(), self.shared.make(k)?))).collect::<Result<Vec<_>, String>>().map(Some);
+        }
+        let until = match wait {
+            Wait::ForAll => None,
+            Wait::Never if keys.iter().all(|k| self.shared.maker.on_disk(k)) => Some(Instant::now() + READ_BACK),
+            Wait::Never => Some(Instant::now()),
+        };
+        let mut st = self.shared.lock();
+        for &k in &keys {
+            if st.made.contains_key(k) || st.asked.contains(k) {
+                continue;
+            }
+            if st.making.contains(k) {
+                st.keep.insert(k.clone());
+                continue;
+            }
+            st.ahead.retain(|a| a != k);
+            st.asked.push_back(k.clone());
+        }
+        self.shared.work.notify_all();
+        while !keys.iter().all(|k| st.made.contains_key(*k)) {
+            let Some(until) = until else {
+                st = self.shared.done.wait(st).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            st = self.shared.done.wait_timeout(st, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if let Some(k) = keys.iter().find(|k| matches!(st.made.get(**k), Some(Err(_)))) {
+            if let Some(Err(e)) = st.made.remove(*k) {
+                return Err(e);
+            }
+        }
+        Ok(Some(keys.iter().filter_map(|k| Some(((*k).clone(), st.made.remove(*k)?.ok()?))).collect()))
+    }
+
+    /// Stops the workers (the kernel in hand is finished first, and so on disk) and lets go of what nobody took.
+    /// Before the device goes.
+    pub fn stop(&mut self) {
+        {
+            let mut st = self.shared.lock();
+            st.stop = true;
+            st.asked.clear();
+            st.ahead.clear();
+        }
+        self.shared.work.notify_all();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+        let left: Vec<K::Made> = self.shared.lock().made.drain().filter_map(|(_, m)| m.ok()).collect();
+        left.into_iter().for_each(|m| self.shared.maker.discard(m));
+    }
+}
+
+impl<K: Maker> Drop for KernelBank<K> {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A maker that counts, and holds every kernel named "slow…" until it is let go.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<Inner>);
+    #[derive(Default)]
+    struct Inner {
+        made: Mutex<Vec<String>>,
+        disk: Mutex<HashSet<String>>,
+        discarded: Mutex<Vec<String>>,
+        open: Mutex<bool>,
+        opened: Condvar,
+    }
+    impl Fake {
+        fn let_go(&self) {
+            *self.0.open.lock().unwrap() = true;
+            self.0.opened.notify_all();
+        }
+        fn times(&self, key: &str) -> usize {
+            self.0.made.lock().unwrap().iter().filter(|k| *k == key).count()
+        }
+        fn started(&self, key: &str) {
+            while self.times(key) == 0 {
+                std::thread::yield_now();
+            }
+        }
+    }
+    impl Maker for Fake {
+        type Made = String;
+        fn make(&self, key: &str) -> Result<String, String> {
+            self.0.made.lock().unwrap().push(key.into());
+            if key.starts_with("slow") {
+                let mut open = self.0.open.lock().unwrap();
+                while !*open {
+                    open = self.0.opened.wait(open).unwrap();
+                }
+            }
+            if key.starts_with("bad") {
+                return Err(format!("{key} failed"));
+            }
+            self.0.disk.lock().unwrap().insert(key.into());
+            Ok(key.to_uppercase())
+        }
+        fn on_disk(&self, key: &str) -> bool {
+            self.0.disk.lock().unwrap().contains(key)
+        }
+        fn discard(&self, made: String) {
+            self.0.discarded.lock().unwrap().push(made);
+        }
+    }
+
+    fn keys(ks: &[&str]) -> Vec<String> {
+        ks.iter().map(|k| k.to_string()).collect()
+    }
+
+    #[test]
+    fn a_view_is_told_at_once_and_takes_them_when_they_are_made() {
+        let fake = Fake::default();
+        let mut bank = KernelBank::new(fake.clone());
+        let want = keys(&["slow_shade", "refill"]);
+        assert_eq!(bank.ask(&want, Wait::Never), Ok(None), "one still to compile: not waited for");
+        fake.started("slow_shade");
+        assert_eq!(bank.ask(&want, Wait::Never), Ok(None), "asked again meanwhile");
+        fake.let_go();
+        let got = bank.ask(&want, Wait::ForAll).unwrap().unwrap();
+        assert_eq!(got, [("slow_shade".to_string(), "SLOW_SHADE".to_string()), ("refill".into(), "REFILL".into())]);
+        assert_eq!((fake.times("slow_shade"), fake.times("refill")), (1, 1), "each compiled once");
+    }
+
+    #[test]
+    fn a_frame_waits_for_the_one_being_made_ahead_and_never_starts_it_again() {
+        let fake = Fake::default();
+        let mut bank = KernelBank::new(fake.clone());
+        bank.ahead(keys(&["slow_shade"]));
+        fake.started("slow_shade");
+        assert_eq!(bank.ask(&keys(&["slow_shade"]), Wait::Never), Ok(None));
+        fake.let_go();
+        assert_eq!(bank.ask(&keys(&["slow_shade"]), Wait::ForAll).unwrap().unwrap().len(), 1);
+        assert_eq!(fake.times("slow_shade"), 1);
+    }
+
+    #[test]
+    fn what_a_frame_asks_for_is_not_held_up_by_one_made_ahead() {
+        let fake = Fake::default();
+        let mut bank = KernelBank::new(fake.clone());
+        bank.ahead(keys(&["slow_far", "later"]));
+        fake.started("slow_far");
+        assert_eq!(bank.ask(&keys(&["now"]), Wait::ForAll).unwrap().unwrap().len(), 1, "the other worker makes it");
+        assert_eq!(fake.times("later"), 0, "only the first worker makes ahead");
+        fake.let_go();
+    }
+
+    #[test]
+    fn one_on_disk_is_waited_for_a_moment_by_a_view_and_skipped_ahead() {
+        let fake = Fake::default();
+        fake.0.disk.lock().unwrap().insert("kept".into());
+        let mut bank = KernelBank::new(fake.clone());
+        bank.ahead(keys(&["kept", "new"]));
+        fake.started("new");
+        assert_eq!(fake.times("kept"), 0, "made ahead only while it isn't on disk");
+        // (a loaded machine may take longer than the moment it waits: then the next ask has it)
+        while bank.ask(&keys(&["kept"]), Wait::Never).unwrap().is_none() {}
+        assert_eq!(fake.times("kept"), 1);
+    }
+
+    #[test]
+    fn a_failed_one_is_said_and_tried_again_when_asked_again() {
+        let fake = Fake::default();
+        let mut bank = KernelBank::new(fake.clone());
+        for _ in 0..2 {
+            assert_eq!(bank.ask(&keys(&["bad", "good"]), Wait::ForAll), Err("bad failed".into()));
+        }
+        assert_eq!((fake.times("bad"), fake.times("good")), (2, 1));
+    }
+
+    #[test]
+    fn stopping_finishes_the_one_in_hand_and_drops_what_nobody_took() {
+        let fake = Fake::default();
+        let mut bank = KernelBank::new(fake.clone());
+        bank.ahead(keys(&["slow_a", "b"]));
+        fake.started("slow_a");
+        let go = fake.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            go.let_go();
+        });
+        bank.stop();
+        t.join().unwrap();
+        assert!(fake.on_disk("slow_a"), "its work is on disk for the next start");
+        assert_eq!(*fake.0.discarded.lock().unwrap(), ["SLOW_A"]);
+        assert_eq!(fake.times("b"), 0, "the rest wait for the next start");
+    }
+}

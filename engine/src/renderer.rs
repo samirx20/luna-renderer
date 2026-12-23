@@ -5,16 +5,21 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
-use crate::accel::{Blas, Tlas};
-use crate::mem::{GpuBuffer, GpuImage};
+use crate::accel::{no_instance, Blas, Tlas};
+use crate::mem::{changed_runs, put_table, GpuBuffer, GpuImage};
 use crate::oidn::OidnDenoiser;
-use crate::pipeline_cache::{shader_set_hash, PersistentPipelineCache, ShaderFamily};
+use crate::kernel_bank::{KernelBank, Maker, Wait};
+use crate::pipeline_cache::{shader_set_hash, KernelFiles, PersistentPipelineCache};
 use crate::raster::{
     accel_policy, env_key, gl_to_vk_depth_remap, map_pick_elements, pick_frame_plan, pick_size_guard, plan_passes,
     raster_mode_for, ribbon_vertex_count, triangle_world_normal, AccelPolicy, DrawKind,
-    GpuRasterDecal, PickFrame, RasterBindings, RasterCam, RasterDraw, RasterFrame, RasterOptions,
+    GpuRasterDecal, HiddenPlace, PickFrame, RasterBindings, RasterCam, RasterDraw, RasterFrame, RasterOptions,
     RasterState, RasterUniforms, ViewMode, ENV_PREFILTERED, ENV_SHOW_DOME, FLAG_HAS_MASK,
     HOST_FLAGS, MAX_RASTER_LIGHTS, OBJECT_TAG_HAIR, PICK_ID_MASK,
+};
+use crate::scene_geometry::{
+    room_for, same_bytes, too_loose, BlasKey, Change, MaskRun, MeshRange, Room, Scene, SceneGeometry, Stamps, Stream,
+    Want, STREAMS,
 };
 use crate::textures::{create_linear_sampler, GpuTexture};
 use crate::types::*;
@@ -514,65 +519,95 @@ fn rt_extra_pipe_entry(key: &str) -> Option<&'static (&'static str, &'static [u8
     RT_EXTRA_PIPES.iter().find(|e| e.0 == key)
 }
 
-/// Compute pipeline keys belonging to each on-disk prewarm family (never blocking looks on uncached families).
-fn family_pipe_keys(family: ShaderFamily) -> &'static [&'static str] {
-    match family {
-        ShaderFamily::CorePath => &[
-            "wf_refill",
-            "wf_resolve",
-            "wf_intersect",
-            "wf_intersect_opaque",
-            "wf_shade_core",
-            "wf_shade_core_noc",
-            "wf_shade_simple",
-            "wf_shadow",
-            "wf_shadow_opaque",
-            "wf_exit",
-            "wf_sort_count",
-            "wf_sort_prefix",
-            "wf_sort_scatter",
-            "wf_msort_count",
-            "wf_msort_prefix",
-            "wf_msort_scatter",
-            "wf_guide_record",
-            "wf_guide_fit",
-            "oidn_pack",
-            "oidn_unpack",
-        ],
-        ShaderFamily::ExtBsdf => &[
-            "wf_shade_ext",
-            "wf_shade_svm_core8",
-            "wf_shade_svm_fast",
-            "wf_shade_svm_fast16",
-            "wf_shade_svm_fast8",
-            "wf_shade_svm",
-            "wf_shadow_mnee",
-            "caustic_photon_clear",
-            "caustic_photon_trace",
-        ],
-        ShaderFamily::SssHair => &[
-            "wf_shade_svm_sss",
-            "wf_shade_svm_sss16",
-            "wf_shade_svm_sss8",
-            "wf_shade_svm_hair16",
-            "wf_shade_svm_hair8",
-        ],
-        ShaderFamily::AovMedia => &[
-            "wf_intersect_media",
-            "wf_intersect_aov",
-            "wf_intersect_aov_nomedia",
-            "wf_shade_core_aov",
-            "wf_shade_ext_aov",
-            "wf_shade_simple_aov",
-            "wf_shade_svm_aov",
-            "wf_shade_svm_sss8_aov",
-            "wf_shade_svm_sss_aov",
-            "wf_shadow_media",
-            "wf_shadow_aov",
-            "wf_shadow_aov_lean",
-            "wf_exit_aov",
-        ],
-        ShaderFamily::Raster => &[],
+/// The kernels of the live Rendered view (`render_interactive_ex`): its first picture.
+const LIVE_KERNELS: &[&str] = &[
+    "gbuffer", "restir_di_init", "restir_di_temp", "restir_di_spat", "indirect_gi", "hash_cache_resolve", "restir_gi_temp",
+    "restir_gi_spat", "svgf_temporal", "svgf_atrous", "composite",
+];
+
+/// What the path tracer needs next, in the order scenes meet it: a plain scene held still, then glass, textures, skin and
+/// hair, then a render's passes. A kernel in neither list (the spectral ones) is made when a render asks for it.
+const TRACE_KERNELS: &[&str] = &[
+    "wf_refill", "wf_resolve", "wf_intersect_opaque", "wf_sort_count", "wf_sort_prefix", "wf_sort_scatter", "wf_msort_count",
+    "wf_msort_prefix", "wf_msort_scatter", "wf_guide_record", "wf_guide_fit", "oidn_pack", "oidn_unpack", "wf_exit",
+    "wf_shadow_opaque", "wf_shade_core_noc", "wf_shade_svm_core8", "wf_shadow_mnee",
+    "wf_intersect", "wf_shadow", "wf_shade_ext", "wf_shade_svm_fast8", "wf_shade_svm_sss8", "wf_shade_core",
+    "caustic_photon_clear", "caustic_photon_trace", "wf_shade_svm_fast16", "wf_shade_svm_sss16", "wf_shade_svm_fast",
+    "wf_shade_svm_sss", "wf_shade_simple", "wf_shade_svm_hair8", "wf_shade_svm_hair16", "wf_shade_svm", "wf_intersect_media",
+    "wf_shadow_media",
+    "wf_intersect_aov_nomedia", "wf_shadow_aov_lean", "wf_shadow_aov", "wf_exit_aov", "wf_shade_core_aov",
+    "wf_shade_svm_sss8_aov", "wf_shade_ext_aov", "wf_shade_svm_sss_aov", "wf_intersect_aov", "wf_shade_simple_aov",
+    "wf_shade_svm_aov",
+];
+
+/// A kernel's SER build has its compute key with this ending in the bank and on disk.
+const SER_KEY: &str = "_ser";
+
+/// `key`, or its `_af` build (native float atomics) where the device has them and one is embedded.
+fn af_key(key: &str, af: bool) -> String {
+    let of = format!("{key}_af");
+    if af && rt_extra_pipe_entry(&of).is_some() {
+        of
+    } else {
+        key.to_string()
+    }
+}
+
+/// Every kernel worth making ahead on a device, first needed first: LIVE_KERNELS, TRACE_KERNELS as this device takes them.
+fn kernels_in_order(af: bool, ser: bool) -> Vec<String> {
+    let mut out = vec![];
+    for key in LIVE_KERNELS.iter().chain(TRACE_KERNELS) {
+        out.push(af_key(key, af));
+        if ser && crate::ser::has_ser(key) {
+            out.push(format!("{key}{SER_KEY}"));
+        }
+    }
+    out
+}
+
+/// What a frame says when kernels it needs are still being compiled aside and it doesn't wait (`RtRenderer::no_wait`).
+const KERNELS_PENDING: &str = "kernels still being compiled";
+
+/// Makes the path tracer's kernels on the bank's workers, each through its own file of the disk cache.
+pub struct KernelMaker {
+    device: ash::Device,
+    rt: Option<ash::khr::ray_tracing_pipeline::Device>,
+    layout: vk::PipelineLayout,
+    /// hardware ray tracing; else the kernels built over soft_rt.slang's walk (LUNA-NEXT rank 9)
+    hardware: bool,
+    files: KernelFiles,
+}
+
+impl Maker for KernelMaker {
+    type Made = ComputePipeline;
+
+    fn make(&self, key: &str) -> Result<ComputePipeline, String> {
+        self.files.with_cache(&self.device, key, |cache| {
+            if let Some(of) = key.strip_suffix(SER_KEY) {
+                let rt = self.rt.as_ref().ok_or("SER needs VK_KHR_ray_tracing_pipeline (vk_ctx hw_ser)")?;
+                let spv = crate::ser::ser_spv(of).ok_or_else(|| format!("'{of}' has no SER build"))?;
+                let (pipeline, module) = crate::ser::SerShadePipeline::compile(&self.device, rt, cache, self.layout, spv)?;
+                return Ok(ComputePipeline { pipeline, module });
+            }
+            let &(k, hw_spv, entry) = rt_extra_pipe_entry(key).ok_or_else(|| format!("unknown compute pipeline '{key}'"))?;
+            let spv = if self.hardware {
+                hw_spv
+            } else {
+                soft_spv(k).ok_or_else(|| format!("compute pipeline '{key}' has no soft ray tracing build"))?
+            };
+            ComputePipeline::compile(&self.device, cache, self.layout, spv, entry)
+        })
+    }
+
+    fn on_disk(&self, key: &str) -> bool {
+        self.files.has(key)
+    }
+
+    fn discard(&self, made: ComputePipeline) {
+        unsafe {
+            self.device.destroy_pipeline(made.pipeline, None);
+            self.device.destroy_shader_module(made.module, None);
+        }
     }
 }
 
@@ -688,6 +723,21 @@ fn interactive_path_cap(total_vram_bytes: u64, gpu_oidn: bool) -> u64 {
         VP_PATHS_LARGE_GPU
     }
 }
+/// The longest one batch of a final should hold the GPU. Windows resets a GPU that one piece of work holds for 2 s: a
+/// batch of 14 steps over 2.8 M paths on a heavy scene (a 4 M triangle knitted throw, glass) did (2026-12-22,
+/// VK_ERROR_DEVICE_LOST), so a final's batches are sized by the time the last one took, not by the pool alone.
+const WF_BATCH_TARGET_MS: f64 = 250.0;
+/// A final's first batch: nothing has been timed yet.
+const WF_FIRST_STEPS: u32 = 2;
+
+/// Path steps for the next batch when one of `steps` took `ms`: as many as fit WF_BATCH_TARGET_MS, at most twice as
+/// many as that one (later steps can be heavier than the ones timed), 1 to `most`.
+fn wf_next_steps(steps: u32, ms: f64, most: u32) -> u32 {
+    let steps = steps.max(1);
+    let fit = WF_BATCH_TARGET_MS * steps as f64 / ms.max(0.01);
+    (fit as u32).min(steps * 2).clamp(1, most.max(1))
+}
+
 /// Wave 24: the path state is two parallel arrays in wf_state_buf: gWfRay (48 B per slot: origin, direction, pdf,
 /// flags, throughput, pixel, sample, step, ray cone; all csWfIntersect reads on a plain hit) at offset 0 and gWfAcc
 /// (48 B: radiance sums, emission, guides, first-surface fractions) at wf_state_split(pool).0.
@@ -1041,11 +1091,29 @@ fn shade_route_bits_u32(materials: &[GpuMaterial], mat_id: u32) -> u32 {
     bits
 }
 
+/// What Luna Raster cuts a mesh's pixels away with in its shadow maps and its picks: the opacity, the cut-out and the
+/// program that may drive them.
+fn cutout_key(m: &GpuMaterial) -> [u32; 7] {
+    [
+        m.base_color_alpha[3].to_bits(),
+        m.sheen_params[2].to_bits(),
+        m.tex_ids1[1],
+        m.tex_ids1[2] & 2,
+        m.udim_tables[0],
+        m.svm_span[0],
+        m.svm_span[1],
+    ]
+}
+
+/// Whether `perf-info` lines are printed (ROSTRUM_PERF).
+fn perf_info_on() -> bool {
+    std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off"))
+}
+
 fn pack_instance_nr2_w(uv1_off_plus_1: u32, route_bits: u32) -> f32 {
     f32::from_bits((uv1_off_plus_1 << 4) | (route_bits & 0xF))
 }
 
-/// LUNA-NEXT rank 6: true when some vertex moves more than `eps` between shutter open and close.
 /// LUNA-NEXT rank 14: what an opacity micromap bake of a material depends on: alpha texture, threshold, alpha
 /// factor, grey-alpha bit, and 1 = no transmission (a bake is only made then).
 fn omm_material_key(m: &GpuMaterial) -> [u32; 5] {
@@ -1058,15 +1126,44 @@ fn omm_material_key(m: &GpuMaterial) -> [u32; 5] {
     ]
 }
 
-/// A cut-out range's BLAS over its opacity micromap (omm.rs bake): the micromap (None when every triangle took a
-/// special index) is returned to be kept as long as the BLAS; the per-triangle index buffer is only a build input.
+/// What the opacity micromap of a cut-out mesh was baked from besides its geometry: the same, and its BLAS stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct OmmKey {
+    material: [u32; 5],
+    /// the alpha texture's coverage grid (RtRenderer::texture_coverage's serial: a released slot takes another picture)
+    coverage: u64,
+    per_triangle_only: bool,
+}
+
+/// What a BLAS was built from, whole: its geometry and, for a cut-out's, what its micromap was baked from.
+type BlasMade = (BlasKey, Option<OmmKey>);
+
+/// The BLASes a scene's ranges need, each once: a range of each, and each range's (its index among them).
+fn blases_of(keys: &[BlasMade]) -> (Vec<usize>, Vec<usize>) {
+    let mut at: HashMap<BlasMade, usize> = HashMap::with_capacity(keys.len());
+    let mut first = Vec::new();
+    let of = keys
+        .iter()
+        .enumerate()
+        .map(|(ri, k)| {
+            *at.entry(*k).or_insert_with(|| {
+                first.push(ri);
+                first.len() - 1
+            })
+        })
+        .collect();
+    (first, of)
+}
+
+/// A cut-out range's BLAS over its opacity micromap (omm.rs bake), which it owns (none when every triangle took a
+/// special index); the per-triangle index buffer is only a build input.
 fn build_omm_blas(
     ctx: &VkContext,
     vb_addr: vk::DeviceAddress,
     ib_addr: vk::DeviceAddress,
     r: &MeshRange,
     bake: &crate::omm::Bake,
-) -> Result<(Blas, Option<crate::accel::Micromap>), String> {
+) -> Result<Blas, String> {
     let map = if bake.triangles.is_empty() { None } else { Some(crate::accel::Micromap::build(ctx, bake)?) };
     let index = match GpuBuffer::new_device_from_bytes(
         ctx,
@@ -1095,7 +1192,7 @@ fn build_omm_blas(
     );
     index.destroy(ctx);
     match built {
-        Ok(b) => Ok((b, map)),
+        Ok(b) => Ok(Blas { cutout: true, micromap: map, ..b }),
         Err(e) => {
             if let Some(m) = map {
                 m.destroy(ctx);
@@ -1105,6 +1202,7 @@ fn build_omm_blas(
     }
 }
 
+/// LUNA-NEXT rank 6: true when some vertex moves more than `eps` between shutter open and close.
 pub fn deform_is_moving(p0: &[[f32; 3]], p1: &[[f32; 3]], eps: f32) -> bool {
     p0.iter().zip(p1.iter()).any(|(a, b)| (0..3).any(|k| (a[k] - b[k]).abs() > eps))
 }
@@ -1206,37 +1304,256 @@ fn commit_rendered_transforms<'a>(meshes: impl IntoIterator<Item = &'a mut MeshC
     any
 }
 
-/// One mesh's slice of the shared vertex / index arenas, in upload order (= instance order).
-#[derive(Clone, Copy, Debug)]
-struct MeshRange {
-    mesh_id: u64,
-    v_off: u32,
-    v_cnt: u32,
-    i_off: u32,
-    tri_cnt: u32,
-    uv1_off_plus_1: u32,
-    opaque: bool,
-    ray_mask: u8,
-    mat_id: u32,
-    obj_id: u32,
-    disp_col: [f32; 3],
-    /// Hair / curves (object id tag): raster draws its segments as ribbons, not its prism tubes.
-    hair: bool,
-    /// Curves / points carrying authored per-curve or per-point colour (INST_FLAG_PRIM_COLOR).
-    prim_color: bool,
-    /// LUNA-NEXT rank 5: the path tracer traces this mesh's analytic segments instead of its tubes (None = tubes).
-    curve: Option<CurveRange>,
+/// Brings the geometry buffers to `change`: a buffer that is full or keeps too much empty is laid out again (`spare`:
+/// with room to grow, as much as the card can give; else the exact size), and only what changed is written. Returns the
+/// bytes written. `kept` tells which BLASes are there already. The caller has the device idle.
+///
+/// LUNA-NEXT rank 4 (out-of-core geometry): new buffers which, with their BLASes and the render's floor (paths, texture
+/// pool, reserve), don't fit the card go to system RAM the GPU reads over PCIe, so a 4 GB card renders the scene; the
+/// BLASes, the path pool and the texture pool keep the VRAM. They come back to the card once it has the room.
+fn write_geometry(
+    ctx: &VkContext,
+    geometry: &mut SceneGeometry,
+    scene: &Scene,
+    change: &mut Change,
+    kept: &dyn Fn(&BlasKey) -> bool,
+    bufs: &mut [Option<GpuBuffer>; STREAMS],
+    spare: bool,
+) -> Result<u64, String> {
+    use crate::vram_budget::{geometry_place, render_floor_bytes, GeoInputs, GeoPlace, BLAS_BYTES_PER_TRI};
+    let rt = ctx.supports_rt;
+    let mut renew: Vec<Stream> = Vec::new();
+    for s in Stream::ALL {
+        let k = s as usize;
+        let need = change.need(s) * s.unit();
+        if need == 0 {
+            if let Some(old) = bufs[k].take() {
+                old.destroy(ctx);
+            }
+            geometry.rooms[k] = Room::default();
+            change.full[k] = false;
+            continue;
+        }
+        match bufs[k].as_ref().map(|b| b.size) {
+            Some(size) if !too_loose(size, need) && !change.full[k] => {}
+            // its gaps are too small for what came: packed again where it is, while that leaves some room
+            Some(size) if !too_loose(size, need) && need + need / 64 <= size => {
+                geometry.lay_out(s, (size / s.unit()) as u32, change);
+            }
+            _ => renew.push(s),
+        }
+    }
+    // a curve BLAS holds a box a segment
+    let triangles = geometry.primitives_without(scene, change, kept);
+    let forced = match std::env::var("ROSTRUM_RT_GEO_HOST").ok().as_deref() {
+        Some("1") => Some(GeoPlace::Host),
+        Some("0") => Some(GeoPlace::Device),
+        _ => None,
+    };
+    let place = |arena_bytes: u64| {
+        geometry_place(&GeoInputs {
+            total_vram: ctx.total_vram_bytes,
+            free_headroom: ctx.vram_free_headroom(),
+            arena_bytes,
+            triangles,
+            host_free: ctx.host_heap_free(),
+            forced,
+        })
+    };
+    let arena = |c: &Change, l: &[Stream]| -> u64 { l.iter().map(|s| c.need(*s) * s.unit()).sum() };
+    let in_ram: Vec<Stream> = Stream::ALL
+        .into_iter()
+        .filter(|s| !renew.contains(s) && bufs[*s as usize].as_ref().is_some_and(|b| !b.mapped.is_null()))
+        .collect();
+    if !in_ram.is_empty() && place(arena(change, &in_ram)) == GeoPlace::Device {
+        renew.extend(in_ram);
+    }
+    for &s in &renew {
+        if let Some(old) = bufs[s as usize].take() {
+            old.destroy(ctx);
+        }
+    }
+    if !renew.is_empty() {
+        let arena_bytes = arena(change, &renew);
+        let mut on_host = place(arena_bytes) == GeoPlace::Host;
+        if on_host {
+            eprintln!("[rostrum-rt] geometry arena {} MiB in system RAM (scene bigger than the card's budget)", arena_bytes >> 20);
+        }
+        let mut left = match (spare, on_host) {
+            (false, _) => 0,
+            (true, true) => ctx.host_heap_free().saturating_sub(arena_bytes + arena_bytes / 2),
+            (true, false) => {
+                let new: u64 = renew.iter().map(|s| change.need(*s) * s.unit()).sum();
+                ctx.vram_free_headroom()
+                    .saturating_sub(new + triangles * BLAS_BYTES_PER_TRI + render_floor_bytes(ctx.total_vram_bytes))
+            }
+        };
+        for s in renew {
+            let need = change.need(s) * s.unit();
+            // BLAS build inputs (and their device addresses) only where a BLAS can exist.
+            let input = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+            let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
+            let (usage, bda, reach) = match s {
+                Stream::Vertices | Stream::Indices if rt => (storage | input, true, ctx.max_storage_buffer_range),
+                _ => (storage, false, ctx.max_storage_buffer_range),
+            };
+            let cap = room_for(need, left, reach) / s.unit();
+            let size = cap * s.unit();
+            left = left.saturating_sub(size - need);
+            let mut made = None;
+            if on_host {
+                match GpuBuffer::new_host(ctx, size, usage, bda) {
+                    Ok(b) => made = Some(b),
+                    Err(e) => {
+                        eprintln!("[rostrum-rt] geometry in system RAM failed ({e}); on the card instead");
+                        on_host = false;
+                    }
+                }
+            }
+            let b = match made {
+                Some(b) => b,
+                None => {
+                    let usage = usage | vk::BufferUsageFlags::TRANSFER_DST;
+                    GpuBuffer::new(ctx, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, bda)?
+                }
+            };
+            // in its place as soon as it is made: a scene too big for the card's memory gives back what it took
+            bufs[s as usize] = Some(b);
+            geometry.lay_out(s, cap as u32, change);
+        }
+    }
+    let mut written = 0u64;
+    for s in Stream::ALL {
+        let Some(b) = &bufs[s as usize] else { continue };
+        let runs: Vec<_> = change.write[s as usize].iter().map(|&key| geometry.bytes(scene, s, key)).collect();
+        written += runs.iter().map(|(_, r)| r.len() as u64).sum::<u64>();
+        b.write_runs(ctx, &runs)?;
+    }
+    Ok(written)
 }
 
-/// A curves mesh's slice of the curve arenas (curves.rs build_inputs).
-#[derive(Clone, Copy, Debug)]
-struct CurveRange {
-    path: crate::curves::CurvePath,
-    /// first segment in gCvSegments (the instance's displayColor.w) and how many (= BLAS primitives)
-    seg_off: u32,
-    seg_cnt: u32,
-    /// first f32 of its BLAS build input in curve_build_buf (16-byte aligned)
-    build_off: u32,
+/// What `instance_lists` reads of the scene.
+pub struct InstanceScene<'a> {
+    pub ranges: &'a [MeshRange],
+    /// the only range is the empty scene's triangle
+    pub placeholder: bool,
+    pub meshes: &'a HashMap<u64, MeshCpu>,
+    pub materials: &'a [GpuMaterial],
+    pub links: &'a HashMap<u64, [u32; 4]>,
+    /// how many slots there are (SceneGeometry::slot_count)
+    pub slots: u32,
+}
+
+/// gInstances (each range's in its own slots, zero where a slot is free), their TLAS instances when the BLAS addresses are given
+/// (parallel to the ranges; `flags_of` tells their flags from the range's opaque flag and its BLAS), and the raster
+/// pass's draws.
+pub fn instance_lists(
+    scene: &InstanceScene,
+    blas_addrs: Option<&[vk::DeviceAddress]>,
+    flags_of: &dyn Fn(bool, vk::DeviceAddress) -> vk::GeometryInstanceFlagsKHR,
+) -> (Vec<GpuInstance>, Vec<vk::AccelerationStructureInstanceKHR>, Vec<RasterDraw>) {
+    let mut gpu_instances: Vec<GpuInstance> = vec![GpuInstance::default(); scene.slots as usize];
+    let mut vk_instances: Vec<vk::AccelerationStructureInstanceKHR> =
+        if blas_addrs.is_some() { (0..scene.slots).map(no_instance).collect() } else { Vec::new() };
+    let mut draws: Vec<RasterDraw> = Vec::new();
+    let identity = [Mat4::IDENTITY];
+    for (ri, r) in scene.ranges.iter().enumerate() {
+        let (xforms, prev_xforms): (&[Mat4], &[Mat4]) = if scene.placeholder {
+            (&identity[..], &identity[..])
+        } else {
+            let Some(m) = scene.meshes.get(&r.mesh_id) else { continue };
+            let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
+            (&m.transforms[..], &prev[..])
+        };
+        let first_instance = r.inst_off;
+        let placed = xforms.len().min(r.inst_cnt as usize);
+        let safe_mat = if (r.mat_id as usize) < scene.materials.len() { r.mat_id } else { 0 };
+        for (j, (xf, pxf)) in xforms.iter().zip(prev_xforms.iter()).take(placed).enumerate() {
+            let row_mat = xf.transpose();
+            let r0 = row_mat.x_axis.to_array();
+            let r1 = row_mat.y_axis.to_array();
+            let r2 = row_mat.z_axis.to_array();
+
+            let prow_mat = pxf.transpose();
+            let pr0 = prow_mat.x_axis.to_array();
+            let pr1 = prow_mat.y_axis.to_array();
+            let pr2 = prow_mat.z_axis.to_array();
+
+            let nmat = Mat3::from_mat4(*xf).inverse().transpose();
+            let nr = nmat.transpose();
+            let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
+            let nr0 = [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow];
+            let inst_flags = (if r.curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
+                | (if r.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 });
+            let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, inst_flags as f32];
+            let nr2 = [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.uv1_off_plus_1, shade_route_bits_u32(scene.materials, safe_mat))];
+
+            let inst_idx = first_instance + j as u32;
+            gpu_instances[inst_idx as usize] = GpuInstance {
+                vertex_offset: r.v_off,
+                index_offset: r.i_off,
+                material_index: safe_mat,
+                object_id: r.obj_id,
+                model_row0: r0,
+                model_row1: r1,
+                model_row2: r2,
+                prev_model_row0: pr0,
+                prev_model_row1: pr1,
+                prev_model_row2: pr2,
+                normal_row0: nr0,
+                normal_row1: nr1,
+                normal_row2: nr2,
+                // a curves instance: its first segment in gCvSegments (common.slang instCurveBase)
+                display_color: [r.disp_col[0], r.disp_col[1], r.disp_col[2], r.strand_base()],
+                link_masks: scene.links.get(&r.mesh_id).copied().unwrap_or(LINK_ALL),
+            };
+
+            if let Some(addrs) = blas_addrs {
+                let mut matrix = [0.0f32; 12];
+                matrix[0..4].copy_from_slice(&r0);
+                matrix[4..8].copy_from_slice(&r1);
+                matrix[8..12].copy_from_slice(&r2);
+                let flags = flags_of(r.opaque, addrs[ri]);
+                vk_instances[inst_idx as usize] = vk::AccelerationStructureInstanceKHR {
+                    transform: vk::TransformMatrixKHR { matrix },
+                    instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, r.ray_mask),
+                    instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
+                        0,
+                        flags.as_raw() as u8,
+                    ),
+                    acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
+                        device_handle: addrs[ri],
+                    },
+                };
+            }
+        }
+        // Raster draws camera-visible meshes; the empty scene's placeholder is not drawn. Hair / curves: their
+        // segments as camera-facing ribbons (raster.slang vsRibbon), 6 vertices a segment.
+        // A mesh no camera sees that still casts (rostrumRayVisibility: shadow without camera) is drawn into
+        // Luna Raster's shadow maps alone (DrawKind::ShadowOnly), as Luna Path's shadow rays still meet it.
+        let shadow_only = !r.hair && (r.ray_mask & 1) == 0 && (r.ray_mask & 2) != 0;
+        if !scene.placeholder && ((r.ray_mask & 1) != 0 || shadow_only) {
+            let (kind, vertex_count) = if let Some(s) = r.strands {
+                (DrawKind::Ribbon, ribbon_vertex_count(s.seg_cnt, s.steps))
+            } else if shadow_only {
+                (DrawKind::ShadowOnly, r.tri_cnt * 3)
+            } else {
+                (DrawKind::Mesh, r.tri_cnt * 3)
+            };
+            draws.push(RasterDraw {
+                object_id: r.obj_id,
+                first_instance,
+                from: 0,
+                instance_count: placed as u32,
+                vertex_count,
+                segments: r.strands.map_or(0, |s| s.seg_cnt),
+                material: safe_mat,
+                front: false,
+                kind,
+            });
+        }
+    }
+    (gpu_instances, vk_instances, draws)
 }
 
 /// GpuInstance.normal_row1[3] bit of a curves instance (common.slang INST_FLAG_CURVES); its segments start at
@@ -1256,6 +1573,8 @@ pub const ATTR_DATA_BIND: u32 = 83;
 struct MeshPrimvarsCpu {
     descs: Vec<crate::types::RtMeshPrimvarDesc>,
     data: Vec<[f32; 4]>,
+    /// a number of its own (Stamps::fresh): where it is written already, it stays
+    stamp: u64,
 }
 
 struct FrameTargets {
@@ -1545,14 +1864,20 @@ impl ComputePipeline {
         Self { pipeline: vk::Pipeline::null(), module: vk::ShaderModule::null() }
     }
 
+    /// A pipeline of the renderer's own cache (`ctx.pipeline_cache`).
     pub fn new(ctx: &VkContext, layout: vk::PipelineLayout, spv_bytes: &[u8], entry: &str) -> Result<Self, String> {
+        let _cache_guard = ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
+        Self::compile(&ctx.device, ctx.pipeline_cache, layout, spv_bytes, entry)
+    }
+
+    fn compile(device: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, spv_bytes: &[u8], entry: &str) -> Result<Self, String> {
         assert_eq!(spv_bytes.len() % 4, 0, "SPIR-V byte length must be multiple of 4");
         let words: Vec<u32> = spv_bytes
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
         let mod_ci = vk::ShaderModuleCreateInfo::default().code(&words);
-        let module = unsafe { ctx.device.create_shader_module(&mod_ci, None) }
+        let module = unsafe { device.create_shader_module(&mod_ci, None) }
             .map_err(|e| format!("create_shader_module({entry}): {e}"))?;
         let entry_c = CString::new(entry).unwrap();
         let stage = vk::PipelineShaderStageCreateInfo::default()
@@ -1562,12 +1887,13 @@ impl ComputePipeline {
         let ci = [vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(layout)];
-        let pipeline = {
-            let _cache_guard = ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe { ctx.device.create_compute_pipelines(ctx.pipeline_cache, &ci, None) }
-                .map_err(|(_, e)| format!("create_compute_pipelines({entry}): {e}"))?[0]
-        };
-        Ok(Self { pipeline, module })
+        match unsafe { device.create_compute_pipelines(cache, &ci, None) } {
+            Ok(p) => Ok(Self { pipeline: p[0], module }),
+            Err((_, e)) => {
+                unsafe { device.destroy_shader_module(module, None) };
+                Err(format!("create_compute_pipelines({entry}): {e}"))
+            }
+        }
     }
 
     pub fn destroy(self, ctx: &VkContext) {
@@ -1910,6 +2236,46 @@ impl TemporalDenoiser {
     }
 }
 
+/// A dome picture taken out of use and kept (RtRenderer::set_dome_kept): its pixels and importance table on the card.
+struct KeptDome {
+    key: u64,
+    tex: GpuTexture,
+    cdf: GpuBuffer,
+    w: u32,
+    h: u32,
+}
+
+impl KeptDome {
+    fn bytes(&self) -> u64 {
+        u64::from(self.w) * u64::from(self.h) * 16
+    }
+
+    fn destroy(self, ctx: &VkContext) {
+        self.tex.destroy(ctx);
+        self.cdf.destroy(ctx);
+    }
+}
+
+/// Whether the kept dome pictures (their bytes, oldest first) are more than is held: two, 160 MB together (a 4K sky and
+/// the studio's). A bigger one is read again from the disk cache instead.
+fn kept_domes_too_many(bytes: &[u64]) -> bool {
+    bytes.len() > 2 || bytes.iter().sum::<u64>() > 160 << 20
+}
+
+#[cfg(test)]
+mod kept_dome_tests {
+    use super::kept_domes_too_many;
+
+    #[test]
+    fn a_4k_sky_and_the_studio_are_kept_an_8k_one_is_not() {
+        let px = |w: u64| w * (w / 2) * 16;
+        assert!(!kept_domes_too_many(&[]));
+        assert!(!kept_domes_too_many(&[px(4096), px(1024)]));
+        assert!(kept_domes_too_many(&[px(8192)]));
+        assert!(kept_domes_too_many(&[px(1024), px(1024), px(1024)]));
+    }
+}
+
 pub struct RtRenderer {
     pub ctx: VkContext,
     pub sampler: vk::Sampler,
@@ -1965,18 +2331,21 @@ pub struct RtRenderer {
     pub dome_intensity: f32,
     pub dome_rot_rad: f32,
     pub dome_visible: bool,
+    /// The name the host gave the dome picture in use (rt_keep_dome: its file's stamp), 0 = none: freed when replaced.
+    dome_key: u64,
+    /// Named dome pictures taken out of use, newest last (set_dome_kept puts one back without reading it again): the
+    /// view goes between the scene's sky and Material's studio, a split view several times a picture.
+    dome_kept: Vec<KeptDome>,
 
     // Compiled scene buffers & AS
     pub vertex_buf: Option<GpuBuffer>,
     pub uv1_buf: Option<GpuBuffer>,
     pub uv1_sets: HashMap<u64, Vec<[f32; 2]>>,
     /// LUNA-NEXT rank 5: hair / curves meshes' analytic segments (rt_set_mesh_curves), object space.
-    pub mesh_curves: HashMap<u64, Vec<crate::curves::GpuCurveSegment>>,
+    pub mesh_curves: HashMap<u64, Arc<crate::curves::SharedSegments>>,
     /// gCvSegments (common.slang, CURVE_SEG_BIND): every curve range's segments (its linear pieces on the
     /// hardware path); None = no curves (the dummy is bound).
     pub curve_buf: Option<GpuBuffer>,
-    /// The curve BLASes' build input: AABBs (analytic) or (xyz, radius) vertex pairs (swept spheres), f32s.
-    pub curve_build_buf: Option<GpuBuffer>,
     pub index_buf: Option<GpuBuffer>,
     pub instance_buf: Option<GpuBuffer>,
     pub material_buf: Option<GpuBuffer>,
@@ -1997,6 +2366,17 @@ pub struct RtRenderer {
     pub materials_dirty: bool,
     pub lights_dirty: bool,
     pub svm_dirty: bool,
+    /// What material_buf / svm_nodes_buf / svm_data_buf / attr_table_buf hold (mem.rs put_table writes the difference).
+    material_held: Vec<GpuMaterial>,
+    svm_nodes_held: Vec<SvmNode>,
+    svm_data_held: Vec<[f32; 4]>,
+    attr_table_held: Vec<[u32; 4]>,
+    /// Where each mesh's primvars lie in attr_data_buf (float4s), a place of its own as its geometry has.
+    attr_room: Room,
+    /// A material edit changed what cuts pixels away (cutout_key): the shadow maps and picks are drawn again.
+    cutouts_dirty: bool,
+    /// The emissive meshes the light tree was built with (emissive_key).
+    lit_by: Option<Vec<u32>>,
     pub descriptors_dirty: bool,
 
     // Shader VM (SVM bytecode nodes + constant/ramp/UDIM data)
@@ -2117,11 +2497,14 @@ pub struct RtRenderer {
     oidn_prewarm: Option<std::thread::JoinHandle<Result<OidnDenoiser, String>>>,
     /// Per-frame GPU / host phase timings returned by `rt_get_frame_timings`.
     pub last_timings: RtFrameTimings,
-    /// Stop flag and worker handle for background per-family pipeline cache prewarming.
-    prewarm_stop: Arc<AtomicBool>,
-    prewarm_thread: Option<std::thread::JoinHandle<()>>,
-    /// Completed per-family `VkPipelineCache` handles (raw u64) queued by the prewarm thread for main-thread merge.
-    pending_prewarm_caches: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// The workers that compile the path tracer's kernels (`extra_pipes`, `ser_pipes`), each once.
+    kernels: KernelBank<KernelMaker>,
+    /// The live view's frames never wait for a kernel still to compile (`rt_set_no_wait`: the window's drawing thread).
+    pub no_wait: bool,
+    /// The last frame drew nothing because of that: ask again (`rt_kernels_pending`).
+    pub kernels_pending: bool,
+    /// The frame before this one was refused so (its lines on stderr are said once, not at each ask).
+    pub kernels_again: bool,
 
     // Native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction (lazy-loaded when ROSTRUM_RT_DLSS_RR=1)
     pub dlss_rr: Option<crate::dlss_rr::DlssRrState>,
@@ -2348,6 +2731,10 @@ pub struct RtRenderer {
     /// Object ids (`& PICK_ID_MASK`, sorted, deduplicated) render_raster leaves out: set only while
     /// pick_prepare_hiding draws its pick frame.
     pick_hidden: Vec<u32>,
+    /// The same for single items of a mesh several share (sorted).
+    pick_hidden_places: Vec<HiddenPlace>,
+    /// The items the view shows In front (rt_set_raster_front): object ids and places as pick_hidden's.
+    raster_front: (Vec<u32>, Vec<HiddenPlace>),
     /// A pick-only raster frame is being drawn (pick_prepare_hiding): it fills the pick target and depth only, never
     /// the presentation images (they may hold a shared picture the view hasn't taken yet, or the path tracer's).
     pick_frame: bool,
@@ -2376,6 +2763,24 @@ pub struct RtRenderer {
     dome_serial: u64,
     /// Slices of vertex_buf / index_buf per mesh (instance order), kept for a deferred BLAS build.
     scene_ranges: Vec<MeshRange>,
+    /// Where each mesh lies in the geometry buffers, and what of it is written there (upload_scene_geometry).
+    geometry: SceneGeometry,
+    /// A number per mesh for what its geometry holds: the same number, nothing to write and the BLAS stays.
+    stamps: Stamps,
+    /// What instance_buf holds (put_instances writes the difference; empty: unknown).
+    instance_held: Vec<GpuInstance>,
+    /// A TLAS out of use while the scene is uploaded, for the next build to build in (Tlas::build).
+    tlas_kept: Option<Tlas>,
+    /// Each range's BLAS in `blases` (ranges of one shape have the same), and what it was built from (parallel to
+    /// `scene_ranges`).
+    blas_at: Vec<usize>,
+    blas_keys: Vec<BlasMade>,
+    /// BLASes no range has now, for the next build to take back when a mesh of their shape is drawn (build_accel).
+    kept_blases: HashMap<BlasMade, Blas>,
+    /// The soft path's tree of each mesh, with the stamp of the triangles it was built from (build_soft_accel).
+    soft_blases: HashMap<u64, crate::cwbvh::BlasBlock>,
+    /// A number per clay mask (set_mesh_mask_shade), so raster's mask buffer takes only the changed ones.
+    mask_stamps: HashMap<u64, u64>,
     /// Luna M5 Slice E: per mesh, each instance's shutter-open / shutter-close transform (row-major 3x4), from
     /// rt_set_mesh_motion_transforms. Used only while `motion_slices > 1`.
     mesh_motion: HashMap<u64, Vec<crate::accel::MotionTransformPair>>,
@@ -2391,13 +2796,11 @@ pub struct RtRenderer {
     attr_bufs_dirty: bool,
     /// LUNA-NEXT rank 14: the alpha coverage grid of each texture the host added with its pixels (lib.rs
     /// rt_add_texture_*; not the disk-cached ones), what opacity micromaps are baked from (omm.rs).
-    texture_coverage: HashMap<u32, Arc<crate::omm::Coverage>>,
-    /// The micromaps the current BLASes are built over (build_accel); destroyed with them (destroy_accel).
-    omm_maps: Vec<crate::accel::Micromap>,
+    /// With a serial of its own each, as a slot is used again (OmmKey).
+    texture_coverage: HashMap<u32, (u64, Arc<crate::omm::Coverage>)>,
+    coverage_serial: u64,
     /// The BLASes built with a micromap: their instances drop FORCE_NO_OPAQUE, which would override its states.
     omm_blases: HashSet<vk::DeviceAddress>,
-    /// (material, omm_material_key) of every baked range: a material edit that changes one rebuilds (upload_materials).
-    omm_keys: Vec<(u32, [u32; 5])>,
     /// Luna M5 Slice E: time slices per wavefront render (1 = no in-engine motion blur; rt_set_motion_slices).
     motion_slices: u32,
     /// The only range is the empty scene's placeholder triangle (Vulkan needs a non-empty TLAS); raster skips it.
@@ -2443,33 +2846,37 @@ impl RtRenderer {
         Self::with_context(VkContext::new_for_device(index)?, false)
     }
 
-    /// Compile every RT_EXTRA_PIPES entry in `keys` that is not made yet (on the host, before any command buffer
-    /// is recorded), then write the driver's pipeline cache to disk once if anything was compiled.
+    /// Every RT_EXTRA_PIPES entry in `keys` made (before any command buffer is recorded): the ones not made yet from the
+    /// kernel bank, which this frame waits for, or, a window's, not (`no_wait`): then `kernels_pending` and an error that
+    /// only says to ask again.
     pub fn ensure_extra_pipes(&mut self, keys: &[&str]) -> Result<(), String> {
-        self.merge_prewarm_caches();
+        let missing: Vec<String> = keys.iter().filter(|k| !self.extra_pipes.contains_key(**k)).map(|k| k.to_string()).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
         let t_shader = std::time::Instant::now();
-        let mut compiled = false;
-        for &key in keys {
-            if self.extra_pipes.contains_key(key) {
-                continue;
-            }
-            let &(k, hw_spv, entry) =
-                rt_extra_pipe_entry(key).ok_or_else(|| format!("unknown compute pipeline '{key}'"))?;
-            // without hardware RT: the same kernel built over soft_rt.slang's walk (LUNA-NEXT rank 9)
-            let spv = if self.ctx.supports_rt {
-                hw_spv
-            } else {
-                soft_spv(k).ok_or_else(|| format!("compute pipeline '{key}' has no soft ray tracing build"))?
-            };
-            let pipe = ComputePipeline::new(&self.ctx, self.pipe_layout, spv, entry)?;
-            self.extra_pipes.insert(k.to_string(), pipe);
-            compiled = true;
-        }
-        if compiled {
-            self.pipeline_cache_store.save(&self.ctx);
-            self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
-        }
+        let wait = self.kernel_wait();
+        let made = self.kernels.ask(&missing, wait);
+        self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
+        let Some(made) = made? else {
+            self.kernels_pending = true;
+            return Err(KERNELS_PENDING.into());
+        };
+        self.extra_pipes.extend(made);
         Ok(())
+    }
+
+    fn kernel_wait(&self) -> Wait {
+        if self.no_wait && self.wf_interactive { Wait::Never } else { Wait::ForAll }
+    }
+
+    /// The window opened: what a view and then a render will need is compiled now, a kernel at a time behind whatever a
+    /// frame asks for. One already on disk costs nothing.
+    pub fn kernels_ahead(&mut self) {
+        if std::env::var("ROSTRUM_RT_NO_PREWARM").is_ok_and(|v| !matches!(v.trim(), "" | "0")) || self.pipeline_cache_store.dir.is_none() {
+            return;
+        }
+        self.kernels.ahead(kernels_in_order(self.ctx.supports_atomic_float_add, self.ctx.hw_ser));
     }
 
     /// The RT_EXTRA_PIPES pipeline `key`, compiled on first use.
@@ -2482,23 +2889,43 @@ impl RtRenderer {
     /// without hardware SER (vk_ctx `hw_ser`), for a kernel with no SER variant, or when its pipeline failed to build
     /// (said once; the queue then shades on compute with the software sorts, as before).
     pub fn ser_pipe(&mut self, key: &str) -> Option<crate::ser::SerLaunch> {
+        self.ensure_ser_pipes(&[key]).ok()?;
+        self.ser_pipes.get(key)?.as_ref().map(|p| p.launch())
+    }
+
+    /// The SER builds of `keys` made, as `ensure_extra_pipes` makes the compute ones (nothing without hardware SER).
+    fn ensure_ser_pipes(&mut self, keys: &[&str]) -> Result<(), String> {
         if !self.ctx.hw_ser {
-            return None;
+            return Ok(());
         }
-        self.merge_prewarm_caches();
-        let spv = crate::ser::ser_spv(key)?;
-        if !self.ser_pipes.contains_key(key) {
-            let t_shader = std::time::Instant::now();
-            let made = crate::ser::SerShadePipeline::new(&self.ctx, self.pipe_layout, spv);
-            self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
+        let t_shader = std::time::Instant::now();
+        let (mut pending, wait) = (false, self.kernel_wait());
+        for &key in keys {
+            if self.ser_pipes.contains_key(key) || !crate::ser::has_ser(key) {
+                continue;
+            }
+            let made = match self.kernels.ask(&[format!("{key}{SER_KEY}")], wait) {
+                Ok(None) => {
+                    pending = true;
+                    continue;
+                }
+                Ok(Some(mut v)) => match v.pop() {
+                    Some((_, p)) => crate::ser::SerShadePipeline::new(&self.ctx, p.pipeline, p.module),
+                    None => Err("no pipeline came back".into()),
+                },
+                Err(e) => Err(e),
+            };
             if let Err(e) = &made {
                 eprintln!("[rostrum-rt] SER shade kernel {key}: {e}; that queue shades on compute");
-            } else {
-                self.pipeline_cache_store.save(&self.ctx);
             }
             self.ser_pipes.insert(key.to_string(), made.ok());
         }
-        self.ser_pipes[key].as_ref().map(|p| p.launch())
+        self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
+        if pending {
+            self.kernels_pending = true;
+            return Err(KERNELS_PENDING.into());
+        }
+        Ok(())
     }
 
     fn with_context(ctx: VkContext, export_win32: bool) -> Result<Self, String> {
@@ -2552,8 +2979,15 @@ impl RtRenderer {
         // CWBVH scene buffer the soft kernels walk (soft_rt.slang, `soft_*.spv`)
         let (desc_layout, pipe_layout, desc_pool, desc_set) = Self::create_descriptors(&ctx)?;
         // No compute pipeline is compiled here: every RT_EXTRA_PIPES entry (the wavefront path tracer's kernels too)
-        // is made on first use (ensure_extra_pipes), so a pipeline-cache miss costs only the kernels a render
-        // actually runs instead of a 2-3 minute stall compiling all 59 before the first frame.
+        // is made on the bank's workers, when a frame asks for it (ensure_extra_pipes) or ahead (kernels_ahead: the
+        // window), so a new build's first frame costs only the kernels it runs, and a window none of that.
+        let kernels = KernelBank::new(KernelMaker {
+            device: ctx.device.clone(),
+            rt: ctx.rt_pipeline.clone(),
+            layout: pipe_layout,
+            hardware: ctx.supports_rt,
+            files: pipeline_cache_store.kernel_files(),
+        });
         let extra_pipes: HashMap<String, ComputePipeline> = HashMap::new();
 
         let cam_buf = GpuBuffer::new(
@@ -2687,12 +3121,13 @@ impl RtRenderer {
             dome_intensity: 0.0,
             dome_rot_rad: 0.0,
             dome_visible: true,
+            dome_key: 0,
+            dome_kept: Vec::new(),
             vertex_buf: None,
             uv1_buf: None,
             uv1_sets: HashMap::new(),
             mesh_curves: HashMap::new(),
             curve_buf: None,
-            curve_build_buf: None,
             index_buf: None,
             instance_buf: None,
             material_buf: None,
@@ -2710,6 +3145,13 @@ impl RtRenderer {
             materials_dirty: true,
             lights_dirty: true,
             svm_dirty: true,
+            material_held: Vec::new(),
+            svm_nodes_held: Vec::new(),
+            svm_data_held: Vec::new(),
+            attr_table_held: Vec::new(),
+            attr_room: Room::default(),
+            cutouts_dirty: false,
+            lit_by: None,
             descriptors_dirty: true,
             svm_nodes: Vec::new(),
             svm_data: Vec::new(),
@@ -2789,9 +3231,10 @@ impl RtRenderer {
             oidn_tried: false,
             oidn_prewarm: None,
             last_timings: RtFrameTimings::default(),
-            prewarm_stop: Arc::new(AtomicBool::new(false)),
-            prewarm_thread: None,
-            pending_prewarm_caches: Arc::new(std::sync::Mutex::new(Vec::new())),
+            kernels,
+            no_wait: false,
+            kernels_pending: false,
+            kernels_again: false,
             dlss_rr: None,
             dlss_rr_tried: false,
             dlss_rr_active: false,
@@ -2914,6 +3357,8 @@ impl RtRenderer {
             raster_draws: Vec::new(),
             last_raster: None,
             pick_hidden: Vec::new(),
+            pick_hidden_places: Vec::new(),
+            raster_front: Default::default(),
             pick_frame: false,
             face_maps: HashMap::new(),
             raster_mask_dirty: true,
@@ -2936,14 +3381,22 @@ impl RtRenderer {
             attr_data_buf: None,
             attr_bufs_dirty: false,
             texture_coverage: HashMap::new(),
-            omm_maps: Vec::new(),
+            coverage_serial: 0,
             omm_blases: HashSet::new(),
-            omm_keys: Vec::new(),
             motion_slices: 1,
             has_placeholder_mesh: false,
             accel_pending: false,
             dynamic_meshes: HashSet::new(),
             vert_patches: Vec::new(),
+            geometry: SceneGeometry::default(),
+            stamps: Stamps::default(),
+            instance_held: Vec::new(),
+            tlas_kept: None,
+            blas_at: Vec::new(),
+            blas_keys: Vec::new(),
+            kept_blases: HashMap::new(),
+            soft_blases: HashMap::new(),
+            mask_stamps: HashMap::new(),
             blas_refit_pending: HashSet::new(),
             instances_dirty: false,
             rt_derived_stale: false,
@@ -3121,9 +3574,16 @@ impl RtRenderer {
         }
         // new geometry: its triangles are new too, the host sends their faces again (rt_set_mesh_face_map)
         self.face_maps.remove(&id);
-        self.uv1_sets.remove(&id);
-        // its strands come again with rt_set_mesh_curves, if it has any; its deformation with rt_set_mesh_deform_motion
-        self.mesh_curves.remove(&id);
+        // its second UVs come again with rt_set_mesh_uv1 and its strands with rt_set_mesh_curves, if it has any; its
+        // deformation with rt_set_mesh_deform_motion
+        let (uv1, curves) = (self.uv1_sets.remove(&id), self.mesh_curves.remove(&id));
+        let had_strands = curves.is_some();
+        let was = self.stamps.of(id).mesh;
+        if !self.stamps.mesh_set(id, &self.meshes, &mesh, uv1, curves) || had_strands {
+            // the bounds are held by vertex count: another shape of as many vertices has others
+            self.mesh_local_aabb.remove(&id);
+        }
+        self.mask_stamps.remove(&id);
         self.mesh_deform.remove(&id);
         // links start unlinked again; the host sends them after each rt_set_mesh (rt_set_mesh_links)
         self.mesh_links.remove(&id);
@@ -3131,7 +3591,9 @@ impl RtRenderer {
         if self.mesh_primvars.remove(&id).is_some() {
             self.attr_bufs_dirty = true;
         }
-        self.meshes.insert(id, mesh);
+        if let Some(old) = self.meshes.insert(id, mesh) {
+            self.stamps.gone(was, old);
+        }
         self.scene_dirty = true;
         if !self.lock_accum {
             self.accum_index = 0;
@@ -3162,7 +3624,8 @@ impl RtRenderer {
                 return false;
             }
         }
-        self.mesh_primvars.insert(id, MeshPrimvarsCpu { descs, data });
+        let stamp = self.stamps.fresh();
+        self.mesh_primvars.insert(id, MeshPrimvarsCpu { descs, data, stamp });
         self.attr_bufs_dirty = true;
         if !self.lock_accum {
             self.accum_index = 0;
@@ -3170,75 +3633,86 @@ impl RtRenderer {
         true
     }
 
-    /// Rebuilds `gAttrTable` / `gAttrData` (bindings 82 / 83) in exact `build_instance_lists` instance order.
+    /// Brings `gAttrTable` / `gAttrData` (bindings 82 / 83) to the scene, the table in exact `build_instance_lists`
+    /// instance order. Each mesh's values keep their place; only new or changed ones are written.
     fn rebuild_attr_buffers(&mut self) -> Result<(), String> {
         let _ = self.ctx.wait_in_flight();
-        if let Some(old) = self.attr_table_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.attr_data_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        self.attr_bufs_dirty = false;
-        self.descriptors_dirty = true;
-        if self.mesh_primvars.is_empty() || self.has_placeholder_mesh || self.scene_ranges.is_empty() {
+        let wants: Vec<Want> = self
+            .scene_ranges
+            .iter()
+            .filter(|_| !self.has_placeholder_mesh)
+            .filter_map(|r| {
+                let p = self.mesh_primvars.get(&r.mesh_id)?;
+                Some(Want { key: r.mesh_id, len: p.data.len() as u32, stamp: p.stamp })
+            })
+            .collect();
+        let need = wants.iter().map(|w| w.len as u64).sum::<u64>() * 16;
+        if need == 0 {
+            for b in [&mut self.attr_table_buf, &mut self.attr_data_buf] {
+                if let Some(old) = b.take() {
+                    old.destroy(&self.ctx);
+                    self.descriptors_dirty = true;
+                }
+            }
+            self.attr_table_held.clear();
+            self.attr_room = Room::default();
+            self.attr_bufs_dirty = false;
             return Ok(());
         }
-        let mut num_inst: u32 = 0;
-        let mut any_used = false;
-        for r in &self.scene_ranges {
-            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
-            num_inst += m.transforms.len() as u32;
-            if self.mesh_primvars.contains_key(&r.mesh_id) {
-                any_used = true;
+        let placed = self.attr_room.sync(&wants);
+        let fits = self.attr_data_buf.as_ref().is_some_and(|b| !too_loose(b.size, need));
+        let write = match placed.filter(|_| fits) {
+            Some(w) => w,
+            None => {
+                if let Some(old) = self.attr_data_buf.take() {
+                    old.destroy(&self.ctx);
+                }
+                let left = self.ctx.vram_free_headroom().saturating_sub(crate::vram_budget::render_floor_bytes(self.ctx.total_vram_bytes));
+                let cap = room_for(need, left, self.ctx.max_storage_buffer_range) / 16;
+                let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+                let make = |n: u64| GpuBuffer::new(&self.ctx, n * 16, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false);
+                let (buf, cap) = match make(cap) {
+                    Ok(b) => (b, cap),
+                    Err(_) => (make(need / 16)?, need / 16),
+                };
+                self.attr_data_buf = Some(buf);
+                self.descriptors_dirty = true;
+                self.attr_room.lay_out(&wants, cap as u32)
+            }
+        };
+        let runs: Vec<(u64, std::borrow::Cow<[u8]>)> = write
+            .iter()
+            .filter_map(|id| {
+                let bytes: &[u8] = bytemuck::cast_slice(&self.mesh_primvars.get(id)?.data[..]);
+                Some((self.attr_room.off(*id)? as u64 * 16, std::borrow::Cow::Borrowed(bytes)))
+            })
+            .collect();
+        if let Some(b) = self.attr_data_buf.as_ref() {
+            if let Err(e) = b.write_runs(&self.ctx, &runs) {
+                // what it holds is unknown: the next call writes all of it
+                self.attr_room = Room::default();
+                return Err(e);
             }
         }
-        if !any_used || num_inst == 0 {
-            return Ok(());
-        }
-        let mut table: Vec<[u32; 4]> = vec![[0u32; 4]; 1 + num_inst as usize];
-        table[0] = [num_inst, 0, 0, 0];
-        let mut all_data: Vec<[f32; 4]> = Vec::new();
-        let mut mesh_slice: HashMap<u64, (u32, u32)> = HashMap::new();
-        let mut inst_cursor: usize = 0;
+        let num_inst = self.geometry.slot_count(self.has_placeholder_mesh) as usize;
+        let mut table: Vec<[u32; 4]> = vec![[0u32; 4]; 1 + num_inst];
+        table[0] = [num_inst as u32, 0, 0, 0];
         for r in &self.scene_ranges {
-            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
-            let inst_cnt = m.transforms.len();
-            let (desc_start, desc_count) = if let Some(&cached) = mesh_slice.get(&r.mesh_id) {
-                cached
-            } else if let Some(mp) = self.mesh_primvars.get(&r.mesh_id) {
+            if let Some(mp) = self.mesh_primvars.get(&r.mesh_id) {
                 let start = table.len() as u32;
-                let base_off = all_data.len() as u32;
-                all_data.extend_from_slice(&mp.data);
+                let base = self.attr_room.off(r.mesh_id).unwrap_or(0);
                 for d in &mp.descs {
-                    table.push([d.hash_lo, d.hash_hi, d.domain, base_off + d.data_offset]);
+                    table.push([d.hash_lo, d.hash_hi, d.domain, base + d.data_offset]);
                     table.push([d.components, 0, 0, 0]);
                 }
-                let entry = (start, mp.descs.len() as u32);
-                mesh_slice.insert(r.mesh_id, entry);
-                entry
-            } else {
-                (0u32, 0u32)
-            };
-            for _ in 0..inst_cnt {
-                table[1 + inst_cursor] = [desc_start, desc_count, 0, 0];
-                inst_cursor += 1;
+                let at = 1 + r.inst_off as usize;
+                table[at..at + r.inst_cnt as usize].fill([start, mp.descs.len() as u32, 0, 0]);
             }
         }
-        if !all_data.is_empty() {
-            self.attr_table_buf = Some(GpuBuffer::new_device_from_bytes(
-                &self.ctx,
-                bytemuck::cast_slice(&table),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                false,
-            )?);
-            self.attr_data_buf = Some(GpuBuffer::new_device_from_bytes(
-                &self.ctx,
-                bytemuck::cast_slice(&all_data),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                false,
-            )?);
+        if put_table(&self.ctx, &mut self.attr_table_buf, &mut self.attr_table_held, &table)? {
+            self.descriptors_dirty = true;
         }
+        self.attr_bufs_dirty = false;
         Ok(())
     }
 
@@ -3298,6 +3772,9 @@ impl RtRenderer {
             }
         }
         self.dynamic_meshes.insert(id);
+        // its vertices lie where another mesh's of the same shape do: it gets a place of its own first
+        self.scene_dirty |= self.stamps.shared(id);
+        self.stamps.mesh_moved(id);
         // A full upload already due carries the new vertices (and builds the BLAS from them).
         if !self.scene_dirty {
             self.vert_patches.extend(runs.iter().map(|&(f, c)| (id, f, c)));
@@ -3338,8 +3815,10 @@ impl RtRenderer {
         let mut bytes: Vec<u8> = Vec::new();
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
         let mut touched: Vec<u64> = Vec::new();
+        let mut slices: Vec<usize> = Vec::new();
         for &(id, first, end) in &joined {
-            let Some(r) = self.scene_ranges.iter().find(|r| r.mesh_id == id) else { continue };
+            let Some(ri) = self.scene_ranges.iter().position(|r| r.mesh_id == id) else { continue };
+            let r = &self.scene_ranges[ri];
             let Some(m) = self.meshes.get(&id) else { continue };
             if r.v_cnt as usize != m.vertices.len() || end > r.v_cnt {
                 // the uploaded slice is not this mesh as it stands: upload the scene whole
@@ -3355,6 +3834,7 @@ impl RtRenderer {
             bytes.extend_from_slice(src);
             if touched.last() != Some(&id) {
                 touched.push(id);
+                slices.push(ri);
             }
         }
         if regions.is_empty() {
@@ -3393,9 +3873,17 @@ impl RtRenderer {
         });
         staging.destroy(&self.ctx);
         res?;
+        // the buffer holds these meshes as they are now: the next upload has nothing to write for them
+        for ri in slices {
+            let r = &mut self.scene_ranges[ri];
+            let (stamp, place) = (self.stamps.of(r.mesh_id).mesh, r.place);
+            (r.stamp.mesh, r.place) = (stamp, stamp);
+            self.geometry.rooms[Stream::Vertices as usize].rename(place, stamp, stamp);
+            self.geometry.rooms[Stream::Indices as usize].rename(place, stamp, stamp);
+        }
         let blas_live = !self.accel_pending
             && self.tlas.is_some()
-            && self.blases.len() == self.scene_ranges.len()
+            && self.blas_at.len() == self.scene_ranges.len()
             && self.mesh_blas_info.len() == self.scene_ranges.len();
         if blas_live {
             self.blas_refit_pending.extend(touched.iter().copied());
@@ -3420,7 +3908,7 @@ impl RtRenderer {
         let pending = std::mem::take(&mut self.blas_refit_pending);
         if self.accel_pending
             || self.tlas.is_none()
-            || self.blases.len() != self.scene_ranges.len()
+            || self.blas_at.len() != self.scene_ranges.len()
             || self.mesh_blas_info.len() != self.scene_ranges.len()
         {
             return Ok(());
@@ -3436,19 +3924,23 @@ impl RtRenderer {
             if !pending.contains(&r.mesh_id) || !self.dynamic_meshes.contains(&r.mesh_id) {
                 continue;
             }
-            if self.blases[ri].updatable() {
+            let at = self.blas_at[ri];
+            if self.blases[at].updatable() {
                 refit.push(ri);
+                self.blas_keys[ri].0 = r.blas_key();
                 continue;
             }
             let nb = Blas::build(&self.ctx, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, true)?;
             self.mesh_blas_info[ri].9 = nb.device_address;
-            let old = std::mem::replace(&mut self.blases[ri], nb);
+            let old = std::mem::replace(&mut self.blases[at], nb);
+            self.omm_blases.remove(&old.device_address);
             old.destroy(&self.ctx);
+            self.blas_keys[ri] = (r.blas_key(), None);
             rebuilt = true;
         }
         if !refit.is_empty() {
             let ctx = &self.ctx;
-            let blases = &self.blases;
+            let (blases, at) = (&self.blases, &self.blas_at);
             let ranges = &self.scene_ranges;
             ctx.submit_one_shot(|cmd| unsafe {
                 let pre = [vk::MemoryBarrier2::default()
@@ -3459,7 +3951,7 @@ impl RtRenderer {
                 ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&pre));
                 for &ri in &refit {
                     let r = &ranges[ri];
-                    blases[ri].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque);
+                    blases[at[ri]].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque);
                 }
                 let post = [vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
@@ -3485,22 +3977,12 @@ impl RtRenderer {
         let t0 = if perf_on { Some(std::time::Instant::now()) } else { None };
         let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
         let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
-        let tlas = Tlas::build(&self.ctx, &vk_instances)?;
+        let tlas = Tlas::build(&self.ctx, self.tlas.take(), &vk_instances)?;
         if let Some(t0) = t0 {
             eprintln!("perf-info 3d rt.tlas {:.1} ms mode=rebuild instances={} reason=tlas_only", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
         }
-        if let Some(old) = self.tlas.replace(tlas) {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.instance_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(&gpu_instances),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?);
+        self.tlas = Some(tlas);
+        self.put_instances(&gpu_instances, false)?;
         self.raster_draws = draws;
         self.tlas_dirty = false;
         self.instances_dirty = false;
@@ -3508,13 +3990,14 @@ impl RtRenderer {
         Ok(())
     }
 
-    /// Secondary UV set (`st1`) for a mesh already set (`uv1.len()` = vertex count; empty clears it).
-    /// LUNA-NEXT rank 5: the strands of a mesh already set, as analytic segments (empty clears them: its tubes are
-    /// traced again). False: no such mesh.
-    pub fn set_mesh_curves(&mut self, id: u64, segments: Vec<crate::curves::GpuCurveSegment>) -> bool {
+    /// LUNA-NEXT rank 5: the strands of a mesh already set, as analytic segments (empty clears them). False: no such
+    /// mesh.
+    pub fn set_mesh_curves(&mut self, id: u64, segments: Arc<crate::curves::SharedSegments>) -> bool {
         if !self.meshes.contains_key(&id) {
             return false;
         }
+        self.stamps.curves_set(id, &segments);
+        self.mesh_local_aabb.remove(&id);
         let changed = if segments.is_empty() {
             self.mesh_curves.remove(&id).is_some()
         } else {
@@ -3530,9 +4013,90 @@ impl RtRenderer {
         true
     }
 
+    /// Makes a curves mesh's tubes when the path tracer is about to need them, and frees them when it no longer does
+    /// (curves.rs: traced as tubes, or glowing, since the light sampler picks triangles). Raster never does, so a
+    /// groom that is only looked at, or traced as curves, has none.
+    fn fit_curve_tubes(&mut self) {
+        if self.mesh_curves.is_empty() {
+            return;
+        }
+        let caps = crate::curves::CurveCaps { ray_tracing: self.ctx.supports_rt, lss: self.ctx.supports_lss };
+        let forced = crate::curves::curve_path_from_env(std::env::var("ROSTRUM_RT_CURVES").ok().as_deref());
+        let all = crate::curves::traces_tubes(caps, forced);
+        let changed: Vec<(u64, bool)> = self
+            .mesh_curves
+            .keys()
+            .filter_map(|id| {
+                let m = self.meshes.get(id)?;
+                let want = all || self.mesh_light(m.material_id).is_some();
+                (want == m.vertices.is_empty()).then_some((*id, want))
+            })
+            .collect();
+        for (id, want) in changed {
+            let (vertices, indices) =
+                if want { crate::curves::tubes(&self.mesh_curves[&id]) } else { (Vec::new(), Vec::new()) };
+            if let Some(m) = self.meshes.get_mut(&id) {
+                m.vertices = vertices;
+                m.indices = indices;
+                self.stamps.mesh_moved(id);
+                self.scene_dirty = true;
+            }
+        }
+    }
+
+    /// The light a material's surface gives off as (colour, strength), when the light tree samples its meshes; None =
+    /// it doesn't glow, or its glow comes from a node graph (no closed form here: its hits still add emission).
+    fn mesh_light(&self, mat_id: u32) -> Option<([f32; 3], f32)> {
+        let mat = self.materials.get(mat_id as usize).or_else(|| self.materials.first())?;
+        let op_scale = if mat.sheen_params[2] <= 0.0 && mat.tex_ids1[1] == TEX_NONE {
+            mat.base_color_alpha[3].clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let e_str = mat.emission_strength[3].max(0.0) * op_scale;
+        // An emission texture REPLACES the emission colour (bsdf.slang emitColor = texture rgb; lights.slang
+        // emissiveMeshRadiance does the same per sample), so the tree's energy uses the texture's mean
+        // luminance when we hold one (light_tex_lum), else a conservative 0.5.
+        let emit_tex = mat.tex_ids1[0];
+        let emit_rgb: [f32; 3] = if emit_tex != TEX_NONE {
+            let mean = self
+                .light_tex_lum
+                .get(&emit_tex)
+                .filter(|(_, _, lum)| !lum.is_empty())
+                .map(|(_, _, lum)| (lum.iter().map(|v| v.max(0.0)).sum::<f32>() / lum.len() as f32).max(0.0))
+                .unwrap_or(0.5);
+            [mean, mean, mean]
+        } else {
+            [mat.emission_strength[0], mat.emission_strength[1], mat.emission_strength[2]]
+        };
+        let e_lum = (0.2126 * emit_rgb[0] + 0.7152 * emit_rgb[1] + 0.0722 * emit_rgb[2]).max(0.0) * e_str;
+        (e_lum > 1e-4 && mat.svm_span[1] == 0).then_some((emit_rgb, e_str))
+    }
+
+    /// All the light tree takes from the meshes: each glowing one's triangles (their stamp), light, places and first
+    /// instance, and how many instances there are (its table by instance). Empty when nothing glows.
+    fn emissive_key(&self) -> Vec<u32> {
+        let mut key: Vec<u32> = Vec::new();
+        for (b, r) in self.mesh_blas_info.iter().zip(&self.scene_ranges) {
+            let Some(m) = self.meshes.get(&b.0) else { continue };
+            if let Some((rgb, strength)) = self.mesh_light(b.4) {
+                let stamp = self.stamps.of(b.0).mesh;
+                key.extend([stamp as u32, (stamp >> 32) as u32, r.inst_off, m.transforms.len() as u32, strength.to_bits()]);
+                key.extend(rgb.map(f32::to_bits));
+                m.transforms.iter().for_each(|t| key.extend(t.to_cols_array().map(f32::to_bits)));
+            }
+        }
+        if !key.is_empty() {
+            key.push(self.geometry.slot_count(self.has_placeholder_mesh));
+        }
+        key
+    }
+
+    /// Secondary UV set (`st1`) for a mesh already set (`uv1.len()` = vertex count; empty clears it).
     pub fn set_mesh_uv1(&mut self, id: u64, uv1: Vec<[f32; 2]>) -> bool {
         let Some(m) = self.meshes.get(&id) else { return false };
         if uv1.is_empty() {
+            self.stamps.uv1_set(id, &uv1);
             if self.uv1_sets.remove(&id).is_some() {
                 self.scene_dirty = true;
                 if !self.lock_accum {
@@ -3544,6 +4108,7 @@ impl RtRenderer {
         if uv1.len() != m.vertices.len() {
             return false;
         }
+        self.stamps.uv1_set(id, &uv1);
         self.uv1_sets.insert(id, uv1);
         self.scene_dirty = true;
         if !self.lock_accum {
@@ -3559,7 +4124,13 @@ impl RtRenderer {
         if !shade.is_empty() && shade.len() != m.vertices.len() {
             return false;
         }
+        if m.mask_shade == shade {
+            return true;
+        }
+        // (as update_mesh_verts: a mask lies where the vertices do)
+        self.scene_dirty |= !shade.is_empty() && self.stamps.shared(id);
         m.mask_shade = shade;
+        self.mask_stamps.insert(id, self.stamps.fresh());
         self.raster_mask_dirty = true;
         true
     }
@@ -3567,6 +4138,9 @@ impl RtRenderer {
     /// Fast transform-only update (<0.2 ms TLAS refit, keeps existing BLASes intact!)
     pub fn set_mesh_transforms(&mut self, id: u64, transforms: Vec<Mat4>) -> bool {
         if let Some(m) = self.meshes.get_mut(&id) {
+            if m.transforms == transforms {
+                return true;
+            }
             // prev_transforms keeps what the last rendered frame drew (motion vectors are frame to frame).
             let same_count = stage_mesh_transforms(m, transforms);
             if same_count && !self.scene_dirty {
@@ -3643,6 +4217,7 @@ impl RtRenderer {
         }
         // a deforming mesh needs an updatable BLAS (build_accel), one that stopped deforming may keep it
         if self.mesh_deform.contains_key(&id) && !had {
+            self.scene_dirty |= self.stamps.shared(id); // (as update_mesh_verts)
             self.accel_pending = self.ctx.supports_rt;
         }
         if self.motion_slices > 1 && !self.lock_accum {
@@ -3655,7 +4230,7 @@ impl RtRenderer {
     /// vertex_buf and its BLAS refit, all in one submit. A mesh whose BLAS can't refit (built before it deformed)
     /// keeps its own vertices.
     fn apply_deform_slice(&mut self, t: f32) -> Result<(), String> {
-        if self.mesh_deform.is_empty() || self.blases.len() != self.scene_ranges.len() {
+        if self.mesh_deform.is_empty() || self.blas_at.len() != self.scene_ranges.len() {
             return Ok(());
         }
         let (Some(vbuf), Some(ib)) = (self.vertex_buf.as_ref(), self.index_buf.as_ref()) else { return Ok(()) };
@@ -3665,7 +4240,7 @@ impl RtRenderer {
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
         let mut refit: Vec<usize> = Vec::new();
         for (ri, r) in self.scene_ranges.iter().enumerate() {
-            if r.curve.is_some() || !self.blases[ri].updatable() {
+            if r.curve.is_some() || !self.blases[self.blas_at[ri]].updatable() {
                 continue;
             }
             let (Some(d), Some(m)) = (self.mesh_deform.get(&r.mesh_id), self.meshes.get(&r.mesh_id)) else {
@@ -3696,7 +4271,7 @@ impl RtRenderer {
         )?;
         staging.write_mapped(&bytes);
         let ctx = &self.ctx;
-        let blases = &self.blases;
+        let (blases, at) = (&self.blases, &self.blas_at);
         let ranges = &self.scene_ranges;
         let dst = vbuf.buffer;
         let done = ctx.submit_one_shot(|cmd| unsafe {
@@ -3709,7 +4284,7 @@ impl RtRenderer {
             ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&pre));
             for &ri in &refit {
                 let r = &ranges[ri];
-                blases[ri].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque);
+                blases[at[ri]].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque);
             }
             let post = [vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
@@ -3719,6 +4294,14 @@ impl RtRenderer {
             ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&post));
         });
         staging.destroy(&self.ctx);
+        // at a shutter time the buffer and the BLAS hold another shape than the mesh's: whoever uploads or builds
+        // before they go back writes and builds them again
+        for ri in refit {
+            let r = &self.scene_ranges[ri];
+            let own = done.is_ok() && t < 0.0;
+            self.geometry.rooms[Stream::Vertices as usize].set_stamp(r.place, if own { r.stamp.mesh } else { 0 });
+            self.blas_keys[ri].0.stamp = if own { r.blas_key().stamp } else { 0 };
+        }
         done
     }
 
@@ -3757,7 +4340,9 @@ impl RtRenderer {
         }
         let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
         let (gpu, vk_inst, _) = self.build_instance_lists(Some(&addrs));
-        let mut pairs = Vec::with_capacity(vk_inst.len());
+        // (a free slot stays one)
+        let still = crate::accel::MotionTransformPair::fixed(mat4_rows3x4(&Mat4::IDENTITY));
+        let mut pairs: Vec<_> = (0..vk_inst.len() as u32).map(|i| (still, i, 0u8, 0u8, 0 as vk::DeviceAddress)).collect();
         // LUNA-NEXT rank 6: a deforming mesh moves too (apply_deform_slice)
         let mut moving = self
             .scene_ranges
@@ -3767,17 +4352,17 @@ impl RtRenderer {
             let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
             let mm = self.mesh_motion.get(&r.mesh_id).filter(|v| v.len() == m.transforms.len());
             let flags = self.instance_flags(r.opaque, addrs[ri]);
-            for (j, xf) in m.transforms.iter().enumerate() {
+            for (j, xf) in m.transforms.iter().take(r.inst_cnt as usize).enumerate() {
                 let pair = match mm {
                     Some(v) => v[j],
                     None => crate::accel::MotionTransformPair::fixed(mat4_rows3x4(xf)),
                 };
                 moving |= crate::accel::is_moving_transform(&pair, crate::accel::MOTION_EPS);
-                let inst_idx = pairs.len() as u32;
-                pairs.push((pair, inst_idx, r.ray_mask, flags.as_raw() as u8, addrs[ri]));
+                let inst_idx = r.inst_off + j as u32;
+                pairs[inst_idx as usize] = (pair, inst_idx, r.ray_mask, flags.as_raw() as u8, addrs[ri]);
             }
         }
-        if !moving || pairs.len() != vk_inst.len() || gpu.len() != pairs.len() {
+        if !moving || gpu.len() != pairs.len() {
             return None;
         }
         Some((gpu, pairs))
@@ -3828,25 +4413,12 @@ impl RtRenderer {
         // LUNA-NEXT rank 6: the deforming meshes' vertices at t and their BLASes refit, before the TLAS takes their
         // new bounds
         self.apply_deform_slice(t)?;
-        self.tlas.as_ref().ok_or("No TLAS")?.refit(&self.ctx, &inst)?;
-        let bytes: &[u8] = bytemuck::cast_slice(&gpu);
-        let reuse = instance_buf_reusable(self.instance_buf.as_ref().map(|b| b.size), bytes.len() as u64);
-        match self.instance_buf.as_ref().filter(|_| reuse) {
-            // the same instances every slice: gInstances written in place, its descriptors untouched
-            Some(b) => b.write_device(&self.ctx, bytes)?,
-            None => {
-                if let Some(old) = self.instance_buf.take() {
-                    old.destroy(&self.ctx);
-                }
-                self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-                    &self.ctx,
-                    bytes,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                    false,
-                )?);
-                self.descriptors_dirty = true;
-                self.maybe_refresh_descriptors();
-            }
+        self.tlas.as_mut().ok_or("No TLAS")?.refit(&self.ctx, &inst)?;
+        // the same slots every slice: gInstances written in place, its descriptors untouched
+        let had = self.instance_buf.as_ref().map(|b| b.buffer);
+        self.put_instances(&gpu, false)?;
+        if self.instance_buf.as_ref().map(|b| b.buffer) != had {
+            self.maybe_refresh_descriptors();
         }
         Ok(())
     }
@@ -3995,6 +4567,10 @@ impl RtRenderer {
     pub fn remove_mesh(&mut self, id: u64) {
         self.face_maps.remove(&id);
         self.mesh_curves.remove(&id);
+        self.uv1_sets.remove(&id);
+        let was = self.stamps.of(id).mesh;
+        self.stamps.removed(id);
+        self.mask_stamps.remove(&id);
         self.mesh_deform.remove(&id);
         self.mesh_motion.remove(&id);
         self.mesh_links.remove(&id);
@@ -4004,7 +4580,8 @@ impl RtRenderer {
         }
         self.dynamic_meshes.remove(&id);
         self.blas_refit_pending.remove(&id);
-        if self.meshes.remove(&id).is_some() {
+        if let Some(old) = self.meshes.remove(&id) {
+            self.stamps.gone(was, old);
             self.scene_dirty = true;
             if !self.lock_accum {
                 self.accum_index = 0;
@@ -4012,19 +4589,31 @@ impl RtRenderer {
         }
     }
 
+    /// The material table, whole; only what differs from the one before is uploaded, and the same again changes nothing.
     pub fn set_materials(&mut self, mats: Vec<GpuMaterial>) {
-        self.materials = if mats.is_empty() {
-            vec![GpuMaterial::default()]
-        } else {
-            mats
-        };
+        let mats = if mats.is_empty() { vec![GpuMaterial::default()] } else { mats };
+        if same_bytes(&self.materials, &mats) {
+            return;
+        }
+        // gInstances carries the shade routing bits of the material each mesh wears (shade_route_bits), and index 0 for
+        // one past the table: written again only when that is another for a mesh drawn
+        let route = |m: &[GpuMaterial], i: u32| ((i as usize) < m.len(), shade_route_bits_u32(m, if (i as usize) < m.len() { i } else { 0 }));
+        if self.scene_ranges.iter().any(|r| route(&mats, r.mat_id) != route(&self.materials, r.mat_id)) {
+            self.instances_dirty = true;
+        }
+        self.cutouts_dirty |= self.materials.iter().zip(&mats).any(|(a, b)| cutout_key(a) != cutout_key(b));
+        self.materials = mats;
         self.materials_dirty = true;
         if !self.lock_accum {
             self.accum_index = 0;
         }
     }
 
+    /// The analytic lights, whole; the same again changes nothing.
     pub fn set_lights(&mut self, lights: Vec<GpuLight>) {
+        if same_bytes(&self.analytic_lights, &lights) {
+            return;
+        }
         self.analytic_lights = lights;
         self.lights_dirty = true;
         self.raster_lights_dirty = true;
@@ -4033,11 +4622,16 @@ impl RtRenderer {
         }
     }
 
+    /// The materials' shader programs and their data, whole; uploaded as set_materials.
     pub fn set_svm_program(&mut self, nodes: &[SvmNode], data: &[[f32; 4]]) {
+        if same_bytes(&self.svm_nodes, nodes) && same_bytes(&self.svm_data, data) {
+            return;
+        }
         self.svm_nodes = nodes.to_vec();
         self.svm_data = data.to_vec();
         self.svm_dirty = true;
         self.materials_dirty = true; // the bump annotations (upload_materials) follow the program
+        self.cutouts_dirty = true; // a program may drive the opacity
         if !self.lock_accum {
             self.accum_index = 0;
         }
@@ -4065,6 +4659,9 @@ impl RtRenderer {
     }
 
     pub fn set_volumes(&mut self, vols: &[GpuVolume], vox: &[u32]) {
+        if same_bytes(&self.dense_volumes, vols) && self.volume_voxels == vox {
+            return;
+        }
         self.dense_volumes = vols.to_vec();
         self.volumes = combined_volumes(&self.dense_volumes, &self.nvdb_volumes);
         self.volume_voxels = vox.to_vec();
@@ -4134,7 +4731,8 @@ impl RtRenderer {
     /// The alpha coverage of the texture at bindless `idx` (lib.rs, right after adding it); TEX_NONE is skipped.
     pub fn set_texture_coverage(&mut self, idx: u32, cov: Arc<crate::omm::Coverage>) {
         if idx != TEX_NONE && (idx as usize) < self.textures.len() && self.omm_enabled() {
-            self.texture_coverage.insert(idx, cov);
+            self.coverage_serial += 1;
+            self.texture_coverage.insert(idx, (self.coverage_serial, cov));
         }
     }
 
@@ -4150,20 +4748,42 @@ impl RtRenderer {
         }
     }
 
-    /// The opacity micromap bake of a range (LUNA-NEXT rank 14), or None to build it as before: only a static,
-    /// non-opaque triangle mesh whose material is a pure alpha cut-out (threshold > 0, an alpha texture with known
-    /// coverage, no transmission: common.slang shadow / closest-hit loops treat exactly those as binary) and whose
-    /// bake settles at least one triangle. `per_triangle_only` = ROSTRUM_RT_OMM=tri.
-    fn omm_bake(&self, r: &MeshRange, per_triangle_only: bool) -> Option<(crate::omm::Bake, [u32; 5])> {
-        if self.has_placeholder_mesh || r.opaque || r.curve.is_some() || r.hair || r.tri_cnt == 0 {
+    /// How opacity micromaps are baked now (ROSTRUM_RT_OMM; Some(true) = per triangle only), None: not at all.
+    fn omm_mode(&self) -> Option<bool> {
+        if !self.omm_enabled() {
+            return None;
+        }
+        crate::omm::omm_mode_from_env(std::env::var("ROSTRUM_RT_OMM").ok().as_deref())
+    }
+
+    /// Meshes that took sculpt / deform vertex updates get an updatable BLAS of their own (no compaction), so their
+    /// next edits refit in place; a curves mesh's BLAS of segments is never refit.
+    fn blas_is_dynamic(&self, r: &MeshRange) -> bool {
+        r.curve.is_none() && (self.dynamic_meshes.contains(&r.mesh_id) || self.mesh_deform.contains_key(&r.mesh_id))
+    }
+
+    /// What the opacity micromap of a range (LUNA-NEXT rank 14) is baked from, None to build it without: only a
+    /// static, non-opaque triangle mesh whose material is a pure alpha cut-out (threshold > 0, an alpha texture with
+    /// known coverage, no transmission: common.slang shadow / closest-hit loops treat exactly those as binary).
+    fn omm_want(&self, r: &MeshRange, mode: Option<bool>) -> Option<OmmKey> {
+        let per_triangle_only = mode?;
+        let none = self.has_placeholder_mesh || r.opaque || r.curve.is_some() || r.hair || r.tri_cnt == 0;
+        if none || self.blas_is_dynamic(r) {
             return None;
         }
         let mat = self.materials.get(r.mat_id as usize)?;
-        let key = omm_material_key(mat);
-        if mat.sheen_params[2] <= 0.0 || mat.tex_ids1[1] == TEX_NONE || key[4] == 0 {
+        let material = omm_material_key(mat);
+        if mat.sheen_params[2] <= 0.0 || mat.tex_ids1[1] == TEX_NONE || material[4] == 0 {
             return None;
         }
-        let cov = self.texture_coverage.get(&mat.tex_ids1[1])?;
+        let coverage = self.texture_coverage.get(&mat.tex_ids1[1])?.0;
+        Some(OmmKey { material, coverage, per_triangle_only })
+    }
+
+    /// The bake of a range omm_want named; None when it settles no triangle (then the BLAS is built without).
+    fn omm_bake(&self, r: &MeshRange, per_triangle_only: bool) -> Option<crate::omm::Bake> {
+        let mat = self.materials.get(r.mat_id as usize)?;
+        let (_, cov) = self.texture_coverage.get(&mat.tex_ids1[1])?;
         let m = self.meshes.get(&r.mesh_id)?;
         if m.vertices.len() != r.v_cnt as usize || m.indices.len() != r.tri_cnt as usize * 3 {
             return None;
@@ -4175,7 +4795,18 @@ impl RtRenderer {
             grey: mat.tex_ids1[2] & 2 != 0,
         };
         let bake = crate::omm::bake(&uvs, &m.indices, cov, cut, per_triangle_only);
-        (bake.known > 0).then_some((bake, key))
+        (bake.known > 0).then_some(bake)
+    }
+
+    /// A material edit that changed what a cut-out's micromap was baked from has that BLAS built again.
+    fn note_cutouts(&mut self) {
+        if self.accel_pending || self.blas_keys.len() != self.scene_ranges.len() {
+            return;
+        }
+        let mode = self.omm_mode();
+        if self.scene_ranges.iter().zip(&self.blas_keys).any(|(r, k)| self.omm_want(r, mode) != k.1) {
+            self.accel_pending = true;
+        }
     }
 
     pub fn add_texture_rgba8(&mut self, w: u32, h: u32, rgba: &[u8], srgb: bool) -> Result<u32, String> {
@@ -4596,6 +5227,13 @@ impl RtRenderer {
         if dome_changed {
             self.hash_cache_dirty = true;
         }
+        // the same sky again (sent with every light edit) leaves the picture as it is
+        let same = image.is_none()
+            && !(w != u32::MAX && self.dome_tex.is_some())
+            && self.dome_color == color
+            && self.dome_intensity == intensity
+            && self.dome_rot_rad == rot_rad
+            && self.dome_visible == visible;
         self.dome_color = color;
         self.dome_intensity = intensity;
         self.dome_rot_rad = rot_rad;
@@ -4611,10 +5249,15 @@ impl RtRenderer {
                 ));
             }
             let _ = self.ctx.wait_in_flight();
-            if let Some(old) = self.dome_tex.take() {
-                old.destroy(&self.ctx);
-            }
-            let tex = GpuTexture::from_rgba32f_bytes(&self.ctx, w, h, &pixels[..need])?;
+            self.put_dome_by()?;
+            let tex = match GpuTexture::from_rgba32f_bytes(&self.ctx, w, h, &pixels[..need]) {
+                Ok(t) => t,
+                Err(_) if !self.dome_kept.is_empty() => {
+                    self.free_kept_domes(); // their room may be what it lacks
+                    GpuTexture::from_rgba32f_bytes(&self.ctx, w, h, &pixels[..need])?
+                }
+                Err(e) => return Err(e),
+            };
             let new_cdf = GpuBuffer::new_device_from_bytes(
                 &self.ctx,
                 table,
@@ -4630,18 +5273,92 @@ impl RtRenderer {
             self.descriptors_dirty = true;
         } else if w != u32::MAX && self.dome_tex.is_some() {
             let _ = self.ctx.wait_in_flight();
-            if let Some(old) = self.dome_tex.take() {
-                old.destroy(&self.ctx);
-            }
-            self.dome_w = 0;
-            self.dome_h = 0;
-            self.dome_serial += 1;
-            self.descriptors_dirty = true;
+            self.put_dome_by()?;
         }
-        if !self.lock_accum {
+        if !same && !self.lock_accum {
             self.accum_index = 0;
         }
         Ok(())
+    }
+
+    /// The dome picture out of use (the GPU done with it): kept when it has a name, else freed. No picture then.
+    fn put_dome_by(&mut self) -> Result<(), String> {
+        if self.dome_tex.is_none() {
+            return Ok(());
+        }
+        let empty = GpuBuffer::new_device_from_bytes(
+            &self.ctx,
+            bytemuck::cast_slice(&[0u32; 4]),
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
+        )?;
+        let Some(tex) = self.dome_tex.take() else { return Ok(()) };
+        let old = KeptDome {
+            key: std::mem::take(&mut self.dome_key),
+            tex,
+            cdf: std::mem::replace(&mut self.dome_cdf_buf, empty),
+            w: std::mem::take(&mut self.dome_w),
+            h: std::mem::take(&mut self.dome_h),
+        };
+        self.dome_serial += 1;
+        self.descriptors_dirty = true;
+        self.dome_kept.push(old);
+        if self.dome_kept.last().is_some_and(|d| d.key == 0) {
+            if let Some(d) = self.dome_kept.pop() {
+                d.destroy(&self.ctx);
+            }
+        }
+        while kept_domes_too_many(&self.dome_kept.iter().map(KeptDome::bytes).collect::<Vec<_>>()) {
+            self.dome_kept.remove(0).destroy(&self.ctx);
+        }
+        Ok(())
+    }
+
+    fn free_kept_domes(&mut self) {
+        for d in self.dome_kept.drain(..) {
+            d.destroy(&self.ctx);
+        }
+    }
+
+    /// Names the dome picture in use, so it is kept when another takes its place (0 = not kept).
+    pub fn keep_dome(&mut self, key: u64) {
+        if self.dome_tex.is_some() {
+            self.dome_key = key;
+        }
+    }
+
+    /// Whether the picture named `key` is in use or kept.
+    pub fn has_dome(&self, key: u64) -> bool {
+        key != 0 && ((self.dome_tex.is_some() && self.dome_key == key) || self.dome_kept.iter().any(|d| d.key == key))
+    }
+
+    /// The picture named `key` as the dome again, with no read and no upload. False: not here, nothing changed.
+    pub fn set_dome_kept(&mut self, key: u64, color: [f32; 3], intensity: f32, rot_rad: f32, visible: bool) -> Result<bool, String> {
+        if !self.has_dome(key) {
+            return Ok(false);
+        }
+        if self.dome_tex.is_none() || self.dome_key != key {
+            let Some(at) = self.dome_kept.iter().position(|d| d.key == key) else { return Ok(false) };
+            let _ = self.ctx.wait_in_flight();
+            let next = self.dome_kept.remove(at);
+            if let Err(e) = self.put_dome_by() {
+                self.dome_kept.push(next);
+                return Err(e);
+            }
+            std::mem::replace(&mut self.dome_cdf_buf, next.cdf).destroy(&self.ctx);
+            self.dome_tex = Some(next.tex);
+            self.dome_w = next.w;
+            self.dome_h = next.h;
+            self.dome_key = key;
+            self.dome_serial += 1;
+            self.descriptors_dirty = true;
+            self.hash_cache_dirty = true;
+            if !self.lock_accum {
+                self.accum_index = 0;
+            }
+        }
+        self.set_dome_hdri_with_table(u32::MAX, 0, None, color, intensity, rot_rad, visible)?;
+        Ok(true)
     }
 
     /// The host gave out a shared picture (its `sem_ready` signalled) that no view took: nobody will wait on that
@@ -5110,221 +5827,152 @@ impl RtRenderer {
         }
     }
 
-    /// Drops the BLAS / TLAS (the caller has the device idle).
-    fn destroy_accel(&mut self) {
-        if let Some(old) = self.tlas.take() {
-            old.destroy(&self.ctx);
+    /// Drops the TLAS and what the path tracer keeps beside it (the caller has the device idle); the BLASes stay.
+    /// The TLAS is of a scene that is no more: put by, for the next one to be built in its buffers.
+    fn drop_tlas(&mut self) {
+        if let Some(t) = self.tlas.take() {
+            if let Some(old) = self.tlas_kept.replace(t) {
+                old.destroy(&self.ctx);
+            }
         }
         if let Some(old) = self.soft_scene.take() {
             old.destroy(&self.ctx);
         }
-        for b in self.blases.drain(..) {
-            b.destroy(&self.ctx);
-        }
-        for m in self.omm_maps.drain(..) {
-            m.destroy(&self.ctx);
-        }
-        self.omm_blases.clear();
-        self.omm_keys.clear();
         self.mesh_blas_info.clear();
-        // a full build (accel_pending) reads the patched arenas: nothing left to refit
+        // the next build reads the patched arenas: nothing left to refit
         self.blas_refit_pending.clear();
     }
 
-    /// Uploads every mesh into the shared vertex / index arenas and the instance buffer: what the raster pass
-    /// draws and the path tracer reads. No acceleration structure is built here; the old ones are dropped and
-    /// `accel_pending` set (on an RT GPU) so the path tracer builds them before it next traces (`build_accel`).
+    /// Puts the ranges' BLASes by, for the next build to take back those whose mesh is the same (build_accel).
+    fn shelve_blases(&mut self) {
+        let keys = std::mem::take(&mut self.blas_keys);
+        let mut of: Vec<Option<BlasMade>> = vec![None; self.blases.len()];
+        for (at, key) in std::mem::take(&mut self.blas_at).into_iter().zip(keys) {
+            of[at] = Some(key);
+        }
+        for (blas, key) in std::mem::take(&mut self.blases).into_iter().zip(of) {
+            let old = match key {
+                Some(k) => self.kept_blases.insert(k, blas),
+                None => Some(blas),
+            };
+            if let Some(old) = old {
+                old.destroy(&self.ctx);
+            }
+        }
+        self.omm_blases.clear();
+    }
+
+    /// Gives back the geometry buffers and every BLAS: what they hold is not known (an upload failed) or their memory
+    /// is needed. The next upload writes and builds the whole scene.
+    fn forget_geometry(&mut self) {
+        let _ = self.ctx.wait_in_flight();
+        self.drop_tlas();
+        if let Some(t) = self.tlas_kept.take() {
+            t.destroy(&self.ctx);
+        }
+        self.shelve_blases();
+        for (_, k) in self.kept_blases.drain() {
+            k.destroy(&self.ctx);
+        }
+        for b in [&mut self.vertex_buf, &mut self.index_buf, &mut self.uv1_buf, &mut self.curve_buf] {
+            if let Some(old) = b.take() {
+                old.destroy(&self.ctx);
+            }
+        }
+        self.geometry = SceneGeometry::default();
+        self.scene_dirty = true;
+        self.accel_pending = true;
+    }
+
+    /// Brings the shared vertex / index arenas and the instance buffer to the scene as it is: what the raster pass
+    /// draws and the path tracer reads. Each mesh keeps its place in the buffers and only the new or changed ones are
+    /// written (scene_geometry.rs). No acceleration structure is built here; `accel_pending` is set so the path tracer
+    /// builds the TLAS and the missing BLASes before it next traces (`build_accel`).
     fn upload_scene_geometry(&mut self) -> Result<(), String> {
         let _ = self.ctx.wait_in_flight();
-        self.destroy_accel();
-        // the whole arena is written from the meshes' CPU copies, queued vertex runs included
+        self.drop_tlas();
+        self.shelve_blases();
+        // a mesh with queued vertex runs is written from its CPU copy (its stamp changed with them)
         self.vert_patches.clear();
-        if let Some(old) = self.vertex_buf.take() {
-            old.destroy(&self.ctx);
+        self.stamps.settled();
+        if let Err(e) = self.place_geometry(true) {
+            // a full card: the exact fit, every buffer and BLAS made new, as a scene just loaded
+            eprintln!("[rostrum-rt] geometry upload: {e}; once more, packed tight");
+            self.place_geometry_anew()?;
         }
-        if let Some(old) = self.uv1_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.curve_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.curve_build_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.index_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.instance_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        let rt = self.ctx.supports_rt;
+        self.finish_upload()
+    }
 
-        let mut all_verts: Vec<GpuVertex> = Vec::new();
-        let mut all_uv1: Vec<[f32; 2]> = Vec::new();
-        let mut all_indices: Vec<u32> = Vec::new();
-        let mut ranges: Vec<MeshRange> = Vec::new();
-        // LUNA-NEXT rank 5: curve segments and their BLAS build input
-        let mut all_curves: Vec<crate::curves::GpuCurveSegment> = Vec::new();
-        let mut all_curve_build: Vec<f32> = Vec::new();
-        let curve_caps = crate::curves::CurveCaps { ray_tracing: rt, lss: self.ctx.supports_lss };
-        let curve_forced = crate::curves::curve_path_from_env(std::env::var("ROSTRUM_RT_CURVES").ok().as_deref());
-        // Deterministic order by mesh ID
-        let mut ids: Vec<u64> = self.meshes.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            let m = &self.meshes[&id];
-            if m.vertices.is_empty() || m.indices.len() < 3 || m.transforms.is_empty() || m.ray_mask == 0 {
-                continue;
-            }
-            let v_off = all_verts.len() as u32;
-            let i_off = all_indices.len() as u32;
-            let uv1_off_plus_1 = match self.uv1_sets.get(&id) {
-                Some(u) if u.len() == m.vertices.len() => {
-                    let base = all_uv1.len() as u32;
-                    all_uv1.extend_from_slice(u);
-                    base + 1
-                }
-                _ => 0,
-            };
-            all_verts.extend_from_slice(&m.vertices);
-            all_indices.extend_from_slice(&m.indices);
-            let curve = self.mesh_curves.get(&id).and_then(|segs| {
-                let path = crate::curves::choose_curve_path(segs, curve_caps, curve_forced);
-                let (gpu, build) = crate::curves::build_inputs(segs, path);
-                if gpu.is_empty() {
-                    return None;
-                }
-                while all_curve_build.len() % 4 != 0 {
-                    all_curve_build.push(0.0);
-                }
-                let r = CurveRange {
-                    path,
-                    seg_off: all_curves.len() as u32,
-                    seg_cnt: gpu.len() as u32,
-                    build_off: all_curve_build.len() as u32,
-                };
-                all_curves.extend_from_slice(&gpu);
-                all_curve_build.extend_from_slice(&build);
-                Some(r)
-            });
-            ranges.push(MeshRange {
-                mesh_id: id,
-                v_off,
-                v_cnt: m.vertices.len() as u32,
-                i_off,
-                tri_cnt: (m.indices.len() / 3) as u32,
-                uv1_off_plus_1,
-                opaque: m.opaque,
-                ray_mask: m.ray_mask,
-                mat_id: m.material_id,
-                obj_id: m.object_id,
-                disp_col: m.display_color,
-                hair: (m.object_id & OBJECT_TAG_HAIR) != 0,
-                prim_color: self.mesh_prim_color.contains(&id),
-                curve,
-            });
+    /// Every geometry buffer given back and made again at its exact size, every BLAS due.
+    fn place_geometry_anew(&mut self) -> Result<(), String> {
+        self.forget_geometry();
+        let placed = self.place_geometry(false);
+        if placed.is_err() {
+            self.forget_geometry();
         }
+        placed
+    }
 
-        // Ensure non-empty dummy triangle if scene has no meshes (Vulkan requires valid AS)
-        self.has_placeholder_mesh = false;
-        if all_verts.is_empty() && rt {
-            all_verts.push(GpuVertex::at([0.0, -1e6, 0.0]));
-            all_verts.push(GpuVertex::at([1e-4, -1e6, 0.0]));
-            all_verts.push(GpuVertex::at([0.0, -1e6, 1e-4]));
-            all_indices.extend_from_slice(&[0, 1, 2]);
-            ranges.push(MeshRange {
-                mesh_id: 0,
-                v_off: 0,
-                v_cnt: 3,
-                i_off: 0,
-                tri_cnt: 1,
-                uv1_off_plus_1: 0,
-                opaque: true,
-                ray_mask: 0x03,
-                mat_id: 0,
-                obj_id: 0,
-                disp_col: [0.5, 0.5, 0.5],
-                hair: false,
-                prim_color: false,
-                curve: None,
-            });
-            self.has_placeholder_mesh = true;
-        }
-
-        // BLAS build inputs (and their device addresses) only where a BLAS can exist.
-        let geo_usage = if rt {
-            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR
-        } else {
-            vk::BufferUsageFlags::STORAGE_BUFFER
+    /// The geometry buffers and `scene_ranges` for the scene as it is, and the BLASes no mesh needs any more given
+    /// back. `spare`: new buffers get room to grow. On Err what the buffers hold is unknown (`forget_geometry`).
+    fn place_geometry(&mut self, spare: bool) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
+        let written: HashSet<u64> = self.dynamic_meshes.iter().chain(self.mesh_deform.keys()).copied().collect();
+        let scene = Scene {
+            meshes: &self.meshes,
+            uv1: &self.uv1_sets,
+            curves: &self.mesh_curves,
+            prim_color: &self.mesh_prim_color,
+            stamps: &self.stamps,
+            written: &written,
+            caps: crate::curves::CurveCaps { ray_tracing: self.ctx.supports_rt, lss: self.ctx.supports_lss },
+            forced: crate::curves::curve_path_from_env(std::env::var("ROSTRUM_RT_CURVES").ok().as_deref()),
         };
-        // LUNA-NEXT rank 4 (out-of-core geometry): a scene whose vertex / UV / index arena, its BLASes and the render's
-        // floor (paths, texture pool, reserve) don't fit the card keeps the arena in system RAM the GPU reads over
-        // PCIe, so a 4 GB card renders it; the BLASes, the path pool and the texture pool keep the VRAM.
-        let arena_bytes = (all_verts.len() * std::mem::size_of::<GpuVertex>()
-            + all_uv1.len() * 8
-            + all_indices.len() * 4) as u64;
-        let geo_place = crate::vram_budget::geometry_place(&crate::vram_budget::GeoInputs {
-            total_vram: self.ctx.total_vram_bytes,
-            free_headroom: self.ctx.vram_free_headroom(),
-            arena_bytes,
-            triangles: (all_indices.len() / 3) as u64,
-            host_free: self.ctx.host_heap_free(),
-            forced: match std::env::var("ROSTRUM_RT_GEO_HOST").ok().as_deref() {
-                Some("1") => Some(crate::vram_budget::GeoPlace::Host),
-                Some("0") => Some(crate::vram_budget::GeoPlace::Device),
-                _ => None,
-            },
-        });
-        let mut on_host = geo_place == crate::vram_budget::GeoPlace::Host;
-        if on_host {
-            eprintln!("[rostrum-rt] geometry arena {} MiB in system RAM (scene bigger than the card's budget)", arena_bytes >> 20);
-        }
-        // each in its place as soon as it is made: a scene too big for the card's memory gives back what it took
-        let mut arena = |bytes: &[u8], usage: vk::BufferUsageFlags, bda: bool| -> Result<GpuBuffer, String> {
-            if on_host {
-                match GpuBuffer::new_host_from_bytes(&self.ctx, bytes, usage, bda) {
-                    Ok(b) => return Ok(b),
-                    Err(e) => {
-                        eprintln!("[rostrum-rt] geometry in system RAM failed ({e}); on the card instead");
-                        on_host = false;
-                    }
-                }
+        let mut change = self.geometry.sync(&scene);
+        let live = self.geometry.blas_keys(&scene, &change);
+        let dead: Vec<BlasMade> = self.kept_blases.keys().filter(|k| !live.contains(&k.0)).copied().collect();
+        for k in dead {
+            if let Some(old) = self.kept_blases.remove(&k) {
+                old.destroy(&self.ctx);
             }
-            GpuBuffer::new_device_from_bytes(&self.ctx, bytes, usage, bda)
-        };
-        self.vertex_buf = Some(arena(bytemuck::cast_slice(&all_verts), geo_usage, rt)?);
-        if !all_uv1.is_empty() {
-            self.uv1_buf = Some(arena(bytemuck::cast_slice(&all_uv1), vk::BufferUsageFlags::STORAGE_BUFFER, false)?);
         }
-        self.index_buf = Some(arena(bytemuck::cast_slice(&all_indices), geo_usage, rt)?);
-        if !all_curves.is_empty() {
-            self.curve_buf = Some(GpuBuffer::new_device_from_bytes(
-                &self.ctx,
-                bytemuck::cast_slice(&all_curves),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                false,
-            )?);
-            self.curve_build_buf = Some(GpuBuffer::new_device_from_bytes(
-                &self.ctx,
-                bytemuck::cast_slice(&all_curve_build),
-                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
-                true,
-            )?);
-        }
+        // in the order of Stream
+        let mut bufs: [Option<GpuBuffer>; STREAMS] = [
+            self.vertex_buf.take(),
+            self.index_buf.take(),
+            self.uv1_buf.take(),
+            self.curve_buf.take(),
+        ];
+        let kept: HashSet<BlasKey> = self.kept_blases.keys().map(|k| k.0).collect();
+        let done = write_geometry(&self.ctx, &mut self.geometry, &scene, &mut change, &|k| kept.contains(k), &mut bufs, spare);
+        let [vertex, index, uv1, curve] = bufs;
+        self.vertex_buf = vertex;
+        self.index_buf = index;
+        self.uv1_buf = uv1;
+        self.curve_buf = curve;
+        let written = done?;
+        let (ranges, placeholder) = self.geometry.ranges(&scene, &change);
         self.scene_ranges = ranges;
-        let (gpu_instances, _, draws) = self.build_instance_lists(None);
-        let instance_buf = GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(&gpu_instances),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?;
+        self.has_placeholder_mesh = placeholder;
+        if perf_info_on() {
+            eprintln!(
+                "perf-info 3d rt.geometry {:.1} ms bytes={written} meshes={} written={}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                self.scene_ranges.len(),
+                change.write[Stream::Vertices as usize].len()
+            );
+        }
+        Ok(())
+    }
 
-        self.instance_buf = Some(instance_buf);
+    /// The rest of an upload, once the ranges are known: gInstances, the primvars' table, the draws.
+    fn finish_upload(&mut self) -> Result<(), String> {
+        let (gpu_instances, _, draws) = self.build_instance_lists(None);
+        self.put_instances(&gpu_instances, false)?;
         self.rebuild_attr_buffers()?;
         self.raster_draws = draws;
         self.scene_dirty = false;
-        // The pending full build takes the current transforms: no separate refit.
+        // The pending build takes the current transforms: no separate refit.
         self.tlas_dirty = false;
         self.instances_dirty = false;
         // (the soft path's CWBVH too: build_accel builds it on the CPU)
@@ -5334,213 +5982,110 @@ impl RtRenderer {
         Ok(())
     }
 
-    /// gInstances (one per mesh transform, `scene_ranges` order), their TLAS instances when the BLAS addresses
-    /// are given (parallel to `scene_ranges`), and the raster pass's draws.
+    /// Brings gInstances to `instances`: only the ones that differ are written, in place while the buffer holds them
+    /// (`queued`: ahead of the next frame, nothing waits), else all into a new one with some room to grow.
+    fn put_instances(&mut self, instances: &[GpuInstance], queued: bool) -> Result<(), String> {
+        let bytes: &[u8] = bytemuck::cast_slice(instances);
+        let need = bytes.len() as u64;
+        if let Some(b) = self.instance_buf.as_ref().filter(|b| instance_buf_reusable(Some(b.size), need)) {
+            let unit = std::mem::size_of::<GpuInstance>();
+            let runs: Vec<(u64, &[u8])> = changed_runs(&self.instance_held, instances)
+                .into_iter()
+                .map(|(at, n)| ((at * unit) as u64, &bytes[at * unit..(at + n) * unit]))
+                .collect();
+            if perf_info_on() {
+                let written: usize = runs.iter().map(|r| r.1.len()).sum();
+                eprintln!("perf-info 3d rt.instances 0.0 ms bytes={written} instances={}", instances.len());
+            }
+            if !runs.is_empty() && !(queued && b.write_runs_queued(&self.ctx, &runs).is_ok()) {
+                let _ = self.ctx.wait_in_flight();
+                // unknown until the write is done
+                self.instance_held.clear();
+                let runs: Vec<_> = runs.into_iter().map(|(at, r)| (at, std::borrow::Cow::Borrowed(r))).collect();
+                b.write_runs(&self.ctx, &runs)?;
+            }
+            self.instance_held.clear();
+            self.instance_held.extend_from_slice(instances);
+            return Ok(());
+        }
+        self.instance_held.clear();
+        let _ = self.ctx.wait_in_flight();
+        // an earlier queued write may still be on its way into the old buffer
+        self.ctx.reclaim_uploads(true);
+        let old = self.instance_buf.take();
+        let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
+        if let Some(old) = old {
+            old.destroy(&self.ctx);
+        }
+        let left = self.ctx.vram_free_headroom().saturating_sub(crate::vram_budget::render_floor_bytes(self.ctx.total_vram_bytes));
+        let unit = std::mem::size_of::<GpuInstance>() as u64;
+        let roomy = room_for(need, left, self.ctx.max_storage_buffer_range) / unit * unit;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let make = |size: u64| GpuBuffer::new(&self.ctx, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false);
+        let buf = make(roomy).or_else(|_| make(need))?;
+        if let Err(e) = buf.write_device(&self.ctx, bytes) {
+            buf.destroy(&self.ctx);
+            return Err(e);
+        }
+        self.ctx.trace_replaced_buffer("gInstances", old_raw, buf.buffer);
+        self.instance_buf = Some(buf);
+        self.instance_held.extend_from_slice(instances);
+        self.descriptors_dirty = true;
+        Ok(())
+    }
+
+    /// The scene's `instance_lists` as it stands; `blas_addrs` are parallel to `scene_ranges`.
     fn build_instance_lists(
         &self,
         blas_addrs: Option<&[vk::DeviceAddress]>,
     ) -> (Vec<GpuInstance>, Vec<vk::AccelerationStructureInstanceKHR>, Vec<RasterDraw>) {
-        let mut gpu_instances: Vec<GpuInstance> = Vec::new();
-        let mut vk_instances: Vec<vk::AccelerationStructureInstanceKHR> = Vec::new();
-        let mut draws: Vec<RasterDraw> = Vec::new();
-        let identity = [Mat4::IDENTITY];
-        for (ri, r) in self.scene_ranges.iter().enumerate() {
-            let (xforms, prev_xforms): (&[Mat4], &[Mat4]) = if self.has_placeholder_mesh {
-                (&identity[..], &identity[..])
-            } else {
-                let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
-                let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
-                (&m.transforms[..], &prev[..])
-            };
-            let first_instance = gpu_instances.len() as u32;
-            let safe_mat = if (r.mat_id as usize) < self.materials.len() { r.mat_id } else { 0 };
-            for (xf, pxf) in xforms.iter().zip(prev_xforms.iter()) {
-                let row_mat = xf.transpose();
-                let r0 = row_mat.x_axis.to_array();
-                let r1 = row_mat.y_axis.to_array();
-                let r2 = row_mat.z_axis.to_array();
-
-                let prow_mat = pxf.transpose();
-                let pr0 = prow_mat.x_axis.to_array();
-                let pr1 = prow_mat.y_axis.to_array();
-                let pr2 = prow_mat.z_axis.to_array();
-
-                let nmat = Mat3::from_mat4(*xf).inverse().transpose();
-                let nr = nmat.transpose();
-                let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
-                let nr0 = [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow];
-                let inst_flags = (if r.curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
-                    | (if r.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 });
-                let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, inst_flags as f32];
-                let nr2 = [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))];
-
-                let inst_idx = gpu_instances.len() as u32;
-                gpu_instances.push(GpuInstance {
-                    vertex_offset: r.v_off,
-                    index_offset: r.i_off,
-                    material_index: safe_mat,
-                    object_id: r.obj_id,
-                    model_row0: r0,
-                    model_row1: r1,
-                    model_row2: r2,
-                    prev_model_row0: pr0,
-                    prev_model_row1: pr1,
-                    prev_model_row2: pr2,
-                    normal_row0: nr0,
-                    normal_row1: nr1,
-                    normal_row2: nr2,
-                    // a curves instance: its first segment in gCvSegments (common.slang instCurveBase)
-                    display_color: [
-                        r.disp_col[0],
-                        r.disp_col[1],
-                        r.disp_col[2],
-                        r.curve.map_or(1.0, |c| f32::from_bits(c.seg_off)),
-                    ],
-                    link_masks: self.mesh_links.get(&r.mesh_id).copied().unwrap_or(LINK_ALL),
-                });
-
-                if let Some(addrs) = blas_addrs {
-                    let mut matrix = [0.0f32; 12];
-                    matrix[0..4].copy_from_slice(&r0);
-                    matrix[4..8].copy_from_slice(&r1);
-                    matrix[8..12].copy_from_slice(&r2);
-                    let flags = self.instance_flags(r.opaque, addrs[ri]);
-                    vk_instances.push(vk::AccelerationStructureInstanceKHR {
-                        transform: vk::TransformMatrixKHR { matrix },
-                        instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, r.ray_mask),
-                        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-                            0,
-                            flags.as_raw() as u8,
-                        ),
-                        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                            device_handle: addrs[ri],
-                        },
-                    });
-                }
-            }
-            // Raster draws camera-visible meshes; the empty scene's placeholder is not drawn. Hair / curves: their
-            // segments as camera-facing ribbons (raster.slang vsRibbon), 6 vertices a segment.
-            // A mesh no camera sees that still casts (rostrumRayVisibility: shadow without camera) is drawn into
-            // Luna Raster's shadow maps alone (DrawKind::ShadowOnly), as Luna Path's shadow rays still meet it.
-            let shadow_only = !r.hair && (r.ray_mask & 1) == 0 && (r.ray_mask & 2) != 0;
-            if !self.has_placeholder_mesh && ((r.ray_mask & 1) != 0 || shadow_only) {
-                let (kind, vertex_count) = if r.hair {
-                    (DrawKind::Ribbon, ribbon_vertex_count(r.tri_cnt))
-                } else if shadow_only {
-                    (DrawKind::ShadowOnly, r.tri_cnt * 3)
-                } else {
-                    (DrawKind::Mesh, r.tri_cnt * 3)
-                };
-                draws.push(RasterDraw {
-                    object_id: r.obj_id,
-                    first_instance,
-                    instance_count: gpu_instances.len() as u32 - first_instance,
-                    vertex_count,
-                    kind,
-                });
-            }
-        }
-        (gpu_instances, vk_instances, draws)
+        let scene = InstanceScene {
+            ranges: &self.scene_ranges,
+            placeholder: self.has_placeholder_mesh,
+            meshes: &self.meshes,
+            materials: &self.materials,
+            links: &self.mesh_links,
+            slots: self.geometry.slot_count(self.has_placeholder_mesh),
+        };
+        instance_lists(&scene, blas_addrs, &|opaque, blas| self.instance_flags(opaque, blas))
     }
 
-    /// Builds every BLAS and the TLAS from the uploaded arenas (`scene_ranges`) and rewrites the instance buffer
-    /// with the current transforms. Only the path tracer calls this (accel_policy).
+    /// Builds the BLASes the uploaded ranges (`scene_ranges`) miss and the TLAS over all of them; a mesh whose geometry,
+    /// opaque flag and cut-out are the same keeps the BLAS it has. Only the path tracer calls this (accel_policy).
     fn build_accel(&mut self) -> Result<(), String> {
         if !self.ctx.supports_rt {
             return self.build_soft_accel();
         }
         let t_bvh = std::time::Instant::now();
-        let (vb_addr, ib_addr) = match (self.vertex_buf.as_ref(), self.index_buf.as_ref()) {
-            (Some(v), Some(i)) => (v.device_address, i.device_address),
-            _ => return Err("build_accel: no scene geometry uploaded".into()),
-        };
         let _ = self.ctx.wait_in_flight();
-        self.destroy_accel();
-        // Meshes that took sculpt / deform vertex updates (dynamic_meshes) get an updatable BLAS of their own (no
-        // compaction), so their next edits refit in place; every other mesh goes through the compacted batch.
-        // LUNA-NEXT rank 5: a curves range builds its own BLAS of segments (Blas::build_curves), never refit
-        let dynamic: Vec<bool> = self
-            .scene_ranges
-            .iter()
-            .map(|r| {
-                r.curve.is_none()
-                    && (self.dynamic_meshes.contains(&r.mesh_id) || self.mesh_deform.contains_key(&r.mesh_id))
-            })
-            .collect();
-        let curve_bda = self.curve_build_buf.as_ref().map_or(0, |b| b.device_address);
-        // LUNA-NEXT rank 14: static alpha cut-outs get an opacity micromap and a BLAS of their own (omm_bake)
-        let omm_mode = if self.omm_enabled() {
-            crate::omm::omm_mode_from_env(std::env::var("ROSTRUM_RT_OMM").ok().as_deref())
-        } else {
-            None
-        };
-        let bakes: Vec<Option<(crate::omm::Bake, [u32; 5])>> = self
-            .scene_ranges
-            .iter()
-            .zip(dynamic.iter())
-            .map(|(r, &d)| omm_mode.filter(|_| !d).and_then(|tri| self.omm_bake(r, tri)))
-            .collect();
-        let specs: Vec<(u32, u32, u32, u32, bool)> = self
-            .scene_ranges
-            .iter()
-            .zip(dynamic.iter())
-            .zip(bakes.iter())
-            .filter(|((r, &d), b)| !d && r.curve.is_none() && b.is_none())
-            .map(|((r, _), _)| (r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque))
-            .collect();
-        let mut batch = Blas::build_batch(&self.ctx, vb_addr, ib_addr, &specs)?.into_iter();
-        let mut built: Vec<Blas> = Vec::with_capacity(self.scene_ranges.len());
-        let mut failed: Option<String> = None;
-        let mut omm_maps: Vec<crate::accel::Micromap> = Vec::new();
-        let mut omm_blases: HashSet<vk::DeviceAddress> = HashSet::new();
-        let mut omm_keys: Vec<(u32, [u32; 5])> = Vec::new();
-        for (ri, (r, &d)) in self.scene_ranges.iter().zip(dynamic.iter()).enumerate() {
-            let next = if let Some(c) = r.curve {
-                Blas::build_curves(&self.ctx, c.path, curve_bda + c.build_off as u64 * 4, c.seg_cnt)
-            } else if let Some((bake, key)) = &bakes[ri] {
-                omm_keys.push((r.mat_id, *key));
-                match build_omm_blas(&self.ctx, vb_addr, ib_addr, r, bake) {
-                    Ok((b, map)) => {
-                        omm_maps.extend(map);
-                        omm_blases.insert(b.device_address);
-                        Ok(b)
-                    }
-                    Err(e) => {
-                        // the device path stays: the plain non-opaque BLAS, its any-hit loop deciding as before
-                        eprintln!("[rostrum-rt] opacity micromap for mesh {}: {e}; built without", r.mesh_id);
-                        Blas::build(&self.ctx, vb_addr, ib_addr, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, false)
-                    }
-                }
-            } else if d {
-                Blas::build(&self.ctx, vb_addr, ib_addr, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, true)
-            } else {
-                batch.next().ok_or_else(|| "build_accel: BLAS batch returned too few".to_string())
-            };
-            match next {
-                Ok(b) => built.push(b),
-                Err(e) => {
-                    failed = Some(e);
-                    break;
-                }
-            }
+        self.drop_tlas();
+        self.shelve_blases();
+        let omm_mode = self.omm_mode();
+        let keys: Vec<BlasMade> = self.scene_ranges.iter().map(|r| (r.blas_key(), self.omm_want(r, omm_mode))).collect();
+        // one a shape: the ranges that have the same key trace the same BLAS
+        let (first, blas_at) = blases_of(&keys);
+        let mut have: Vec<Option<Blas>> = Vec::with_capacity(first.len());
+        for &ri in &first {
+            let dynamic = self.blas_is_dynamic(&self.scene_ranges[ri]);
+            let same = self.kept_blases.get(&keys[ri]).is_some_and(|b| !dynamic || b.updatable());
+            have.push(if same { self.kept_blases.remove(&keys[ri]) } else { None });
         }
-        if let Some(e) = failed {
-            for b in built.into_iter().chain(batch) {
+        // the rest is of no use: its memory is there for the new ones
+        for (_, k) in self.kept_blases.drain() {
+            k.destroy(&self.ctx);
+        }
+        let missing = have.iter().filter(|b| b.is_none()).count();
+        if let Err(e) = self.build_missing_blases(&first, &keys, &mut have) {
+            for b in have.into_iter().flatten() {
                 b.destroy(&self.ctx);
-            }
-            for m in omm_maps {
-                m.destroy(&self.ctx);
             }
             return Err(e);
         }
-        if !omm_maps.is_empty() || !omm_blases.is_empty() {
-            eprintln!("[rostrum-rt] opacity micromaps: {} cut-out meshes, {} maps", omm_blases.len(), omm_maps.len());
-        }
-        self.omm_maps = omm_maps;
-        self.omm_blases = omm_blases;
-        self.omm_keys = omm_keys;
-        let addrs: Vec<vk::DeviceAddress> = built.iter().map(|b| b.device_address).collect();
-        self.blases = built;
+        self.blases = have.into_iter().flatten().collect();
+        self.blas_keys = keys;
+        self.blas_at = blas_at;
+        self.omm_blases = self.blases.iter().filter(|b| b.cutout).map(|b| b.device_address).collect();
+        let addrs: Vec<vk::DeviceAddress> = self.blas_at.iter().map(|&b| self.blases[b].device_address).collect();
         self.mesh_blas_info = self
             .scene_ranges
             .iter()
@@ -5548,31 +6093,88 @@ impl RtRenderer {
             .map(|(r, &a)| (r.mesh_id, r.v_off, r.i_off, r.uv1_off_plus_1, r.mat_id, r.obj_id, r.disp_col, r.opaque, r.ray_mask, a))
             .collect();
         let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
-        let t_tlas = if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
-        let tlas = Tlas::build(&self.ctx, &vk_instances)?;
-        if let Some(t0) = t_tlas {
-            eprintln!("perf-info 3d rt.tlas {:.1} ms mode=rebuild instances={} reason=full", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
+        let t_tlas = std::time::Instant::now();
+        let tlas = Tlas::build(&self.ctx, self.tlas_kept.take(), &vk_instances)?;
+        if perf_info_on() {
+            eprintln!("perf-info 3d rt.tlas {:.1} ms mode=rebuild instances={} reason=full", t_tlas.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
+            eprintln!("perf-info 3d rt.blas 0.0 ms built={missing} kept={}", self.blases.len() - missing);
         }
-        if let Some(old) = self.instance_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(&gpu_instances),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?);
-        self.raster_draws = draws;
         self.tlas = Some(tlas);
+        // an upload just before wrote the same instances
+        if self.instances_dirty || self.instance_buf.is_none() {
+            self.put_instances(&gpu_instances, false)?;
+        }
+        self.raster_draws = draws;
         self.accel_pending = false;
         self.tlas_dirty = false;
         self.instances_dirty = false;
         self.descriptors_dirty = true;
         self.last_timings.bvh_ms += t_bvh.elapsed().as_secs_f64() * 1000.0;
+        Ok(())
+    }
+
+    /// Fills every None of `have` (parallel to `first`, a range of each BLAS: blases_of) with a new BLAS. On Err `have` holds what was
+    /// there and what was made so far.
+    fn build_missing_blases(
+        &self,
+        first: &[usize],
+        keys: &[BlasMade],
+        have: &mut [Option<Blas>],
+    ) -> Result<(), String> {
+        let (vb_addr, ib_addr) = match (self.vertex_buf.as_ref(), self.index_buf.as_ref()) {
+            (Some(v), Some(i)) => (v.device_address, i.device_address),
+            _ => return Err("build_accel: no scene geometry uploaded".into()),
+        };
+        let mut batch: Vec<usize> = Vec::new();
+        let mut cutouts = 0usize;
+        let missing: Vec<usize> = (0..first.len()).filter(|&b| have[b].is_none()).collect();
+        for at in missing {
+            let r = &self.scene_ranges[first[at]];
+            // LUNA-NEXT rank 5: a curves range builds its own BLAS of segments, never refit
+            if let Some(c) = r.curve {
+                let segs = self.mesh_curves.get(&r.mesh_id).map_or(&[][..], |s| &s[..]);
+                let list = crate::curves::traced(segs, c.path);
+                let input = crate::curves::build_input(&self.ctx, &list, c.path)?;
+                let made = Blas::build_curves(&self.ctx, c.path, input.device_address, c.seg_cnt.min(list.len() as u32));
+                input.destroy(&self.ctx);
+                have[at] = Some(made?);
+                continue;
+            }
+            if self.blas_is_dynamic(r) {
+                have[at] = Some(Blas::build(&self.ctx, vb_addr, ib_addr, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, true)?);
+                continue;
+            }
+            // LUNA-NEXT rank 14: static alpha cut-outs get an opacity micromap and a BLAS of their own (omm_bake)
+            if let Some(bake) = keys[first[at]].1.and_then(|k| self.omm_bake(r, k.per_triangle_only)) {
+                match build_omm_blas(&self.ctx, vb_addr, ib_addr, r, &bake) {
+                    Ok(b) => {
+                        cutouts += 1;
+                        have[at] = Some(b);
+                        continue;
+                    }
+                    // the device path stays: the plain non-opaque BLAS, its any-hit loop deciding as before
+                    Err(e) => eprintln!("[rostrum-rt] opacity micromap for mesh {}: {e}; built without", r.mesh_id),
+                }
+            }
+            batch.push(at);
+        }
+        if cutouts > 0 {
+            eprintln!("[rostrum-rt] opacity micromaps: {cutouts} cut-out meshes");
+        }
+        // every other mesh goes through the compacted batch
+        let specs: Vec<(u32, u32, u32, u32, bool)> = batch
+            .iter()
+            .map(|&at| &self.scene_ranges[first[at]])
+            .map(|r| (r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque))
+            .collect();
+        if !specs.is_empty() {
+            for (at, b) in batch.into_iter().zip(Blas::build_batch(&self.ctx, vb_addr, ib_addr, &specs)?) {
+                have[at] = Some(b);
+            }
+        }
+        if have.iter().any(Option::is_none) {
+            return Err("build_accel: BLAS batch returned too few".into());
+        }
         Ok(())
     }
 
@@ -5582,23 +6184,34 @@ impl RtRenderer {
     fn build_soft_accel(&mut self) -> Result<(), String> {
         let t_bvh = std::time::Instant::now();
         let _ = self.ctx.wait_in_flight();
-        self.destroy_accel();
-        let mut blases: Vec<crate::cwbvh::BlasBlock> = Vec::with_capacity(self.scene_ranges.len());
+        self.drop_tlas();
+        // a shape keeps its tree, one for all the meshes that have it
+        let live: HashSet<u64> = self.scene_ranges.iter().map(|r| r.stamp.mesh).collect();
+        self.soft_blases.retain(|stamp, _| live.contains(stamp));
+        let mut blases: Vec<u64> = Vec::new();
+        let mut blas_of: HashMap<u64, u32> = HashMap::new();
+        for r in &self.scene_ranges {
+            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
+            self.soft_blases.entry(r.stamp.mesh).or_insert_with(|| {
+                let positions: Vec<[f32; 3]> = m.vertices.iter().map(|v| v.pos).collect();
+                crate::cwbvh::build_blas(&positions, &m.indices)
+            });
+            blas_of.entry(r.stamp.mesh).or_insert_with(|| {
+                blases.push(r.stamp.mesh);
+                blases.len() as u32 - 1
+            });
+        }
+        let blases: Vec<&crate::cwbvh::BlasBlock> = blases.iter().map(|s| &self.soft_blases[s]).collect();
         let mut instances: Vec<crate::cwbvh::SoftInstance> = Vec::new();
         let identity = [Mat4::IDENTITY];
-        for (ri, r) in self.scene_ranges.iter().enumerate() {
-            let Some(m) = self.meshes.get(&r.mesh_id) else {
-                blases.push(crate::cwbvh::BlasBlock::default());
-                continue;
-            };
-            let positions: Vec<[f32; 3]> = m.vertices.iter().map(|v| v.pos).collect();
-            blases.push(crate::cwbvh::build_blas(&positions, &m.indices));
+        for r in &self.scene_ranges {
+            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
             let xforms: &[Mat4] = if self.has_placeholder_mesh { &identity[..] } else { &m.transforms[..] };
-            for xf in xforms {
+            for (j, xf) in xforms.iter().take(r.inst_cnt as usize).enumerate() {
                 let rows = xf.transpose();
-                let instance_index = instances.len() as u32;
+                let instance_index = r.inst_off + j as u32;
                 instances.push(crate::cwbvh::SoftInstance {
-                    blas: ri as u32,
+                    blas: blas_of[&r.stamp.mesh],
                     object_to_world: [rows.x_axis.to_array(), rows.y_axis.to_array(), rows.z_axis.to_array()],
                     instance_index,
                     custom_index: instance_index,
@@ -5620,15 +6233,7 @@ impl RtRenderer {
             false,
         )?);
         let (gpu_instances, _, draws) = self.build_instance_lists(None);
-        if let Some(old) = self.instance_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(&gpu_instances),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?);
+        self.put_instances(&gpu_instances, false)?;
         self.raster_draws = draws;
         self.accel_pending = false;
         self.tlas_dirty = false;
@@ -5640,38 +6245,20 @@ impl RtRenderer {
 
     fn upload_materials(&mut self) -> Result<(), String> {
         let _ = self.ctx.wait_in_flight();
-        if let Some(old) = self.material_buf.take() {
-            old.destroy(&self.ctx);
-        }
         // M3 §3 fast bump: the analytic flag / fused tap-0 register against the current SVM program (on a copy, so
         // a later program upload re-derives them from what the host sent)
         let mut mats = self.materials.clone();
         crate::types::annotate_bump_programs(&mut mats, &self.svm_nodes);
-        let buf = GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(&mats),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?;
-        self.material_buf = Some(buf);
-        // LUNA-NEXT rank 14: a baked cut-out whose threshold / alpha / texture / transmission changed re-bakes
-        if self.omm_keys.iter().any(|(m, k)| self.materials.get(*m as usize).map(omm_material_key) != Some(*k)) {
-            self.accel_pending = true;
+        if put_table(&self.ctx, &mut self.material_buf, &mut self.material_held, &mats)? {
+            self.descriptors_dirty = true;
         }
         self.materials_dirty = false;
-        self.descriptors_dirty = true;
         Ok(())
     }
 
     /// The SVM bytecode + data buffers (shared by the path tracer and raster's material mode).
     fn upload_svm(&mut self) -> Result<(), String> {
         let _ = self.ctx.wait_in_flight();
-        if let Some(old) = self.svm_nodes_buf.take() {
-            old.destroy(&self.ctx);
-        }
-        if let Some(old) = self.svm_data_buf.take() {
-            old.destroy(&self.ctx);
-        }
         let nodes_slice: &[SvmNode] = if self.svm_nodes.is_empty() {
             &[SvmNode::default()]
         } else {
@@ -5682,20 +6269,10 @@ impl RtRenderer {
         } else {
             &self.svm_data
         };
-        self.svm_nodes_buf = Some(GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(nodes_slice),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?);
-        self.svm_data_buf = Some(GpuBuffer::new_device_from_bytes(
-            &self.ctx,
-            bytemuck::cast_slice(data_slice),
-            vk::BufferUsageFlags::STORAGE_BUFFER,
-            false,
-        )?);
+        let nodes_new = put_table(&self.ctx, &mut self.svm_nodes_buf, &mut self.svm_nodes_held, nodes_slice)?;
+        let data_new = put_table(&self.ctx, &mut self.svm_data_buf, &mut self.svm_data_held, data_slice)?;
+        self.descriptors_dirty |= nodes_new || data_new;
         self.svm_dirty = false;
-        self.descriptors_dirty = true;
         Ok(())
     }
 
@@ -5810,8 +6387,8 @@ impl RtRenderer {
         // sculpt steps' vertex runs into vertex_buf (the BLAS refit waits for the path tracer)
         self.flush_vert_patches()?;
         if self.materials_dirty {
-            // gInstances carries per-material shade routing bits (shade_route_bits)
-            self.instances_dirty = true;
+            // LUNA-NEXT rank 14: a baked cut-out whose threshold / alpha / texture / transmission changed re-bakes
+            self.note_cutouts();
         }
         if self.scene_dirty || self.materials_dirty || self.instances_dirty || self.raster_mask_dirty {
             self.ctx.wait_async()?;
@@ -5821,27 +6398,11 @@ impl RtRenderer {
             self.rt_derived_stale = true;
         } else if self.instances_dirty {
             // Transform-only edit (gizmo drag): rewrite gInstances; a TLAS refit waits (tlas_dirty stays set).
-            let _ = self.ctx.wait_in_flight();
+            // Written in place, queued before the frame that draws them, so nothing waits for the copy.
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
-            let old = self.instance_buf.take();
-            let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-            if let Some(old) = old {
-                old.destroy(&self.ctx);
-            }
-            self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-                &self.ctx,
-                bytemuck::cast_slice(&gpu_instances),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                false,
-            )?);
-            self.ctx.trace_replaced_buffer(
-                "gInstances",
-                old_raw,
-                self.instance_buf.as_ref().map_or(vk::Buffer::null(), |b| b.buffer),
-            );
+            self.put_instances(&gpu_instances, true)?;
             self.raster_draws = draws;
             self.instances_dirty = false;
-            self.descriptors_dirty = true;
             self.rt_derived_stale = true;
         }
         if self.materials_dirty {
@@ -5861,29 +6422,19 @@ impl RtRenderer {
             self.upload_raster_lights()?;
         }
         if self.raster_mask_dirty && self.raster.is_some() {
-            let any = !self.has_placeholder_mesh
-                && self
-                    .scene_ranges
-                    .iter()
-                    .any(|r| self.meshes.get(&r.mesh_id).map_or(false, |m| !m.mask_shade.is_empty()));
-            let mask: Option<Vec<f32>> = if any {
-                let total = self.scene_ranges.last().map_or(0, |r| (r.v_off + r.v_cnt) as usize);
-                let mut mask = vec![1.0f32; total];
-                for r in &self.scene_ranges {
-                    if let Some(m) = self.meshes.get(&r.mesh_id) {
-                        if m.mask_shade.len() == r.v_cnt as usize {
-                            let lo = r.v_off as usize;
-                            mask[lo..lo + m.mask_shade.len()].copy_from_slice(&m.mask_shade);
-                        }
-                    }
-                }
-                Some(mask)
-            } else {
-                None
-            };
             let _ = self.ctx.wait_in_flight();
+            let mut shades: Vec<(MaskRun, &[f32])> = Vec::new();
+            for r in self.scene_ranges.iter().filter(|_| !self.has_placeholder_mesh) {
+                let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
+                if !m.mask_shade.is_empty() && m.mask_shade.len() == r.v_cnt as usize {
+                    let stamp = self.mask_stamps.get(&r.mesh_id).copied().unwrap_or(0);
+                    shades.push((MaskRun { off: r.v_off, len: r.v_cnt, stamp }, &m.mask_shade[..]));
+                }
+            }
+            // every vertex the buffer has room for: a mesh's mask lies where its vertices do
+            let cap = self.geometry.rooms[Stream::Vertices as usize].cap();
             if let Some(raster) = self.raster.as_mut() {
-                raster.set_mask(&self.ctx, mask.as_deref())?;
+                raster.set_mask(&self.ctx, cap, &shades)?;
             }
             self.raster_mask_dirty = false;
         }
@@ -5893,12 +6444,14 @@ impl RtRenderer {
     /// Luna Raster's shadow maps learn that what casts changed, before the dirty flags are consumed (by either
     /// renderer: a change the path tracer took in still redraws the maps when the view goes back to Material).
     fn note_shadow_casters(&mut self) {
-        if self.scene_dirty || self.instances_dirty || self.materials_dirty || !self.vert_patches.is_empty() {
+        let cut = std::mem::take(&mut self.cutouts_dirty);
+        if self.scene_dirty || self.instances_dirty || cut || !self.vert_patches.is_empty() {
             self.shadow_casters_serial = self.shadow_casters_serial.wrapping_add(1);
         }
     }
 
     pub fn rebuild_scene_if_dirty(&mut self) -> Result<(), String> {
+        self.fit_curve_tubes();
         self.note_shadow_casters();
         self.require_rt()?;
         self.sparse_tex_sync()?;
@@ -5906,8 +6459,8 @@ impl RtRenderer {
         self.flush_vert_patches()?;
         let raster_changed = self.rt_derived_stale || self.accel_pending;
         if self.materials_dirty {
-            // gInstances carries per-material shade routing bits (shade_route_bits)
-            self.instances_dirty = true;
+            // LUNA-NEXT rank 14: a baked cut-out whose threshold / alpha / texture / transmission changed re-bakes
+            self.note_cutouts();
         }
         if self.scene_dirty || self.tlas_dirty || self.materials_dirty || self.lights_dirty || self.svm_dirty || raster_changed {
             self.still_frames = 0;
@@ -5928,10 +6481,6 @@ impl RtRenderer {
         ) {
             self.hash_cache_dirty = true;
         }
-        let emissive_dirty = self.scene_dirty
-            || self.materials_dirty
-            || raster_changed
-            || (self.tlas_dirty && self.has_emissive_meshes);
         self.rt_derived_stale = false;
         if self.scene_dirty {
             self.upload_scene_geometry()?;
@@ -5951,82 +6500,34 @@ impl RtRenderer {
         }
         if self.accel_pending {
             // Geometry is newer than the BLAS / TLAS: first rendered frame after raster editing, or a new scene.
-            self.build_accel()?;
+            if let Err(e) = self.build_accel() {
+                if !crate::mem::out_of_memory(&e) {
+                    return Err(e);
+                }
+                // the card is full: everything given back, the geometry packed without spare room, and once more
+                eprintln!("[rostrum-rt] acceleration structures: {e}; once more with the geometry packed tight");
+                self.place_geometry_anew()?;
+                self.finish_upload()?;
+                self.build_accel()?;
+            }
         } else if self.tlas_dirty {
             // Fast in-place TLAS refit (< 0.2 ms): keeps all BLASes & vertex/index arenas intact!
-            let mut gpu_instances: Vec<GpuInstance> = Vec::new();
-            let mut vk_instances: Vec<vk::AccelerationStructureInstanceKHR> = Vec::new();
-            // mesh_blas_info is built from scene_ranges in the same order (build_accel): the curve ranges ride along
-            for (&(mesh_id, v_off, i_off, uv1_off_plus_1, mat_id, obj_id, disp_col, opaque, ray_mask, blas_addr), range) in
-                self.mesh_blas_info.iter().zip(self.scene_ranges.iter())
-            {
-                let Some(m) = self.meshes.get(&mesh_id) else { continue };
-                let curve = range.curve;
-                let inst_flags = (if curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
-                    | (if range.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 });
-                let curve_flag = inst_flags as f32;
-                let safe_mat = if (mat_id as usize) < self.materials.len() { mat_id } else { 0 };
-                let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
-                for (xf, pxf) in m.transforms.iter().zip(prev.iter()) {
-                    let row_mat = xf.transpose();
-                    let r0 = row_mat.x_axis.to_array();
-                    let r1 = row_mat.y_axis.to_array();
-                    let r2 = row_mat.z_axis.to_array();
-                    let prow_mat = pxf.transpose();
-                    let nmat = Mat3::from_mat4(*xf).inverse().transpose().transpose();
-                    let inst_idx = gpu_instances.len() as u32;
-                    gpu_instances.push(GpuInstance {
-                        vertex_offset: v_off,
-                        index_offset: i_off,
-                        material_index: safe_mat,
-                        object_id: obj_id,
-                        model_row0: r0,
-                        model_row1: r1,
-                        model_row2: r2,
-                        prev_model_row0: prow_mat.x_axis.to_array(),
-                        prev_model_row1: prow_mat.y_axis.to_array(),
-                        prev_model_row2: prow_mat.z_axis.to_array(),
-                        normal_row0: [nmat.x_axis.x, nmat.x_axis.y, nmat.x_axis.z, if (ray_mask & 2) != 0 { 1.0 } else { 0.0 }],
-                        normal_row1: [nmat.y_axis.x, nmat.y_axis.y, nmat.y_axis.z, curve_flag],
-                        normal_row2: [nmat.z_axis.x, nmat.z_axis.y, nmat.z_axis.z, pack_instance_nr2_w(uv1_off_plus_1, shade_route_bits_u32(&self.materials, safe_mat))],
-                        display_color: [disp_col[0], disp_col[1], disp_col[2], curve.map_or(1.0, |c| f32::from_bits(c.seg_off))],
-                        link_masks: self.mesh_links.get(&mesh_id).copied().unwrap_or(LINK_ALL),
-                    });
-                    let mut matrix = [0.0f32; 12];
-                    matrix[0..4].copy_from_slice(&r0);
-                    matrix[4..8].copy_from_slice(&r1);
-                    matrix[8..12].copy_from_slice(&r2);
-                    let flags = self.instance_flags(opaque, blas_addr);
-                    vk_instances.push(vk::AccelerationStructureInstanceKHR {
-                        transform: vk::TransformMatrixKHR { matrix },
-                        instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, ray_mask),
-                        instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
-                        acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: blas_addr },
-                    });
-                }
-            }
-            if let Some(tlas) = self.tlas.as_ref() {
-                let t_refit = if std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off")) {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-                if tlas.refit(&self.ctx, &vk_instances).is_ok() {
-                    if let Some(t0) = t_refit {
-                        eprintln!("perf-info 3d rt.tlas {:.1} ms mode=refit instances={}", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
+            let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
+            let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
+            let t_refit = std::time::Instant::now();
+            match self.tlas.as_mut().map(|t| t.refit(&self.ctx, &vk_instances)) {
+                None => {}
+                Some(Ok(())) => {
+                    if perf_info_on() {
+                        eprintln!("perf-info 3d rt.tlas {:.1} ms mode=refit instances={}", t_refit.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
                     }
-                    if let Some(old) = self.instance_buf.take() { old.destroy(&self.ctx); }
-                    self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-                        &self.ctx,
-                        bytemuck::cast_slice(&gpu_instances),
-                        vk::BufferUsageFlags::STORAGE_BUFFER,
-                        false,
-                    )?);
+                    self.put_instances(&gpu_instances, false)?;
+                    self.raster_draws = draws;
                     self.tlas_dirty = false;
                     self.instances_dirty = false;
-                    self.descriptors_dirty = true;
-                } else {
-                    // Refit refused (e.g. instance count changed): full BLAS / TLAS build from the same arenas.
+                }
+                Some(Err(_)) => {
+                    // Refit refused (e.g. instance count changed): the TLAS built again, over the BLASes it has.
                     self.accel_pending = true;
                     self.tlas_dirty = false;
                     return self.rebuild_scene_if_dirty();
@@ -6035,34 +6536,20 @@ impl RtRenderer {
         } else if self.instances_dirty {
             // Motion settle (end_frame_motion): an object stopped, so gInstances gets prev = current. The TLAS,
             // BLASes and hash cache stay as they are: nothing moved, only the motion vectors go back to zero.
-            let _ = self.ctx.wait_in_flight();
             let (gpu_instances, _, draws) = self.build_instance_lists(None);
-            let old = self.instance_buf.take();
-            let old_raw = old.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-            if let Some(old) = old {
-                old.destroy(&self.ctx);
-            }
-            self.instance_buf = Some(GpuBuffer::new_device_from_bytes(
-                &self.ctx,
-                bytemuck::cast_slice(&gpu_instances),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                false,
-            )?);
-            self.ctx.trace_replaced_buffer(
-                "gInstances",
-                old_raw,
-                self.instance_buf.as_ref().map_or(vk::Buffer::null(), |b| b.buffer),
-            );
+            self.put_instances(&gpu_instances, false)?;
             self.raster_draws = draws;
             self.instances_dirty = false;
-            self.descriptors_dirty = true;
         }
 
         if self.materials_dirty {
             self.upload_materials()?;
         }
 
-        if self.lights_dirty || emissive_dirty {
+        // an edit that leaves every light and every glowing mesh as they were keeps the light tree
+        let lit_by = self.emissive_key();
+        if self.lights_dirty || self.light_buf.is_none() || self.lit_by.as_ref() != Some(&lit_by) {
+            self.lit_by = None;
             let _ = self.ctx.wait_in_flight();
             if let Some(old) = self.light_buf.take() { old.destroy(&self.ctx); }
             if let Some(old) = self.light_grid_buf.take() { old.destroy(&self.ctx); }
@@ -6074,39 +6561,14 @@ impl RtRenderer {
             // Object-Clustered Emissive Light Tree: 1 LIGHT_EMISSIVE_MESH leaf per emissive mesh instance
             // + compact per-mesh triangle-area CDF (unlimited triangle count, 2x shallower BVH, exact O(1) MIS!)
             let mut emissive_cdfs: Vec<u32> = Vec::new();
-            let mut inst_idx = 0u32;
             let mut em_mesh_count = 0usize;
-            for &(mesh_id, _v_off, _i_off, _uv1_off_plus_1, mat_id, _obj_id, _disp_col, _opaque, _ray_mask, _blas_addr) in &self.mesh_blas_info {
+            for (&(mesh_id, _v_off, _i_off, _uv1_off_plus_1, mat_id, _obj_id, _disp_col, _opaque, _ray_mask, _blas_addr), r) in self.mesh_blas_info.iter().zip(&self.scene_ranges) {
                 let Some(m) = self.meshes.get(&mesh_id) else { continue };
-                let safe_mat = if (mat_id as usize) < self.materials.len() { mat_id as usize } else { 0 };
-                let mat = self.materials[safe_mat];
-                let op_scale = if mat.sheen_params[2] <= 0.0 && mat.tex_ids1[1] == TEX_NONE {
-                    mat.base_color_alpha[3].clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let e_str = mat.emission_strength[3].max(0.0) * op_scale;
-                // An emission texture REPLACES the emission colour (bsdf.slang emitColor = texture rgb; lights.slang
-                // emissiveMeshRadiance does the same per sample), so the tree's energy uses the texture's mean
-                // luminance when we hold one (light_tex_lum), else a conservative 0.5. A node-graph (SVM) emission
-                // has no closed form here and stays out of the tree (its hits still add emission, without NEE).
-                let emit_tex = mat.tex_ids1[0];
-                let emit_rgb: [f32; 3] = if emit_tex != TEX_NONE {
-                    let mean = self
-                        .light_tex_lum
-                        .get(&emit_tex)
-                        .filter(|(_, _, lum)| !lum.is_empty())
-                        .map(|(_, _, lum)| (lum.iter().map(|v| v.max(0.0)).sum::<f32>() / lum.len() as f32).max(0.0))
-                        .unwrap_or(0.5);
-                    [mean, mean, mean]
-                } else {
-                    [mat.emission_strength[0], mat.emission_strength[1], mat.emission_strength[2]]
-                };
-                let e_lum = (0.2126 * emit_rgb[0] + 0.7152 * emit_rgb[1] + 0.0722 * emit_rgb[2]).max(0.0) * e_str;
-                let svm_emission = mat.svm_span[1] > 0;
+                let mut inst_idx = r.inst_off;
+                let glow = self.mesh_light(mat_id);
                 let tri_cnt = m.indices.len() / 3;
                 for xf in &m.transforms {
-                    if e_lum > 1e-4 && !svm_emission && tri_cnt > 0 {
+                    if let Some((emit_rgb, e_str)) = glow.filter(|_| tri_cnt > 0) {
                         let mut bmin = Vec3::splat(f32::INFINITY);
                         let mut bmax = Vec3::splat(f32::NEG_INFINITY);
                         let mut areas: Vec<f32> = Vec::with_capacity(tri_cnt);
@@ -6154,7 +6616,7 @@ impl RtRenderer {
                     inst_idx += 1;
                 }
             }
-            let total_instances = inst_idx as usize;
+            let total_instances = self.geometry.slot_count(self.has_placeholder_mesh) as usize;
             self.has_emissive_meshes = em_mesh_count > 0;
 
             self.lights.sort_by_key(|l| if l.pos_type[3].to_bits() == LIGHT_DISTANT { 0u32 } else { 1u32 });
@@ -6571,6 +7033,7 @@ impl RtRenderer {
             )?);
 
             self.lights_dirty = false;
+            self.lit_by = Some(lit_by);
             self.descriptors_dirty = true;
         }
 
@@ -7633,19 +8096,29 @@ impl RtRenderer {
         let cache = &mut self.mesh_local_aabb;
         cache.retain(|k, _| self.meshes.contains_key(k));
         for (key, m) in &self.meshes {
-            if m.transforms.is_empty() || m.vertices.is_empty() {
+            // strands by their segments: they have no triangles, or some only while the path tracer needs them
+            let segs = self.mesh_curves.get(key).map_or(&[][..], |s| &s[..]);
+            let count = if segs.is_empty() { m.vertices.len() } else { segs.len() };
+            if m.transforms.is_empty() || count == 0 {
                 continue;
             }
             let entry = cache.entry(*key).or_insert((usize::MAX, [0.0; 6]));
-            if entry.0 != m.vertices.len() {
+            if entry.0 != count {
                 let mut a = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
-                for v in &m.vertices {
+                let mut hold = |lo: [f32; 3], hi: [f32; 3]| {
                     for k in 0..3 {
-                        a[k] = a[k].min(v.pos[k]);
-                        a[3 + k] = a[3 + k].max(v.pos[k]);
+                        a[k] = a[k].min(lo[k]);
+                        a[3 + k] = a[3 + k].max(hi[k]);
+                    }
+                };
+                if segs.is_empty() {
+                    m.vertices.iter().for_each(|v| hold(v.pos, v.pos));
+                } else {
+                    for b in segs.iter().map(crate::curves::segment_aabb) {
+                        hold([b.min_x, b.min_y, b.min_z], [b.max_x, b.max_y, b.max_z]);
                     }
                 }
-                *entry = (m.vertices.len(), a);
+                *entry = (count, a);
             }
             let a = entry.1;
             for t in &m.transforms {
@@ -7899,7 +8372,7 @@ impl RtRenderer {
         let pool = pool.min(u32::MAX as u64 / (k_u + k_m).max(6)) as u32;
         let shadow_cap_u = pool * k_u as u32;
         let shadow_cap_m = pool * k_m as u32;
-        if reset_accum && !self.vp_quiet {
+        if reset_accum && !self.vp_quiet && !self.kernels_again {
             eprintln!(
                 "[rostrum-rt] Streaming wavefront: {}x{} {} spp, P={} paths ({} B/path, {} MB) shadows={}+{} \
                  frame={} MB avail={} MB reserve={} MB oidn={:?} {}x{} tiles max_mem={} MB{}{}",
@@ -7952,14 +8425,7 @@ impl RtRenderer {
         // `_af`: native FP32 atomic add into the per-pixel sums (VK_EXT_shader_atomic_float), else CAS loops
         let af = self.ctx.supports_atomic_float_add;
         // (the `_af` variant when one is embedded; compiled on first use like every extra pipeline)
-        let pipe_key = |key: &str| -> String {
-            let af_key = format!("{key}_af");
-            if af && rt_extra_pipe_entry(&af_key).is_some() {
-                af_key
-            } else {
-                key.to_string()
-            }
-        };
+        let pipe_key = |key: &str| af_key(key, af);
         // M4: AOVs (light groups, cryptomatte, data passes) take the `_aov` kernels; a render without AOVs runs the
         // plain ones (zero overhead)
         // (deep samples ride on the same kernels: their first-surface claim and colour adds are AOV-kernel code)
@@ -8128,8 +8594,8 @@ impl RtRenderer {
             (k_shadow_u, k_shadow_m)
         };
         let k_exit = pipe_key(if aov_on { "wf_exit_aov" } else { "wf_exit" });
-        // Wave 24: every kernel this render can run, compiled in ONE ensure_extra_pipes call, so a pipeline-cache
-        // miss writes the driver cache to disk once (it was once per kernel: ~16 saves of a growing file)
+        // Wave 24: every kernel this render can run, asked for in ONE ensure_extra_pipes call, so the workers have them
+        // all at once and a window's frame that must come back for one finds the rest on their way
         {
             let mut keys: Vec<&str> = vec![
                 k_isect,
@@ -8154,7 +8620,23 @@ impl RtRenderer {
             if photons_live {
                 keys.extend_from_slice(&["caustic_photon_clear", "caustic_photon_trace"]);
             }
+            // the viewport's still picture is denoised after it is traced (idle_denoise_capture)
+            if self.wf_interactive {
+                keys.extend_from_slice(&["oidn_pack", "oidn_unpack"]);
+            }
+            let mut ser = vec![k_shade_simple];
+            if ext_split {
+                ser.push(k_shade_ext);
+            }
+            if has_svm || has_sss {
+                ser.push(k_shade_svm);
+            }
+            if svm_split {
+                ser.push(k_shade_svm_hair);
+            }
+            let ser = self.ensure_ser_pipes(&ser);
             self.ensure_extra_pipes(&keys)?;
+            ser?;
         }
         let p_isect = self.extra_pipe(k_isect)?;
         let p_shade_ext = self.extra_pipe(k_shade_ext)?;
@@ -8466,17 +8948,19 @@ impl RtRenderer {
             left -= r;
         }
         let num_rounds = sched.len();
-        // L = most steps one path takes (bounces 0..=eff_max_b); S = steps per batch
+        // L = most steps one path takes (bounces 0..=eff_max_b); S = steps per batch: the live view's fixed, a final's
+        // sized by how long the last batch held the GPU (wf_next_steps), up to most_steps
         let path_steps = (eff_max_b + 1) as u64;
-        let steps_per_batch = if self.wf_interactive { 2 } else { (eff_max_b + 2).clamp(4, 16) };
-        // Upper bound of a round's batches: every slot is busy while work is left (a slot freed in step j is
+        let most_steps = if self.wf_interactive { 2 } else { (eff_max_b + 2).clamp(4, 16) };
+        let mut steps_per_batch = most_steps.min(WF_FIRST_STEPS);
+        // Upper bound of a round's steps: every slot is busy while work is left (a slot freed in step j is
         // refilled and traced in step j + 1), so a round of W items ends within ceil(W * L / P) + L steps.
         // (W <= P: every item starts in step 0 and ends within L steps)
         let round_cap = |spp: u32| -> u32 {
             let work = frame_px * spp as u64;
             let p = pool.max(1) as u64;
             let steps = if work <= p { path_steps } else { (work * path_steps).div_ceil(p) + path_steps };
-            (steps.div_ceil(steps_per_batch as u64) as u32).max(1)
+            steps.clamp(1, u32::MAX as u64) as u32
         };
         let lock = self.lock_accum;
         let (noise_threshold, adaptive_min_samples) = (self.noise_threshold, self.adaptive_min_samples);
@@ -8538,7 +9022,7 @@ impl RtRenderer {
         }
         let mut prelude = Prelude::Init(sched[0]);
         let mut round = 0usize;
-        let mut round_batches = 0u32;
+        let mut round_steps = 0u32;
         let mut finishing = false;
         // rayQ parity `a` (refill appends to rayQ[a]) and exit parity `e` (refill reads exitQ[e]): carried from
         // batch to batch, back to 0 at every round start (the resolve empties both ray queues and makes exitQ[0]
@@ -8546,6 +9030,10 @@ impl RtRenderer {
         let mut par: (u32, u32) = (0, 0);
         // which round each ring slot's last batch belongs to (its status row is that round's)
         let mut slot_round: [Option<usize>; crate::vk_ctx::CMD_RING_SLOTS] = [None; crate::vk_ctx::CMD_RING_SLOTS];
+        // each ring slot's last batch: when it was submitted and its steps; and when the batch before the last one
+        // waited for was done (a batch starts at the later of the two)
+        let mut slot_sent = [(std::time::Instant::now(), 0u32); crate::vk_ctx::CMD_RING_SLOTS];
+        let mut last_done = slot_sent[0].0;
         // M4: the guide parameter block as the GPU sees it this batch (each round-end fit advances it)
         let mut gp = self.guide_params_cpu;
         let guide_record_groups = (gp.misc[0].div_ceil(64)).max(1);
@@ -8584,7 +9072,7 @@ impl RtRenderer {
                 }
             }
             let run_steps = !finishing;
-            if round_batches == 0 {
+            if round_steps == 0 {
                 par = (0, 0);
             }
             // Wave 15: the next round's photon map parameters (fresh seed, next SPPM radius)
@@ -8945,14 +9433,22 @@ impl RtRenderer {
                 return Ok(());
             }
             slot_round[slot] = Some(round);
-            round_batches += 1;
+            slot_sent[slot] = (std::time::Instant::now(), steps_per_batch);
+            round_steps = round_steps.saturating_add(steps_per_batch);
 
             // The batch before this one (the other ring slot): its status says whether this round's work is done.
-            let mut round_done = round_batches >= round_cap(sched[round]);
+            let mut round_done = round_steps >= round_cap(sched[round]);
             let mut all_converged = false;
             let other = (slot + 1) % crate::vk_ctx::CMD_RING_SLOTS;
             if slot_round[other] == Some(round) {
                 ring.wait_slot(&self.ctx, other)?;
+                if !self.wf_interactive {
+                    let (sent, steps) = slot_sent[other];
+                    let done = std::time::Instant::now();
+                    let ms = done.duration_since(sent.max(last_done)).as_secs_f64() * 1000.0;
+                    last_done = done;
+                    steps_per_batch = wf_next_steps(steps, ms, most_steps);
+                }
                 let st = unsafe { std::slice::from_raw_parts(status_ptr.add(other * 4), 4) };
                 let (pending, work, cursor) = (st[0], st[1], st[2]);
                 if pending == 0 {
@@ -8966,7 +9462,7 @@ impl RtRenderer {
             if round_done {
                 let done = sched[round];
                 round += 1;
-                round_batches = 0;
+                round_steps = 0;
                 if all_converged {
                     // every pixel passed the adaptive test: no later round has work
                     round = num_rounds;
@@ -9462,6 +9958,11 @@ impl RtRenderer {
             );
             self.idle_guide_frame = false;
             if let Err(e) = traced {
+                // its kernels are still being compiled: the live picture stays, and this frame is asked for again
+                if self.kernels_pending {
+                    self.still_frames = self.still_frames.saturating_sub(1);
+                    return Err(e);
+                }
                 // a lost device takes every later call with it (nothing to fall back to here); any other failure
                 // (out of memory, a pipeline) turns refine off and the next frames show the live picture
                 if !e.contains("lost") {
@@ -9545,6 +10046,7 @@ impl RtRenderer {
                     self.end_frame_motion();
                     return Ok(());
                 }
+                Err(e) if self.kernels_pending => return Err(e),
                 Err(e) => {
                     eprintln!("[rostrum-rt] viewport DLSS-RR off ({e}); SVGF + OIDN from now on");
                     self.viewport_dlss_failed();
@@ -9553,6 +10055,10 @@ impl RtRenderer {
             }
         }
 
+        if let Err(e) = self.ensure_extra_pipes(LIVE_KERNELS) {
+            self.still_frames = 0; // no live picture yet: the still one doesn't come before it
+            return Err(e);
+        }
         let use_async = direct_gl && self.sem_ready.is_some();
         self.ctx.wait_async()?;
 
@@ -9884,9 +10390,11 @@ impl RtRenderer {
         self.meshes.values().any(mesh_has_motion)
     }
 
-    /// (meshes, triangles): what a topology rebuild changes and a transform drag or a sculpt stroke doesn't.
+    /// (meshes, triangles and strand segments): what a topology rebuild changes and a transform drag or a sculpt
+    /// stroke doesn't.
     fn topology_signature(&self) -> (usize, usize) {
-        (self.meshes.len(), self.meshes.values().map(|m| m.indices.len() / 3).sum())
+        let size = |(id, m): (&u64, &MeshCpu)| self.mesh_curves.get(id).map_or(m.indices.len() / 3, |s| s.len());
+        (self.meshes.len(), self.meshes.iter().map(size).sum())
     }
 
     /// DLSS-RR failed in the viewport: said once (the caller), SVGF for the rest of the session, its VRAM back.
@@ -10191,6 +10699,8 @@ impl RtRenderer {
             self.raster = Some(r);
             self.raster_mask_dirty = true;
             self.raster_decals_dirty = true;
+            // on disk now, on this worker: a window that ends never takes its engine apart (viewport_item.cpp leave_core)
+            self.pipeline_cache_store.save(&self.ctx);
         }
     }
 
@@ -10346,6 +10856,7 @@ impl RtRenderer {
                 .as_ref()
                 .map_or(self.fallback_tex.image.view, |d| d.image.view),
             textures: self.textures.iter().map(|t| t.image.view).collect(),
+            curves: buf_or_dummy(&self.curve_buf),
             attr_table: buf_or_dummy(&self.attr_table_buf),
             attr_data: buf_or_dummy(&self.attr_data_buf),
         };
@@ -10392,18 +10903,12 @@ impl RtRenderer {
             None
         };
         // A hiding pick frame (pick_prepare_hiding) draws every mesh but the hidden objects.
-        let kept_draws: Option<Vec<RasterDraw>> = if self.pick_hidden.is_empty() {
-            None
-        } else {
-            Some(
-                self.raster_draws
-                    .iter()
-                    .filter(|d| self.pick_hidden.binary_search(&(d.object_id & PICK_ID_MASK)).is_err())
-                    .copied()
-                    .collect(),
-            )
-        };
+        let kept_draws: Option<Vec<RasterDraw>> = (!self.pick_hidden.is_empty() || !self.pick_hidden_places.is_empty())
+            .then(|| crate::raster::draws_without(&self.raster_draws, &self.pick_hidden, &self.pick_hidden_places));
         let draws: &[RasterDraw] = kept_draws.as_deref().unwrap_or(self.raster_draws.as_slice());
+        let front_draws: Option<Vec<RasterDraw>> = (!self.raster_front.0.is_empty() || !self.raster_front.1.is_empty())
+            .then(|| crate::raster::draws_front(draws, &self.raster_front.0, &self.raster_front.1));
+        let draws: &[RasterDraw] = front_draws.as_deref().unwrap_or(draws);
         let ribbon_draws = draws.iter().filter(|d| d.kind == DrawKind::Ribbon).count();
         let volume_count = self.volumes.len() as u32;
         let light_count = (self.analytic_lights.len() as u32).min(MAX_RASTER_LIGHTS);
@@ -10500,11 +11005,17 @@ impl RtRenderer {
                 o.hair_width_scale,
                 o.volume_grid_alpha,
             ],
-            line: [line_push.is_some() as u32, self.frame_index, shadows_ready as u32, 0],
+            line: [line_push.is_some() as u32, self.frame_index, shadows_ready as u32, o.matcap],
+            clip: o.clip,
         });
 
+        let (materials, nodes) = (&self.materials, &self.svm_nodes);
+        let clear = |m: u32| materials.get(m as usize).is_some_and(|m| crate::types::material_is_clear(m, nodes));
         let frame = RasterFrame {
             draws,
+            // (a pick frame's picture is not shown: its ids are the same in one pass)
+            clear: if self.pick_frame { None } else { Some(&clear) },
+            thin: self.raster_opts.picture == crate::raster::PICTURE_MOVING && !self.pick_frame,
             plan,
             volume_count,
             env: if plan.needs_env { Some(key) } else { None },
@@ -10597,6 +11108,35 @@ impl RtRenderer {
         Ok(())
     }
 
+    /// What a pick through one camera and size answers from, as one number: the meshes, their places, their materials'
+    /// cut-outs and sculpt steps (shadow_casters_serial: note_shadow_casters runs before any of them is drawn), and the
+    /// raster look's settings that leave pixels out. The same number, camera and size: the same ids. Read after a frame.
+    pub fn pick_scene_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let o = &self.raster_opts;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.shadow_casters_serial, self.view_mode as i32, o.flags).hash(&mut h);
+        [o.xray_alpha, o.wire_width_px, o.hair_width_scale].map(f32::to_bits).hash(&mut h);
+        o.clip.map(|p| p.map(f32::to_bits)).hash(&mut h); // what is cut away has no ids
+        self.raster_front.hash(&mut h);
+        h.finish()
+    }
+
+    /// The items shown In front from the next raster frame on: objects (rt_set_mesh ids; tag bits ignored) and the places
+    /// of a mesh several items share.
+    pub fn set_raster_front(&mut self, objects: &[u32], places: &[HiddenPlace]) {
+        let mut ids: Vec<u32> = objects.iter().map(|&id| id & PICK_ID_MASK).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut at: Vec<HiddenPlace> = places.iter().map(|p| HiddenPlace { object: p.object & PICK_ID_MASK, ..*p }).collect();
+        at.sort_unstable();
+        at.dedup();
+        if self.raster_front != (ids.clone(), at.clone()) {
+            self.raster_front = (ids, at);
+            self.last_raster = None; // its pick target's ids are the old order's
+        }
+    }
+
     /// Makes the pick target hold the `width` x `height` picture through (`view_mat`, `proj_mat`) for
     /// pick_region: the last raster frame when it is that picture (a click on the view just drawn), else one
     /// pick-only raster frame (Rendered view, another camera, another size). Ok(false): the live targets are
@@ -10610,11 +11150,11 @@ impl RtRenderer {
         view_mat: Mat4,
         proj_mat: Mat4,
     ) -> Result<bool, String> {
-        self.pick_prepare_hiding(width, height, view_mat, proj_mat, &[])
+        self.pick_prepare_hiding(width, height, view_mat, proj_mat, &[], &[])
     }
 
-    /// As pick_prepare, with the objects `hidden` (rt_set_mesh object ids; tag bits ignored) left out of the pick
-    /// frame. A non-empty `hidden` always draws a pick-only raster frame (never reuses the last frame), and that
+    /// As pick_prepare, with the objects `hidden` (rt_set_mesh object ids; tag bits ignored) and the `places` of a mesh
+    /// several items share left out of the pick frame. Anything hidden always draws a pick-only raster frame (never reuses the last frame), and that
     /// frame is not kept for a later reuse (last_raster = None).
     pub fn pick_prepare_hiding(
         &mut self,
@@ -10623,6 +11163,7 @@ impl RtRenderer {
         view_mat: Mat4,
         proj_mat: Mat4,
         hidden: &[u32],
+        places: &[HiddenPlace],
     ) -> Result<bool, String> {
         let ask = RasterCam {
             width,
@@ -10632,7 +11173,7 @@ impl RtRenderer {
         };
         let exported = self.targets.as_ref().map_or(false, |t| t.out_color.win32_handle != 0);
         let targets = pick_size_guard(self.targets.as_ref().map(|t| (t.width, t.height)), exported);
-        let hiding = !hidden.is_empty();
+        let hiding = !hidden.is_empty() || !places.is_empty();
         let frame_valid = !hiding && self.raster.as_ref().map_or(false, |r| r.pick_reusable());
         match pick_frame_plan(self.last_raster.as_ref(), frame_valid, targets, &ask) {
             PickFrame::Reuse => Ok(true),
@@ -10644,10 +11185,14 @@ impl RtRenderer {
                 ids.sort_unstable();
                 ids.dedup();
                 self.pick_hidden = ids;
+                self.pick_hidden_places = places.iter().map(|p| HiddenPlace { object: p.object & PICK_ID_MASK, ..*p }).collect();
+                self.pick_hidden_places.sort_unstable();
+                self.pick_hidden_places.dedup();
                 self.pick_frame = true;
                 let r = self.render_raster(width, height, view_mat, proj_mat, false);
                 self.pick_frame = false;
                 self.pick_hidden.clear();
+                self.pick_hidden_places.clear();
                 self.last_mode_pathtrace = was_pt;
                 self.frame_index = was_frame;
                 if was_pt || hiding {
@@ -10721,119 +11266,6 @@ impl RtRenderer {
         match self.oidn_prewarm.take() {
             Some(h) => h.join().unwrap_or_else(|_| Err("OIDN init thread panicked".into())),
             None => OidnDenoiser::new_for_vulkan_device(Some(self.ctx.device_uuid), self.ctx.device_luid),
-        }
-    }
-
-    /// Precompile uncached shader families into per-family on-disk `VkPipelineCache` files on a background thread
-    /// and merge them into `ctx.pipeline_cache` without blocking any render.
-    pub fn spawn_shader_prewarm(&mut self) {
-        if self.prewarm_thread.is_some() {
-            return;
-        }
-        if std::env::var("ROSTRUM_RT_NO_PREWARM")
-            .map(|v| !matches!(v.trim(), "" | "0"))
-            .unwrap_or(false)
-        {
-            return;
-        }
-        let Some(dir) = self.pipeline_cache_store.dir.clone() else {
-            return;
-        };
-        let missing: Vec<ShaderFamily> = ShaderFamily::COMPUTE_FAMILIES
-            .into_iter()
-            .filter(|&fam| !self.pipeline_cache_store.family_cached(fam))
-            .collect();
-        if missing.is_empty() {
-            return;
-        }
-        use ash::vk::Handle;
-        let device = self.ctx.device.clone();
-        let pending = Arc::clone(&self.pending_prewarm_caches);
-        let pipe_layout_raw = self.pipe_layout.as_raw();
-        let supports_rt = self.ctx.supports_rt;
-        let key_prefix = self.pipeline_cache_store.key_prefix.clone();
-        let stop = Arc::clone(&self.prewarm_stop);
-        match std::thread::Builder::new()
-            .name("rostrum-rt-prewarm".into())
-            .spawn(move || {
-                let pipe_layout = vk::PipelineLayout::from_raw(pipe_layout_raw);
-                for fam in missing {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let Ok(priv_cache) =
-                        (unsafe { device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) })
-                    else {
-                        continue;
-                    };
-                    for &key in family_pipe_keys(fam) {
-                        if stop.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let Some(&(k, hw_spv, entry)) = rt_extra_pipe_entry(key) else {
-                            continue;
-                        };
-                        let spv = if supports_rt {
-                            hw_spv
-                        } else if let Some(s) = soft_spv(k) {
-                            s
-                        } else {
-                            continue;
-                        };
-                        if spv.len() % 4 != 0 {
-                            continue;
-                        }
-                        let words: Vec<u32> = spv
-                            .chunks_exact(4)
-                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                            .collect();
-                        let Ok(module) =
-                            (unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) })
-                        else {
-                            continue;
-                        };
-                        let entry_c = CString::new(entry).unwrap();
-                        let stage = vk::PipelineShaderStageCreateInfo::default()
-                            .stage(vk::ShaderStageFlags::COMPUTE)
-                            .module(module)
-                            .name(&entry_c);
-                        let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(pipe_layout)];
-                        if let Ok(pipes) = unsafe { device.create_compute_pipelines(priv_cache, &ci, None) } {
-                            unsafe { device.destroy_pipeline(pipes[0], None) };
-                        }
-                        unsafe { device.destroy_shader_module(module, None) };
-                    }
-                    if !stop.load(Ordering::Acquire) {
-                        PersistentPipelineCache::save_family_raw(&device, &dir, &key_prefix, fam, priv_cache);
-                        pending.lock().unwrap_or_else(|e| e.into_inner()).push(priv_cache.as_raw());
-                    } else {
-                        unsafe { device.destroy_pipeline_cache(priv_cache, None) };
-                    }
-                }
-            }) {
-            Ok(h) => self.prewarm_thread = Some(h),
-            Err(e) => eprintln!("[rostrum-rt] shader prewarm thread: {e}"),
-        }
-    }
-
-    /// Merges any finished background per-family pipeline caches into `ctx.pipeline_cache` on the main thread
-    /// (zero concurrent access to `ctx.pipeline_cache` across any subsystem).
-    fn merge_prewarm_caches(&mut self) {
-        let ready: Vec<u64> = {
-            let mut q = self.pending_prewarm_caches.lock().unwrap_or_else(|e| e.into_inner());
-            if q.is_empty() {
-                return;
-            }
-            q.drain(..).collect()
-        };
-        use ash::vk::Handle;
-        for raw in ready {
-            let fc = vk::PipelineCache::from_raw(raw);
-            if self.ctx.pipeline_cache != vk::PipelineCache::null() {
-                let _g = self.ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = unsafe { self.ctx.device.merge_pipeline_caches(self.ctx.pipeline_cache, &[fc]) };
-            }
-            unsafe { self.ctx.device.destroy_pipeline_cache(fc, None) };
         }
     }
 
@@ -11781,11 +12213,7 @@ unsafe fn copy_color_general(ctx: &VkContext, cmd: vk::CommandBuffer, src: vk::I
 
 impl Drop for RtRenderer {
     fn drop(&mut self) {
-        self.prewarm_stop.store(true, Ordering::Release);
-        if let Some(h) = self.prewarm_thread.take() {
-            let _ = h.join();
-        }
-        self.merge_prewarm_caches();
+        self.kernels.stop();
         // Wave 24: an OIDN init still running finishes (and its denoiser is released) before anything goes
         if let Some(h) = self.oidn_prewarm.take() {
             let _ = h.join();
@@ -11800,15 +12228,15 @@ impl Drop for RtRenderer {
         if let Some(k) = self.accum_keep.take() { k.destroy(&self.ctx); }
         if let Some(b) = self.raster_light_buf.take() { b.destroy(&self.ctx); }
         if let Some(t) = self.targets.take() { t.destroy(&self.ctx); }
-        if let Some(t) = self.tlas.take() { t.destroy(&self.ctx); }
+        for t in [self.tlas.take(), self.tlas_kept.take()].into_iter().flatten() { t.destroy(&self.ctx); }
         if let Some(t) = self.soft_scene.take() { t.destroy(&self.ctx); }
         for b in self.blases.drain(..) { b.destroy(&self.ctx); }
+        for (_, k) in self.kept_blases.drain() { k.destroy(&self.ctx); }
         if let Some(b) = self.vertex_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.uv1_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.attr_table_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.attr_data_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.curve_buf.take() { b.destroy(&self.ctx); }
-        if let Some(b) = self.curve_build_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.index_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.instance_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.material_buf.take() { b.destroy(&self.ctx); }
@@ -11848,6 +12276,7 @@ impl Drop for RtRenderer {
         if let Some(b) = self.oidn_shared_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.idle_dn_buf.take() { b.destroy(&self.ctx); }
         if let Some(t) = self.dome_tex.take() { t.destroy(&self.ctx); }
+        self.free_kept_domes();
         for t in self.textures.drain(..) { t.destroy(&self.ctx); }
         if let Some(b) = self.tex_feedback_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.tex_residency_buf.take() { b.destroy(&self.ctx); }
@@ -12052,6 +12481,27 @@ mod motion_tests {
 mod m1_hotpath_tests {
     use super::*;
 
+    /// A final's batch is sized by the last one's time: a fast GPU reaches the most steps in a few batches, a heavy
+    /// scene is cut down at once and never holds the GPU near Windows' 2 s.
+    #[test]
+    fn a_finals_batches_follow_the_time_they_take() {
+        let run = |ms_per_step: f64| {
+            let (mut steps, mut worst) = (WF_FIRST_STEPS, 0.0f64);
+            for _ in 0..8 {
+                let ms = steps as f64 * ms_per_step;
+                worst = worst.max(ms);
+                steps = wf_next_steps(steps, ms, 14);
+            }
+            (steps, worst)
+        };
+        assert_eq!(run(2.0).0, 14); // light: the most steps
+        assert_eq!(run(50.0).0, 5);
+        assert_eq!(run(400.0).0, 1); // one step is the least there is
+        assert!(run(400.0).1 <= 800.0);
+        assert_eq!(wf_next_steps(14, 1900.0, 14), 1);
+        assert_eq!(wf_next_steps(2, 0.0, 14), 4); // at most twice as many
+    }
+
     /// The live viewport's wavefront pool is TDR-safe on small GPUs; the 2026-12-13 crash pool (2.29 M paths on a
     /// 4 GB RTX 3050) is never allowed again, and large GPUs stay at most 1 M a batch.
     #[test]
@@ -12237,6 +12687,25 @@ mod m1_hotpath_tests {
     }
 
     #[test]
+    fn ranges_of_one_shape_have_one_blas() {
+        let k = |place: u64, opaque: bool| (BlasKey { place, stamp: place, opaque, path: 0 }, None);
+        let (first, at) = blases_of(&[k(5, true), k(6, true), k(5, true), k(5, false), k(6, true)]);
+        assert_eq!((first, at), (vec![0, 1, 3], vec![0, 1, 0, 2, 1]));
+    }
+
+    #[test]
+    fn a_colour_edit_changes_neither_routes_nor_cut_outs() {
+        let was = GpuMaterial::default();
+        let mut now = was;
+        now.base_color_alpha[0] = 0.1;
+        now.rough_metal_ior_spec[0] = 0.9;
+        assert_eq!(cutout_key(&was), cutout_key(&now));
+        assert_eq!(shade_route_bits_u32(&[was], 0), shade_route_bits_u32(&[now], 0));
+        now.base_color_alpha[3] = 0.5;
+        assert_ne!(cutout_key(&was), cutout_key(&now), "an opacity edit redraws the shadow maps");
+    }
+
+    #[test]
     fn shade_route_bits_follow_the_material() {
         let mut mats = vec![GpuMaterial::default(); 2];
         assert_eq!(shade_route_bits_u32(&mats, 0), 0);
@@ -12292,6 +12761,18 @@ mod lazy_pipe_tests {
             assert_eq!(spv.len() % 4, 0, "'{key}' SPIR-V is not whole words");
         }
         assert!(rt_extra_pipe_entry("no_such_pipe").is_none());
+        // what is made ahead: every kernel but the spectral ones, once, and its SER build where there is one
+        for (af, ser) in [(true, true), (false, false)] {
+            let ahead = kernels_in_order(af, ser);
+            assert_eq!(ahead.iter().collect::<std::collections::HashSet<_>>().len(), ahead.len(), "one twice: {ahead:?}");
+            for k in &ahead {
+                let known = k.strip_suffix(SER_KEY).map_or(rt_extra_pipe_entry(k).is_some(), |of| ser && crate::ser::has_ser(of));
+                assert!(known, "no kernel '{k}'");
+            }
+            for &(key, _, _) in RT_EXTRA_PIPES.iter().filter(|e| !e.0.contains("spectral") && !e.0.ends_with("_af")) {
+                assert!(ahead.contains(&af_key(key, af)), "'{key}' is never made ahead");
+            }
+        }
         // every `_af` variant has its plain kernel (the wavefront falls back to it without atomic float add)
         for &(key, _, _) in RT_EXTRA_PIPES {
             if let Some(base) = key.strip_suffix("_af") {

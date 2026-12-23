@@ -75,13 +75,19 @@ pub struct SerShadePipeline {
 }
 
 impl SerShadePipeline {
-    pub fn new(ctx: &VkContext, layout: vk::PipelineLayout, spv: &[u8]) -> Result<Self, String> {
-        let rt = ctx.rt_pipeline.as_ref().ok_or("SER needs VK_KHR_ray_tracing_pipeline (vk_ctx hw_ser)")?;
+    /// Compiles a SER kernel into `cache` (on a kernel worker: no context, only the device's entry points).
+    pub fn compile(
+        device: &ash::Device,
+        rt: &ash::khr::ray_tracing_pipeline::Device,
+        cache: vk::PipelineCache,
+        layout: vk::PipelineLayout,
+        spv: &[u8],
+    ) -> Result<(vk::Pipeline, vk::ShaderModule), String> {
         if spv.len() % 4 != 0 {
             return Err("SER kernel: SPIR-V length is not a multiple of 4".into());
         }
         let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        let module = unsafe { ctx.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
+        let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
             .map_err(|e| format!("create_shader_module(rgWfShade): {e}"))?;
         let stages = [vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::RAYGEN_KHR)
@@ -99,17 +105,17 @@ impl SerShadePipeline {
             .groups(&groups)
             .max_pipeline_ray_recursion_depth(1)
             .layout(layout)];
-        let made = {
-            let _cache_guard = ctx.pipeline_cache_lock.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), ctx.pipeline_cache, &ci, None) }
-        };
-        let pipeline = match made {
-            Ok(p) => p[0],
+        match unsafe { rt.create_ray_tracing_pipelines(vk::DeferredOperationKHR::null(), cache, &ci, None) } {
+            Ok(p) => Ok((p[0], module)),
             Err(e) => {
-                unsafe { ctx.device.destroy_shader_module(module, None) };
-                return Err(format!("create_ray_tracing_pipelines(rgWfShade): {e:?}"));
+                unsafe { device.destroy_shader_module(module, None) };
+                Err(format!("create_ray_tracing_pipelines(rgWfShade): {e:?}"))
             }
-        };
+        }
+    }
+
+    /// The compiled kernel (`compile`) with its raygen table; the kernel is destroyed when that can't be made.
+    pub fn new(ctx: &VkContext, pipeline: vk::Pipeline, module: vk::ShaderModule) -> Result<Self, String> {
         let undo = |why: String| {
             unsafe {
                 ctx.device.destroy_pipeline(pipeline, None);
@@ -117,6 +123,7 @@ impl SerShadePipeline {
             }
             why
         };
+        let rt = ctx.rt_pipeline.as_ref().ok_or_else(|| undo("SER needs VK_KHR_ray_tracing_pipeline (vk_ctx hw_ser)".into()))?;
         let hs = ctx.rt_handle_size;
         let handles = unsafe { rt.get_ray_tracing_shader_group_handles(pipeline, 0, 1, hs as usize) }
             .map_err(|e| undo(format!("get_ray_tracing_shader_group_handles: {e}")))?;

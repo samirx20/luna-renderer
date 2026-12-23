@@ -131,6 +131,9 @@ int32_t rt_engine_device_uuids(const RtRenderer* ptr, uint8_t* out_dev_uuid, uin
 // 1 while a Luna GPU device of this process that stopped answering is held (a GPU wait passed its 10 s limit, or the driver said
 // device lost): every later call on it fails at once, and the live view lets its engine go and makes a new one. 0 otherwise.
 int32_t rt_device_lost();
+// The most of the card this process may hold (bytes) beside what other programs hold there; 0 = not known. The driver's own
+// budget does not count other programs.
+void rt_set_card_room(uint64_t bytes);
 
 void rt_set_mesh(
     RtRenderer* ptr,
@@ -203,8 +206,9 @@ static constexpr int32_t RT_MESH_PRIM_COLOR = 0x4000; // curves/points with per-
 static constexpr uint32_t RT_PRIMVAR_CONSTANT = 0u;      // 1 float4
 static constexpr uint32_t RT_PRIMVAR_VERTEX = 1u;        // 1 float4 per welded vertex (gVertices order)
 static constexpr uint32_t RT_PRIMVAR_TRIANGLE = 2u;      // 1 float4 per triangle (primIdx order)
-static constexpr uint32_t RT_PRIMVAR_CURVE_VERTEX = 3u;  // 2 float4 per curve segment (start, end)
-static constexpr uint32_t RT_PRIMVAR_CURVE_UNIFORM = 4u; // 1 float4 per curve segment
+static constexpr uint32_t RT_PRIMVAR_CURVE_VERTEX = 3u;  // along each strand with a segment, one after the
+// other: a value at every segment's start, then one at the strand's end; `components` floats each, back to back
+static constexpr uint32_t RT_PRIMVAR_CURVE_UNIFORM = 4u; // 1 value per strand with a segment, `components` floats
 typedef struct RtMeshPrimvarDesc {
     uint32_t hash_lo;
     uint32_t hash_hi;
@@ -229,8 +233,11 @@ int32_t rt_set_mesh_primvars(
 // 1 = taken.
 int32_t rt_set_mesh_uv1(RtRenderer* ptr, uint64_t mesh_id, const float* uv1, uint32_t count);
 // LUNA-NEXT rank 5: a hair mesh's strands as analytic segments (scene.h RtCurveSegment, 80 bytes each), after its
-// rt_set_mesh (which clears them); the path tracer traces them instead of the prism tubes. null / 0 clears.
-int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count);
+// rt_set_mesh (which clears them, and may then have 0 vertices and indices); the path tracer traces them, the raster
+// view draws them as ribbons. null / 0 clears. The engine keeps no copy: it reads `segments` until it calls
+// release(owner), once, from any thread (at once when it doesn't take them); they must not change or move before that.
+int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count, void* owner,
+                           void (*release)(void* owner));
 void rt_remove_mesh(RtRenderer* ptr, uint64_t mesh_id);
 // Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; ~0 = unlinked).
 // rt_set_mesh resets both to ~0; call after each rt_set_mesh. 1 = taken.
@@ -374,6 +381,13 @@ int32_t rt_set_dome_hdri_stamped(RtRenderer* ptr, uint32_t width, uint32_t heigh
                                  float g_col, float b_col, float intensity, float rot_rad, int32_t visible,
                                  const char* path_utf8, uint64_t file_size, int64_t mtime_ticks,
                                  uint32_t host_version);
+// rt_keep_dome: names the dome picture in use (0 = none), so it stays on the card when another takes its place.
+// rt_dome_kept: 1 while that picture is still here. rt_set_dome_kept: the picture of that name as the dome again, with
+// no read and no upload; 1 = set, 0 = not kept any more (nothing changed): set it from its file.
+void rt_keep_dome(RtRenderer* ptr, uint64_t key);
+int32_t rt_dome_kept(RtRenderer* ptr, uint64_t key);
+int32_t rt_set_dome_kept(RtRenderer* ptr, uint64_t key, float r_col, float g_col, float b_col, float intensity,
+                         float rot_rad, int32_t visible);
 int32_t rt_render_frame(
     RtRenderer* ptr,
     uint32_t width,
@@ -390,6 +404,9 @@ int32_t rt_render_frame(
 
 // 1 = the last frame that failed needed more graphics memory than is free; 0 = another reason (on stderr)
 int32_t rt_failed_for_memory(void);
+// The last frame's refusal in words (the call, its Vulkan result, the card's memory), UTF-8 with an ending 0, cut to
+// `len` bytes; returns its length
+uint32_t rt_last_refusal(uint8_t* out, uint32_t len);
 
 // Interactive 5-pass mode (G-Buffer -> ReSTIR DI -> Indirect GI + Spatial Hash Cache -> SVGF -> Composite)
 int32_t rt_render_interactive(
@@ -513,6 +530,9 @@ static constexpr uint32_t RT_RASTER_CAVITY = 2u;
 static constexpr uint32_t RT_RASTER_WIRE_OVERLAY = 4u;
 static constexpr uint32_t RT_RASTER_TEXTURED = 16u;
 static constexpr uint32_t RT_RASTER_SINGLE_COLOR = 32u;
+static constexpr uint32_t RT_RASTER_REFLECT = 64u;  // material: smooth surfaces mirror what the picture shows
+static constexpr uint32_t RT_RASTER_FLIPPED = 128u;  // solid, material: a face seen from its back is red
+static constexpr uint32_t RT_RASTER_FLAT = 256u;  // solid: every surface its own colour, unshaded
 // rt_pick_region: object id of an empty pixel; tag bits on a hit's object id
 static constexpr uint32_t RT_PICK_NONE = 0xFFFFFFFFu;
 static constexpr uint32_t RT_PICK_TAG_HAIR = 0x80000000u;
@@ -554,6 +574,9 @@ void rt_set_raster_options(
     const float* wire_rgba,  // 4 floats or null
     const float* clay_rgb    // 3 floats or null
 );
+// Solid's MatCap: the picture of a lit ball every surface is shaded by, a texture id (rt_add_texture_*, sRGB);
+// RT_TEX_NONE = the studio light. Kept until set again.
+void rt_set_raster_matcap(RtRenderer* ptr, uint32_t texture_id);
 // Raster look beyond rt_set_raster_options: material mode's dome IBL strength (1 = the path tracer's dome), hair
 // ribbons' width against the curves' own widths (1 = as authored), VDB proxies' bounds-grid opacity (0 = none).
 void rt_set_raster_look(RtRenderer* ptr, float ibl_strength, float hair_width_scale, float volume_grid_alpha);
@@ -561,6 +584,9 @@ void rt_set_raster_look(RtRenderer* ptr, float ibl_strength, float hair_width_sc
 // for a picture read back (a look, the processor copy), gathered over the window's pictures of one still camera for its
 // shared picture. `picture`: the host's count of those (0 the first: the mean starts over; -1 a moving camera's).
 void rt_set_raster_samples(RtRenderer* ptr, uint32_t samples, int32_t picture);
+// The clipping region (the view's Alt+B): `count` world planes (at most 6), 4 floats each [a, b, c, d]:
+// a*x + b*y + c*z + d >= 0 is drawn and picked. 0 = nothing cut. Kept until set again.
+void rt_set_raster_clip(RtRenderer* ptr, const float* planes, uint32_t count);
 // Projected decals: Luna Raster's material view (deferred, against its depth) and the path tracer (over each surface
 // hit's base colour, before lighting). Per decal: 16 floats world -> unit box (a GfMatrix4f's own memory), a texture
 // id (rt_add_texture_*), opacity 0..1, angle fade in degrees (180 = none), a target count (0 = every surface, at most
@@ -590,7 +616,7 @@ int32_t rt_render_raster(
 );
 // Region of the last raster frame, rows bottom-up. out_ids: 4 uint32 per pixel (object id | tags, instance,
 // Hydra face (rt_set_mesh_face_map; the triangle when the mesh has no table, RT_PICK_NO_ELEMENT past its end;
-// hair: its segment's prism triangle), triangle in mesh); out_depth: 1 float per pixel or null.
+// hair: 6 x its segment), triangle in mesh); out_depth: 1 float per pixel or null.
 int32_t rt_pick_region(
     RtRenderer* ptr,
     uint32_t x,
@@ -609,10 +635,20 @@ int32_t rt_set_mesh_face_map(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* 
 // are shared with another device at another size). 1 = ready for rt_pick_region; 0 = refused or failed.
 int32_t rt_pick_prepare(
     RtRenderer* ptr, uint32_t width, uint32_t height, const float* view_col_major, const float* proj_col_major);
+// What those two answer from besides the camera and the size (meshes, places, cut-outs, the raster look), as one number:
+// while it stays the same, so do the ids. Read it after a frame.
+uint64_t rt_pick_scene_key(const RtRenderer* ptr);
 // As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them; tag bits ignored) left out of
-// the pick frame. hidden_count > 0 always draws a pick-only raster frame without them, never kept for a later reuse.
+// the pick frame, and so are single items of a mesh several share (`places`: every instance i of the object with
+// i % of == place). Either count > 0 always draws a pick-only raster frame without them, never kept for a later reuse.
+struct RtHiddenPlace { uint32_t object, place, of; };
 int32_t rt_pick_prepare_hiding(RtRenderer* ptr, uint32_t width, uint32_t height, const float* view_col_major,
-                               const float* proj_col_major, const uint32_t* hidden, uint32_t hidden_count);
+                               const float* proj_col_major, const uint32_t* hidden, uint32_t hidden_count,
+                               const RtHiddenPlace* places, uint32_t place_count);
+// The items the raster views show In front (Blender's In Front): objects, and single items of a mesh several share, as
+// rt_pick_prepare_hiding's. Drawn before everything else and picked first. Kept until set again; null when the count is 0.
+void rt_set_raster_front(RtRenderer* ptr, const uint32_t* objects, uint32_t count, const RtHiddenPlace* places,
+                         uint32_t place_count);
 // World-space unit geometric normal of a picked triangle (object id, instance, triangle = rt_pick_region slots
 // 0, 1, 3). 1 = written.
 int32_t rt_pick_normal(const RtRenderer* ptr, uint32_t object_id, uint32_t instance, uint32_t triangle, float* out_xyz);
@@ -709,7 +745,12 @@ typedef struct RtFrameTimings {
 static_assert(sizeof(RtFrameTimings) == 32, "RtFrameTimings must match engine types.rs");
 int32_t rt_get_frame_timings(const RtRenderer* ptr, RtFrameTimings* out);
 
-// Starts non-blocking background shader prewarm into per-family on-disk VkPipelineCache files (no-op if running).
+// The window opened: every kernel of the path tracer not on disk yet is compiled on a worker, first needed first, each
+// written to the disk cache as it is done (engine kernel_bank.rs).
 void rt_prewarm_shaders(RtRenderer* ptr);
+// 1: the next rt_render_interactive never waits for a kernel still to compile (the window's drawing thread): it returns 0
+// with rt_kernels_pending 1, no error, to be asked again. 0: it waits.
+void rt_set_no_wait(RtRenderer* ptr, int32_t on);
+int32_t rt_kernels_pending(const RtRenderer* ptr);
 
 }  // extern "C"

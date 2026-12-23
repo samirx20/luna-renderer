@@ -532,9 +532,11 @@ fn main() {
         ("vsVolume", "vertex", "raster_volume_vs.spv"),
         ("fsVolume", "fragment", "raster_volume_fs.spv"),
         ("fsGtao", "fragment", "raster_gtao_fs.spv"),
+        ("fsReflect", "fragment", "raster_reflect_fs.spv"),
         ("csPrefilterEnv", "compute", "raster_prefilter_cs.spv"),
         // the lights' shadow maps (raster_shadow.rs / raster_shadow.slang, included by raster.slang)
         ("vsShadow", "vertex", "raster_shadow_vs.spv"),
+        ("vsShadowRibbon", "vertex", "raster_shadow_ribbon_vs.spv"),
         ("fsShadow", "fragment", "raster_shadow_fs.spv"),
     ] {
         compile_graphics_shader(&slangc, &shader_dir, &out_dir, "raster.slang", entry, stage, out_name);
