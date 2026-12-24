@@ -530,6 +530,8 @@ pub struct ViewportFrame<'a> {
     /// submitted on the async queue slot signalling this semaphore (GL interop's sem_ready), else one-shot
     pub signal: Option<vk::Semaphore>,
     pub use_async: bool,
+    /// recorded before all of it
+    pub under: &'a dyn Fn(vk::CommandBuffer),
     /// recorded over the finished picture and its depth (GENERAL), before the readback: the selection's outline
     pub over: &'a dyn Fn(vk::CommandBuffer),
 }
@@ -1168,6 +1170,7 @@ impl DlssRrState {
                 };
                 // the trace's writes (earlier submissions) are visible: one-shot submissions wait idle; still, be exact
                 full_barrier();
+                (f.under)(cmd);
 
                 // 1. Pack the traced part: HDR colour (gain 1: the viewport shows it as is) + guides + responsivity
                 let push: [u32; 6] = [rw, rh, mv_sign.to_bits(), 1.0f32.to_bits(), resp_strength.to_bits(), 0];

@@ -139,6 +139,8 @@ struct Patched {
     vertices: Laid<GpuVertex>,
     indices: Laid<u32>,
     shade: bool,
+    /// vertices came without the triangles on them: any may have moved
+    loose: bool,
 }
 
 /// The runs the card has not seen, per mesh, with their data.
@@ -155,8 +157,8 @@ pub struct PatchCopies<'a> {
     pub indices: Copies<'a>,
     /// per masked range (its index in the scene's ranges): its shades, at their offsets in the mask buffer
     pub shade: Vec<(usize, Copies<'a>)>,
-    /// the ranges patched, and whether their triangles turned (else only vertices moved)
-    pub ranges: Vec<(usize, bool)>,
+    /// the ranges patched, and which of their triangles turned (first, count; None: only vertices moved)
+    pub ranges: Vec<(usize, Option<crate::clay_tree::Runs>)>,
 }
 
 impl PatchCopies<'_> {
@@ -187,6 +189,7 @@ impl PatchQueue {
         to.vertices.lay_all(&p.vertices);
         to.indices.lay_all(&p.indices);
         to.shade |= !p.shade.is_empty();
+        to.loose |= p.indices.at.is_empty();
     }
 
     /// A mesh's waiting runs into its triangles as the card has them.
@@ -225,7 +228,11 @@ impl PatchQueue {
             for (&first, run) in &p.indices.0 {
                 out.indices.push(((r.i_off + first) as u64 * 4, bytemuck::cast_slice(run)));
             }
-            out.ranges.push((ri, !p.indices.0.is_empty()));
+            let turned = || match p.loose {
+                true => vec![(0, r.tri_cnt)],
+                false => p.indices.0.iter().map(|(&at, run)| (at / 3, (at + run.len() as u32).div_ceil(3) - at / 3)).collect(),
+            };
+            out.ranges.push((ri, (!p.indices.0.is_empty()).then(turned)));
         }
         out.ranges.sort_unstable();
         Some(out)
@@ -365,7 +372,12 @@ mod tests {
 
             let copies = queue.copies(&ranges, &away).unwrap();
             assert!(copies.bytes() <= changed, "only the runs go, each element once");
-            assert!(copies.ranges.iter().all(|r| r.1));
+            for (ri, runs) in &copies.ranges {
+                let i_off = ranges[*ri].i_off;
+                let inside = |k: u32| runs.as_ref().is_some_and(|l| l.iter().any(|r| (r.0..r.0 + r.1).contains(&k)));
+                let of_it = copies.indices.iter().map(|c| ((c.0 / 4) as u32, (c.1.len() / 4) as u32)).filter(|c| (i_off..i_off + 4500).contains(&c.0));
+                assert!(of_it.flat_map(|c| c.0..c.0 + c.1).all(|i| inside((i - i_off) / 3)), "every triangle written is told");
+            }
             write(&mut held.0, &copies.vertices);
             write(&mut held.1, &copies.indices);
             copies.shade.iter().for_each(|s| write(&mut held.2, &s.1));

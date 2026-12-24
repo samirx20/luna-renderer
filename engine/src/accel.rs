@@ -26,7 +26,7 @@ pub struct Blas {
     pub buffer: GpuBuffer,
     pub device_address: vk::DeviceAddress,
     /// `Some` = built with `ALLOW_UPDATE` (`Blas::build(.., updatable: true)`): the scratch an in-place refit
-    /// (`Blas::cmd_refit`) uses, sized for `update_scratch_size` + 256 alignment slack. `None` = a static (possibly
+    /// (`Blas::cmd_update`) uses, sized for `update_scratch_size` + 256 alignment slack. `None` = a static (possibly
     /// compacted) BLAS that only a rebuild can change.
     pub update_scratch: Option<GpuBuffer>,
     /// LUNA-NEXT rank 14: built with opacity micromap states (`build_with_micromap`): its instances keep them.
@@ -62,14 +62,25 @@ pub enum BlasInput {
 }
 
 impl BlasInput {
-    fn count(&self) -> u32 {
+    /// The triangles `first..first + count` of these, over the same vertices.
+    pub fn run(self, first: u32, count: u32) -> Self {
+        match self {
+            BlasInput::Triangles { vertex_bda, index_bda, vertex_offset, vertex_count, index_offset, opaque, .. } => {
+                let index_offset = index_offset + first * 3;
+                BlasInput::Triangles { vertex_bda, index_bda, vertex_offset, vertex_count, index_offset, triangle_count: count, opaque }
+            }
+            boxes => boxes,
+        }
+    }
+
+    pub fn count(&self) -> u32 {
         match *self {
             BlasInput::Triangles { triangle_count, .. } => triangle_count,
             BlasInput::Boxes { count, .. } => count,
         }
     }
 
-    fn geometry(&self) -> vk::AccelerationStructureGeometryKHR<'static> {
+    pub fn geometry(&self) -> vk::AccelerationStructureGeometryKHR<'static> {
         match *self {
             BlasInput::Triangles { vertex_bda, index_bda, vertex_offset, vertex_count, index_offset, opaque, .. } => {
                 let v_stride = std::mem::size_of::<GpuVertex>() as u64;
@@ -96,6 +107,37 @@ impl BlasInput {
             }
         }
     }
+}
+
+pub fn address_of(ctx: &VkContext, handle: vk::AccelerationStructureKHR) -> vk::DeviceAddress {
+    let info = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
+    unsafe { ctx.accel_struct.get_acceleration_structure_device_address(&info) }
+}
+
+/// Structures built (or refitted) by `f` in a command buffer queued ahead of the frame: after the frames that traced them
+/// and what was written for them, before all that traces them.
+///
+/// # Safety
+/// `cmd` is recording.
+pub unsafe fn around_builds(ctx: &VkContext, cmd: vk::CommandBuffer, f: impl FnOnce()) {
+    let pre = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR | vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(
+            vk::AccessFlags2::SHADER_READ
+                | vk::AccessFlags2::SHADER_WRITE
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
+                | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
+        )];
+    unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&pre)) };
+    f();
+    let post = [vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
+        .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)];
+    unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&post)) };
 }
 
 /// A geometry to build with others (`Blas::build_chunks`) and what it takes.
@@ -132,6 +174,37 @@ impl<'a> PreparedBlas<'a> {
 }
 
 impl Blas {
+    /// A structure of `bytes` with nothing built in it yet.
+    pub fn unbuilt(ctx: &VkContext, bytes: u64) -> Result<Self, String> {
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;
+        let buffer = GpuBuffer::new(ctx, bytes, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)?;
+        let ci = vk::AccelerationStructureCreateInfoKHR::default()
+            .buffer(buffer.buffer)
+            .size(bytes)
+            .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
+        let (handle, buffer) = structure_in(ctx, buffer, &ci, "BLAS")?;
+        let device_address = address_of(ctx, handle);
+        Ok(Self { handle, buffer, device_address, update_scratch: None, cutout: false, micromap: None })
+    }
+
+    /// In the place of a mesh whose tree is in parts (clay_tree.rs): no structure, so an instance of it is an inactive one.
+    pub fn none() -> Self {
+        let buffer = GpuBuffer {
+            buffer: vk::Buffer::null(),
+            memory: vk::DeviceMemory::null(),
+            size: 0,
+            device_address: 0,
+            mapped: std::ptr::null_mut(),
+            win32_handle: 0,
+            ext_fd: -1,
+        };
+        Self { handle: vk::AccelerationStructureKHR::null(), buffer, device_address: 0, update_scratch: None, cutout: false, micromap: None }
+    }
+
+    pub fn is_none(&self) -> bool {
+        self.handle == vk::AccelerationStructureKHR::null()
+    }
+
     pub fn build(
         ctx: &VkContext,
         vertex_bda: vk::DeviceAddress,
@@ -383,36 +456,9 @@ impl Blas {
         built
     }
 
-    /// True when this BLAS was built with `ALLOW_UPDATE` and can be refit in place (`cmd_refit`).
+    /// True when this BLAS was built with `ALLOW_UPDATE` and can be refit in place (`cmd_update`).
     pub fn updatable(&self) -> bool {
         self.update_scratch.is_some()
-    }
-
-    /// Records an in-place refit (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`, src = dst = this BLAS) into
-    /// `cmd`: the triangles re-read their positions from the same vertex / index slices the build used, so only
-    /// positions may have changed (same vertex count, same indices, same `opaque`). Vulkan's rule: a refit keeps the
-    /// build's flags, geometry count / type / flags and primitive count. Returns false (records nothing) for a
-    /// static BLAS. The caller puts a TRANSFER_WRITE -> AS_BUILD barrier before (the patched vertices) and an
-    /// AS_WRITE -> AS_READ one after (the TLAS that references it). Several refits may share one command buffer:
-    /// each has its own scratch.
-    ///
-    /// # Safety
-    /// `cmd` is recording; the slices are the ones this BLAS was built from (same buffers / device addresses).
-    #[allow(clippy::too_many_arguments)]
-    pub unsafe fn cmd_refit(
-        &self,
-        ctx: &VkContext,
-        cmd: vk::CommandBuffer,
-        vertex_bda: vk::DeviceAddress,
-        index_bda: vk::DeviceAddress,
-        vertex_offset: u32,
-        vertex_count: u32,
-        index_offset: u32,
-        triangle_count: u32,
-        opaque: bool,
-    ) -> bool {
-        let input = BlasInput::Triangles { vertex_bda, index_bda, vertex_offset, vertex_count, index_offset, triangle_count, opaque };
-        unsafe { self.cmd_update(ctx, cmd, &input) }
     }
 
     /// Memory-bounded chunked BLAS build + compaction: keeps transient build+scratch memory within
@@ -481,29 +527,12 @@ impl Blas {
             let mut total_scratch: u64 = 256;
 
             for item in &prepared[start..end] {
-                let buffer = GpuBuffer::new(
-                    ctx,
-                    item.build_size,
-                    vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    true,
-                )?;
-                let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
-                    .buffer(buffer.buffer)
-                    .size(item.build_size)
-                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
-                let (handle, buffer) = structure_in(ctx, buffer, &as_ci, "BLAS batch")?;
-                let device_address = unsafe {
-                    ctx.accel_struct.get_acceleration_structure_device_address(
-                        &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle),
-                    )
-                };
-
+                let blas = Self::unbuilt(ctx, item.build_size)?;
                 total_scratch = (total_scratch + 255) & !255;
                 scratch_offsets.push(total_scratch);
                 total_scratch += item.scratch_size;
 
-                out.push(Self { handle, buffer, device_address, update_scratch: None, cutout: false, micromap: None });
+                out.push(blas);
                 range_list.push([vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(item.prim_cnt)]);
             }
 
@@ -578,38 +607,7 @@ impl Blas {
                     for local_i in 0..chunk_len {
                         let csz = compacted_sizes[local_i];
                         if csz > 0 && csz < prepared[start + local_i].build_size {
-                            if let Ok(cbuf) = GpuBuffer::new(
-                                ctx,
-                                csz,
-                                vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR,
-                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                                true,
-                            ) {
-                                let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
-                                    .buffer(cbuf.buffer)
-                                    .size(csz)
-                                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL);
-                                if let Ok(chandle) = unsafe { ctx.accel_struct.create_acceleration_structure(&as_ci, None) } {
-                                    let caddr = unsafe {
-                                        ctx.accel_struct.get_acceleration_structure_device_address(
-                                            &vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(chandle),
-                                        )
-                                    };
-                                    copy_pairs.push((
-                                        local_i,
-                                        Self {
-                                            handle: chandle,
-                                            buffer: cbuf,
-                                            device_address: caddr,
-                                            update_scratch: None,
-                                            cutout: false,
-                                            micromap: None,
-                                        },
-                                    ));
-                                } else {
-                                    cbuf.destroy(ctx);
-                                }
-                            }
+                            copy_pairs.extend(Self::unbuilt(ctx, csz).ok().map(|b| (local_i, b)));
                         }
                     }
                     if !copy_pairs.is_empty() {
@@ -929,7 +927,7 @@ impl Tlas {
     pub fn build(ctx: &VkContext, kept: Option<Self>, instances: &[vk::AccelerationStructureInstanceKHR]) -> Result<Self, String> {
         let count = instances.len() as u32;
         let mut t = match kept {
-            Some(t) if !t.motion && count <= t.room && (t.room <= 4096 || count >= t.room / 4) => t,
+            Some(t) if t.takes(count) => t,
             other => {
                 if let Some(old) = other {
                     old.destroy(ctx);
@@ -945,6 +943,11 @@ impl Tlas {
                 Err(e)
             }
         }
+    }
+
+    /// Whether a build of `count` instances goes into the buffers it has, its handle kept.
+    pub fn takes(&self, count: u32) -> bool {
+        !self.motion && count <= self.room && (self.room <= 4096 || count >= self.room / 4)
     }
 
     /// The buffers for `room` instances, nothing built in them.

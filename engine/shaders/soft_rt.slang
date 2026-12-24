@@ -362,9 +362,9 @@ struct SoftRayQuery<let QF : uint>
 
     uint CandidateType() { return CANDIDATE_NON_OPAQUE_TRIANGLE; }
     float CandidateTriangleRayT() { return candT; }
-    uint CandidateInstanceIndex() { return gScene[candInst].y; }
     uint CandidateInstanceID() { return gScene[candInst].z & 0x00FFFFFFu; }
     uint CandidatePrimitiveIndex() { return candPrim; }
+    uint CandidateInstanceContributionToHitGroupIndex() { return 0u; }   // (a clay is one tree here: clay_tree.rs is the hardware's)
     uint CandidateGeometryIndex() { return 0u; }
     float2 CandidateTriangleBarycentrics() { return candBary; }
     float3 CandidateObjectRayOrigin() { return lo; }
@@ -375,9 +375,9 @@ struct SoftRayQuery<let QF : uint>
 
     uint CommittedStatus() { return status; }
     float CommittedRayT() { return comT; }
-    uint CommittedInstanceIndex() { return comInst == SOFT_NONE ? 0u : gScene[comInst].y; }
     uint CommittedInstanceID() { return comInst == SOFT_NONE ? 0u : gScene[comInst].z & 0x00FFFFFFu; }
     uint CommittedPrimitiveIndex() { return comPrim; }
+    uint CommittedInstanceContributionToHitGroupIndex() { return 0u; }
     uint CommittedGeometryIndex() { return 0u; }
     float2 CommittedTriangleBarycentrics() { return comBary; }
     float3x4 CommittedWorldToObject3x4() { return comInst == SOFT_NONE ? float3x4(0.0f) : float3x4(softF4(gScene[comInst + 1u]), softF4(gScene[comInst + 2u]), softF4(gScene[comInst + 3u])); }

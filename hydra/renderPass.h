@@ -121,6 +121,9 @@ public:
     // core's rostrum:rt:rest: nobody looks at the view, so Luna's working pictures go (rt_rest) with the shared one no
     // view took. False: no engine yet, or Luna couldn't.
     bool Rest();
+    // core's rostrum:rt:moving_ready: whether a moving Rendered view can be drawn as itself now (rt_moving_ready). True
+    // with no engine yet: the picture finds out.
+    bool MovingReady();
     // core's rostrum:rt:say_memory: what is held of the scene here, and by the engine, in the log (MEMORY.md)
     bool SayMemory(std::string const &at);
     // False while strands or triangles this engine needs are to be read again (_Sync): the host draws once more.

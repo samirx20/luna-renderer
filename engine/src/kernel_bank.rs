@@ -46,6 +46,8 @@ pub enum Wait {
     ForAll,
     /// Only for ones read back from disk, and no longer than `READ_BACK`; one still to compile isn't waited for at all.
     Never,
+    /// Not at all: they are asked for, and taken by a later ask that finds them made.
+    Look,
 }
 
 /// The longest a frame that doesn't wait stays for kernels already on disk (each reads back in a few ms).
@@ -273,7 +275,7 @@ impl<K: Maker> KernelBank<K> {
         let until = match wait {
             Wait::ForAll => None,
             Wait::Never if keys.iter().all(|k| self.shared.maker.on_disk(k)) => Some(Instant::now() + READ_BACK),
-            Wait::Never => Some(Instant::now()),
+            Wait::Never | Wait::Look => Some(Instant::now()),
         };
         let mut st = self.shared.lock();
         st.waited_for = wait == Wait::ForAll;
@@ -495,6 +497,24 @@ mod tests {
         // (a loaded machine may take longer than the moment it waits: then the next ask has it)
         while bank.ask(&keys(&["kept"]), Wait::Never).unwrap().is_none() {}
         assert_eq!(fake.times("kept"), 1);
+    }
+
+    #[test]
+    fn a_look_waits_for_nothing_and_finds_them_made_later() {
+        let fake = Fake::default();
+        fake.0.disk.lock().unwrap().insert("slow_kept".into());
+        let mut bank = KernelBank::new(fake.clone());
+        let want = keys(&["slow_kept"]);
+        // (it is on disk, and still held: a look that waited for it would wait 400 ms here)
+        let from = Instant::now();
+        assert_eq!(bank.ask(&want, Wait::Look), Ok(None));
+        assert!(from.elapsed() < READ_BACK, "not even for one on disk");
+        fake.started("slow_kept");
+        fake.let_go();
+        while bank.ask(&want, Wait::Look).unwrap().is_none() {
+            std::thread::yield_now();
+        }
+        assert_eq!(fake.times("slow_kept"), 1, "read back once, however often it was looked for");
     }
 
     #[test]

@@ -323,6 +323,8 @@ pub struct VkContext {
     pub async_pending: std::sync::atomic::AtomicBool,
     /// How long the last wait for an async frame that was still running took, in ms (0: it was done already).
     async_waited_ms: std::sync::atomic::AtomicU32,
+    /// All of those waits so far, in µs.
+    async_waited_us: std::sync::atomic::AtomicU64,
     /// The images whose memory another Vulkan device imports (GpuImage with a Win32 handle: the shared presentation
     /// images), each with whether it is handed out to `VK_QUEUE_FAMILY_EXTERNAL` now. The rule for memory two devices
     /// share: between this context's submissions they are always handed out (GENERAL layout), so the importer may
@@ -955,6 +957,7 @@ impl VkContext {
             ahead: std::sync::atomic::AtomicU64::new(0),
             one_shots: std::sync::atomic::AtomicU64::new(0),
             async_waited_ms: std::sync::atomic::AtomicU32::new(0),
+            async_waited_us: std::sync::atomic::AtomicU64::new(0),
             exported_images: std::sync::Mutex::new(Vec::new()),
             view_copy: std::sync::Mutex::new(None),
         };
@@ -1465,6 +1468,11 @@ impl VkContext {
         self.async_waited_ms.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// See `async_waited_us`.
+    pub fn async_waits_us(&self) -> u64 {
+        self.async_waited_us.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn wait_async_at(&self, site: &str) -> Result<(), String> {
         self.check_alive()?;
         if !self.async_pending.load(std::sync::atomic::Ordering::Acquire) {
@@ -1472,8 +1480,9 @@ impl VkContext {
         }
         let from = std::time::Instant::now();
         self.wait_fences_at(&[self.async_fence], &format!("{site} (the last async frame)"))?;
-        let waited = from.elapsed().as_millis() as u32;
-        self.async_waited_ms.store(waited, std::sync::atomic::Ordering::Release);
+        let waited = from.elapsed();
+        self.async_waited_ms.store(waited.as_millis() as u32, std::sync::atomic::Ordering::Release);
+        self.async_waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::AcqRel);
         self.async_pending.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }

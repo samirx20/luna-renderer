@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::accel::{no_instance, Blas, BlasInput, Tlas};
+use crate::clay_tree::ClayTree;
 use crate::two_sizes::{Turn, TwoSizes};
 use crate::frame_images::{FrameTargets, Img, DLSS, HELD_STILL, HISTORY, LIVE, RASTER_PICTURES_LET_GO, TRACED, UNSHADOWED_PICTURES_LET_GO};
 use crate::mem::{changed_runs, put_table, GpuBuffer, GpuImage};
@@ -22,7 +23,8 @@ use crate::raster::{
     RasterState, RasterUniforms, ViewMode, ENV_PREFILTERED, ENV_SHOW_DOME, FLAG_HAS_MASK,
     HOST_FLAGS, MAX_RASTER_LIGHTS, OBJECT_TAG_HAIR, PICK_ID_MASK,
 };
-use crate::raster_pipes::{drawn_as, needed, Drawn, RasterPipe};
+use crate::live_times::{LiveTimes, Pass};
+use crate::raster_pipes::{drawn_as, needed, stand_in_plan, Drawn, RasterPipe};
 use crate::curves::GpuCurveSegment;
 use crate::held::Held;
 use crate::scene_geometry::{
@@ -2542,6 +2544,8 @@ pub struct RtRenderer {
     pub dlss_rr_active: bool,
     /// ROSTRUM_RT_TIMESTAMPS=1: per-stage GPU timing of each frame, printed when its output is read back
     gpu_ts: Option<GpuTimestamps>,
+    /// ROSTRUM_PERF=1: a moving Rendered picture's passes on the card, said once a gesture (live_times.rs)
+    live_times: Option<LiveTimes>,
     /// The wavefront tracer's two reusable command buffers (made on its first batch)
     wf_ring: Option<CmdRing>,
     /// ROSTRUM_RT_WORKING_SPACE (rec709, the default | acescg): the space final wavefront renders carry light in
@@ -2870,8 +2874,11 @@ pub struct RtRenderer {
     /// Clays' strokes on the card (clay_card.rs), from the first one on; whether its kernels couldn't be made.
     clay_cards: Option<crate::clay_card::ClayCards>,
     clay_cards_failed: bool,
-    /// Of `blas_refit_pending`, the meshes whose triangles turned: a refit keeps the old ones, so they are built again.
-    blas_turned: HashSet<u64>,
+    /// Of `blas_refit_pending`, the meshes whose triangles turned, and which (first, count): a refit keeps the old ones, so
+    /// they are built again.
+    blas_turned: HashMap<u64, crate::clay_tree::Runs>,
+    /// The clays traced in parts (clay_tree.rs), their place in `blases` empty meanwhile (`Blas::none`).
+    clay_trees: HashMap<u64, ClayTree>,
     /// Meshes whose vertex_buf slice changed after their BLAS was built: refit_dynamic_blases refits them (and the
     /// TLAS) before the path tracer next traces. A full accel build drops them.
     blas_refit_pending: HashSet<u64>,
@@ -2963,11 +2970,58 @@ impl RtRenderer {
         if self.kernel_wait() == Wait::ForAll || !self.kernels_kept() || live.iter().all(|k| self.extra_pipes.contains_key(*k)) {
             return Ok(true);
         }
-        if live.iter().all(|k| self.extra_pipes.contains_key(*k) || self.kernels.on_disk(k)) {
+        // (a view's first picture waits the moment they take to read back; one drawn without them so far takes them once
+        // they are in hand, and never waits)
+        if !self.live_missing && live.iter().all(|k| self.extra_pipes.contains_key(*k) || self.kernels.on_disk(k)) {
             return self.ensure_extra_pipes(live).map(|_| true);
         }
-        self.kernels.ahead(live.iter().map(|k| k.to_string()));
-        Ok(false)
+        Ok(self.live_kernels_look())
+    }
+
+    /// Whether the live Rendered view's kernels are in hand. On disk: they are read back on the bank's workers, for a later
+    /// look. Not there: compiled behind the path tracer's. Nothing is waited for.
+    fn live_kernels_look(&mut self) -> bool {
+        let missing: Vec<String> =
+            trace_kernels::LIVE.iter().filter(|k| !self.extra_pipes.contains_key(**k)).map(|k| k.to_string()).collect();
+        if missing.is_empty() {
+            return true;
+        }
+        if !missing.iter().all(|k| self.kernels.on_disk(k)) {
+            self.kernels.ahead(missing);
+            return false;
+        }
+        match self.kernels.ask(&missing, Wait::Look) {
+            Ok(Some(made)) => {
+                self.extra_pipes.extend(made);
+                true
+            }
+            Ok(None) => false,
+            Err(_) => true, // (the picture asks for it again and says why it failed)
+        }
+    }
+
+    /// Whether a moving Rendered view can be drawn as itself now (`rt_moving_ready`): a question, no picture. It lays
+    /// nothing, builds nothing and waits for nothing, so the host may ask it at each step of a gesture.
+    pub fn moving_ready(&mut self) -> bool {
+        !self.live_missing || !self.kernels_kept() || self.live_kernels_look()
+    }
+
+    /// Material's pipelines read back while the view stands still, on the bank's workers: Material is what draws the view
+    /// when it moves until the live kernels are there, and made inside the gesture's first picture they held it 38 ms.
+    fn stand_in_ahead(&mut self) {
+        let ribbons = self.raster_draws.iter().filter(|d| d.kind == DrawKind::Ribbon).count();
+        let enough = self.core_is_enough(ribbons);
+        let volumes = self.volumes.len() as u32;
+        let Some(raster) = self.raster.as_mut() else { return };
+        let Some(plan) = stand_in_plan(ribbons, raster.decal_count(), volumes) else { return };
+        if !raster.pipes.look(&needed(&plan, enough)) && !enough {
+            raster.pipes.look(&needed(&plan, true)); // (the small shader draws until the whole one is compiled)
+        }
+    }
+
+    /// Nothing in the scene needs node graphs or the BSDF's rarer lobes: Material's small shader draws the same picture.
+    fn core_is_enough(&self, ribbons: usize) -> bool {
+        self.svm_nodes.is_empty() && !self.materials.iter().any(crate::types::material_needs_ext_bsdf) && ribbons == 0
     }
 
     /// Whether every kernel a plain still view needs is made, or compiled before and on disk.
@@ -3215,6 +3269,7 @@ impl RtRenderer {
         // Wave 24: made on the first frame that applies it (ensure_cinema_post), not at startup: 4 pipelines
         // fewer before the first frame, none at all while the post is off (every strength 0)
         let cinema_post: Option<crate::cinema_post::CinemaPostState> = None;
+        let live_times = if perf_info_on() { LiveTimes::new(&ctx) } else { None };
         let gpu_ts = if crate::vk_ctx::timestamps_requested() { GpuTimestamps::new(&ctx) } else { None };
         let working_space_acescg =
             working_space_acescg_from(std::env::var("ROSTRUM_RT_WORKING_SPACE").ok().as_deref());
@@ -3404,6 +3459,7 @@ impl RtRenderer {
             dlss_rr_tried: false,
             dlss_rr_active: false,
             gpu_ts,
+            live_times,
             wf_ring: None,
             working_space_acescg,
             ws_acescg_active: false,
@@ -3568,7 +3624,8 @@ impl RtRenderer {
             clays: HashSet::new(),
             clay_cards: None,
             clay_cards_failed: false,
-            blas_turned: HashSet::new(),
+            blas_turned: HashMap::new(),
+            clay_trees: HashMap::new(),
             geometry: SceneGeometry::default(),
             stamps: Stamps::default(),
             instance_held: Vec::new(),
@@ -4417,9 +4474,13 @@ impl RtRenderer {
         }
         if !self.accel_pending && self.tlas.is_some() {
             self.blas_refit_pending.extend(&drawn);
-            self.blas_turned.extend(&drawn);
+            for id in drawn {
+                let laid = self.clay_cards.as_ref().and_then(|c| c.laid(id));
+                self.blas_turned.entry(id).or_default().extend(laid);
+            }
         }
         self.hash_cache_dirty = true;
+        self.still_frames = 0;
     }
 
     /// The stamp of what lies where a mesh is drawn from, when that place is its alone and holds as much as it has.
@@ -4527,8 +4588,8 @@ impl RtRenderer {
             let id = self.scene_ranges[ri].mesh_id;
             if blas_live {
                 self.blas_refit_pending.insert(id);
-                if turned {
-                    self.blas_turned.insert(id);
+                if let Some(runs) = turned {
+                    self.blas_turned.entry(id).or_default().extend(runs);
                 }
             }
         }
@@ -4624,7 +4685,9 @@ impl RtRenderer {
     /// Refits the BLAS of every mesh flush_vert_patches patched (`VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR`,
     /// one submit for all, queued ahead of the frame), then the TLAS over them. A mesh whose BLAS was built static is rebuilt alone, with
     /// ALLOW_UPDATE (once per mesh until the next full build), and the TLAS then rebuilt (an instance points at
-    /// a new BLAS). Nothing to do while a full accel build is pending (it reads the patched buffer).
+    /// a new BLAS). A clay whose triangles turn is traced in parts from its first dab on (clay_tree.rs), and only the parts
+    /// it wrote in are built, in the same submit. Nothing to do while a full accel build is pending (it reads the patched
+    /// buffer).
     fn refit_dynamic_blases(&mut self) -> Result<(), String> {
         if self.blas_refit_pending.is_empty() {
             return Ok(());
@@ -4646,6 +4709,7 @@ impl RtRenderer {
         let mut refit: Vec<usize> = Vec::new();
         // strands: their boxes are made anew where they were just laid, ahead of the refit
         let mut coats: Vec<(usize, At, BlasInput)> = Vec::new();
+        let mut parts: Vec<(u64, BlasInput)> = Vec::new();
         let mut rebuilt = false;
         for (ri, r) in self.scene_ranges.iter().enumerate() {
             if !pending.contains(&r.mesh_id) {
@@ -4689,12 +4753,30 @@ impl RtRenderer {
             if !self.dynamic_meshes.contains(&r.mesh_id) {
                 continue;
             }
-            if self.blases[at].updatable() && !turned.contains(&r.mesh_id) {
+            let (input, runs) = (r.traced(vb, ib), turned.get(&r.mesh_id));
+            if let Some(t) = self.clay_trees.get_mut(&r.mesh_id) {
+                t.touch(runs.map(|l| &l[..]));
+                parts.push((r.mesh_id, input));
+                continue;
+            }
+            if self.blases[at].updatable() && runs.is_none() {
                 refit.push(ri);
                 continue;
             }
             // (once a mesh, at its first move: the one it had goes when no frame traces it)
             let _ = self.ctx.wait_in_flight();
+            if self.wf_interactive && self.goes_in_parts(r) && self.blas_at.iter().filter(|a| **a == at).count() == 1 {
+                // (it goes before the parts are made: the card needn't hold both)
+                let old = std::mem::replace(&mut self.blases[at], Blas::none());
+                self.omm_blases.remove(&old.device_address);
+                old.destroy(&self.ctx);
+                self.mesh_blas_info[ri].9 = 0;
+                self.blas_keys[ri] = (r.blas_key(), None);
+                self.clay_trees.insert(r.mesh_id, ClayTree::new(&self.ctx, &input)?);
+                parts.push((r.mesh_id, input));
+                rebuilt = true;
+                continue;
+            }
             let nb = Blas::build(&self.ctx, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque, true)?;
             self.mesh_blas_info[ri].9 = nb.device_address;
             let old = std::mem::replace(&mut self.blases[at], nb);
@@ -4703,41 +4785,33 @@ impl RtRenderer {
             self.blas_keys[ri] = (r.blas_key(), None);
             rebuilt = true;
         }
-        if !refit.is_empty() || !coats.is_empty() {
+        if !refit.is_empty() || !coats.is_empty() || !parts.is_empty() {
+            let t0 = std::time::Instant::now();
             let ctx = &self.ctx;
+            let trees = &self.clay_trees;
             let (blases, at) = (&self.blases, &self.blas_at);
             let ranges = &self.scene_ranges;
             let rider = self.strand_rider.as_ref();
             // ahead of the frame, after the pose that was laid and the frames that traced the one before
             ctx.submit_ahead(None, |cmd| unsafe {
-                let pre = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR | vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(
-                        vk::AccessFlags2::SHADER_READ
-                            | vk::AccessFlags2::SHADER_WRITE
-                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR
-                            | vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR,
-                    )];
-                ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&pre));
-                for &ri in &refit {
-                    let r = &ranges[ri];
-                    blases[at[ri]].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque);
-                }
-                for (ri, place, input) in &coats {
-                    if let Some(rider) = rider {
-                        rider.record_boxes(ctx, cmd, *place, ranges[*ri].mesh_id);
+                crate::accel::around_builds(ctx, cmd, || {
+                    for &ri in &refit {
+                        blases[at[ri]].cmd_update(ctx, cmd, &ranges[ri].traced(vb, ib));
                     }
-                    blases[at[*ri]].cmd_update(ctx, cmd, input);
-                }
-                let post = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR)
-                    .src_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_WRITE_KHR)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                    .dst_access_mask(vk::AccessFlags2::ACCELERATION_STRUCTURE_READ_KHR)];
-                ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&post));
+                    for (id, input) in &parts {
+                        if let Some(t) = trees.get(id) {
+                            t.record(ctx, cmd, input);
+                        }
+                    }
+                    for (ri, place, input) in &coats {
+                        if let Some(rider) = rider {
+                            rider.record_boxes(ctx, cmd, *place, ranges[*ri].mesh_id);
+                        }
+                        blases[at[*ri]].cmd_update(ctx, cmd, input);
+                    }
+                })
             })?;
+            self.parts_built(&parts, t0);
             // (only once it is queued: a BLAS that says it is this pose's and isn't would be kept by the next build)
             for ri in refit.into_iter().chain(coats.into_iter().map(|c| c.0)) {
                 let r = &self.scene_ranges[ri];
@@ -4752,6 +4826,89 @@ impl RtRenderer {
             self.tlas_dirty = true;
         }
         Ok(())
+    }
+
+    /// The parts of these clays are queued.
+    fn parts_built(&mut self, parts: &[(u64, BlasInput)], since: std::time::Instant) {
+        for (id, _) in parts {
+            let Some(t) = self.clay_trees.get_mut(id) else { continue };
+            if perf_info_on() {
+                let (n, of) = t.stale();
+                eprintln!("perf-info 3d rt.clay_tree {:.1} ms built={n} parts={of}", since.elapsed().as_secs_f64() * 1000.0);
+            }
+            t.built();
+        }
+    }
+
+    /// Whether a mesh is a clay that may be traced in parts, as the live view does while it is sculpted.
+    fn goes_in_parts(&self, r: &MeshRange) -> bool {
+        r.curve.is_none() && (1..crate::clay_tree::MOST_TRIS).contains(&r.tri_cnt) && self.clays.contains(&r.mesh_id)
+    }
+
+    /// The trees in parts of the ranges build_missing_blases left without one, queued.
+    fn part_clays(&mut self) -> Result<(), String> {
+        let (Some(v), Some(i)) = (self.vertex_buf.as_ref(), self.index_buf.as_ref()) else { return Ok(()) };
+        let t0 = std::time::Instant::now();
+        let mut parts: Vec<(u64, BlasInput)> = Vec::new();
+        for (r, &at) in self.scene_ranges.iter().zip(&self.blas_at) {
+            if self.blases[at].is_none() {
+                let input = r.traced(v.device_address, i.device_address);
+                self.clay_trees.insert(r.mesh_id, ClayTree::new(&self.ctx, &input)?);
+                parts.push((r.mesh_id, input));
+            }
+        }
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let (ctx, trees) = (&self.ctx, &self.clay_trees);
+        ctx.submit_ahead(None, |cmd| unsafe {
+            crate::accel::around_builds(ctx, cmd, || {
+                for (id, input) in &parts {
+                    if let Some(t) = trees.get(id) {
+                        t.record(ctx, cmd, input);
+                    }
+                }
+            })
+        })?;
+        self.parts_built(&parts, t0);
+        Ok(())
+    }
+
+    /// A clay in parts gets its whole tree again once nobody sculpts it and the view is still: built on the card while the
+    /// parts are traced, taken when it is there. The picture is the same, so no mean starts over.
+    fn gather_clays(&mut self) -> Result<(), String> {
+        /// Still pictures before: the path tracer's begin then, and a hand that rests between two strokes has gone on.
+        const STILL: u32 = 24;
+        if self.clay_trees.is_empty() || self.accel_pending || self.tlas.is_none() || self.blas_at.len() != self.scene_ranges.len() {
+            return Ok(());
+        }
+        let (Some(v), Some(i)) = (self.vertex_buf.as_ref(), self.index_buf.as_ref()) else { return Ok(()) };
+        let still = self.still_frames >= STILL;
+        let sculpted = self.clay_cards.as_ref().map_or(Vec::new(), |c| c.drawn());
+        let mut there: Vec<usize> = Vec::new();
+        for (ri, r) in self.scene_ranges.iter().enumerate() {
+            let Some(t) = self.clay_trees.get_mut(&r.mesh_id) else { continue };
+            if t.whole_ready(&self.ctx) {
+                there.extend(still.then_some(ri));
+            } else if still && !t.whole_begun() && !sculpted.contains(&r.mesh_id) {
+                t.begin_whole(&self.ctx, &r.traced(v.device_address, i.device_address))?;
+            }
+        }
+        if there.is_empty() {
+            return Ok(());
+        }
+        self.ctx.wait_in_flight()?;
+        for ri in there {
+            let r = &self.scene_ranges[ri];
+            let Some(whole) = self.clay_trees.remove(&r.mesh_id).and_then(|t| t.into_whole(&self.ctx)) else {
+                self.accel_pending = true;
+                return Ok(());
+            };
+            self.mesh_blas_info[ri].9 = whole.device_address;
+            self.blas_keys[ri] = (r.blas_key(), None);
+            std::mem::replace(&mut self.blases[self.blas_at[ri]], whole).destroy(&self.ctx);
+        }
+        self.rebuild_tlas_only()
     }
 
     /// What was refitted while it moved is built well once it is still: a refit keeps the tree of an earlier pose, which
@@ -4790,15 +4947,7 @@ impl RtRenderer {
                     BlasInput::Boxes { bda, count: c.seg_cnt }
                 }
                 (Some(_), None) => continue,
-                (None, _) => BlasInput::Triangles {
-                    vertex_bda,
-                    index_bda,
-                    vertex_offset: r.v_off,
-                    vertex_count: r.v_cnt,
-                    index_offset: r.i_off,
-                    triangle_count: r.tri_cnt,
-                    opaque: r.opaque,
-                },
+                (None, _) => r.traced(vertex_bda, index_bda),
             };
             if let Err(e) = self.blases[at].build_again(&self.ctx, &input) {
                 eprintln!("[rostrum-rt] mesh {} is traced as it was refitted: {e}", r.mesh_id);
@@ -4816,6 +4965,7 @@ impl RtRenderer {
         let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
         let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
         let _ = self.ctx.wait_in_flight();
+        self.descriptors_dirty |= !self.tlas.as_ref().is_some_and(|t| t.takes(vk_instances.len() as u32));
         let tlas = Tlas::build(&self.ctx, self.tlas.take(), &vk_instances)?;
         if let Some(t0) = t0 {
             eprintln!("perf-info 3d rt.tlas {:.1} ms mode=rebuild instances={} reason=tlas_only", t0.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
@@ -4825,7 +4975,6 @@ impl RtRenderer {
         self.raster_draws = draws;
         self.tlas_dirty = false;
         self.instances_dirty = false;
-        self.descriptors_dirty = true;
         Ok(())
     }
 
@@ -5420,7 +5569,7 @@ impl RtRenderer {
             crate::deform_gpu::barrier(ctx, cmd);
             for &ri in &refit {
                 let r = &ranges[ri];
-                unsafe { blases[at[ri]].cmd_refit(ctx, cmd, vb, ib, r.v_off, r.v_cnt, r.i_off, r.tri_cnt, r.opaque) };
+                unsafe { blases[at[ri]].cmd_update(ctx, cmd, &r.traced(vb, ib)) };
             }
             crate::deform_gpu::barrier(ctx, cmd);
         })?;
@@ -5466,10 +5615,10 @@ impl RtRenderer {
             return None;
         }
         let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
-        let (gpu, vk_inst, _) = self.build_instance_lists(Some(&addrs));
+        let (gpu, _, _) = self.build_instance_lists(None);
         // (a free slot stays one)
         let still = crate::accel::MotionTransformPair::fixed(mat4_rows3x4(&Mat4::IDENTITY));
-        let mut pairs: Vec<_> = (0..vk_inst.len() as u32).map(|i| (still, i, 0u8, 0u8, 0 as vk::DeviceAddress)).collect();
+        let mut pairs: Vec<_> = (0..gpu.len() as u32).map(|i| (still, i, 0u8, 0u8, 0 as vk::DeviceAddress)).collect();
         // LUNA-NEXT rank 6: a deforming mesh moves too (apply_deform_slice)
         let mut moving = self
             .scene_ranges
@@ -5540,6 +5689,7 @@ impl RtRenderer {
         // LUNA-NEXT rank 6: the deforming meshes' vertices at t and their BLASes refit, before the TLAS takes their
         // new bounds
         self.apply_deform_slice(t)?;
+        let inst = self.with_parts(inst);
         self.tlas.as_mut().ok_or("No TLAS")?.refit(&self.ctx, &inst)?;
         // the same slots every slice: gInstances written in place, its descriptors untouched
         let had = self.instance_buf.as_ref().map(|b| b.buffer);
@@ -7100,10 +7250,13 @@ impl RtRenderer {
         for (at, key) in std::mem::take(&mut self.blas_at).into_iter().zip(keys) {
             of[at] = Some(key);
         }
+        for (_, t) in self.clay_trees.drain() {
+            t.destroy(&self.ctx);
+        }
         for (blas, key) in std::mem::take(&mut self.blases).into_iter().zip(of) {
             let old = match key {
-                Some(k) => self.kept_blases.insert(k, blas),
-                None => Some(blas),
+                Some(k) if !blas.is_none() => self.kept_blases.insert(k, blas),
+                _ => Some(blas),
             };
             if let Some(old) = old {
                 old.destroy(&self.ctx);
@@ -7392,7 +7545,20 @@ impl RtRenderer {
             items: &self.item_meshes,
             slots: self.geometry.slot_count(self.has_placeholder_mesh),
         };
-        instance_lists(&scene, blas_addrs, &|opaque, blas| self.instance_flags(opaque, blas))
+        let (gpu, traced, draws) = instance_lists(&scene, blas_addrs, &|opaque, blas| self.instance_flags(opaque, blas));
+        (gpu, self.with_parts(traced), draws)
+    }
+
+    /// The TLAS's instances with those of the clays in parts after them.
+    fn with_parts(&self, mut traced: Vec<vk::AccelerationStructureInstanceKHR>) -> Vec<vk::AccelerationStructureInstanceKHR> {
+        if !self.clay_trees.is_empty() && !traced.is_empty() {
+            for r in &self.scene_ranges {
+                if let Some(t) = self.clay_trees.get(&r.mesh_id) {
+                    t.spread(r.inst_off..r.inst_off + r.inst_cnt, &mut traced);
+                }
+            }
+        }
+        traced
     }
 
     /// Builds the BLASes the uploaded ranges (`scene_ranges`) miss and the TLAS over all of them; a mesh whose geometry,
@@ -7411,7 +7577,9 @@ impl RtRenderer {
         let (first, blas_at) = blases_of(&keys);
         let mut have: Vec<Option<Blas>> = Vec::with_capacity(first.len());
         for &ri in &first {
-            let dynamic = self.blas_is_dynamic(&self.scene_ranges[ri]);
+            // (a clay's next dab puts it in parts: no refit asks for one that takes it)
+            let r = &self.scene_ranges[ri];
+            let dynamic = self.blas_is_dynamic(r) && !self.goes_in_parts(r);
             let same = self.kept_blases.get(&keys[ri]).is_some_and(|b| !dynamic || b.updatable());
             have.push(if same { self.kept_blases.remove(&keys[ri]) } else { None });
         }
@@ -7435,6 +7603,7 @@ impl RtRenderer {
         self.blas_keys = keys;
         self.blas_at = blas_at;
         self.omm_blases = self.blases.iter().filter(|b| b.cutout).map(|b| b.device_address).collect();
+        self.part_clays()?;
         let addrs: Vec<vk::DeviceAddress> = self.blas_at.iter().map(|&b| self.blases[b].device_address).collect();
         self.mesh_blas_info = self
             .scene_ranges
@@ -7475,6 +7644,7 @@ impl RtRenderer {
             (Some(v), Some(i)) => (v.device_address, i.device_address),
             _ => return Err("build_accel: no scene geometry uploaded".into()),
         };
+        let sculpted = self.clay_cards.as_ref().map_or(Vec::new(), |c| c.drawn());
         let mut batch: Vec<usize> = Vec::new();
         let mut cutouts = 0usize;
         let missing: Vec<usize> = (0..first.len()).filter(|&b| have[b].is_none()).collect();
@@ -7500,6 +7670,11 @@ impl RtRenderer {
                 let made = Blas::build_curves(&self.ctx, c.path, input.device_address, c.seg_cnt);
                 input.destroy(&self.ctx);
                 have[at] = Some(made?);
+                continue;
+            }
+            // one the card draws a stroke on goes on in parts: the next dab is a picture away
+            if self.wf_interactive && self.goes_in_parts(r) && !self.stamps.shared(r.mesh_id) && sculpted.contains(&r.mesh_id) {
+                have[at] = Some(Blas::none());
                 continue;
             }
             if self.blas_is_dynamic(r) {
@@ -7870,6 +8045,8 @@ impl RtRenderer {
             self.blas_refit_pending.clear();
             self.accel_pending = true;
         }
+        // a render traces for longer than a tree takes to build
+        self.accel_pending |= !self.wf_interactive && !self.clay_trees.is_empty();
         if !self.accel_pending {
             // Sculpt fast path: refit the patched meshes' BLASes in place (sets tlas_dirty for the refit below);
             // anything it cannot do falls back to the full build.
@@ -7878,6 +8055,10 @@ impl RtRenderer {
                 self.accel_pending = true;
             }
             self.tighten_blases();
+            if let Err(e) = self.gather_clays() {
+                eprintln!("[rostrum-rt] a clay's whole tree: {e}; rebuilding the acceleration structures");
+                self.accel_pending = true;
+            }
         }
         if self.accel_pending {
             // Geometry is newer than the BLAS / TLAS: first rendered frame after raster editing, or a new scene.
@@ -9349,7 +9530,7 @@ impl RtRenderer {
             ("instances, materials, lights", sum(&[&self.instance_buf, &self.material_buf, &self.light_buf, &self.light_grid_buf, &self.light_tables_buf, &self.svm_nodes_buf, &self.svm_data_buf])),
             ("volumes", sum(&[&self.volume_buf, &self.volume_voxel_buf, &self.nvdb_buf])),
             ("textures", self.textures.iter().chain(self.dome_tex.as_ref()).map(|t| t.image.alloc_size).sum::<u64>()),
-            ("ray tracing structures", self.blases.iter().map(blas).sum::<u64>() + self.tlas.as_ref().map_or(0, tlas)),
+            ("ray tracing structures", self.blases.iter().map(blas).sum::<u64>() + self.clay_trees.values().map(|t| t.held_bytes()).sum::<u64>() + self.tlas.as_ref().map_or(0, tlas)),
             ("structures put by", self.kept_blases.values().map(blas).sum::<u64>() + self.tlas_kept.as_ref().map_or(0, tlas)),
             ("view images", self.targets.as_ref().map_or(0, |t| t.held_bytes())),
             ("other size kept", self.sizes.by().map_or(0, |t| t.held_bytes()) + self.raster.as_ref().map_or(0, |r| r.held_by())),
@@ -11446,6 +11627,7 @@ impl RtRenderer {
         if self.kept_size().is_some() && self.ctx.vram_free_headroom() < self.ctx.vram_safety_reserve() {
             self.give_up_sizes(); // before anything a picture needs is
         }
+        let from = std::time::Instant::now();
         let res = self.render_interactive_frame(
             width,
             height,
@@ -11456,6 +11638,9 @@ impl RtRenderer {
             reset_history,
             direct_gl,
         );
+        if let Some(t) = self.live_times.as_mut() {
+            t.frame(from.elapsed().as_secs_f64() * 1000.0, self.ctx.async_waits_us());
+        }
         self.wf_interactive = was;
         if res.is_ok() && !self.first_light.drew {
             self.first_light = Default::default(); // another picture is shown now
@@ -11552,6 +11737,7 @@ impl RtRenderer {
         let live_missing = !dlss_vp && self.idle_refine_enabled && !self.idle_pt_off && !self.live_kernels_there()?;
         self.live_missing = live_missing;
         if live_missing {
+            self.stand_in_ahead();
             if !held {
                 self.still_frames = 0;
                 self.kernels_pending = true;
@@ -11737,6 +11923,7 @@ impl RtRenderer {
         }
         let use_async = direct_gl && self.sem_ready.is_some();
         self.ctx.wait_async()?;
+        self.read_live_times();
 
         reset_history |= self.ensure_interactive_reservoirs(width, height, enable_gi)?;
         if reset_history {
@@ -11801,7 +11988,16 @@ impl RtRenderer {
             self.ctx.device.cmd_pipeline_barrier2(cmd, &dep);
         };
 
+        let done = |cmd: vk::CommandBuffer, pass: Pass| {
+            if let Some(t) = self.live_times.as_ref() {
+                t.after(&self.ctx, cmd, pass);
+            }
+        };
+
         let record_interactive = |cmd: vk::CommandBuffer| unsafe {
+            if let Some(t) = self.live_times.as_ref() {
+                t.start(&self.ctx, cmd);
+            }
             let bind_and_run = |pipe: vk::Pipeline| {
                 self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe);
                 self.ctx.device.cmd_bind_descriptor_sets(
@@ -11829,6 +12025,7 @@ impl RtRenderer {
             // Pass 1: G-Buffer + Motion Vectors
             bind_and_run(p_gbuf);
             barrier(cmd);
+            done(cmd, Pass::Surfaces);
 
             // Pass 2: ReSTIR DI (Initial -> Temporal -> Spatial)
             bind_and_run(p_di_init);
@@ -11837,11 +12034,13 @@ impl RtRenderer {
             barrier(cmd);
             bind_and_run(p_di_spat);
             barrier(cmd);
+            done(cmd, Pass::FirstLight);
 
             // Pass 3: Indirect GI + Spatial Hash Radiance Cache + Glossy/Glass + ReSTIR GI Reuse
             if enable_gi {
                 bind_and_run(p_gi);
                 barrier(cmd);
+                done(cmd, Pass::Bounces);
                 // the radiance cache folds this frame's inserts into the means the next frame reads (one thread a cell)
                 self.ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, p_hash_resolve);
                 self.ctx.device.cmd_dispatch(cmd, hash_resolve_groups(), 1, 1);
@@ -11851,6 +12050,7 @@ impl RtRenderer {
                 barrier(cmd);
                 bind_and_run(p_gi_spat);
                 barrier(cmd);
+                done(cmd, Pass::Reuse);
             }
 
             // Pass 4: Demodulated SVGF (Temporal + 3-pass À-Trous Wavelet Filter)
@@ -11904,6 +12104,7 @@ impl RtRenderer {
                     self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
                     barrier(cmd);
                 }
+                done(cmd, Pass::Denoise);
                 use_scratch_b = 1;
             } else {
                 use_scratch_b = 2;
@@ -11929,11 +12130,13 @@ impl RtRenderer {
                 bytemuck::bytes_of(&comp_push),
             );
             self.ctx.device.cmd_dispatch(cmd, gx, gy, 1);
+            done(cmd, Pass::Resolve);
 
             if let (Some((pack, push)), Some(l)) = (line_a.as_ref(), self.line_pt.as_ref()) {
                 l.record(&self.ctx, cmd, pack, push);
             }
             self.record_outline_traced(cmd);
+            done(cmd, Pass::Over);
 
             if let Some((t, to)) = &read {
                 self.record_shown_readback(cmd, t, to, width, height);
@@ -11946,6 +12149,9 @@ impl RtRenderer {
         } else {
             self.ctx.submit_one_shot(record_interactive)?;
         }
+        if let Some(t) = self.live_times.as_mut() {
+            t.sent(self.still_frames == 0, (width, height));
+        }
         self.finish_outline(true, use_async);
 
         if clear_hash_cache {
@@ -11957,6 +12163,17 @@ impl RtRenderer {
         self.gi_parity ^= 1;
         self.end_frame_motion();
         Ok(())
+    }
+
+    /// The live picture before this one's times, which it waited for just now; and of the gesture that ended with it the line.
+    fn read_live_times(&mut self) {
+        let Some(t) = self.live_times.as_mut() else { return };
+        t.read(&self.ctx);
+        if self.still_frames > 0 {
+            if let Some(line) = t.still() {
+                eprintln!("{line}");
+            }
+        }
     }
 
     /// A still view whose kernels are not compiled yet (`waiting` says so) drawn by the first light's small one: Ok, with
@@ -12358,6 +12575,7 @@ impl RtRenderer {
         self.viewport_trace_targets = Some((width, height));
         let saved_transparent = self.transparent_bg;
         self.transparent_bg = false; // the viewport is opaque (the SVGF composite's alpha 1)
+        let t_traced = std::time::Instant::now();
         let traced = self.render_pathtrace_impl(
             render_w,
             render_h,
@@ -12375,6 +12593,9 @@ impl RtRenderer {
         self.dlss_rr_active = false;
         self.dlss_jitter = [0.0, 0.0];
         traced?;
+        self.ctx.wait_async()?;
+        self.read_live_times();
+        let traced_ms = t_traced.elapsed().as_secs_f64() * 1000.0;
 
         let now = std::time::Instant::now();
         let frame_ms = self
@@ -12417,13 +12638,32 @@ impl RtRenderer {
                 readback,
                 signal,
                 use_async,
-                over: &|cmd| self.record_outline_traced(cmd),
+                under: &|cmd| {
+                    if let Some(t) = self.live_times.as_ref() {
+                        t.start(&self.ctx, cmd);
+                    }
+                },
+                over: &|cmd| {
+                    if let Some(t) = self.live_times.as_ref() {
+                        t.after(&self.ctx, cmd, Pass::Upscale);
+                    }
+                    self.record_outline_traced(cmd);
+                    if let Some(t) = self.live_times.as_ref() {
+                        t.after(&self.ctx, cmd, Pass::Over);
+                    }
+                },
             };
             dlss.evaluate_viewport(&self.ctx, &frame)
         })();
         self.dlss_rr = Some(dlss);
         // Err: nothing submitted, the caller draws this frame with SVGF
         let eval = eval?;
+        if let Some(t) = self.live_times.as_mut().filter(|_| eval) {
+            t.sent(self.still_frames == 0, (width, height));
+            if self.still_frames == 0 {
+                t.traced(traced_ms);
+            }
+        }
         self.finish_outline(eval, use_async);
         self.sem_ready_out = signal.is_some(); // submitted (accepted or refused), its ready-signal with it
         if !eval {
@@ -12579,8 +12819,7 @@ impl RtRenderer {
         let volumes = self.volumes.len() as u32;
         let dome = self.dome_visible && self.dome_intensity > 0.0;
         let flags = self.raster_opts.flags & HOST_FLAGS;
-        // nothing here needs node graphs or the BSDF's rarer lobes: the small shader draws the same picture
-        let enough = self.svm_nodes.is_empty() && !self.materials.iter().any(crate::types::material_needs_ext_bsdf) && ribbons == 0;
+        let enough = self.core_is_enough(ribbons);
         let aside = self.no_wait && (self.wf_interactive || self.pick_frame);
         let first = self.raster_drawn.filter(|_| self.raster_as_first);
         let raster = self.raster.as_mut().ok_or("raster state missing")?;
@@ -14267,6 +14506,7 @@ impl Drop for RtRenderer {
         if let Some(r) = self.wf_ring.take() { r.destroy(&self.ctx); }
         if let Some(b) = self.hash_cache_buf.take() { b.destroy(&self.ctx); }
         if let Some(t) = self.gpu_ts.take() { t.destroy(&self.ctx); }
+        if let Some(t) = self.live_times.take() { t.destroy(&self.ctx); }
         // Lazily made pipelines (AOV / full path tracer) join the on-disk cache too.
         self.pipeline_cache_store.save(&self.ctx);
         if let Some(r) = self.raster.take() { r.destroy(&self.ctx); }
@@ -14277,6 +14517,7 @@ impl Drop for RtRenderer {
         for t in [self.tlas.take(), self.tlas_kept.take()].into_iter().flatten() { t.destroy(&self.ctx); }
         if let Some(t) = self.soft_scene.take() { t.destroy(&self.ctx); }
         for b in self.blases.drain(..) { b.destroy(&self.ctx); }
+        for (_, t) in self.clay_trees.drain() { t.destroy(&self.ctx); }
         for (_, k) in self.kept_blases.drain() { k.destroy(&self.ctx); }
         if let Some(b) = self.vertex_buf.take() { b.destroy(&self.ctx); }
         if let Some(b) = self.uv1_buf.take() { b.destroy(&self.ctx); }

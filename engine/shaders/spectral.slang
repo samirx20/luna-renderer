@@ -394,15 +394,15 @@ float4 traceVisibilitySpectral4(float3 origin, float3 dir, float tMin, float tMa
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
             // LUNA-NEXT rank 5: a hair / fur curve segment blocks as in traceVisibilitySpectral
-            if (!linked || shadowLinkBlocks(q.CandidateInstanceIndex(), linkTag)) {
+            if (!linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag)) {
                 CV_PROCEDURAL(q, tMax, cvUh)
             }
         } else if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceIndex();
+            uint instIdx = q.CandidateInstanceID();
             if (linked && !shadowLinkBlocks(instIdx, linkTag)) continue;
             uint k = 1u;
             float3 wRgb;
-            vis *= specCandidateTransmit(instIdx, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), dir,
+            vis *= specCandidateTransmit(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir,
                                          glassRng, k, wRgb);
             visRgb *= wRgb;
             if (max(visRgb.r, max(visRgb.g, visRgb.b)) < 1e-3) {

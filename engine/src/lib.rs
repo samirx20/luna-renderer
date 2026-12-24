@@ -2,6 +2,7 @@ pub mod accel;
 pub mod cinema_post;
 pub mod clay_card;
 pub mod clay_mesh;
+pub mod clay_tree;
 pub mod curves;
 pub mod cwbvh;
 pub mod deform_gpu;
@@ -20,6 +21,7 @@ pub mod level_store;
 pub mod light_tables;
 pub mod line_gpu;
 pub mod line_style;
+pub mod live_times;
 pub mod mem;
 pub mod mtlx;
 pub mod oidn;
@@ -2317,6 +2319,13 @@ pub unsafe extern "C" fn rt_kernels_pending(ptr: *const RtRenderer) -> i32 {
 #[no_mangle]
 pub unsafe extern "C" fn rt_moving_waits(ptr: *const RtRenderer) -> i32 {
     ffi_guard("rt_moving_waits", 0, || i32::from(!ptr.is_null() && (*ptr).live_missing))
+}
+
+/// 1 when a moving Rendered view can be drawn as itself now. A question for each step of a gesture after `rt_moving_waits`
+/// said 1: no picture, no lights, no wait; what is on disk is read back aside for the next time.
+#[no_mangle]
+pub unsafe extern "C" fn rt_moving_ready(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_moving_ready", 1, || i32::from(ptr.is_null() || (*ptr).moving_ready()))
 }
 
 /// 1: the window still shows the last picture of the very ask that comes next (nothing asked differently since), so a still

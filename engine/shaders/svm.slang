@@ -1201,13 +1201,13 @@ float4 svmRunGraph(
                         while (q.Proceed()) {
                             CV_PROCEDURAL(q, probe.TMax, cvUhq)
                         }
-                        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceIndex() == hit.instanceIdx) {
+                        if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceID() == hit.instanceIdx) {
                             float3 qPos = probe.Origin + probe.Direction * q.CommittedRayT();
                             float d = length(qPos - hit.pos);
                             if (d < radius) {
                                 // Reconstruct probed triangle's world shading normal (front-facing to outward)
                                 GpuInstance inst = gInstances[hit.instanceIdx];
-                                uint primIdx = q.CommittedPrimitiveIndex();
+                                uint primIdx = COMMITTED_PRIM(q);
                                 float2 bary = q.CommittedTriangleBarycentrics();
                                 float b0 = 1.0 - bary.x - bary.y;
                                 uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];

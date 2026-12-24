@@ -580,6 +580,19 @@ impl MeshRange {
         self.strands.map_or(1.0, |s| f32::from_bits(s.seg_off))
     }
 
+    /// Its triangles where they lie, as its tree is built from them.
+    pub fn traced(&self, vertex_bda: u64, index_bda: u64) -> crate::accel::BlasInput {
+        crate::accel::BlasInput::Triangles {
+            vertex_bda,
+            index_bda,
+            vertex_offset: self.v_off,
+            vertex_count: self.v_cnt,
+            index_offset: self.i_off,
+            triangle_count: self.tri_cnt,
+            opaque: self.opaque,
+        }
+    }
+
     /// What its BLAS is built from.
     pub fn blas_key(&self) -> BlasKey {
         blas_key(self.mesh_id, self.place, self.stamp, self.opaque, self.curve.map(|c| c.path))

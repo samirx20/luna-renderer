@@ -425,9 +425,14 @@ impl ClayCards {
     /// Bricks a clay's place holds are none of its own triangles: `indices`, read from there, have none in the range, as
     /// the host has them.
     pub fn without_bricks(&self, id: u64, indices: &mut [u32]) {
-        if let Some(laid) = self.clays.get(&id).and_then(|c| c.laid) {
+        if let Some(laid) = self.laid(id) {
             emptied(indices, laid);
         }
+    }
+
+    /// The clay's triangles its bricks lie over (first, room).
+    pub fn laid(&self, id: u64) -> Option<(u32, u32)> {
+        self.clays.get(&id).and_then(|c| c.laid)
     }
 
     pub fn due(&self) -> bool {

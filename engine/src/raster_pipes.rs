@@ -14,7 +14,7 @@ use std::ffi::CString;
 
 use crate::kernel_bank::{KernelBank, Maker, Wait};
 use crate::pipeline_cache::KernelFiles;
-use crate::raster::{PassPlan, SurfacePipe};
+use crate::raster::{plan_passes, PassPlan, SurfacePipe, ViewMode, FLAG_CAVITY, FLAG_REFLECT};
 
 macro_rules! spv {
     ($file:literal) => {
@@ -175,6 +175,12 @@ pub const AHEAD: [RasterPipe; 8] = [
     RasterPipe::MeshMaterial,
 ];
 
+/// What a moving Rendered view needs to be drawn as Material while its own kernels are missing, whatever the host asks of
+/// Material then: reflections, contact shadows and the studio's dome with it.
+pub fn stand_in_plan(ribbons: usize, decals: u32, volumes: u32) -> Option<PassPlan> {
+    plan_passes(ViewMode::Material, FLAG_REFLECT | FLAG_CAVITY, ribbons, decals, volumes, true)
+}
+
 /// What a frame is drawn with when it doesn't wait for a compile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drawn {
@@ -283,6 +289,18 @@ impl RasterPipes {
             }
         }
         Ok(true)
+    }
+
+    /// Whether `want` can all be bound now. Those on disk are read back on the workers for a later look; nothing is waited
+    /// for, and nothing compiled. (One that fails is asked for again, and said, by the picture that needs it.)
+    pub fn look(&mut self, want: &[RasterPipe]) -> bool {
+        let mut all = true;
+        for p in want {
+            let there = self.get(*p) != vk::Pipeline::null()
+                || (self.bank.on_disk(&p.key()) && matches!(self.ready(&[*p], Wait::Look), Ok(true)));
+            all &= there;
+        }
+        all
     }
 
     /// Material's compiled aside now, so that they are on disk when a view asks.
@@ -504,11 +522,21 @@ pub(crate) fn create_graphics_pipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::raster::{plan_passes, ViewMode, FLAG_CAVITY, FLAG_REFLECT, FLAG_XRAY};
+    use crate::raster::FLAG_XRAY;
     use RasterPipe as P;
 
     fn plan(mode: ViewMode, flags: u32, ribbons: usize) -> PassPlan {
         plan_passes(mode, flags, ribbons, 0, 0, true).unwrap()
+    }
+
+    #[test]
+    fn a_stand_in_finds_all_it_binds_made_ahead() {
+        // whatever Material is asked with once the view moves, the look before it asked for the same or more
+        for (flags, ribbons, dome) in [(0, 0, true), (FLAG_REFLECT, 0, true), (FLAG_CAVITY, 2, false), (FLAG_CAVITY | FLAG_REFLECT, 2, true)] {
+            let ahead = needed(&stand_in_plan(ribbons, 0, 0).unwrap(), false);
+            let drawn = needed(&plan_passes(ViewMode::Material, flags, ribbons, 0, 0, dome).unwrap(), false);
+            assert!(drawn.iter().all(|p| ahead.contains(p)), "{drawn:?} of {ahead:?}");
+        }
     }
 
     #[test]

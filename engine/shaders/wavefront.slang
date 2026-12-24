@@ -2524,8 +2524,8 @@ void wfIntersectOne(uint i) {
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (!allOpaque && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceIndex();
-            uint primIdx = q.CandidatePrimitiveIndex();
+            uint instIdx = q.CandidateInstanceID();
+            uint primIdx = CANDIDATE_PRIM(q);
             GpuInstance inst = gInstances[instIdx];
             if (instIsCurves(inst)) {
                 // LUNA-NEXT rank 5: a hardware swept sphere of a non-opaque hair instance (no cut-out)
@@ -2944,8 +2944,8 @@ void wfIntersectOne(uint i) {
         return;
     }
 
-    uint instIdx = q.CommittedInstanceIndex();
-    uint primIdx = q.CommittedPrimitiveIndex();
+    uint instIdx = q.CommittedInstanceID();
+    uint primIdx = COMMITTED_PRIM(q);
     float2 bary = procHit ? cvUh
         : (instIsCurves(gInstances[instIdx]) ? cvHitParams(instIdx, primIdx, rayOrigin, rayDir, tHit)
                                              : q.CommittedTriangleBarycentrics());
@@ -3633,10 +3633,10 @@ bool wfTraceInternalMesh(
     while (q.Proceed()) {
         CV_PROCEDURAL(q, ray.TMax, cvUhq)
     }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceIndex() == instIdx) {
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceID() == instIdx) {
         outT = q.CommittedRayT();
         GpuInstance inst = gInstances[instIdx];
-        uint primIdx = q.CommittedPrimitiveIndex();
+        uint primIdx = COMMITTED_PRIM(q);
         float2 bary = q.CommittedTriangleBarycentrics();
         float b0 = 1.0 - bary.x - bary.y;
         uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];

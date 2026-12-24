@@ -2320,8 +2320,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             }
         }
 
-        // Fast path: transform-only update -> TLAS refit without rebuilding BLAS
-        if (geomSynced && !sync.look && rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
+        // Fast path: transform-only update -> TLAS refit without rebuilding BLAS (a clay there in part has its next share below)
+        if (geomSynced && !sync.look && !(sync.clay && !sync.clay->Whole()) &&
+            rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
             // M3 light / shadow linking (no-op when unchanged)
             rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
             SyncMeshMotion(_rt, idRef, m);
@@ -3109,6 +3110,11 @@ bool HdRostrumRTRenderPass::Rest()
     return rt_rest(_rt) != 0;
 }
 
+bool HdRostrumRTRenderPass::MovingReady()
+{
+    return !_rt || rt_moving_ready(_rt) != 0;
+}
+
 bool HdRostrumRTRenderPass::SayMemory(std::string const &at)
 {
     if (!_rt) return false;
@@ -3213,7 +3219,8 @@ void HdRostrumRTRenderPass::_SendOutline()
 //                     with one it is drawn simpler meanwhile (Solid for Material, rt_kernels_pending)
 //   refining          int 1 (no serial): a still view whose picture is being made better, none better yet: the one shown
 //                     stays, ask again (rt_still_refining; only with rostrum:rt:picture_shown)
-//   movingWaits       int 1: a moving Rendered view would draw nothing now (rt_moving_waits)
+//   movingWaits       int 1: a moving Rendered view would draw nothing now (rt_moving_waits); from then on
+//                     rostrum:rt:moving_ready asks whether it still would
 //   samples, of       int, how far a still view is (rt_still_progress), with or without a picture
 //   maskHandle / maskSize, or maskPtr   the selection / hover mask (rt_get_outline: RG8): shared as the picture's images
 //                     are, or an int64 address as its processor copy's. Neither: the picture has no outline

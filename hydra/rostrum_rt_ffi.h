@@ -940,6 +940,9 @@ void rt_set_no_wait(RtRenderer* ptr, int32_t on);
 int32_t rt_kernels_pending(const RtRenderer* ptr);
 // 1: a moving Rendered view would draw nothing now, its kernels were still being compiled at the last frame.
 int32_t rt_moving_waits(const RtRenderer* ptr);
+// 1: it can be drawn as itself now. A question for each step of a gesture after rt_moving_waits said 1: no picture, no
+// lights, no wait; kernels on disk are read back aside for the next time.
+int32_t rt_moving_ready(RtRenderer* ptr);
 // A still Rendered view of the window's (rt_set_no_wait, shared pictures) is made better a share of a frame at a time
 // (engine renderer/still.rs). rt_set_picture_shown 1: the window still shows the last picture of the very ask that comes
 // next, so one is drawn only when it is better; else rt_render_interactive returns 1 with rt_still_refining 1 and no

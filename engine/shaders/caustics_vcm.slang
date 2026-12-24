@@ -561,8 +561,8 @@ bool cvMneeSeedStraight(float3 x0, float3 dir, float tMax, float wlNm, out CvCha
         }
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) break;
 
-        uint instIdx = q.CommittedInstanceIndex();
-        uint primIdx = q.CommittedPrimitiveIndex();
+        uint instIdx = q.CommittedInstanceID();
+        uint primIdx = COMMITTED_PRIM(q);
         GpuInstance inst = gInstances[instIdx];
         GpuMaterial mat = gMaterials[inst.materialIndex];
         // caustic glass only (cvIsCausticGlassInst): exactly the chains the photon partition skips and the path
@@ -861,7 +861,7 @@ float3 evalMneeCausticChain(float3 x0, float3 dOrig, float tMax, float glassRng,
             CV_PROCEDURAL(q, ray.TMax, cvUhq)
         }
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return float3(0.0);
-        uint instIdx = q.CommittedInstanceIndex();
+        uint instIdx = q.CommittedInstanceID();
         GpuMaterial mat = gMaterials[gInstances[instIdx].materialIndex];
         if (cvMaterialDisperses(mat)) {
             uint s = asuint(glassRng) ^ pcgHash(instIdx * 0x9E3779B9u + 0x51a7u);
@@ -995,8 +995,8 @@ bool cvSmsSeedTrace(float3 x0, float3 dir, float wlNm, bool allowMirror, out CvC
             CV_PROCEDURAL(q, ray.TMax, cvUhq)
         }
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) break;
-        uint instIdx = q.CommittedInstanceIndex();
-        uint primIdx = q.CommittedPrimitiveIndex();
+        uint instIdx = q.CommittedInstanceID();
+        uint primIdx = COMMITTED_PRIM(q);
         if (allowMirror && cvIsSmsMirrorInst(instIdx)) {
             if (ch.count >= CV_MAX_CHAIN) return false;
             float3 mp = origin + d * q.CommittedRayT();

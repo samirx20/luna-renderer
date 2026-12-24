@@ -71,6 +71,111 @@ fn a_frame_leaves_the_last_ones_reservoirs_alone() {
     assert!(most[1] > most[0] && most[4] > most[1], "a moving view reuses what it had: {most:?}");
 }
 
+/// A clay dabbed in Rendered is traced in parts, of which a dab has those built that it wrote in, and nothing waits; at rest
+/// it is one tree again. The picture is the one of the whole tree built from scratch, to the bit.
+#[test]
+fn a_clay_in_parts_is_the_picture_of_the_whole() {
+    use crate::clay_mesh::{MeshPatch, Runs};
+    const N: u32 = 161;
+    let mut r = match RtRenderer::new(false) {
+        Ok(r) if r.ctx.supports_rt => r,
+        _ => return eprintln!("no ray tracing: skipped"),
+    };
+    scene(&mut r);
+    let at = |k: u32, lift: f32| {
+        let (x, z) = ((k % N) as f32 * 0.05 - 4.0, (k / N) as f32 * 0.05 - 4.0);
+        let y = 0.3 + (x * 2.1 + z * 1.3).sin() * 0.2 + lift;
+        GpuVertex::new([x, y, z], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0; 2], VERTEX_COLOR_NONE)
+    };
+    let row = |z: u32, turn: usize| -> Vec<u32> {
+        (0..N - 1)
+            .map(|x| z * N + x)
+            .flat_map(|a| [[a, a + N, a + N + 1], [a, a + N + 1, a + 1]])
+            .flat_map(|t| [t[turn % 3], t[(turn + 1) % 3], t[(turn + 2) % 3]])
+            .collect()
+    };
+    let mut clay = r.meshes[&1].clone();
+    clay.object_id = 2;
+    clay.vertices = (0..N * N).map(|k| at(k, 0.0)).collect::<Vec<_>>().into();
+    clay.indices = (0..N - 1).flat_map(|z| row(z, 0)).collect::<Vec<_>>().into();
+    r.set_mesh(2, clay);
+    r.set_view_mode(ViewMode::Rendered);
+    r.set_viewport_dlss_mode(crate::dlss_rr::ViewportDlssMode::Off);
+    let proj = Mat4::perspective_rh_gl(45.0f32.to_radians(), W as f32 / H as f32, 0.05, 50.0);
+    let draw = |r: &mut RtRenderer| {
+        for k in 0..5 {
+            let to = Vec3::new(k as f32 * 0.37 - 0.61, 0.0, 0.13);
+            let view = Mat4::look_at_rh(to + Vec3::new(0.21, 3.07, 5.03), to, Vec3::Y);
+            r.render_interactive(W, H, view, proj, false, true, k == 0).unwrap();
+        }
+        r.readback_color_and_depth(false).unwrap().0
+    };
+    // rows of the sheet lifted and their triangles turned; the outer two, which the next rows' have too, stay
+    let dab = |r: &mut RtRenderer, rows: std::ops::Range<u32>, lift: f32, turn: usize| {
+        let v: Vec<GpuVertex> = (rows.start * N..(rows.end + 1) * N)
+            .map(|k| at(k, if k / N > rows.start && k / N < rows.end { lift } else { 0.0 }))
+            .collect();
+        let i: Vec<u32> = rows.clone().flat_map(|z| row(z, turn)).collect();
+        let p = MeshPatch {
+            vertices: Runs { at: &[(rows.start * N, v.len() as u32)], data: &v },
+            indices: Runs { at: &[(rows.start * (N - 1) * 6, i.len() as u32)], data: &i },
+            shade: &[],
+        };
+        assert!(r.patch_mesh(2, &p));
+    };
+    let same = |a: &[f32], b: &[f32], what: &str| {
+        let off = a.iter().zip(b).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(off, 0, "{what}: of {} values", a.len());
+    };
+    let before = draw(&mut r);
+    assert!(r.clay_trees.is_empty(), "nobody has sculpted it");
+    dab(&mut r, 70..90, 0.4, 1);
+    let parts = draw(&mut r);
+    assert_eq!(r.clay_trees[&2].stale(), (0, 4));
+    assert!(parts != before, "the dab is seen");
+    r.accel_pending = true;
+    let whole = draw(&mut r);
+    assert!(r.clay_trees.is_empty(), "built from scratch it is one tree");
+    same(&parts, &whole, "the first dab");
+
+    // in parts again; then dabs that wait for nothing
+    dab(&mut r, 70..90, 0.2, 2);
+    draw(&mut r);
+    r.wf_interactive = true;
+    for (rows, lift) in [(20..40, 0.3), (75..95, 0.5), (140..150, 0.1)] {
+        dab(&mut r, rows, lift, 1);
+        let waited = r.ctx.waited_for();
+        r.rebuild_scene_if_dirty().unwrap();
+        assert_eq!(r.ctx.waited_for(), waited, "a dab waited");
+        assert_eq!(r.clay_trees[&2].stale(), (0, 4));
+    }
+    r.wf_interactive = false;
+    let parts = draw(&mut r);
+    let held = |r: &RtRenderer| r.held_bytes().iter().find(|h| h.0 == "ray tracing structures").unwrap().1;
+    let in_parts = held(&r);
+
+    // at rest: the whole made aside, and one that a dab came over is not taken
+    r.wf_interactive = true;
+    r.still_frames = 24;
+    r.gather_clays().unwrap();
+    assert!(r.clay_trees[&2].whole_begun());
+    dab(&mut r, 100..110, 0.2, 2);
+    r.rebuild_scene_if_dirty().unwrap();
+    r.ctx.wait_in_flight().unwrap();
+    r.gather_clays().unwrap();
+    assert!(!r.clay_trees[&2].whole_begun(), "it is of the clay before");
+    dab(&mut r, 100..110, 0.0, 0);
+    r.rebuild_scene_if_dirty().unwrap();
+    for _ in 0..2 {
+        r.still_frames = 24;
+        r.gather_clays().unwrap();
+        r.ctx.wait_in_flight().unwrap();
+    }
+    assert!(r.clay_trees.is_empty() && held(&r) < in_parts, "one tree, and the parts' memory given back");
+    r.wf_interactive = false;
+    same(&draw(&mut r), &parts, "at rest");
+}
+
 /// Rendered's own memory goes when the view leaves it: its buffers at the eighth still Solid picture, its structures when it
 /// has been away a while; and it draws again when it is back.
 #[test]

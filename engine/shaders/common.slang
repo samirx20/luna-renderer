@@ -337,6 +337,11 @@ static const uint WF_SUM_STRIDE = 18u;
 [[vk::binding(0, 0)]] RaytracingAccelerationStructure gScene;
 #endif
 #endif
+// What a ray query hit, told as gInstances and gIndices have it: the instance by its custom index (InstanceID), the
+// triangle by its place in the mesh. A clay being sculpted is traced in parts (engine/src/clay_tree.rs), each an instance of
+// its own past the scene's, whose record offset is its first triangle's place; every other instance's is 0.
+#define CANDIDATE_PRIM(q) ((q).CandidatePrimitiveIndex() + (q).CandidateInstanceContributionToHitGroupIndex())
+#define COMMITTED_PRIM(q) ((q).CommittedPrimitiveIndex() + (q).CommittedInstanceContributionToHitGroupIndex())
 [[vk::binding(1, 0)]] StructuredBuffer<GpuInstance> gInstances;
 [[vk::binding(2, 0)]] StructuredBuffer<GpuVertex> gVertices;
 [[vk::binding(50, 0)]] StructuredBuffer<float2> gUv1;
@@ -1218,7 +1223,7 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     if ((q).CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { \
         float cvTop_ = ((q).CommittedStatus() != COMMITTED_NOTHING) ? (q).CommittedRayT() : (rayTMax); \
         CurveHit cvH_ = intersectCurveSegment( \
-            cvLoad(gCvSegments, instCurveBase(gInstances[(q).CandidateInstanceIndex()]), (q).CandidatePrimitiveIndex()), \
+            cvLoad(gCvSegments, instCurveBase(gInstances[(q).CandidateInstanceID()]), (q).CandidatePrimitiveIndex()), \
             (q).CandidateObjectRayOrigin(), (q).CandidateObjectRayDirection(), (q).RayTMin(), cvTop_); \
         if (cvH_.hit && cvH_.t < cvTop_) { \
             uhOut = cvPackHitParams(cvH_.u, cvH_.v); \
@@ -1532,8 +1537,8 @@ RT_CALL bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceIndex();
-            uint primIdx = q.CandidatePrimitiveIndex();
+            uint instIdx = q.CandidateInstanceID();
+            uint primIdx = CANDIDATE_PRIM(q);
             GpuInstance inst = gInstances[instIdx];
             if (instIsCurves(inst)) {
                 // a hardware swept sphere of a non-opaque hair instance: strands have no cut-out
@@ -1565,15 +1570,15 @@ RT_CALL bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out
         } else CV_PROCEDURAL(q, tMax, cvUh)
     }
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-        uint ci = q.CommittedInstanceIndex();
-        uint cp = q.CommittedPrimitiveIndex();
+        uint ci = q.CommittedInstanceID();
+        uint cp = COMMITTED_PRIM(q);
         float2 bary = instIsCurves(gInstances[ci]) ? cvHitParams(ci, cp, origin, dir, q.CommittedRayT())
                                                    : q.CommittedTriangleBarycentrics();
         hit = reconstructHit(ci, cp, bary, q.CommittedRayT(), dir);
         return true;
     }
     if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
-        hit = reconstructHit(q.CommittedInstanceIndex(), q.CommittedPrimitiveIndex(), cvUh, q.CommittedRayT(), dir);
+        hit = reconstructHit(q.CommittedInstanceID(), COMMITTED_PRIM(q), cvUh, q.CommittedRayT(), dir);
         return true;
     }
     hit = (HitSurface)0;
@@ -1619,15 +1624,15 @@ uint traceVisibilityLinked(RayDesc ray, float3 dir, float glassRng, uint linkTag
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceIndex();
+            uint instIdx = q.CandidateInstanceID();
             if (!shadowLinkBlocks(instIdx, linkTag)) continue;
             uint k = 1u;
-            if (shadowCandidateBlocks(instIdx, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), dir, glassRng, k)) {
+            if (shadowCandidateBlocks(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k)) {
                 hitKind = k;
                 q.CommitNonOpaqueTriangleHit();
                 q.Abort();
             }
-        } else if (shadowLinkBlocks(q.CandidateInstanceIndex(), linkTag)) {
+        } else if (shadowLinkBlocks(q.CandidateInstanceID(), linkTag)) {
             CV_PROCEDURAL(q, ray.TMax, cvUh)
             if (q.CommittedStatus() != COMMITTED_NOTHING) q.Abort();
         }
@@ -1665,7 +1670,7 @@ RT_CALL uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax
     while (q.Proceed()) {
         if (!opaqueFast && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint k = 1u;
-            if (shadowCandidateBlocks(q.CandidateInstanceIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), dir, glassRng, k)) {
+            if (shadowCandidateBlocks(q.CandidateInstanceID(), CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k)) {
                 hitKind = k;
                 q.CommitNonOpaqueTriangleHit();
             }
@@ -1845,14 +1850,14 @@ float3 traceVisibilitySpectral(float3 origin, float3 dir, float tMin, float tMax
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
-            if (!linked || shadowLinkBlocks(q.CandidateInstanceIndex(), linkTag)) {
+            if (!linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag)) {
                 CV_PROCEDURAL(q, tMax, cvUh)
             }
         } else if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceIndex();
+            uint instIdx = q.CandidateInstanceID();
             if (linked && !shadowLinkBlocks(instIdx, linkTag)) continue;
             uint k = 1u;
-            float3 w = shadowCandidateTransmit(instIdx, q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), dir, glassRng, k);
+            float3 w = shadowCandidateTransmit(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k);
             vis *= w;
             if (max(vis.r, max(vis.g, vis.b)) < 1e-3) {
                 hitKind = any(w > 0.0) ? 1u : k;
@@ -1986,9 +1991,9 @@ bool mneeProjectToInstance(uint targetInst, float3 predPos, float3 nGuide, float
     while (q.Proceed()) {
         CV_PROCEDURAL(q, ray.TMax, cvUhq)
     }
-    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceIndex() == targetInst) {
+    if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT && q.CommittedInstanceID() == targetInst) {
         float3 hp = ray.Origin + ray.Direction * q.CommittedRayT();
-        outV = mneeReconstructVertex(targetInst, q.CommittedPrimitiveIndex(), q.CommittedTriangleBarycentrics(), hp, nGuide);
+        outV = mneeReconstructVertex(targetInst, COMMITTED_PRIM(q), q.CommittedTriangleBarycentrics(), hp, nGuide);
         return true;
     }
     outV = (MneeVertex)0;
@@ -2085,7 +2090,7 @@ float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
     }
     if (q1.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return float3(0.0);
 
-    uint instIdx = q1.CommittedInstanceIndex();
+    uint instIdx = q1.CommittedInstanceID();
     GpuInstance inst = gInstances[instIdx];
     GpuMaterial mat = gMaterials[inst.materialIndex];
     bool isThinWall = (mat.texIds1.z & 0x40u) != 0u;
@@ -2095,7 +2100,7 @@ float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
 
     float t1 = q1.CommittedRayT();
     float3 p1Seed = x0 + dOrig * t1;
-    MneeVertex v1 = mneeReconstructVertex(instIdx, q1.CommittedPrimitiveIndex(), q1.CommittedTriangleBarycentrics(), p1Seed, -dOrig);
+    MneeVertex v1 = mneeReconstructVertex(instIdx, COMMITTED_PRIM(q1), q1.CommittedTriangleBarycentrics(), p1Seed, -dOrig);
 
     // 2. Find exit face on the same refractive caster along dOrig
     RayDesc exitRay;
@@ -2110,11 +2115,11 @@ float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
     while (q2.Proceed()) {
         CV_PROCEDURAL(q2, exitRay.TMax, cvUhq2)
     }
-    if (q2.CommittedStatus() != COMMITTED_TRIANGLE_HIT || q2.CommittedInstanceIndex() != instIdx) {
+    if (q2.CommittedStatus() != COMMITTED_TRIANGLE_HIT || q2.CommittedInstanceID() != instIdx) {
         return float3(0.0);
     }
     float3 p2Seed = exitRay.Origin + dOrig * q2.CommittedRayT();
-    MneeVertex v2 = mneeReconstructVertex(instIdx, q2.CommittedPrimitiveIndex(), q2.CommittedTriangleBarycentrics(), p2Seed, dOrig);
+    MneeVertex v2 = mneeReconstructVertex(instIdx, COMMITTED_PRIM(q2), q2.CommittedTriangleBarycentrics(), p2Seed, dOrig);
 
     // Hero-wavelength spectral dispersion support for rainbow prism caustics!
     float baseIor = max(mat.roughMetalIorSpec.z, 1.02);

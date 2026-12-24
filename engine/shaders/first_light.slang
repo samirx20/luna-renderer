@@ -124,13 +124,13 @@ FlHit flTrace(float3 origin, float3 dir, float tMax, bool shadow) {
                      shadow ? 0x02u : 0x01u, ray);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            if (!flPasses(q.CandidateInstanceIndex(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics(), shadow)) {
+            if (!flPasses(q.CandidateInstanceID(), CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), shadow)) {
                 q.CommitNonOpaqueTriangleHit();
             }
         }
 #if FL_STRANDS
         else if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
-            uint strands = instCurveBase(gInstances[q.CandidateInstanceIndex()]);
+            uint strands = instCurveBase(gInstances[q.CandidateInstanceID()]);
             float t = flStrandHit(cvLoad(gCvSegments, strands, q.CandidatePrimitiveIndex()), q.CandidateObjectRayOrigin(), q.CandidateObjectRayDirection());
             float top = q.CommittedStatus() != COMMITTED_NOTHING ? q.CommittedRayT() : tMax;
             if (t > 0.0 && t < top) q.CommitProceduralPrimitiveHit(t);
@@ -140,8 +140,8 @@ FlHit flTrace(float3 origin, float3 dir, float tMax, bool shadow) {
     FlHit h = (FlHit)0;
     h.hit = q.CommittedStatus() != COMMITTED_NOTHING;
     if (h.hit) {
-        h.inst = q.CommittedInstanceIndex();
-        h.prim = q.CommittedPrimitiveIndex();
+        h.inst = q.CommittedInstanceID();
+        h.prim = COMMITTED_PRIM(q);
         h.t = q.CommittedRayT();
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) h.bary = q.CommittedTriangleBarycentrics();
     }

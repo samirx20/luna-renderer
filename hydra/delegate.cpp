@@ -410,6 +410,7 @@ bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs co
         return _livePass->RhiCopied(it->second.UncheckedGet<int64_t>());
     }
     if (command == TfToken("rostrum:rt:rest")) return _livePass && _livePass->Rest();
+    if (command == TfToken("rostrum:rt:moving_ready")) return !_livePass || _livePass->MovingReady();
     if (command == TfToken("rostrum:rt:say_memory")) {
         auto const it = args.find("at");
         return _livePass && it != args.end() && it->second.IsHolding<std::string>() && _livePass->SayMemory(it->second.UncheckedGet<std::string>());
