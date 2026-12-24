@@ -279,7 +279,7 @@ float3 flLamp(float3 p, uint instIdx, inout uint rng, out float3 l, out float di
     }
     // a lamp that casts no shadow: a ray too short to meet anything
     if ((flags & 2u) != 0u || (gCam.aovFlags.x & 1u) == 0u) dist = min(dist, 1e-5);
-    return toWorkingSpace(max(tint, float3(0.0))) * (light * sum / mine * float(total) / float(n));
+    return max(tint, float3(0.0)) * (light * sum / mine * float(total) / float(n));
 }
 
 // ---- one pixel ----
@@ -418,7 +418,7 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
                 } else if (instHasPrimColor(inst) && ids[0] == TEX_NONE && (m.texIds2.z & 16u) == 0u) {
                     base = tone.rgb;
                 }
-                base = toWorkingSpace(saturate(base));
+                base = saturate(base);
                 f.rough = clamp(ids[1] != TEX_NONE ? seen[1].r : m.roughMetalIorSpec.x, 0.045, 1.0);
                 float metal = saturate(ids[2] != TEX_NONE ? seen[2].r : m.roughMetalIorSpec.y);
                 if (ids[3] != TEX_NONE && (m.texIds1.z & 4u) != 0u) {
@@ -436,7 +436,7 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
                 f.f0 = lerp(float3(saturate(r0 * r0 * 2.0 * m.roughMetalIorSpec.w)), base, metal);
                 f.diffuse = base * (1.0 - metal);
 
-                float3 glows = toWorkingSpace(max(ids[4] != TEX_NONE ? seen[4].rgb : m.emissionStrength.rgb, float3(0.0)))
+                float3 glows = max(ids[4] != TEX_NONE ? seen[4].rgb : m.emissionStrength.rgb, float3(0.0))
                     * m.emissionStrength.w;
                 if (first) {
                     glow += glows;

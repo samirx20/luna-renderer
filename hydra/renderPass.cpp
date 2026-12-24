@@ -1,8 +1,10 @@
 #include "renderPass.h"
 #include "delegate.h"
+#include "held_pictures.h"
 #include "renderBuffer.h"
 #include "prims.h"
 #include "render_tags.h"
+#include "mark_again.h"
 
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/matrix4d.h>
@@ -14,6 +16,9 @@
 #include <pxr/base/tf/stringUtils.h>
 #include <pxr/base/tf/token.h>
 #include <pxr/base/vt/types.h>
+#include <pxr/imaging/hd/basisCurvesTopologySchema.h>
+#include <pxr/imaging/hd/materialSchema.h>
+#include <pxr/imaging/hd/meshTopologySchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/renderPassState.h>
 #include <pxr/imaging/hd/tokens.h>
@@ -376,9 +381,11 @@ float EvalProcDispHeight(uint8_t kind, float scale, float detail, float roughnes
     return 0.5f;
 }
 
-float SampleHeightBilinear(int w, int h, std::vector<float> const &pix, float u, float v)
+// `plane`: which of the picture's planes (FloatHeightImage)
+float SampleHeightBilinear(int w, int h, std::vector<float> const &pixels, float u, float v, size_t plane = 0)
 {
-    if (w <= 0 || h <= 0 || pix.empty()) return 0.5f;
+    if (w <= 0 || h <= 0 || pixels.size() < (plane + 1) * size_t(w) * size_t(h)) return 0.5f;
+    float const *pix = pixels.data() + plane * size_t(w) * size_t(h);
     float fu = u - std::floor(u);
     float fv = v - std::floor(v);
     float x = fu * float(w) - 0.5f;
@@ -480,7 +487,7 @@ struct UdimHeights {
     };
     std::vector<Tile> tiles;  // the first = the fallback (the lowest tile)
 
-    float Sample(float u, float v) const
+    float Sample(float u, float v, size_t plane = 0) const
     {
         if (tiles.empty()) return 0.5f;
         if (tiles.size() > 1) {
@@ -488,18 +495,20 @@ struct UdimHeights {
             if (tx >= 0.0f && tx < 10.0f && ty >= 0.0f && ty < 10.0f) {
                 uint32_t const tile = 1001u + uint32_t(tx) + 10u * uint32_t(ty);
                 for (Tile const &t : tiles) {
-                    if (t.tile == tile) return SampleHeightBilinear(t.w, t.h, *t.pix, u - tx, v - ty);
+                    if (t.tile == tile) return SampleHeightBilinear(t.w, t.h, *t.pix, u - tx, v - ty, plane);
                 }
             }
         }
         Tile const &f = tiles.front();
-        return SampleHeightBilinear(f.w, f.h, *f.pix, u, v);
+        return SampleHeightBilinear(f.w, f.h, *f.pix, u, v, plane);
     }
 };
 
 // Displaces an indexed mesh crack-free along its welded geometric normals. `alreadyDiced`: the input is a camera
 // dicing (RtDiceMeshForCamera, ~1 px edges near the camera, coarse far away / off screen) and is displaced as is;
 // otherwise (no cage, or no render camera) it is first refined uniformly 4-to-1 up to a 65k-triangle budget.
+// A vector displacement moves each welded point by its own vector instead (Cycles svm_node_vector_displacement: X along the
+// tangent, Y the normal, Z the bitangent; or the object's axes, or the world's, which `world` = the object's place turns).
 void DisplaceMeshCrackFree(
     std::vector<RtGpuVertex> const &inVerts,
     std::vector<GfVec2f> const &inUv1,
@@ -509,6 +518,7 @@ void DisplaceMeshCrackFree(
     bool alreadyDiced,
     RtMaterialData const &md,
     UdimHeights const *heights,
+    GfMatrix4d const &world,
     std::vector<RtGpuVertex> &outVerts,
     std::vector<GfVec2f> &outUv1,
     std::vector<uint32_t> &outIndices,
@@ -581,6 +591,7 @@ void DisplaceMeshCrackFree(
     };
     struct WeldRec {
         ZeroVec3 sumN;
+        ZeroVec3 sumMove;  // a vector displacement's, in the object's space
         double sumH = 0.0;
         uint32_t count = 0;
     };
@@ -589,6 +600,20 @@ void DisplaceMeshCrackFree(
     std::vector<DispQuantPos> vKeys(verts.size());
 
     bool const useImg = (heights != nullptr && !heights->tiles.empty());
+    using Move = RtMaterialData::Move;
+    Move const how = md.displacementMove;
+    GfMatrix4d const toObject = how == Move::World ? world.GetInverse() : GfMatrix4d(1.0);
+    auto moveOf = [&](RtHostVertex const &v) {
+        GfVec3f d = md.displacementVector;
+        if (useImg)
+            for (int c = 0; c < 3; ++c) d[c] = heights->Sample(v.uv[0], v.uv[1], size_t(c));
+        for (int c = 0; c < 3; ++c) d[c] = (d[c] - md.displacementMid) * md.displacementScale;
+        if (how == Move::World) return GfVec3f(toObject.TransformDir(GfVec3d(d)));
+        if (how == Move::Object) return d;
+        GfVec3f const n(v.normal[0], v.normal[1], v.normal[2]), t(v.tangent[0], v.tangent[1], v.tangent[2]);
+        GfVec3f const b = GfCross(n, t).GetNormalized() * (v.tangent[3] < 0.0f ? -1.0f : 1.0f);
+        return t * d[0] + n * d[1] + b * d[2];
+    };
     for (size_t t = 0; t < triCount; ++t) {
         auto const &v0 = verts[t * 3 + 0];
         auto const &v1 = verts[t * 3 + 1];
@@ -606,6 +631,14 @@ void DisplaceMeshCrackFree(
             w.sumN.x += fn[0];
             w.sumN.y += fn[1];
             w.sumN.z += fn[2];
+            if (how != Move::AlongNormal) {
+                GfVec3f const d = moveOf(v);
+                w.sumMove.x += d[0];
+                w.sumMove.y += d[1];
+                w.sumMove.z += d[2];
+                ++w.count;
+                continue;
+            }
             float h = md.displacementMid;
             if (useImg) {
                 h = heights->Sample(v.uv[0], v.uv[1]);
@@ -621,6 +654,13 @@ void DisplaceMeshCrackFree(
     // Pass 2: Displace every vertex along its welded geometric normal
     for (size_t i = 0; i < verts.size(); ++i) {
         auto const &w = welds[vKeys[i]];
+        if (how != Move::AlongNormal) {
+            float const k = w.count > 0 ? 1.0f / float(w.count) : 0.0f;
+            verts[i].pos[0] += w.sumMove.x * k;
+            verts[i].pos[1] += w.sumMove.y * k;
+            verts[i].pos[2] += w.sumMove.z * k;
+            continue;
+        }
         GfVec3f n(w.sumN.x, w.sumN.y, w.sumN.z);
         if (n.GetLength() > 1e-8f) n.Normalize();
         else n = GfVec3f(verts[i].normal[0], verts[i].normal[1], verts[i].normal[2]);
@@ -731,7 +771,7 @@ bool DisplaceDicedOnGpu(RtRenderer *rt, RtSubdivDiced const &dc, RtMaterialData 
 
 // A clay displaced, each of its blocks on its own as a mesh of its own is (DisplaceMeshCrackFree's budget is a mesh's;
 // the blocks' edges have the same points and normals bit for bit, so they meet). The caller holds its lock.
-void DisplaceClay(rostrum_clay::Surface const &s, RtMaterialData const &md, UdimHeights const *heights,
+void DisplaceClay(rostrum_clay::Surface const &s, RtMaterialData const &md, UdimHeights const *heights, GfMatrix4d const &world,
                   std::vector<RtGpuVertex> &outVerts, std::vector<uint32_t> &outIndices, std::vector<float> &outMask)
 {
     struct Made {
@@ -753,7 +793,7 @@ void DisplaceClay(rostrum_clay::Surface const &s, RtMaterialData const &md, Udim
             if (!s.shade.empty()) mask.push_back(s.shade[v]);
         }
         Made &o = made[b];
-        DisplaceMeshCrackFree(verts, {}, tris, mask, {}, false, md, heights, o.verts, o.uv1, o.indices, o.mask, o.faces);
+        DisplaceMeshCrackFree(verts, {}, tris, mask, {}, false, md, heights, world, o.verts, o.uv1, o.indices, o.mask, o.faces);
     }); });
     for (Made const &o : made) {
         uint32_t const base = uint32_t(outVerts.size());
@@ -781,7 +821,7 @@ bool PatchClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, Clay
     if (!s.Since(held.version, v, i)) return false;
     bool const shades = held.masked && now.masked;
     if (!held.Whole()) {
-        size_t left = shares && held.version == now.version && held.masked == now.masked && !s.card.draw.bricks ? kClayShare : SIZE_MAX;
+        size_t left = shares && held.version == now.version && held.masked == now.masked && !s.OnCard() ? kClayShare : SIZE_MAX;
         auto const next = [&left](rostrum_clay::Surface::Runs &runs, uint32_t from, size_t all, size_t unit) -> uint32_t {
             // what changed past here comes with its share
             for (auto &r : runs) r.second = std::min(r.second, from);
@@ -821,6 +861,11 @@ bool PatchClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, Clay
 void RunClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface &s)
 {
     rostrum_clay::Surface::Card &c = s.card;
+    auto const drop = [&c] {
+        rt_clay_lose(c.ops.data(), uint32_t(c.ops.size()));
+        c.ops.clear();
+        c.data.clear();
+    };
     if (c.by == rt && rt_clay_refused(rt, id, c.used)) c.refused = true;
     if (!c.changed) {
         if (c.draw.bricks && c.by != rt) c.refused = true;  // (a second engine draws the clay: it has no bricks)
@@ -828,6 +873,7 @@ void RunClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface &s)
     }
     if (!c.draw.bricks) {  // the stroke is over: for the engine that ran it
         if (c.by != rt) return;
+        drop();
         rt_clay_run(rt, id, nullptr, 0, nullptr, 0, &c.draw);
         c.by = nullptr;
         c.changed = false;
@@ -836,12 +882,76 @@ void RunClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface &s)
     if (!c.by) c.by = rt;
     if (c.by != rt) {
         c.refused = true;
+        drop();
         return;
     }
-    if (!rt_clay_run(rt, id, c.ops.data(), uint32_t(c.ops.size()), c.data.data(), c.data.size(), &c.draw)) c.refused = true;
+    if (!rt_clay_run(rt, id, c.ops.data(), uint32_t(c.ops.size()), c.data.data(), c.data.size(), &c.draw)) {
+        c.refused = true;
+        drop();
+    }
     c.ops.clear();
     c.data.clear();
     c.changed = false;
+}
+
+// A vertex of a clay's free part where its drag has it (core/shaders/sculpt/surface_move.comp, the same on the card)
+RtGpuVertex MovedVertex(RtGpuVertex const &g, float const (&by)[12], float w)
+{
+    GfVec3f const x(by[0], by[1], by[2]), y(by[4], by[5], by[6]), z(by[8], by[9], by[10]);
+    auto const mapped = [](GfVec3f const &a, GfVec3f const &b, GfVec3f const &c, GfVec3f const &v) {
+        return GfVec3f(GfDot(a, v), GfDot(b, v), GfDot(c, v));
+    };
+    auto const unitOr = [](GfVec3f const &v, GfVec3f const &other) {
+        float const l = v.GetLength();
+        return l > 1e-12f ? v / l : other;
+    };
+    RtHostVertex const h = RtUnpackGpuVertex(g);
+    GfVec3f const p(h.pos), n(h.normal), t(h.tangent[0], h.tangent[1], h.tangent[2]);
+    GfVec3f const at = p + (mapped(x, y, z, p) + GfVec3f(by[3], by[7], by[11]) - p) * w;
+    // normals go by the cofactors of the map (a scale along one axis tilts them the other way)
+    GfVec3f const turned = unitOr(mapped(GfCross(y, z), GfCross(z, x), GfCross(x, y), n), n);
+    RtGpuVertex out = g;
+    for (int c = 0; c < 3; ++c) out.pos[c] = at[c];
+    SetFrame(out, unitOr(n * (1.0f - w) + turned * w, n), t * (1.0f - w) + unitOr(mapped(x, y, z, t), t) * w);
+    return out;
+}
+
+// A clay whose free part is dragged, drawn where it is now: the card moves the vertices, or, where it can't, they are sent
+// moved. `held`: what the engine has of it, its surface as the pool is (PatchClay). The caller holds the pool's lock.
+void CarryClay(RtRenderer *rt, uint64_t id, rostrum_clay::Surface const &s, ClaySync &held)
+{
+    rostrum_clay::Surface::Carry const &c = s.carry;
+    RtClayMove mv{};
+    if (!c.key) {
+        if (held.cardCarries) rt_clay_move(rt, id, &mv, nullptr, nullptr, 0);
+        held.carry = 0, held.cardCarries = false;
+        return;
+    }
+    if (held.carry != c.key || held.cardCarries) {
+        mv.key = c.key, mv.first = c.first, mv.count = uint32_t(c.weight.size());
+        std::copy_n(c.by, 12, mv.by);
+        std::copy_n(s.lo, 3, mv.lo), std::copy_n(s.hi, 3, mv.hi);
+        std::vector<uint32_t> tr;
+        for (auto const &[first, end] : c.tris) tr.insert(tr.end(), {first, end - first});
+        held.cardCarries = rt_clay_move(rt, id, &mv, c.weight.data(), tr.data(), uint32_t(c.tris.size())) == 1;
+        held.carry = c.key;
+        if (held.cardCarries) return;
+    }
+    std::vector<uint32_t> vr;
+    std::vector<size_t> at;
+    size_t n = 0;
+    for (auto const &[first, end] : c.verts) {
+        vr.insert(vr.end(), {first, end - first});
+        at.push_back(n);
+        n += end - first;
+    }
+    std::vector<RtGpuVertex> verts(n);
+    // (isolated: while it waits, this thread takes no other work that could ask for the lock it holds)
+    tbb::this_task_arena::isolate([&] { tbb::parallel_for(size_t(0), c.verts.size(), [&](size_t r) {
+        for (uint32_t v = c.verts[r].first; v < c.verts[r].second; ++v)
+            verts[at[r] + (v - c.verts[r].first)] = MovedVertex(s.vertices[v], c.by, float(c.weight[v - c.first]) / 65535.0f);
+    }); });
+    rt_patch_mesh(rt, id, vr.data(), uint32_t(vr.size() / 2), verts.data(), uint32_t(verts.size()), nullptr, 0, nullptr, 0, nullptr);
 }
 
 // Index 0 of the material table: what a prim with no material wears.
@@ -885,7 +995,7 @@ bool SvmReadsData(uint32_t op, uint32_t sub)
 
 uint64_t ComputeMatDispHash(RtMaterialData const &m)
 {
-    if (m.displacementMethod < 2 || std::abs(m.displacementScale) < 1e-6f) return 0ULL;
+    if (!m.Displaces()) return 0ULL;
     uint64_t h = 14695981039346656037ULL;
     auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
     mix(m.displacementMethod);
@@ -897,6 +1007,12 @@ uint64_t ComputeMatDispHash(RtMaterialData const &m)
     std::memcpy(&prBits, &m.displacementProcRoughness, 4);
     mix(sBits); mix(mBits); mix(m.displacementProcKind); mix(psBits); mix(pdBits); mix(prBits);
     for (unsigned char c : m.displacementTex) mix(c);
+    mix(uint64_t(m.displacementMove) << 1 | uint64_t(m.displacementSrgb));
+    for (int c = 0; c < 3; ++c) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &m.displacementVector[c], 4);
+        mix(bits);
+    }
     return h ? h : 1ULL;
 }
 
@@ -924,9 +1040,11 @@ void HdRostrumRTRenderPass::_EnsureEngine()
 {
     if (!_rt) {
         // the engine Luna's warm-up made aside (core luna_warm.cpp, the same export_win32 1), else a new one: one
-        // Vulkan RT device per window, not one for the warm-up and another for the view
-        _rt = rt_engine_take();
-        if (!_rt) _rt = rt_engine_create(1);
+        // Vulkan device per window, not one for the warm-up and another for the view. `plain`: the window's, until
+        // Rendered is asked for (core Hydra::rays_ready)
+        int32_t const trace = _delegate->SettingBool("rostrum:rt:plain", false) ? 0 : 1;
+        _rt = rt_engine_take(trace);
+        if (!_rt) _rt = rt_engine_create(1, trace);
     }
 }
 
@@ -1259,12 +1377,20 @@ uint32_t HdRostrumRTRenderPass::_LoadTexture2D(std::string const &rawPath, bool 
         // file name and leaves no copy behind.
         // First the engine's disk cache by file stamp (canonical path, size, write time): an unchanged file seen
         // before (this run or an earlier one) becomes a texture with no decode and no pixel hash.
-        RtTexFileId const file = RtTexFileIdOf(path);
+        RtTexFileId file;
+        uint64_t version = 0;
+        if (std::shared_ptr<rostrum_held::Picture> const held = rostrum_held::Pictures::Of().Find(path)) {
+            std::lock_guard<std::mutex> const lock(held->m);  // being painted on: its texels as they are now
+            id = rt_add_texture_plain(_rt, held->w, held->h, held->rgba.data(), srgb ? RT_TEX_SRGB : 0);
+            version = held->version;
+        } else {
+            file = RtTexFileIdOf(path);
+        }
         if (file.ok && file.stamp == stamp) {
             id = rt_add_texture_cached(_rt, file.path.c_str(), file.stamp.size, file.stamp.mtime, kRtTexDecodeVersion,
                                        srgb ? RT_TEX_SRGB : 0);
         }
-        if (id == RT_TEX_NONE) {
+        if (id == RT_TEX_NONE && version == 0) {
             RtDecodedImage img;
             if (!(_texPrefetch && _texPrefetch->Take(path, img))) img = DecodeImageFile(path);
             // the stamp is recorded only when the file was the same before and after its decode (pixels = stamp)
@@ -1272,7 +1398,7 @@ uint32_t HdRostrumRTRenderPass::_LoadTexture2D(std::string const &rawPath, bool 
             id = UploadDecoded(_rt, img, srgb, sameFile ? &file : nullptr);
         }
         if (it != _texCache.end()) _texReloaded = true;  // others may still show the old one
-        _texCache[key] = TexEntry{id, stamp};
+        _texCache[key] = TexEntry{id, stamp, version};
         if (id != RT_TEX_NONE) _texOwned.insert(id);
     }
     if (_texCollect && id != RT_TEX_NONE) _texCollect->insert(id);
@@ -1357,6 +1483,54 @@ void HdRostrumRTRenderPass::_ReleaseUnusedTextures()
     }
     rt_release_textures(_rt, dead.data(), uint32_t(dead.size()));
     for (uint32_t id : dead) _texOwned.erase(id);
+}
+
+int32_t HdRostrumRTRenderPass::_AskedViewMode() const
+{
+    VtValue const *vm = _delegate->SettingBool("rostrum:rt:interactive", false) ? _delegate->SettingValue("rostrum:rt:view_mode") : nullptr;
+    std::string text;
+    if (vm && vm->IsHolding<std::string>()) text = vm->UncheckedGet<std::string>();
+    else if (vm && vm->IsHolding<TfToken>()) text = vm->UncheckedGet<TfToken>().GetString();
+    return text.empty() ? -1 : rt_view_mode_from_str(text.c_str());
+}
+
+bool HdRostrumRTRenderPass::_DrawsUnlit() const
+{
+    int32_t const mode = _AskedViewMode();
+    return mode == RT_VIEW_SOLID || mode == RT_VIEW_WIREFRAME;
+}
+
+void HdRostrumRTRenderPass::_SendHeldPictures()
+{
+    rostrum_held::Pictures &all = rostrum_held::Pictures::Of();
+    uint64_t const serial = all.Serial();
+    if (!_rt || serial == _heldSerial) return;
+    _heldSerial = serial;
+    std::vector<uint32_t> boxes;
+    for (auto it = _texCache.begin(); it != _texCache.end();) {
+        TexEntry &e = it->second;
+        std::shared_ptr<rostrum_held::Picture> const p = all.Find(it->first.first);
+        if (!p && e.held == 0) {
+            ++it;
+            continue;
+        }
+        bool sent = false;
+        if (p && e.held != 0) {
+            std::lock_guard<std::mutex> const lock(p->m);
+            boxes.clear();
+            for (rostrum_held::Box const &b : p->Since(e.held)) boxes.insert(boxes.end(), {b.x, b.y, b.w, b.h});
+            sent = boxes.empty() ||
+                   rt_update_texture(_rt, e.id, p->w, p->h, p->rgba.data(), boxes.data(), uint32_t(boxes.size() / 4)) != 0;
+            if (sent) e.held = p->version;
+        }
+        if (sent) {
+            ++it;
+            continue;
+        }
+        // held from now on, held no longer, or another size: its materials look it up again
+        it = _texCache.erase(it);
+        _syncedMatVer = 0;
+    }
 }
 
 void HdRostrumRTRenderPass::_CheckTextureFiles()
@@ -1468,6 +1642,7 @@ void HdRostrumRTRenderPass::_SyncRasterDecals()
 namespace {
 RtRig const *RigOf(RtScene const &scene, SdfPath const &path);
 bool Dragged(RtScene const &scene, SdfPath const &path);
+bool SlideWaits(RtScene const &scene, SdfPath const &path, uint64_t held);
 }
 
 bool HdRostrumRTRenderPass::_MayDice() const
@@ -1484,24 +1659,29 @@ void HdRostrumRTRenderPass::_Sync()
         RtScene &scene = _delegate->Scene();
         std::lock_guard<std::mutex> lock(scene.lock);
         for (auto &[path, m] : scene.meshes) {
-            m.dragged = m.dragged || Dragged(scene, path);
+            auto const held = _meshSync.find(path);
+            bool const drag = Dragged(scene, path), rigged = RigOf(scene, path) != nullptr;
+            m.dragged = m.dragged || drag;
+            // (what tells the engine of a drag is by the mesh's points: they stay from now on)
+            bool const points = drag || SlideWaits(scene, path, held == _meshSync.end() ? 0 : held->second.slide);
+            m.keep = m.keep || points;
             bool const strands = m.IsCurves() && !m.curveSegments;
             if (!(strands || m.gone || m.stale) || !_Drawn(m)) continue;
-            auto const held = _meshSync.find(path);
             bool const none = held == _meshSync.end();
             if (strands && (none || held->second.strands != m.strands.version)) lost.push_back(path);
-            if (m.stale && !RigOf(scene, path)) {  // (only ever the prim itself)
+            if (m.stale && !rigged) {  // (only ever the prim itself)
                 lost.push_back(path);
                 continue;
             }
-            // (a part is no prim of its own; a rig bends by the points that went with the rest, and
-            // a drag's let-go is written into them)
-            if (m.gone && ((cages && m.goneCage) || none || held->second.geom != m.geomVersion || m.dragged || (m.vertexPoint.empty() && RigOf(scene, path))))
+            // (a part is no prim of its own; a rig, whose points must each have vertices of their own, and a drag go by the points
+            // that went with the rest)
+            bool const has = !none && (held->second.geom == m.geomVersion || (m.moves.base != 0 && held->second.geom == m.moves.base));
+            if (m.gone && ((cages && m.goneCage) || !has || (m.vertexPoint.empty() && (rigged || points)) || (rigged && !m.joined.empty())))
                 lost.push_back(GetRenderIndex()->GetRprimPathFromPrimId(m.hydraPrimId));
         }
     }
-    for (SdfPath const &path : lost)
-        if (!path.IsEmpty()) GetRenderIndex()->GetChangeTracker().MarkRprimDirty(path, HdChangeTracker::DirtyTopology);
+    rostrum_mark::Again(*GetRenderIndex(), lost,
+                        {HdMeshTopologySchema::GetDefaultLocator(), HdBasisCurvesTopologySchema::GetDefaultLocator()});
 }
 
 bool HdRostrumRTRenderPass::_Drawn(RtMeshData const &m) const
@@ -1749,12 +1929,45 @@ bool Dragged(RtScene const &scene, SdfPath const &path)
     return at != scene.grabs.end() && !at->second.refused;
 }
 
+// Something `path` wears is to be slid by the engine (RtScene::slides), which has `held` of it: it is told by the mesh's arrays.
+bool SlideWaits(RtScene const &scene, SdfPath const &path, uint64_t held)
+{
+    if (scene.slides.empty()) return false;
+    auto at = scene.slides.find(path);
+    if (at == scene.slides.end() && IsPart(path)) at = scene.slides.find(path.GetParentPath());
+    return at != scene.slides.end() && !at->second.refused && at->second.key != held;
+}
+
 // `f` on the mesh of the prim `path` and on each of its parts.
 template <class F>
 void EachRigMesh(RtScene &scene, SdfPath const &path, F &&f)
 {
     for (auto it = scene.meshes.lower_bound(path); it != scene.meshes.end() && it->first.HasPrefix(path); ++it)
         if (it->first == path || (IsPart(it->first) && it->first.GetParentPath() == path)) f(it->first, it->second);
+}
+
+// (FNV-1a, 64 bits: what an Attribute node looks a primvar up by)
+uint64_t PrimvarHash(std::string const &name)
+{
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (unsigned char ch : name) {
+        h ^= uint64_t(ch);
+        h *= 0x0100000001b3ULL;
+    }
+    return h;
+}
+
+// `names` as the engine has them: 0 for the one a mesh takes as its second UV set (mesh.cpp FindSecondaryUv).
+std::vector<uint64_t> SlideNames(std::vector<TfToken> const &names)
+{
+    std::vector<uint64_t> out;
+    for (TfToken const &n : names) out.push_back(PrimvarHash(n.GetString()));
+    for (char const *second : kSecondaryUvNames)
+        if (auto const at = std::find(names.begin(), names.end(), TfToken(second)); at != names.end()) {
+            out[size_t(at - names.begin())] = 0;
+            break;
+        }
+    return out;
 }
 
 }  // namespace
@@ -1809,7 +2022,7 @@ void HdRostrumRTRenderPass::_SyncRigs(RtScene &scene)
             if (at == _meshSync.end() || !_Drawn(m) || m.VertexCount() == 0) return;
             MeshSync &s = at->second;
             if (!s.rows || !s.rows->plain || s.rows->vertexCount != m.VertexCount()) not_plain = "displaced or diced";
-            else if (m.gone && m.vertexPoint.empty()) waits = true;  // its points come with its next Sync (_Sync)
+            else if (m.gone && (m.vertexPoint.empty() || !m.joined.empty())) waits = true;  // its points come with its next Sync (_Sync)
             else if (m.pointCount != n[0] || m.vertexPoint.size() != m.VertexCount()) not_plain = "other points";
             else if (normals && !m.normalByPoint) not_plain = "normals of its corners";
             else if (!m.vertexVelocities.empty() || !m.pointsT0.empty()) not_plain = "it holds its own motion";
@@ -1888,7 +2101,7 @@ void HdRostrumRTRenderPass::_SyncRigs(RtScene &scene)
 
 // Meshes whose points are being dragged: the picked points and what is round them once, then a matrix a move. After the
 // meshes: the document's own points, when the drag is let go, reach the engine while it still holds the drag, and it
-// writes only what lies elsewhere (rt_update_mesh_verts).
+// writes only what lies elsewhere (rt_move_mesh_verts).
 void HdRostrumRTRenderPass::_SyncGrabs(RtScene &scene)
 {
     auto drop = [&](SdfPath const &path) {
@@ -1912,13 +2125,13 @@ void HdRostrumRTRenderPass::_SyncGrabs(RtScene &scene)
         EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &m) {
             auto const at = _meshSync.find(p);
             if (why || at == _meshSync.end() || !_Drawn(m) || m.VertexCount() == 0) return;
-            if (m.gone) {
-                waits = true;  // its arrays come with its next Sync (_Sync)
+            if (m.gone && m.vertexPoint.empty()) {
+                waits = true;  // its points come with its next Sync (_Sync)
                 return;
             }
             MeshSync &s = at->second;
-            if (!s.rows || !s.rows->plain || s.rows->vertexCount != m.vertices.size()) why = "displaced or diced";
-            else if (m.pointCount != n[0] || m.vertexPoint.size() != m.vertices.size() || !m.normalByPoint) why = "other corners";
+            if (!s.rows || !s.rows->plain || s.rows->vertexCount != m.VertexCount()) why = "displaced or diced";
+            else if (m.pointCount != n[0] || m.vertexPoint.size() != m.VertexCount() || !m.normalByPoint) why = "other corners";
             if (why || s.grab == r.key) return;
             RtGrabDesc const d{r.key, n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], 0, r.words.cdata(), r.words.size()};
             int32_t const took = rt_set_mesh_grab(_rt, s.id, &d, m.vertexPoint.data(), uint32_t(m.vertexPoint.size()), m.normalsFlipped ? 1 : 0);
@@ -1947,6 +2160,66 @@ void HdRostrumRTRenderPass::_SyncGrabs(RtScene &scene)
     }
 }
 
+// What meshes wear that goes with a drag: the corners that go once, then a number a move. After the meshes, as the drags.
+void HdRostrumRTRenderPass::_SyncSlides(RtScene &scene)
+{
+    auto drop = [&](SdfPath const &path) {
+        _slideSync.erase(path);
+        EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &) {
+            auto const at = _meshSync.find(p);
+            if (at == _meshSync.end() || !at->second.slide) return;
+            rt_set_mesh_slide(_rt, at->second.id, 0, 0, nullptr, 0, nullptr, 0, nullptr, nullptr, 0);
+            at->second.slide = 0;
+        });
+    };
+    std::vector<SdfPath> over;
+    for (auto const &[path, version] : _slideSync)
+        if (!scene.slides.count(path)) over.push_back(path);
+    for (SdfPath const &path : over) drop(path);
+    for (auto &[path, r] : scene.slides) {
+        if (r.refused) continue;
+        char const *why = nullptr;
+        bool sent = false, waits = false;
+        std::vector<uint64_t> names;
+        EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &m) {
+            auto const at = _meshSync.find(p);
+            if (why || at == _meshSync.end() || !_Drawn(m) || m.VertexCount() == 0 || at->second.slide == r.key) return;
+            if (m.gone && m.vertexPoint.empty()) {
+                waits = true;  // its points come with its next Sync (_Sync)
+                return;
+            }
+            MeshSync &s = at->second;
+            if (!s.rows || !s.rows->plain || s.rows->vertexCount != m.VertexCount()) why = "displaced or diced";
+            else if (m.pointCount != r.corners || m.vertexPoint.size() != m.VertexCount()) why = "other corners";
+            if (why) return;
+            if (names.empty()) names = SlideNames(r.names);
+            if (!rt_set_mesh_slide(_rt, s.id, r.key, uint32_t(r.corners), r.rows.cdata(), uint32_t(r.rows.size()), names.data(), uint32_t(names.size()),
+                                   r.values.cdata()->data(), m.vertexPoint.data(), uint32_t(m.vertexPoint.size()))) {
+                why = "the card can't hold it";
+                return;
+            }
+            s.slide = r.key;
+            sent = true;
+        });
+        if (waits && !why) {
+            _arraysMissing = true;
+            continue;
+        }
+        uint32_t &version = _slideSync[path];
+        if (!why && (sent || version != r.version))
+            EachRigMesh(scene, path, [&](SdfPath const &p, RtMeshData &) {
+                // (0: none of what slides is on this part of it)
+                if (auto const at = _meshSync.find(p); at != _meshSync.end() && at->second.slide == r.key) rt_set_slide_step(_rt, at->second.id, r.along);
+            });
+        version = r.version;
+        if (why) {
+            std::fprintf(stderr, "[rostrum-rt] %s: what it wears is slid by the processor (%s)\n", path.GetText(), why);
+            r.refused = true;
+            drop(path);
+        }
+    }
+}
+
 void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preserveDiced)
 {
     _lastDicingMs = 0.0;
@@ -1962,6 +2235,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         clays = reinterpret_cast<rostrum_clay::Surfaces *>(uintptr_t(at->UncheckedGet<uint64_t>()));
     bool clayCardTold = false;
     bool const clayShares = clays && _delegate->SettingBool("rostrum:rt:clay_shares", false);
+    // the path tracer would build the clay's tree again for each share: it draws once all of it is there
+    bool const clayWaits = clays && _delegate->SettingBool("rostrum:rt:clay_waits", false);
+    _clayPartly = false;
 
     // 0. A picture overwritten at the same path (texture, light texture, sky HDRI) with no USD change: its users sync
     // again and it loads afresh. Final renders always look; the live view at most once a second (a stat per file).
@@ -1976,18 +2252,25 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     // 0a. The viewport's studio, which lights a view with no scene dome in it: its strength (rostrum:rt:studio) and its
     // picture (rostrum:rt:studio_picture: Material's, a file; "" = one soft colour). A change of either is a change of
     // the lights, though no light of the scene changed (Solid to Material in a scene with none).
+    // The scene's own lights are the view's to leave out (rostrum:rt:scene_lights): they stay synced here, and going to a look
+    // without them and back asks Hydra for nothing. Solid and Wireframe read no light at all, so what the engine has of
+    // them waits as it is for the look that does.
+    static decltype(scene.lights) const kNoLights{};
+    auto const &lights = _delegate->SettingBool("rostrum:rt:scene_lights", true) ? scene.lights : kNoLights;
+    bool const lightsRead = _syncedLightVer == 0 || !_DrawsUnlit();
     float const studio = _delegate->SettingFloat("rostrum:rt:studio", 0.0f);
     std::string studioPicture;
     bool sceneDome = false;
-    for (auto const &[lpath, l] : scene.lights) {
+    for (auto const &[lpath, l] : lights) {
         sceneDome = sceneDome || (l.enabled && l.type == HdPrimTypeTokens->domeLight);
     }
     if (!sceneDome && studio > 0.0f) {
         VtValue const *v = _delegate->SettingValue("rostrum:rt:studio_picture");
         if (v && v->IsHolding<std::string>()) studioPicture = v->UncheckedGet<std::string>();
     }
-    std::string const studioNow = sceneDome ? std::string() : std::to_string(studio) + "|" + studioPicture;
-    if (studioNow != _syncedStudio) {
+    std::string const studioNow = (&lights == &scene.lights ? "" : "alone|") +
+                                  (sceneDome ? std::string() : std::to_string(studio) + "|" + studioPicture);
+    if (lightsRead && studioNow != _syncedStudio) {
         _syncedStudio = studioNow;
         _syncedLightVer = 0;
     }
@@ -1995,9 +2278,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     // 0b. The sky's HDRI, when it changes and the engine's disk cache doesn't have it: decoded on a worker thread
     // while the materials below load their pictures; the light sync (4) takes it.
     std::future<RtDomeImage> domeAhead;
-    if (_rt && _syncedLightVer != scene.lightsVersion) {
+    if (_rt && lightsRead && _syncedLightVer != scene.lightsVersion) {
         std::string const *domeFile = nullptr;  // the light sync below uses the last enabled dome: so does this
-        for (auto const &[lpath, l] : scene.lights) {
+        for (auto const &[lpath, l] : lights) {
             if (l.enabled && l.type == HdPrimTypeTokens->domeLight) domeFile = &l.domeFile;
         }
         if (!domeFile) domeFile = &studioPicture;
@@ -2009,6 +2292,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             }
         }
     }
+
+    // 0c. What was painted since the last frame
+    _SendHeldPictures();
 
     // 1. Materials: only the ones that changed are lowered again (their textures looked up, their SVM program patched),
     // each in the place it has in the tables (material_table.h), and the engine uploads only the bytes that differ
@@ -2042,6 +2328,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 if (raw.empty() || raw.find("<UDIM>") != std::string::npos || raw.find("<udim>") != std::string::npos)
                     return;
                 std::string p = ResolveUdimFirstTile(raw);
+                if (rostrum_held::Pictures::Of().Find(p)) return;  // in memory
                 auto it = _texCache.find(std::make_pair(p, srgb));
                 if (it != _texCache.end() && it->second.stamp == RtStampOf(p)) return;
                 // the engine's disk cache has it by file stamp (rt_add_texture_cached will hit): nothing to decode
@@ -2123,8 +2410,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 if (!resend.count(md.material)) continue;
                 auto const held = _meshSync.find(mpath);
                 if (held == _meshSync.end()) continue;
-                if (md.clay) held->second.Resend();
-                else held->second.look = true;
+                held->second.look = true;
             }
         }
     }
@@ -2155,6 +2441,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     // Both maps are in path order: `held` steps along with the scene's meshes. Equal paths compare by pointer; only a
     // mesh that came or went is told by its text.
     _arraysMissing = false;
+    std::vector<std::pair<RtMeshData const *, uint64_t>> sent;  // those told to the engine now, in their own colours
     auto held = _meshSync.begin();
     auto dropHeld = [&] {
         rt_remove_mesh(_rt, held->second.id);
@@ -2189,27 +2476,32 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
         uint32_t const dicedVersion = diced ? m.subdivDiced.version : 0u;
         bool const dicedSynced = sync.diced == dicedVersion;
-        // (bent by the engine: points Hydra moved since it was sent wait until its rig goes, then the patch below takes them)
-        bool const posed = !diced && m.rowsBase != 0 && sync.geom && *sync.geom >= m.rowsBase && RigOf(scene, path);
+        // (bent by the engine: points Hydra moved since it was sent wait until its rig goes, then the moves below take them)
+        bool const moves = !diced && m.moves.base != 0 && sync.geom == m.moves.base && sync.rows && sync.rows->plain;
+        bool const posed = moves && RigOf(scene, path);
         bool const geomSynced = (sync.geom == m.geomVersion || posed) && dicedSynced;
         bool const xformSynced = sync.xform == m.xformVersion;
         bool const holdsStrands = m.IsCurves() && sync.strands == m.strands.version;
         // what the engine has is not held here as well (a guide goes and comes without a Sync, so it is)
         auto letGo = [&] {
             if (!m.isGuide) m.curveSegments.reset();
+            m.packedStrands.reset();
         };
-        // the same of a mesh's triangles, once they are sent as they are: but for those written into here (RtMeshData::keep) or
-        // moved over the shutter, which are read here again, and those of a render that dices, till it is over
-        auto letGoTriangles = [&] {
-            if (m.gone || m.keep || m.dragged || m.isGuide || m.clay || m.vertices.empty() || !sync.rows || !sync.rows->plain ||
-                sync.geom != m.geomVersion || (subCam && !m.subdivCage.Empty()) || !m.vertexVelocities.empty() || !m.pointsT0.empty())
-                return;
-            RtLetGoTriangles(m, RigOf(scene, path) != nullptr);
+        // the same of a mesh's triangles, once they are sent as they are: but for those moved over the shutter, which are read
+        // here again, and those of a render that dices, till it is over
+        auto maySpare = [&] {
+            return !(m.gone || m.isGuide || m.clay || m.vertices.empty() || (subCam && !m.subdivCage.Empty()) ||
+                     !m.vertexVelocities.empty() || !m.pointsT0.empty());
+        };
+        auto letGoTriangles = [&](RtGivenMesh *to = nullptr) {
+            if (maySpare() && sync.rows && sync.rows->plain && sync.geom == m.geomVersion)
+                RtLetGoTriangles(m, m.keep || RigOf(scene, path), to);
         };
         if (geomSynced && xformSynced && !sync.look && !(sync.clay && !sync.clay->Whole())) {
             letGoTriangles();
             continue;
         }
+        if (!scene.solid.empty()) sent.emplace_back(&m, idRef);
         if (auto meta = _objMeta.find(uint32_t(idRef)); meta != _objMeta.end() && meta->second.places != m.places) {
             meta->second.places = m.places;
             ++_objMetaVersion;
@@ -2245,83 +2537,34 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             xfCols.insert(xfCols.end(), arr, arr + 16);
         }
 
-        // Sculpt fast path: since the version the engine holds only RtWriteMeshRows moved vertices (same welded
-        // vertices, same indices; m.rowsDirty lists them). Patch just those (rt_update_mesh_verts: a partial GPU
-        // vertex upload + an in-place BLAS refit): no re-pack of the mesh, no scene re-upload, no BLAS rebuild.
-        // Standard: Blender's sculpt mode updates only the dirty PBVH nodes' vertex buffers.
-        if (!geomSynced && dicedSynced && !diced && !sync.look && sync.geom && m.rowsBase != 0) {
-            bool ok = sync.rows && sync.rows->plain && sync.rows->version == *sync.geom &&
-                      sync.rows->vertexCount == m.vertices.size();
-            size_t from = 0;
-            if (ok) {
-                MeshRowsSync const &rs = *sync.rows;
-                if (rs.base == m.rowsBase && (m.rowsAll || rs.cursor <= m.rowsDirty.size()))
-                    from = m.rowsAll ? 0 : rs.cursor;  // the list we last saw grew (or collapsed to every vertex)
-                else if (rs.version == m.rowsBase)
-                    from = 0;          // a list begun at the version we hold
-                else
-                    ok = false;
-            }
-            std::vector<uint32_t> dirty;
-            if (ok && !m.rowsAll) {
-                dirty.assign(m.rowsDirty.begin() + std::ptrdiff_t(from), m.rowsDirty.end());
-                std::sort(dirty.begin(), dirty.end());
-                dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
-                if (!dirty.empty() && dirty.back() >= m.vertices.size()) ok = false;
-            }
-            if (ok) {
-                // runs [first, count]; a gap of < 8 vertices is sent anyway rather than one run more
-                std::vector<uint32_t> runs;
-                std::vector<RtGpuVertex> packed;
-                auto addRun = [&](uint32_t first, uint32_t end) {
-                    runs.push_back(first);
-                    runs.push_back(end - first);
-                    packed.insert(packed.end(), m.vertices.begin() + std::ptrdiff_t(first), m.vertices.begin() + std::ptrdiff_t(end));
-                };
-                if (m.rowsAll) {
-                    runs = {0u, uint32_t(m.vertices.size())};
-                } else if (!dirty.empty()) {
-                    constexpr uint32_t kJoin = 8;
-                    uint32_t first = dirty.front(), end = first + 1;
-                    for (size_t i = 1; i < dirty.size(); ++i) {
-                        if (dirty[i] <= end + kJoin) {
-                            end = dirty[i] + 1;
-                        } else {
-                            addRun(first, end);
-                            first = dirty[i];
-                            end = first + 1;
-                        }
-                    }
-                    addRun(first, end);
-                }
-                std::vector<RtGpuVertex> const &moved = m.rowsAll ? m.vertices : packed;
-                bool taken = runs.empty() ||
-                             rt_update_mesh_verts(_rt, idRef, runs.data(), uint32_t(runs.size() / 2), moved.data(),
-                                                  uint32_t(moved.size())) == 1;
-                // a DirtyExtent-only Sync between steps moved xformVersion: the transforms go too (TLAS refit)
-                if (taken && !xformSynced) {
-                    if (rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
-                        rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
-                        SyncMeshMotion(_rt, idRef, m);
-                        sync.xform = m.xformVersion;
-                    } else {
-                        taken = false;  // instance count changed: the whole mesh below
-                    }
-                }
+        // Only points moved since what the engine holds (a stroke's rows, an animated mesh's next frame, an edit let go): they
+        // are written where the mesh lies (rt_move_mesh_verts), with no scene upload and no BLAS rebuild.
+        if (!geomSynced && dicedSynced && moves && !sync.look && sync.rows->vertexCount == m.VertexCount()) {
+            bool taken = true;
+            for (auto const &s : m.moves.steps)
+                taken = taken && rt_move_mesh_verts(_rt, idRef, s.at.empty() ? nullptr : s.at.data(), s.words.data(),
+                                                    uint32_t(s.words.size() / (s.uvs ? 6 : 4)), s.uvs ? 1 : 0) == 1;
+            // a DirtyExtent-only Sync between steps moved xformVersion: the transforms go too (TLAS refit)
+            if (taken && !xformSynced) {
+                taken = rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size())) != 0;  // (0: other copies)
                 if (taken) {
-                    if (!runs.empty()) sync.grab = 0;  // (they ended a drag of its points: another move begins it again)
-                    MeshRowsSync &rs = *sync.rows;
-                    rs.version = m.geomVersion;
-                    rs.base = m.rowsBase;
-                    rs.cursor = m.rowsDirty.size();
-                    sync.geom = m.geomVersion;
-                    continue;
+                    rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
+                    SyncMeshMotion(_rt, idRef, m);
+                    sync.xform = m.xformVersion;
                 }
+            }
+            if (taken) {
+                if (!m.moves.steps.empty()) sync.grab = 0;  // (they ended a drag of its points: another move begins it again)
+                m.moves.Clear();
+                sync.geom = m.geomVersion;
+                letGoTriangles();
+                continue;
             }
         }
 
         // Fast path: transform-only update -> TLAS refit without rebuilding BLAS (a clay there in part has its next share below)
-        if (geomSynced && !sync.look && !(sync.clay && !sync.clay->Whole()) &&
+        bool const turned = sync.rows && sync.rows->worldMove && *sync.rows->worldMove != m.xform.ExtractRotationMatrix();
+        if (geomSynced && !turned && !sync.look && !(sync.clay && !sync.clay->Whole()) &&
             rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
             // M3 light / shadow linking (no-op when unchanged)
             rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
@@ -2335,7 +2578,8 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         // (as many bytes again) and all else stay
         auto sendStrands = [&] {
             auto const from = Clock::now();
-            bool const taken = m.curveSegments && rt_set_mesh_curves(_rt, idRef, m.curveSegments->data(), uint32_t(m.curveSegments->size()));
+            bool const taken = m.packedStrands ? rt_set_mesh_packed_curves(_rt, idRef, m.packedStrands.get()) != 0
+                                               : m.curveSegments && rt_set_mesh_curves(_rt, idRef, m.curveSegments->data(), uint32_t(m.curveSegments->size()));
             curvesMs += since(from);
             if (!taken) return false;
             sync.strands = m.strands.version;
@@ -2368,12 +2612,11 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                              (m.isHoldout ? RT_MESH_HOLDOUT : 0) |
                              (m.hasPrimColor ? RT_MESH_PRIM_COLOR : 0) | (holdsStrands ? RT_MESH_KEEP_CURVES : 0);
 
-        // Render-time displacement (below). A clay's comes when the stroke is let go: made anew, it is no patch.
+        // Render-time displacement (below). A clay's comes when the stroke or the drag is let go: made anew, it is no patch.
         std::unique_lock<std::mutex> clayLock;
         if (m.clay) clayLock = std::unique_lock<std::mutex>(m.clay->m);
-        bool const displaces = boundMat && boundMat->displacementMethod >= 2 &&
-                               std::abs(boundMat->displacementScale) > 1e-6f && !m.isHair && !(m.clay && m.clay->live) &&
-                               (!boundMat->displacementTex.empty() || boundMat->displacementProcKind != 0);
+        bool const displaces = boundMat && boundMat->Displaces() && !m.isHair && !(m.clay && (m.clay->live || m.clay->carry.key));
+        bool const byVector = displaces && boundMat->displacementMove != RtMaterialData::Move::AlongNormal;
 
         // Another material slot or class of a surface that is drawn as it is: what it has stays, and that alone goes
         if (sync.look && geomSynced && !displaces && !m.clay && sync.rows &&
@@ -2414,15 +2657,27 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 uint64_t room = 0, most = 0;
                 uint32_t groups = 0;
                 bool const there = rt_clay_card(_rt, &room, &most, &groups) == 1;
-                clays->card.free = room, clays->card.most = most, clays->card.groups = groups, clays->card.there = there;
+                clays->card.free = room, clays->card.most = most, clays->card.groups = groups, clays->card.read = &rt_clay_read;
+                clays->card.kernels = &rt_clay_kernels, clays->card.there = there;
                 clayCardTold = true;
             }
             clayNow = ClaySync{m.clay->id, m.clay->version, !m.clay->shade.empty(), matIdx, opaqueMask, m.displayColor};
+            if (sync.clay) clayNow->carry = sync.clay->carry, clayNow->cardCarries = sync.clay->cardCarries;
             for (auto const &cp : m.customPrimvars) {
                 std::string_view const bytes(reinterpret_cast<char const *>(cp.dataF4.data()), cp.dataF4.size() * sizeof(float));
                 clayNow->primvars = clayNow->primvars * 31 + std::hash<std::string_view>{}(cp.name) * 7 + std::hash<std::string_view>{}(bytes);
             }
-            if (!displaces && sync.geom && sync.clay && sync.clay->SameLook(*clayNow) && PatchClay(_rt, idRef, *m.clay, *sync.clay, *clayNow, clayShares) &&
+            if (clayWaits && !displaces && !m.clay->live && !m.clay->OnCard() &&
+                (sync.clay ? !sync.clay->Whole() : ClayBytes(*m.clay) > kClayShare)) {
+                _clayPartly = true;
+                continue;
+            }
+            // (another material, class or colour of it goes by itself, as a mesh's above)
+            bool const looksIt = !displaces && sync.geom && sync.clay && sync.clay->SameShape(*clayNow) &&
+                                 ((!sync.look && sync.clay->SameLook(*clayNow)) ||
+                                  rt_set_mesh_look(_rt, idRef, matIdx, uint32_t(idRef), m.displayColor[0], m.displayColor[1], m.displayColor[2],
+                                                   opaqueMask, xfCols.data(), uint32_t(mats.size())));
+            if (looksIt && PatchClay(_rt, idRef, *m.clay, *sync.clay, *clayNow, clayShares) &&
                 rt_set_mesh_transforms(_rt, idRef, xfCols.data(), uint32_t(mats.size()))) {
                 rt_set_mesh_links(_rt, idRef, m.lightMask, m.shadowLightMask);
                 SyncMeshMotion(_rt, idRef, m);
@@ -2432,8 +2687,10 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 sync.geom = m.geomVersion;
                 sync.xform = m.xformVersion;
                 sync.clay = clayNow;
-                if (!clayNow->Whole()) clays->more = true;
+                sync.look = false;
+                if (!clayNow->Whole()) clays->more = _clayPartly = true;
                 RunClay(_rt, idRef, *m.clay);
+                CarryClay(_rt, idRef, *m.clay, *sync.clay);
                 continue;
             }
         }
@@ -2448,7 +2705,8 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         if (displaces) {
             // every tile of a UDIM height map (a plain image: itself as tile 1001), each decoded once (_heightCache)
             auto loadHeight = [&](std::string const &resolved) -> FloatHeightImage const * {
-                auto hit = _heightCache.find(resolved);
+                std::string const key = !byVector ? resolved : resolved + (boundMat->displacementSrgb ? "|rgb|srgb" : "|rgb");
+                auto hit = _heightCache.find(key);
                 if (hit == _heightCache.end()) {
                     FloatHeightImage loaded;
                     HioImageSharedPtr img = HioImage::OpenForReading(resolved);
@@ -2466,22 +2724,32 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                         if (img->Read(spec)) {
                             loaded.width = spec.width;
                             loaded.height = spec.height;
-                            loaded.pixels.resize(size_t(spec.width) * spec.height);
+                            size_t const count = size_t(spec.width) * spec.height;
+                            loaded.pixels.resize(byVector ? 3 * count : count);
                             int useC = std::min(nc, 3);
-                            for (size_t i = 0; i < loaded.pixels.size(); ++i) {
+                            bool const decode = byVector && boundMat->displacementSrgb && (ty == HioTypeUnsignedByte || ty == HioTypeUnsignedShort);
+                            auto value = [&](unsigned char const *p, int c) {
+                                float v = 0.0f;
+                                if (ty == HioTypeFloat) v = reinterpret_cast<float const *>(p)[c];
+                                else if (ty == HioTypeHalfFloat) v = float(reinterpret_cast<GfHalf const *>(p)[c]);
+                                else if (ty == HioTypeUnsignedShort) v = float(reinterpret_cast<uint16_t const *>(p)[c]) / 65535.0f;
+                                else if (ty == HioTypeUnsignedByte) v = float(p[c]) / 255.0f;
+                                if (decode) v = v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f);
+                                return v;
+                            };
+                            for (size_t i = 0; i < count; ++i) {
                                 unsigned char const *p = raw.data() + i * bpp;
-                                float sum = 0.0f;
-                                for (int c = 0; c < useC; ++c) {
-                                    if (ty == HioTypeFloat) sum += reinterpret_cast<float const *>(p)[c];
-                                    else if (ty == HioTypeHalfFloat) sum += float(reinterpret_cast<GfHalf const *>(p)[c]);
-                                    else if (ty == HioTypeUnsignedShort) sum += float(reinterpret_cast<uint16_t const *>(p)[c]) / 65535.0f;
-                                    else if (ty == HioTypeUnsignedByte) sum += float(p[c]) / 255.0f;
+                                if (byVector) {
+                                    for (int c = 0; c < 3; ++c) loaded.pixels[size_t(c) * count + i] = useC > 0 ? value(p, std::min(c, useC - 1)) : 0.0f;
+                                    continue;
                                 }
+                                float sum = 0.0f;
+                                for (int c = 0; c < useC; ++c) sum += value(p, c);
                                 loaded.pixels[i] = sum / float(std::max(useC, 1));
                             }
                         }
                     }
-                    hit = _heightCache.emplace(resolved, std::move(loaded)).first;
+                    hit = _heightCache.emplace(key, std::move(loaded)).first;
                 }
                 return (hit->second.width > 0 && hit->second.height > 0) ? &hit->second : nullptr;
             };
@@ -2505,14 +2773,14 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                 }
             }
             bool const hImg = !heights.tiles.empty();
-            if (hImg || boundMat->displacementProcKind != 0) {
+            if (hImg || boundMat->displacementProcKind != 0 || (byVector && boundMat->displacementTex.empty())) {
                 // Luna rank 15: a camera dicing displaces on the GPU (watertight by its geometric points); the CPU
-                // path when there is no dicing, no GPU dicer, a UDIM height set (the GPU samples one picture), or the
+                // path when there is no dicing, no GPU dicer, a UDIM height set or a vector (the GPU samples one height), or the
                 // GPU call fails
                 bool gpuDisplaced = false;
                 bool const udim = boundMat->displacementTex.find("<UDIM>") != std::string::npos ||
                                   boundMat->displacementTex.find("<udim>") != std::string::npos;
-                if (diced && subCam && subCam->gpu && !udim) {
+                if (diced && subCam && subCam->gpu && !udim && !byVector) {
                     // the height picture's cache entry (_heightCache, keyed by its path) names it for the engine
                     auto const *tile = hImg ? &heights.tiles.front() : nullptr;
                     uint64_t const imgKey = tile ? (uint64_t(std::hash<std::string>{}(boundMat->displacementTex)) | 1u) : 0u;
@@ -2521,11 +2789,11 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                                                       dispVerts, dispIndices, dispFaces);
                 }
                 if (m.clay) {
-                    DisplaceClay(*m.clay, *boundMat, hImg ? &heights : nullptr, dispVerts, dispIndices, dispMask);
+                    DisplaceClay(*m.clay, *boundMat, hImg ? &heights : nullptr, m.xform, dispVerts, dispIndices, dispMask);
                 } else if (!gpuDisplaced) {
                     DisplaceMeshCrackFree(
                         baseVerts, m.uv1, baseIndices, baseMask, baseFaces, diced, *boundMat,
-                        hImg ? &heights : nullptr,
+                        hImg ? &heights : nullptr, m.xform,
                         dispVerts, dispUv1, dispIndices, dispMask, dispFaces
                     );
                 }
@@ -2561,7 +2829,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
         auto const &sendVerts = pool ? m.clay->vertices : !moved.empty() ? moved : uploadVerts;
         // a big clay the view didn't have: its place now, what is in it with the pictures after (PatchClay)
-        bool const inShares = pool && clayShares && !sync.clay && !m.clay->live && !m.clay->card.draw.bricks &&
+        bool const inShares = pool && clayShares && !sync.clay && !m.clay->live && !m.clay->OnCard() &&
                               ClayBytes(*m.clay) > kClayShare;
         float const box[6] = {inShares ? m.clay->lo[0] : 0, inShares ? m.clay->lo[1] : 0, inShares ? m.clay->lo[2] : 0,
                               inShares ? m.clay->hi[0] : 0, inShares ? m.clay->hi[1] : 0, inShares ? m.clay->hi[2] : 0};
@@ -2569,7 +2837,10 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
                                                          matIdx, uint32_t(idRef), m.displayColor.data(), opaqueMask, xfCols.data(),
                                                          uint32_t(mats.size()));
         if (clayNow) clayNow->vSent = clayNow->iSent = blank ? 0 : ClaySync::kAll;
-        if (blank) clays->more = true;
+        if (blank) clays->more = _clayPartly = true;
+        // those nobody here reads after it are given, not copied: they move into `given` at the end, where the engine has them
+        bool const plain = !diced && !useDisplaced && !m.isHair && !m.IsCurves() && !m.clay;
+        std::shared_ptr<RtGivenMesh> const given = plain && moved.empty() && maySpare() ? std::make_shared<RtGivenMesh>() : nullptr;
         bool const taken = blank || rt_set_mesh(
             _rt,
             idRef,
@@ -2584,7 +2855,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             m.displayColor[2],
             opaqueMask,
             xfCols.data(),
-            uint32_t(mats.size())
+            uint32_t(mats.size()),
+            given ? new std::shared_ptr<RtGivenMesh>(given) : nullptr,
+            [](void *of) { delete static_cast<std::shared_ptr<RtGivenMesh> *>(of); }
         ) != 0;
         // Slice E: shutter motion pair (rt_set_mesh keeps any previous pair only when the instance count matches)
         SyncMeshMotion(_rt, idRef, m);
@@ -2619,11 +2892,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
             for (auto const &cp : m.customPrimvars) {
                 uint32_t const countF4 = uint32_t(cp.dataF4.size() / 4);
                 if (countF4 == 0) continue;
-                uint64_t h = 0xcbf29ce484222325ULL;
-                for (unsigned char ch : cp.name) {
-                    h ^= uint64_t(ch);
-                    h *= 0x0100000001b3ULL;
-                }
+                uint64_t const h = PrimvarHash(cp.name);
                 RtMeshPrimvarDesc pd{};
                 pd.hash_lo = uint32_t(h);
                 pd.hash_hi = uint32_t(h >> 32);
@@ -2655,6 +2924,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         sync.diced = dicedVersion;
         sync.rig = 0;
         sync.grab = 0;
+        sync.slide = 0;
         sync.look = false;
         if (!strandsThere) {
             sync.Resend();
@@ -2662,23 +2932,48 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         }
         // what the engine now holds, for the sculpt fast path above (plain = m.vertices one-to-one)
         MeshRowsSync &rs = sync.rows.emplace();
-        rs.version = m.geomVersion;
-        rs.base = m.rowsBase;
-        rs.cursor = m.rowsDirty.size();
+        m.moves.Clear();
         rs.vertexCount = uploadVerts.size();
-        rs.plain = !diced && !useDisplaced && !m.isHair && !m.IsCurves() && !m.clay;
+        rs.plain = plain;
         rs.displaced = useDisplaced;
+        if (useDisplaced && boundMat->displacementMove == RtMaterialData::Move::World) rs.worldMove = m.xform.ExtractRotationMatrix();
         sync.clay = pool ? clayNow : std::nullopt;
-        if (taken) letGoTriangles();
+        if (taken || given) letGoTriangles(given.get());  // (given ones go in any case: they are the engine's)
         if (taken && diced) m.subdivDiced.LetGo();
-        if (pool && taken) RunClay(_rt, idRef, *m.clay);
+        if (pool && taken) {
+            RunClay(_rt, idRef, *m.clay);
+            CarryClay(_rt, idRef, *m.clay, *sync.clay);
+        }
     }
     while (held != _meshSync.end()) dropHeld();  // after the scene's last
+    // Solid's colours over the meshes' own, or those again
+    if (_syncedSolid != scene.solidVersion) {
+        _syncedSolid = scene.solidVersion;
+        sent.clear();
+        auto at = _meshSync.begin();  // (the two have the same paths, in the same order)
+        for (auto const &[path, m] : scene.meshes) sent.emplace_back(&m, (at++)->second.id);
+    }
+    if (!sent.empty()) {
+        std::vector<uint64_t> ids;
+        std::vector<GfVec4f> colours;  // (w: Solid's own)
+        ids.reserve(sent.size()), colours.reserve(sent.size());
+        for (auto const &[m, id] : sent) {
+            auto const at = scene.solid.find(m->origin);
+            bool const solid = at != scene.solid.end();
+            GfVec3f const &c = solid ? at->second : m->displayColor;
+            ids.push_back(id);
+            colours.emplace_back(c[0], c[1], c[2], solid ? 1.0f : 0.0f);
+        }
+        rt_set_mesh_colors(_rt, ids.data(), colours.data()->data(), uint32_t(ids.size()));
+    }
     meshesMs = since(meshesFrom);
 
     auto const rigsFrom = Clock::now();
     _SyncRigs(scene);
+    double const ownRigsMs = since(rigsFrom);
     _SyncGrabs(scene);
+    _SyncSlides(scene);
+    double const ridesFrom = since(rigsFrom);
 
     // the strands the engine lays on their skin itself: the pose alone (rt_set_mesh_ride)
     for (auto it = scene.rides.begin(); it != scene.rides.end();) {
@@ -2724,10 +3019,10 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     auto const lightsFrom = Clock::now();
 
     // 3. Lights + Dome HDRI
-    if (_syncedLightVer != scene.lightsVersion) {
+    if (lightsRead && _syncedLightVer != scene.lightsVersion) {
         _lightTexIds.clear();
         std::set<std::string> groupNames;
-        for (auto const &[path, l] : scene.lights) {
+        for (auto const &[path, l] : lights) {
             if (l.enabled && !l.lightGroup.empty() && l.lightGroup != "rest" && l.lightGroup != "__rest__") {
                 groupNames.insert(l.lightGroup);
             }
@@ -2744,7 +3039,7 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
         RtLightData domeData;
         HdRenderIndex *renderIndex = GetRenderIndex();
 
-        for (auto const &[path, l] : scene.lights) {
+        for (auto const &[path, l] : lights) {
             if (!l.enabled) continue;
             if (l.type == HdPrimTypeTokens->domeLight) {
                 domeData = l;
@@ -2970,8 +3265,9 @@ void HdRostrumRTRenderPass::_SyncScene(RtSubdivCamera const *subCam, bool preser
     if (double const ms = since(syncFrom); ms >= 5.0 && RtPerfOn())
         std::fprintf(stderr,
                      "perf-info 3d rt.send %.1f ms (materials %.1f, meshes %.1f of which unwelding %.1f strands %.1f primvars %.1f, "
-                     "rigs %.1f, lights %.1f)\n",
-                     ms, materialsMs, meshesMs, unweldMs, curvesMs, primvarsMs, rigsMs, since(lightsFrom));
+                     "rigs %.1f of which bones and poses %.1f grabs %.1f rides %.1f, lights %.1f)\n",
+                     ms, materialsMs, meshesMs, unweldMs, curvesMs, primvarsMs, rigsMs, ownRigsMs, ridesFrom - ownRigsMs,
+                     rigsMs - ridesFrom, since(lightsFrom));
 }
 
 namespace {
@@ -3042,18 +3338,26 @@ bool HdRostrumRTRenderPass::Pick(VtDictionary const &args, VtDictionary *out)
         return false;
     VtIntArray prim(n, -1), inst(n, -1), elem(n, -1);
     VtFloatArray depth(n, 1.0f);
+    int *const primAt = prim.data(), *const instAt = inst.data(), *const elemAt = elem.data();  //
+    float *const depthAt = depth.data();
+    uint32_t last = RT_PICK_NONE;  // the last pixel's object and its prim: a marquee's picture is runs of one
+    int lastPrim = -1;
     for (int r = 0; r < rh; ++r) {
         for (int c = 0; c < rw; ++c) {
             size_t const src = size_t(rh - 1 - r) * size_t(rw) + size_t(c);  // Luna row (bottom first)
             size_t const dst = size_t(r) * size_t(rw) + size_t(c);           // top row first
             uint32_t const oid = ids[src * 4];
-            depth[dst] = dep[src];
+            depthAt[dst] = dep[src];
             if (oid == RT_PICK_NONE) continue;
-            auto it = _objMeta.find(oid & RT_PICK_ID_MASK);
-            if (it == _objMeta.end() || it->second.hydraPrimId < 0) continue;
-            prim[dst] = it->second.hydraPrimId;
-            inst[dst] = int(ids[src * 4 + 1]);
-            elem[dst] = ids[src * 4 + 2] == RT_PICK_NO_ELEMENT ? -1 : int(ids[src * 4 + 2]);
+            if (oid != last) {
+                auto it = _objMeta.find(oid & RT_PICK_ID_MASK);
+                lastPrim = it == _objMeta.end() ? -1 : it->second.hydraPrimId;
+                last = oid;
+            }
+            if (lastPrim < 0) continue;
+            primAt[dst] = lastPrim;
+            instAt[dst] = int(ids[src * 4 + 1]);
+            elemAt[dst] = ids[src * 4 + 2] == RT_PICK_NO_ELEMENT ? -1 : int(ids[src * 4 + 2]);
         }
     }
     out->clear();
@@ -3112,7 +3416,13 @@ bool HdRostrumRTRenderPass::Rest()
 
 bool HdRostrumRTRenderPass::MovingReady()
 {
-    return !_rt || rt_moving_ready(_rt) != 0;
+    return !_rt || (!_clayPartly && rt_moving_ready(_rt) != 0);
+}
+
+bool HdRostrumRTRenderPass::StreamRamMost(uint64_t bytes)
+{
+    if (_rt) rt_set_stream_ram(_rt, bytes);
+    return _rt != nullptr;
 }
 
 bool HdRostrumRTRenderPass::SayMemory(std::string const &at)
@@ -3125,7 +3435,8 @@ bool HdRostrumRTRenderPass::SayMemory(std::string const &at)
         std::lock_guard<std::mutex> lock(scene.lock);
         for (auto const &[path, m] : scene.meshes) {
             meshes += of(m.vertices) + of(m.indices) + of(m.uv1) + of(m.maskShade) + of(m.faceOfTri) + of(m.vertexPoint) + of(m.indexPoint) +
-                      of(m.rowStart) + of(m.rowVerts) + of(m.rowsDirty);
+                      of(m.rowStart) + of(m.rowVerts) + of(m.joined);
+            for (auto const &step : m.moves.steps) meshes += of(step.at) + of(step.words);
             for (auto const &cp : m.customPrimvars) values += of(cp.dataF4);
             cages += of(m.subdivCage.points) + of(m.subdivCage.faceVertexIndices) + of(m.subdivCage.faceVaryingUv) + of(m.subdivDiced.vertices) +
                      of(m.subdivDiced.indices) + of(m.subdivDiced.faceOfTri);
@@ -3134,8 +3445,8 @@ bool HdRostrumRTRenderPass::SayMemory(std::string const &at)
         }
     }
     auto mb = [](size_t bytes) { return double(bytes) / double(1 << 20); };
-    std::fprintf(stderr, "perf-info 3d mem at=%s in=hydra meshes=%.0f values=%.0f cages=%.0f strands=%.0f\n", at.c_str(), mb(meshes), mb(values),
-                 mb(cages), mb(strands));
+    std::fprintf(stderr, "perf-info 3d mem at=%s in=hydra meshes=%.0f values=%.0f cages=%.0f strands=%.0f refined=%.0f\n", at.c_str(), mb(meshes),
+                 mb(values), mb(cages), mb(strands), mb(CagesHeld()));
     rt_say_memory(_rt, at.c_str());
     return true;
 }
@@ -3221,6 +3532,7 @@ void HdRostrumRTRenderPass::_SendOutline()
 //                     stays, ask again (rt_still_refining; only with rostrum:rt:picture_shown)
 //   movingWaits       int 1: a moving Rendered view would draw nothing now (rt_moving_waits); from then on
 //                     rostrum:rt:moving_ready asks whether it still would
+//   clayPartly        int 1 (with compiling, no picture): a big clay isn't all there: a raster view's pictures bring it
 //   samples, of       int, how far a still view is (rt_still_progress), with or without a picture
 //   maskHandle / maskSize, or maskPtr   the selection / hover mask (rt_get_outline: RG8): shared as the picture's images
 //                     are, or an int64 address as its processor copy's. Neither: the picture has no outline
@@ -3231,6 +3543,11 @@ void HdRostrumRTRenderPass::_ExecuteRhi(uint32_t w, uint32_t h, GfMatrix4f const
     VtDictionary f;
     f["width"] = VtValue(int(w));
     f["height"] = VtValue(int(h));
+    if (_clayPartly && _delegate->SettingBool("rostrum:rt:clay_waits", false)) {
+        for (char const *key : {"compiling", "movingWaits", "clayPartly"}) f[key] = VtValue(1);
+        _delegate->SetRhiFrame(std::move(f));
+        return;
+    }
     bool shared = false;
     // no picture: Luna's kernels are still being compiled aside (rostrum:rt:no_wait; not an error: the view asks again), or
     // it refused
@@ -3362,9 +3679,8 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     if (mpu != _syncedMetersPerUnit || uver != _syncedMtlxUnitsVersion) {
         if (_syncedMetersPerUnit > 0.0f) {
             HdRenderIndex *index = GetRenderIndex();
-            HdChangeTracker &tracker = index->GetChangeTracker();
-            for (SdfPath const &id : index->GetSprimSubtree(HdPrimTypeTokens->material, SdfPath::AbsoluteRootPath()))
-                tracker.MarkSprimDirty(id, HdMaterial::DirtyResource);
+            rostrum_mark::Again(*index, index->GetSprimSubtree(HdPrimTypeTokens->material, SdfPath::AbsoluteRootPath()),
+                                {HdMaterialSchema::GetDefaultLocator()});
         }
         _syncedMetersPerUnit = mpu;
         _syncedMtlxUnitsVersion = uver;
@@ -3484,6 +3800,9 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
         bool const cyCaustics = _delegate->SettingBool("cycles:integrator:caustics_refractive", true) ||
                                 _delegate->SettingBool("cycles:integrator:caustics_reflective", false);
         rt_set_caustics(_rt, _delegate->SettingBool("rostrum:rt:caustics", cyCaustics) ? 1 : 0);
+        rt_set_trace_options(_rt, uint32_t(_delegate->SettingInt("rostrum:rt:noise_seed", 0)),
+                             _delegate->SettingFloat("rostrum:rt:time_limit", 0.0f),
+                             _delegate->SettingBool("rostrum:rt:transparent_glass", false) ? 1 : 0);
     }
 
     uint32_t aovMask = 0u;
@@ -3620,6 +3939,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     // the world bounds of each of its instances become a homogeneous volume after Core's grids (RtGpuVolume record:
     // bbox + density, majorant = density, scatter colour + anisotropy, emission colour x strength, a 2 x 2 x 2 grid of
     // density 1 and flame 1 when it glows). Exact for a box ("haze in a box"); other shapes fill their bounding box.
+    constexpr size_t kVolumeFloats = sizeof(RtGpuVolume) / sizeof(float);  // (Core's volumes::kRecord)
     std::vector<float> meshVolMeta;
     std::vector<uint32_t> meshVolVox;
     if (_anyVolumeMaterial) {
@@ -3659,6 +3979,7 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                     for (auto const &[first, count] : mesh.clay->blocks)
                         for (size_t i = size_t(first) * 3; i < (size_t(first) + count) * 3; ++i)
                             hold(mesh.clay->vertices[mesh.clay->indices[i]].pos);
+                    if (mesh.clay->carry.key) hold(mesh.clay->lo), hold(mesh.clay->hi);
                 }
                 // hair and lines hold no vertices, only segments
                 if (mesh.IsCurves()) for (int c = 0; c < 3; ++c) {
@@ -3683,89 +4004,96 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
                 for (int k = 0; k < 8; ++k) meshVolVox.push_back(voxel);
                 auto u2f = [](uint32_t u) -> float { float f; std::memcpy(&f, &u, 4); return f; };
                 float const dens = std::max(md.volDensity, 0.0f);
-                float const rec[20] = {
+                float const rec[kVolumeFloats] = {
                     wMin[0], wMin[1], wMin[2], dens,
                     wMax[0], wMax[1], wMax[2], std::max(dens, 1e-4f),
                     md.volColor[0], md.volColor[1], md.volColor[2], md.volAnisotropy,
                     md.volEmissionColor[0], md.volEmissionColor[1], md.volEmissionColor[2], md.volEmissionStrength,
                     u2f(2u), u2f(2u), u2f(2u), u2f(voxOffset),
+                    1.0f, 0.0f, 0.0f, 0.0f,  // (its glow isn't a temperature)
                 };
-                meshVolMeta.insert(meshVolMeta.end(), rec, rec + 20);
+                meshVolMeta.insert(meshVolMeta.end(), rec, rec + kVolumeFloats);
             }
         }
     }
-    uint64_t volHash = 0;
-    if (coreVols || !meshVolMeta.empty()) {
-        volHash = (uint64_t(coreMeta.size()) << 32) ^ uint64_t(coreVox.size()) ^
-                  (!coreVox.empty() ? (uint64_t(coreVox[0]) * 11400714819323198485ull) : 0ull) ^
-                  (!coreMeta.empty() ? uint64_t(std::llround(coreMeta[0] * 1000.0)) : 0ull);
-        if (!meshVolMeta.empty()) {
-            uint64_t h = 1469598103934665603ull;   // FNV-1a over the mesh volumes' records
-            for (float f : meshVolMeta) {
-                uint32_t u;
-                std::memcpy(&u, &f, 4);
-                h = (h ^ u) * 1099511628211ull;
-            }
-            volHash ^= h | 1ull;
-        }
-        if (volHash != _syncedVolHash) {
+    if (!coreMeta.empty() || !meshVolMeta.empty()) {
+        using rostrum_volumes::Changed;
+        Changed const core = _sentVols.Take(coreMeta, coreVox);
+        bool const cells = core == Changed::Cells || meshVolVox != _sentMeshVox;
+        bool const meshRecords = meshVolMeta.size() != _sentMeshVols.size() ||
+            (!meshVolMeta.empty() && std::memcmp(meshVolMeta.data(), _sentMeshVols.data(), meshVolMeta.size() * sizeof(float)) != 0);
+        if (cells || core == Changed::Records || meshRecords) {
             std::vector<float> meta(coreMeta.begin(), coreMeta.end());
             meta.insert(meta.end(), meshVolMeta.begin(), meshVolMeta.end());
-            std::vector<uint32_t> vox(coreVox.begin(), coreVox.end());
-            vox.insert(vox.end(), meshVolVox.begin(), meshVolVox.end());
-            size_t nVol = meta.size() / 20;
+            size_t nVol = meta.size() / kVolumeFloats;
             std::vector<RtGpuVolume> vols(nVol);
             if (nVol > 0) std::memcpy(vols.data(), meta.data(), nVol * sizeof(RtGpuVolume));
-            rt_set_volumes(_rt, vols.data(), uint32_t(nVol), vox.data(), uint32_t(vox.size()));
-            _syncedVolHash = volHash;
+            if (cells) {
+                std::vector<uint32_t> both;  // (Core's alone go as they are: a cache's frame is 200 MB)
+                if (!meshVolVox.empty()) {
+                    both.reserve(coreVox.size() + meshVolVox.size());
+                    both.assign(coreVox.cbegin(), coreVox.cend());
+                    both.insert(both.end(), meshVolVox.begin(), meshVolVox.end());
+                }
+                uint32_t const *const vox = both.empty() ? coreVox.cdata() : both.data();
+                rt_set_volumes(_rt, vols.data(), uint32_t(nVol), vox, uint32_t(both.empty() ? coreVox.size() : both.size()));
+                _sentMeshVox = std::move(meshVolVox);
+            } else {
+                rt_set_volume_records(_rt, vols.data(), uint32_t(nVol));
+            }
+            _sentMeshVols = std::move(meshVolMeta);
         }
-    } else if (_syncedVolHash != 0) {
+    } else if (_sentVols.Clear()) {
         rt_set_volumes(_rt, nullptr, 0, nullptr, 0);
-        _syncedVolHash = 0;
+        _sentMeshVols.clear();
+        _sentMeshVox.clear();
     }
 
-    // Phase 1A: NanoVDB volumes from Core, beside the dense grids above: rostrum:rt:nanovdb_meta (VtArray<float>, 20
-    // a volume, the RtGpuVolume record: bbox min + density scale, bbox max + majorant, scatter colour + anisotropy,
-    // emission colour + strength, then dims_offset as float bits = (0, flame grid byte offset, 1 when there is a
-    // flame grid else 0, density grid byte offset)) and rostrum:rt:nanovdb_bytes (VtArray<unsigned char>: the
-    // unmodified NanoVDB stream, FloatGrids each 32-byte aligned; a .nvdb file's grids or OpenVDB converted with
-    // nanovdb::createNanoGrid). Sent again only when either changes (the record bytes, the stream's size + data
-    // pointer + head and tail: a VtArray shares its data until written).
+    // Phase 1A: NanoVDB volumes from Core, beside the dense grids above: rostrum:rt:nanovdb_meta (VtArray<float>,
+    // kVolumeFloats a volume, the RtGpuVolume record: bbox min + density scale, bbox max + majorant, scatter colour +
+    // anisotropy, emission colour + strength, dims_offset as float bits = (0, light grid byte offset, 1 when there is a
+    // light grid else 0, density grid byte offset), and how its light's grid is read as a temperature),
+    // rostrum:rt:nanovdb_parts (std::vector<VtValue>, a VtArray<unsigned char> each: whole NanoVDB FloatGrids, a .nvdb
+    // file's or OpenVDB converted with nanovdb::createNanoGrid, a fire's flames after its heat's) with
+    // rostrum:rt:nanovdb_at (VtArray<uint64_t>: where in the engine's stream each lies, 32-byte aligned), and
+    // rostrum:rt:nanovdb_maps (VtArray<unsigned char>, 264 a grid, a volume's density grid's and then its light grid's:
+    // where each lies in the world, over the map its bytes have). A part is sent when it isn't there yet
+    // (sent_volumes.h); a volume moved, recoloured or burning otherwise sends its record and maps alone.
     {
         VtValue const *nMeta = _delegate->SettingValue("rostrum:rt:nanovdb_meta");
-        VtValue const *nBytes = _delegate->SettingValue("rostrum:rt:nanovdb_bytes");
-        bool const haveNvdb = nMeta && nMeta->IsHolding<VtArray<float>>() && nBytes &&
-                              nBytes->IsHolding<VtArray<unsigned char>>();
-        uint64_t nvdbHash = 0;
-        if (haveNvdb) {
-            VtArray<float> const &meta = nMeta->UncheckedGet<VtArray<float>>();
-            VtArray<unsigned char> const &bytes = nBytes->UncheckedGet<VtArray<unsigned char>>();
-            if (meta.size() >= 20 && !bytes.empty()) {
-                uint64_t h = 1469598103934665603ull;
-                auto mix = [&h](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
-                for (float f : meta) {
-                    uint32_t u;
-                    std::memcpy(&u, &f, 4);
-                    mix(u);
-                }
-                mix(uint64_t(bytes.size()));
-                mix(uint64_t(reinterpret_cast<uintptr_t>(bytes.cdata())));
-                size_t const probe = std::min<size_t>(bytes.size(), 4096);
-                for (size_t i = 0; i < probe; ++i) mix(bytes.cdata()[i]);
-                for (size_t i = bytes.size() - probe; i < bytes.size(); ++i) mix(bytes.cdata()[i]);
-                nvdbHash = h | 1ull;
-                if (nvdbHash != _syncedNvdbHash) {
-                    size_t const nVol = meta.size() / 20;   // every volume: the shaders loop over all
-                    std::vector<RtGpuVolume> vols(nVol);
-                    std::memcpy(vols.data(), meta.cdata(), nVol * sizeof(RtGpuVolume));
-                    rt_set_nanovdb_volumes(_rt, vols.data(), uint32_t(nVol), bytes.cdata(), uint64_t(bytes.size()));
-                    _syncedNvdbHash = nvdbHash;
-                }
-            }
+        VtValue const *nParts = _delegate->SettingValue("rostrum:rt:nanovdb_parts");
+        VtValue const *nAt = _delegate->SettingValue("rostrum:rt:nanovdb_at");
+        VtValue const *nMaps = _delegate->SettingValue("rostrum:rt:nanovdb_maps");
+        static VtArray<unsigned char> const kNoBytes;
+        VtArray<float> const &meta = nMeta && nMeta->IsHolding<VtArray<float>>() ? nMeta->UncheckedGet<VtArray<float>>() : kNoMeta;
+        VtArray<unsigned char> const &maps =
+            nMaps && nMaps->IsHolding<VtArray<unsigned char>>() ? nMaps->UncheckedGet<VtArray<unsigned char>>() : kNoBytes;
+        std::vector<VtArray<unsigned char>> parts;
+        std::vector<uint64_t> at;
+        if (nParts && nParts->IsHolding<std::vector<VtValue>>() && nAt && nAt->IsHolding<VtArray<uint64_t>>()) {
+            for (VtValue const &p : nParts->UncheckedGet<std::vector<VtValue>>())
+                if (p.IsHolding<VtArray<unsigned char>>()) parts.push_back(p.UncheckedGet<VtArray<unsigned char>>());
+            VtArray<uint64_t> const &where = nAt->UncheckedGet<VtArray<uint64_t>>();
+            at.assign(where.cbegin(), where.cend());
         }
-        if (nvdbHash == 0 && _syncedNvdbHash != 0) {
+        if (meta.size() >= kVolumeFloats && !parts.empty() && parts.size() == at.size()) {
+            uint64_t total = 0;
+            for (size_t i = 0; i < parts.size(); ++i) total = std::max(total, at[i] + uint64_t(parts[i].size()));
+            std::vector<RtNvdbPart> to;
+            for (size_t const i : _sentNvdb.Take(parts, at)) to.push_back({parts[i].cdata(), uint64_t(parts[i].size()), at[i]});
+            if (!to.empty()) rt_set_nanovdb_parts(_rt, to.data(), uint32_t(to.size()), total);
+            if (!to.empty() || !rostrum_volumes::SameArray(_sentNvdbMeta, meta) || !rostrum_volumes::SameArray(_sentNvdbMaps, maps)) {
+                size_t const nVol = meta.size() / kVolumeFloats;   // every volume: the shaders loop over all
+                std::vector<RtGpuVolume> vols(nVol);
+                std::memcpy(vols.data(), meta.cdata(), nVol * sizeof(RtGpuVolume));
+                rt_set_nanovdb_records(_rt, vols.data(), uint32_t(nVol), maps.cdata(), uint64_t(maps.size()));
+            }
+            _sentNvdbMeta = meta;
+            _sentNvdbMaps = maps;
+        } else if (_sentNvdb.Clear()) {
             rt_set_nanovdb_volumes(_rt, nullptr, 0, nullptr, 0);
-            _syncedNvdbHash = 0;
+            _sentNvdbMeta = VtArray<float>();
+            _sentNvdbMaps = kNoBytes;
         }
     }
 
@@ -3774,24 +4102,17 @@ void HdRostrumRTRenderPass::_Execute(HdRenderPassStateSharedPtr const &state, Tf
     // Luna viewport shading, rostrum:rt:view_mode ("solid" | "wireframe" | "material" | "rendered"; string or
     // token). Outside "rendered", rt_render_interactive draws Luna Raster and the BLAS / TLAS wait. Absent or
     // unknown: rendered (the path tracer) where the engine traces (hardware or soft RT), else the material preview (a Vulkan GPU Luna
-    // can't trace on: Luna Raster out of the box; core shows Cycles for Rendered there, luna_policy.h). Final
+    // can't trace on: Luna Raster out of the box; core shows Cycles for Rendered there, requests.cpp view). Final
     // (non-interactive) renders always trace.
-    int32_t viewMode = engineHasRt ? RT_VIEW_RENDERED : RT_VIEW_MATERIAL;
-    if (interactive) {
-        if (VtValue const *vm = _delegate->SettingValue("rostrum:rt:view_mode")) {
-            std::string modeText;
-            if (vm->IsHolding<std::string>()) modeText = vm->UncheckedGet<std::string>();
-            else if (vm->IsHolding<TfToken>()) modeText = vm->UncheckedGet<TfToken>().GetString();
-            int32_t const parsed = modeText.empty() ? -1 : rt_view_mode_from_str(modeText.c_str());
-            if (parsed >= 0) viewMode = parsed;
-        }
-    }
+    bool const tracesHere = engineHasRt && !_delegate->SettingBool("rostrum:rt:plain", false);
+    int32_t viewMode = tracesHere ? RT_VIEW_RENDERED : RT_VIEW_MATERIAL;
+    if (int32_t const asked = _AskedViewMode(); asked >= 0) viewMode = asked;
     rt_set_view_mode(_rt, viewMode);
     // Live viewport AI denoise, rostrum:rt:viewport_dlss ("auto" | "quality" | "dlaa" | "off"; string or token;
     // absent or unknown: auto): DLSS 4.5 Ray Reconstruction on an RTX GPU, else SVGF + OIDN (the engine falls back
     // by itself). Whether it can is asked in Rendered only (the first ask loads NVIDIA NGX) and published as
     // GetRenderStats' rostrum:rt:supportsDlssRr.
-    if (interactive && viewMode == RT_VIEW_RENDERED && engineHasRt) {
+    if (interactive && viewMode == RT_VIEW_RENDERED && tracesHere) {
         int32_t dlssMode = RT_VIEWPORT_DLSS_AUTO;
         if (VtValue const *dv = _delegate->SettingValue("rostrum:rt:viewport_dlss")) {
             std::string dlssText;

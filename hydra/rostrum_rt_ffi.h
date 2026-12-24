@@ -80,6 +80,15 @@ struct RtGpuVolume {
     float color_aniso[4];
     float emit_color_str[4];
     uint32_t dims_offset[4];
+    float heat[4];  // kK one unit of the light's grid is (1: kK, or no temperature), kK^4 a full flame adds (0: none), 0, 0
+};
+static_assert(sizeof(RtGpuVolume) == 96, "RtGpuVolume must match the engine's GpuVolume");
+
+// Whole NanoVDB grids and where they lie in the engine's stream (rt_set_nanovdb_parts)
+struct RtNvdbPart {
+    const uint8_t* bytes;
+    uint64_t num_bytes;
+    uint64_t at;
 };
 
 struct RtSvmNode {
@@ -120,13 +129,13 @@ static_assert(sizeof(RtGpuPortal) == 48, "RtGpuPortal must match the engine's Gp
 
 struct RtRenderer;
 
-int32_t rt_is_supported();
-RtRenderer* rt_engine_create(int32_t export_win32);
+// trace 0: an engine that only draws (Luna Raster), on a device without ray tracing where the GPU has it (145 MB less)
+RtRenderer* rt_engine_create(int32_t export_win32, int32_t trace);
 void rt_engine_destroy(RtRenderer* ptr);
-// The engine core luna_warm.cpp made ahead of time on its worker (rt_engine_park), or null: the render pass takes it
-// instead of starting a second Vulkan device
+// The engine core luna_warm.cpp made ahead of time on its worker (rt_engine_park), or null when none of that kind
+// (`trace`, as rt_engine_create's) is kept: the render pass takes it instead of starting a second Vulkan device
 void rt_engine_park(RtRenderer* ptr);
-RtRenderer* rt_engine_take();
+RtRenderer* rt_engine_take(int32_t trace);
 int32_t rt_engine_device_uuids(const RtRenderer* ptr, uint8_t* out_dev_uuid, uint8_t* out_drv_uuid);
 // 1 while a Luna GPU device of this process that stopped answering is held (a GPU wait passed its 10 s limit, or the driver said
 // device lost): every later call on it fails at once, and the live view lets its engine go and makes a new one. 0 otherwise.
@@ -136,6 +145,8 @@ int32_t rt_device_lost();
 void rt_set_card_room(uint64_t bytes);
 
 // 1 = taken as told; 0 = with RT_MESH_KEEP_CURVES, it has no strands to keep: they must be sent.
+// `given` with `give_back`: vertices and indices are the engine's from here on, read where they lie and never changed, until
+// give_back(given) says it is done with them (once, from any thread, before this returns if it took nothing). Null: copied.
 int32_t rt_set_mesh(
     RtRenderer* ptr,
     uint64_t mesh_id,
@@ -150,7 +161,9 @@ int32_t rt_set_mesh(
     float display_b,
     int32_t opaque,
     const float* transforms_col_major_f32,
-    uint32_t transform_count
+    uint32_t transform_count,
+    void* given,
+    void (*give_back)(void*)
 );
 // A clay to be sent in shares: rt_set_mesh of a mesh this large with nothing in it yet (every triangle three times vertex
 // 0), box = lo xyz, hi xyz round all that will come. rt_patch_mesh fills it, from the next frame on. 0 = not here (no ray
@@ -188,20 +201,11 @@ int32_t rt_set_mesh_transforms(
     const float* transforms_col_major_f32,
     uint32_t transform_count
 );
-// Sculpt / deform fast path: new vertices for runs of a mesh already set, same vertex count and indices (only
-// positions / normals moved). runs = run_count pairs [first vertex, count] (mesh-local, rt_set_mesh order);
-// vertices = the runs' RtGpuVertex back to back (vertex_count = the sum of the counts). The engine patches only those
-// vertices into its GPU vertex buffer and refits the mesh's BLAS in place (MODE_UPDATE; ALLOW_UPDATE BLAS), never a
-// scene re-upload or another mesh's BLAS rebuild; uv1 / mask / face map / links / transforms stay. 1 = taken;
-// 0 = nothing changed (no such mesh, a run past its vertex count, counts that don't add up): call rt_set_mesh.
-int32_t rt_update_mesh_verts(
-    RtRenderer* ptr,
-    uint64_t mesh_id,
-    const uint32_t* runs,
-    uint32_t run_count,
-    const RtGpuVertex* vertices,
-    uint32_t vertex_count
-);
+// Points the host moves (engine/src/moved.rs): new places and normals for vertices of a mesh already set, written where it
+// lies ahead of the next frame, its BLAS refitted in place. at = count vertices of the mesh, each once, or null: all of them,
+// in order, and their tangents are worked out again. words = x, y, z, RtGpuVertex::normalOct, and with uvs u and v, a vertex.
+// All else of the mesh stays. 1 = taken; 0 = nothing changed: call rt_set_mesh.
+int32_t rt_move_mesh_verts(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* at, const uint32_t* words, uint32_t count, int32_t uvs);
 // A clay's dab (engine/src/clay_mesh.rs): runs [first, count] of vertices and of indices of a mesh already set, its size
 // kept; shade = one a vertex sent, or null. Copied ahead of the next frame, nothing waits; a turned triangle builds that
 // one BLAS again when the path tracer next traces. 1 = taken; 0 = nothing changed: call rt_set_mesh.
@@ -224,9 +228,11 @@ enum RtClayOpKind : uint32_t {
     RT_CLAY_MAKE = 0,     // buffer `id` of `bytes`; an id is given once
     RT_CLAY_FREE = 1,
     RT_CLAY_WRITE = 2,    // `bytes` of the data from `data` on, into `id` at `at` (words)
-    RT_CLAY_DAB = 3,      // the kernels core/shaders/sculpt/brick_*.comp: `groups` workgroups over `bind`, push constants
-    RT_CLAY_COMMIT = 4,   // `bytes` of the data from `data` on
-    RT_CLAY_EXTRACT = 5,
+    RT_CLAY_READ = 3,     // parts of `id`, as the lines before leave them, for the host: the data's `bytes` from `data` on list
+                          // them, two uint32 each (offset, length: words); `groups`: the ticket, one the process has once
+    RT_CLAY_DAB = 4,      // the kernels core/shaders/sculpt/brick_*.comp: `groups` workgroups over `bind`, push constants
+    RT_CLAY_COMMIT = 5,   // `bytes` of the data from `data` on
+    RT_CLAY_EXTRACT = 6,
 };
 static constexpr uint32_t RT_CLAY_BINDINGS = 9u;
 struct RtClayOp {
@@ -245,6 +251,9 @@ struct RtClayDraw {
 static_assert(sizeof(RtClayDraw) == 52, "RtClayDraw must match the engine's ClayDraw");
 // 1 = strokes can run on this renderer's card: its free bytes, the largest buffer it takes, a dispatch's workgroups
 int32_t rt_clay_card(RtRenderer* ptr, uint64_t* free_bytes, uint64_t* most_buffer, uint32_t* most_groups);
+// 1 = the kernels of rt_clay_run and rt_clay_move are made (aside, from the first rt_clay_card on). Any thread; nothing waits:
+// till then both say 0
+int32_t rt_clay_kernels();
 // 1 = taken; 0 = it can't be shown so
 int32_t rt_clay_run(
     RtRenderer* ptr,
@@ -258,6 +267,32 @@ int32_t rt_clay_run(
 // 1 = the last stroke couldn't be shown whole (known a frame or two after it ran). `used`: the vertices and triangles its
 // bricks have (0, 0 till a picture of them is done); more than the range's: some weren't drawn, and it is to grow
 int32_t rt_clay_refused(RtRenderer* ptr, uint64_t mesh_id, uint32_t used[2]);
+// A clay's free part dragged: the engine draws the clay as it was sent with each vertex moved by `by` as far as its weight
+// lets it, from the next frame on; a move sends this and nothing else
+struct RtClayMove {
+    uint64_t key;                 // each drag has its own; 0: the drag is over, and what it moved comes by rt_patch_mesh
+    uint32_t first, count;        // the mesh's vertices that may move
+    float by[12];                 // three rows: a turn or scale, and what is added
+    float lo[3], hi[3];           // round what is drawn
+};
+static_assert(sizeof(RtClayMove) == 88, "RtClayMove must match the engine's ClayMove");
+// `weight`: `count` of them, 65535 = all the way; `truns`: pairs (first, count) of the triangles on those vertices. Both are
+// read at a key's first move, before which the mesh is as it is at rest. 1 = taken; 0 = the host sends the vertices moved
+int32_t rt_clay_move(
+    RtRenderer* ptr,
+    uint64_t mesh_id,
+    const RtClayMove* move,
+    const uint16_t* weight,
+    const uint32_t* truns,
+    uint32_t trun_count
+);
+// What an RT_CLAY_READ line asked for: `bytes`, all its parts one after another. From any thread, whatever the engine does.
+// 1 = put in `out`; 0 = not yet, after `wait_ms` (its line runs ahead of the next frame drawn, a pick's too); -1 = never: the
+// stroke was refused or over before the line ran, or the card was lost. The ticket is used up by 1 and by -1. A null `out`:
+// nobody asks for it any more. It holds past the stroke's end and the engine's
+int32_t rt_clay_read(uint32_t ticket, uint8_t* out, uint64_t bytes, uint32_t wait_ms);
+// These lines are handed to no engine: what they were to read back is lost
+void rt_clay_lose(const RtClayOp* ops, uint32_t op_count);
 // Luna M5 Slice E: each instance's shutter-open (t0) / shutter-close (t1) transform, 16 column-major floats per
 // instance each; count = the mesh's instance count (0 / null clears). 1 = taken, 0 = no such mesh / wrong count.
 int32_t rt_set_mesh_motion_transforms(
@@ -325,6 +360,11 @@ int32_t rt_set_mesh_uv1(RtRenderer* ptr, uint64_t mesh_id, const float* uv1, uin
 // tracer traces them, the raster view draws them as ribbons. null / 0 clears. Also without a new rt_set_mesh, for strands
 // that only moved: the mesh's primvars, links and material stay. `segments` are read in this call alone.
 int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count);
+// The same in two steps: the rows the engine keeps of `segments`, made on any thread and with no engine there yet, and those
+// given to a mesh, once or more. rt_drop_curves lets them go (what a mesh was given stays). Null: no segments.
+void* rt_pack_curves(const void* segments, uint32_t count);
+int32_t rt_set_mesh_packed_curves(RtRenderer* ptr, uint64_t mesh_id, const void* packed);
+void rt_drop_curves(void* packed);
 // Hair on skin that moves: the strands of `mesh_id`, sent at rest (rt_set_mesh_curves), laid on their skin as it is now on
 // the card. `of` / `by`: each strand's three skin points and their weights; `rest`: each skin point at rest (3 floats);
 // `turns`: its turn from rest and its place now (12 floats: a row and a coordinate, x 3); `bounds`: min and max round the
@@ -345,11 +385,11 @@ int32_t rt_set_mesh_ride_on(RtRenderer* ptr, uint64_t mesh_id, uint64_t key, con
 // Points, edges or faces of a mesh dragged, moved on the card (engine grab.rs Patch): the touched part of the mesh in one
 // block of 4-byte words, list after list (core grab.h CardGrab). `corner`: which of the host's `corners` each vertex stands
 // for (count = its vertex count); flipped: as rt_set_mesh_rig. The same `key` again reads nothing. `desc` null: the drag
-// ends, the mesh is drawn as it was sent. rt_set_mesh ends it too, and rt_update_mesh_verts of the whole mesh, which then
+// ends, the mesh is drawn as it was sent. rt_set_mesh ends it too, and rt_move_mesh_verts of the whole mesh, which then
 // writes only what the card has elsewhere. 1 = held, 2 = none of its vertices moves, 0 = the host moves the points.
 typedef struct RtGrabDesc {
     uint64_t key;
-    uint32_t corners, points, holds, faces, face_corners, ring, rows, sides, smooth, pad;
+    uint32_t corners, points, holds, faces, face_corners, ring, rows, sides, flags, pad;  // flags: 1 smooth, 2 its rows' UVs
     const uint32_t* words;
     uint64_t word_count;
 } RtGrabDesc;
@@ -359,14 +399,24 @@ int32_t rt_set_mesh_grab(RtRenderer* ptr, uint64_t mesh_id, const RtGrabDesc* de
 // A move of the drag, laid with the next frame: 12 floats a side (three rows: what the map adds to a point from the side's
 // pivot, and the move). `bounds`: min and max round the mesh's points. Copied. 1 = taken.
 int32_t rt_set_grab_step(RtRenderer* ptr, uint64_t mesh_id, const float* by, uint32_t sides, const float* bounds);
+// What a mesh wears a corner, slid on the card with a drag's amount (engine slide.rs): `rows` of the host's `corners`, and
+// for each of `names` (rt_set_mesh_primvars' hash; 0: the second UV set) 2 float4 a row: its value at the press, what a unit
+// adds. `corner`: as rt_set_mesh_grab's. The same `key` again reads nothing. `rows` null: over, they go back to the press;
+// rt_set_mesh, rt_set_mesh_uv1 and rt_set_mesh_primvars end it too. 1 = taken, 0 = the host slides them.
+int32_t rt_set_mesh_slide(RtRenderer* ptr, uint64_t mesh_id, uint64_t key, uint32_t corners, const uint32_t* rows, uint32_t row_count,
+                          const uint64_t* names, uint32_t name_count, const float* values, const uint32_t* corner, uint32_t count);
+// How far that drag is now, laid with the next frame. 1 = taken, 0 = nothing of the mesh slides.
+int32_t rt_set_slide_step(RtRenderer* ptr, uint64_t mesh_id, float far);
 // A skinned mesh's rig, held on the card: the points at rest, their weights, correctives, Delta Mush's neighbours and the
 // jiggle's springs in one block of 4-byte words; `lists`: where each binding of core shaders/deform/deform_common.slang lies
-// in it (its first word, how many). flags: RT_RIG_*. (engine deform_gpu.rs RigDesc)
+// in it (its first word, how many). flags: RT_RIG_*, and shifted by RT_RIG_FACES how many of the shapes, the last ones, are
+// the mesh's face shapes, mixed in before its bones and before Delta Mush looks at it. (engine deform_gpu.rs RigDesc)
 #define RT_RIG_SLOTS 25
 #define RT_RIG_SHAPES 1u
 #define RT_RIG_NORMALS 2u
 #define RT_RIG_FACE_NORMALS 16u
 #define RT_RIG_JIGGLE 32u
+#define RT_RIG_FACES 16
 typedef struct RtRigDesc {
     uint64_t key;
     uint32_t points, influences, joints, shapes, capsules, flags, mush_iterations, substeps;
@@ -377,9 +427,11 @@ typedef struct RtRigDesc {
 } RtRigDesc;
 static_assert(sizeof(RtRigDesc) == 280, "RtRigDesc must match engine lib.rs");
 // One frame of a rig: 16 floats a joint (core skin.h DeformJoint), a weight a shape, 8 floats a capsule. flags: the
-// springs start at rest on it; they go back to where they were before the last step first (the same frame posed again).
+// springs start at rest on it; they go back to where they were before the last step first (the same frame posed again); the
+// pose is the last one's on other points at rest, and no time passes.
 #define RT_RIG_STEP_START 1u
 #define RT_RIG_STEP_AGAIN 2u
+#define RT_RIG_STEP_HOLD 4u
 typedef struct RtRigStep {
     uint32_t flags, capsule_count;
     const float *palette, *shapes, *capsules;
@@ -397,13 +449,11 @@ int32_t rt_set_mesh_rig(RtRenderer* ptr, uint64_t mesh_id, uint64_t rig, uint64_
 // `base_key`. `bounds`: min and max round the posed points. All are copied. 1 = taken.
 int32_t rt_set_rig_pose(RtRenderer* ptr, uint64_t rig, const RtRigStep* steps, uint32_t step_count, uint64_t base_key,
                         const float* base, const float* base_normals, const float* bounds);
-// The rig's points and normals (3 floats each, either may be null) and a mesh's vertices as the card has them now; waits
-// for the card. 1 = read.
-int32_t rt_read_rig(RtRenderer* ptr, uint64_t rig, float* points, float* normals, uint32_t count);
-int32_t rt_read_mesh_vertices(RtRenderer* ptr, uint64_t mesh_id, RtGpuVertex* out, uint32_t count);
-// The control points of a mesh's strands as they are drawn (3 floats each, strand after strand).
-int32_t rt_read_mesh_strands(RtRenderer* ptr, uint64_t mesh_id, float* out, uint32_t count);
 void rt_remove_mesh(RtRenderer* ptr, uint64_t mesh_id);
+// The display colour alone of `count` meshes already set (rgba = 4 floats each; a > 0: Solid shows it instead of the
+// material's): no mesh, tree or place is made again. An id the engine doesn't have is passed over. rt_set_mesh, _blank and
+// _look bring the mesh's own colour again.
+void rt_set_mesh_colors(RtRenderer* ptr, uint64_t const* mesh_ids, float const* rgba, uint32_t count);
 // Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; ~0 = unlinked).
 // rt_set_mesh resets both to ~0; call after each rt_set_mesh. 1 = taken.
 int32_t rt_set_mesh_links(RtRenderer* ptr, uint64_t mesh_id, uint64_t light_mask, uint64_t shadow_mask);
@@ -440,6 +490,8 @@ void rt_set_volumes(
     const uint32_t* voxels_f16x2,
     uint32_t num_voxels
 );
+// The records alone of the volumes rt_set_volumes was given last (moved, recoloured): their voxels stay on the card.
+void rt_set_volume_records(RtRenderer* ptr, const RtGpuVolume* volumes, uint32_t num_volumes);
 // Luna M5 Slice C: NanoVDB FloatGrid volumes. nvdb_bytes = the unmodified NanoVDB stream (grids concatenated, each
 // 32-byte aligned); volumes[i].dims_offset[3] = its density grid's byte offset; dims_offset[2] = 1 names a second
 // FloatGrid at byte dims_offset[1] (flame, or temperature in kK for blackbody = negative emission strength) driving
@@ -450,6 +502,19 @@ void rt_set_nanovdb_volumes(
     const RtGpuVolume* volumes,
     uint32_t num_volumes,
     const uint8_t* nvdb_bytes,
+    uint64_t num_bytes
+);
+// These parts of the NanoVDB stream, now `total` bytes, the others left as they are on the card too (each from a multiple
+// of 32, none over another). rt_set_nanovdb_records says after it which volumes there are, and gives every grid's map.
+void rt_set_nanovdb_parts(RtRenderer* ptr, const RtNvdbPart* parts, uint32_t num_parts, uint64_t total);
+// The records alone of the volumes whose grids rt_set_nanovdb_volumes or _parts was given, and where their grids lie: `maps` has 264
+// bytes (nanovdb::Map) a grid, a volume's density grid's and then, when dims_offset[2] = 1, its second grid's. They are
+// written over the maps in the stream, on the card too; the stream isn't sent again.
+void rt_set_nanovdb_records(
+    RtRenderer* ptr,
+    const RtGpuVolume* volumes,
+    uint32_t num_volumes,
+    const uint8_t* maps,
     uint64_t num_bytes
 );
 void rt_set_camera_optics(
@@ -478,24 +543,29 @@ void rt_set_cinema_post(
 );
 void rt_set_bounce_limits(RtRenderer* ptr, uint32_t diffuse_bounces, uint32_t glossy_bounces);
 void rt_set_volume_bounces(RtRenderer* ptr, int32_t volume_bounces);
-void rt_set_cancel(RtRenderer* ptr, int32_t cancel);
 float rt_get_progress(const RtRenderer* ptr);
 // Bytes of VRAM the renderer may still allocate now (the smallest of its GPUs; 0 = unknown): budgets per-mesh sizes
 // such as adaptive dicing's triangle cap.
 uint64_t rt_vram_free_headroom(const RtRenderer* ptr);
 void rt_set_lights(RtRenderer* ptr, const RtGpuLight* lights, uint32_t count);
-void rt_clear_textures(RtRenderer* ptr);
 // Frees the textures at `ids` (indices from rt_add_texture_* / rt_add_light_texture nothing references any more):
 // their GPU images and CPU copies go, each slot is reused by the next texture added, other indices never move.
 // Unknown, already freed or RT_TEX_NONE ids are skipped. Returns how many were freed.
 uint32_t rt_release_textures(RtRenderer* ptr, const uint32_t* ids, uint32_t count);
-// Sampled textures get a full mip chain and, with ROSTRUM_RT_TEX_COMPRESS unset or 1 on a GPU with BC support,
+// Sampled textures get a full mip chain and, on a GPU with BC support,
 // BC7 (8-bit, srgb = colour data, else linear: normal / data maps are never sRGB-compressed) or BC6H (float) when
 // both sides are >= 256 px; smaller textures and non-BC GPUs stay RGBA8 / RGBA16F. Bit 1 of `srgb` (RT_TEX_NORMAL_MAP)
 // marks a tangent-space normal map (linear, renormalised mips). Returns the bindless index or RT_TEX_NONE.
 static constexpr int32_t RT_TEX_SRGB = 1;
 static constexpr int32_t RT_TEX_NORMAL_MAP = 2;
 uint32_t rt_add_texture_rgba8(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* rgba, int32_t srgb);
+// A picture that is painted on (held_pictures.h): RGBA8 with its mips, whole on the card whatever its size, never
+// compressed, streamed or kept on disk, so that a part of it can be written. rt_update_texture writes the boxes
+// ({x, y, w, h} each, apart from each other, in `rgba`, the whole picture's texels) and the mips under them ahead of the
+// next frame, waiting for nothing: 1, or 0 when `id` isn't such a texture of that size.
+uint32_t rt_add_texture_plain(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* rgba, int32_t srgb);
+int32_t rt_update_texture(RtRenderer* ptr, uint32_t id, uint32_t width, uint32_t height, const uint8_t* rgba,
+                          const uint32_t* boxes, uint32_t count);
 // High dynamic range (EXR / HDR / half / float images): 4 floats per pixel, linear. `flags` as rt_add_texture_rgba8
 // (RT_TEX_SRGB is ignored).
 uint32_t rt_add_texture_rgbaf(RtRenderer* ptr, uint32_t width, uint32_t height, const float* rgba, int32_t flags);
@@ -587,7 +657,7 @@ int32_t rt_render_interactive(
     float* out_depth_f32
 );
 
-// Zero-copy Vulkan -> OpenGL Win32 external memory / semaphore interop
+// Luna's images shared with the window's device: Win32 external memory and semaphores
 int32_t rt_get_interop_handles(
     const RtRenderer* ptr,
     intptr_t* out_color_handle,
@@ -610,21 +680,28 @@ int32_t rt_drop_shared_picture(RtRenderer* ptr);
 int32_t rt_rest(RtRenderer* ptr);
 // In the log: what the engine holds of the scene in the processor's memory, and on the card by what it is for. `at`: a word.
 void rt_say_memory(RtRenderer* ptr, const char* at);
+// The most RAM the streamed textures' finer levels may take; what is past it goes to a file, written aside.
+// ROSTRUM_RT_STREAM_RAM_MB, when set, wins.
+void rt_set_stream_ram(RtRenderer* ptr, uint64_t bytes);
 void rt_wait_idle(RtRenderer* ptr);
 void rt_set_idle_refine(RtRenderer* ptr, int32_t enable);
 void rt_set_render_flags(RtRenderer* ptr, int32_t cast_shadows, int32_t transparent_bg);
 void rt_set_aov_mask(RtRenderer* ptr, uint32_t mask);
 void rt_set_dome_light_group(RtRenderer* ptr, uint32_t lg_one_based);
 // rostrum:rt:path_guiding (default 1): 0 keeps final renders unguided. Guiding runs only for final renders of
-// >= 32 spp (the table is sized from free VRAM); ROSTRUM_RT_PATH_GUIDING=0 turns it off whatever this says.
+// >= 32 spp (the table is sized from free VRAM).
 void rt_set_path_guiding(RtRenderer* ptr, int32_t enable);
 // rostrum:rt:spectral (default 0): 1 runs final renders with four wavelengths per path (hero-wavelength spectral
 // transport: RGB colours upsampled to spectra, lights with a colour temperature emit Planck's law). The interactive
-// viewport stays RGB; ROSTRUM_RT_SPECTRAL=0 / 1 overrides the setting.
+// viewport stays RGB.
 void rt_set_spectral(RtRenderer* ptr, int32_t enable);
 // rostrum:rt:noise_threshold (Cycles' adaptive_threshold, default 0.01; 0 = adaptive sampling off: every pixel takes
 // every sample) and rostrum:rt:min_samples (0 = automatic: max(ceil(16 / threshold^0.3), 16, spp / 4)).
 void rt_set_adaptive_sampling(RtRenderer* ptr, float noise_threshold, uint32_t min_samples);
+// Renders only. noise_seed: 0 = the same noise in every picture. time_limit: seconds a render may trace for, 0 = no limit;
+// it ends at a round of samples, with the picture it has. film_glass: with a see-through film, see-through behind sharp
+// glass too (Cycles' Transparent Glass).
+void rt_set_trace_options(RtRenderer* ptr, uint32_t noise_seed, float time_limit, int32_t film_glass);
 // rostrum:rt:caustics (default 1): 0 turns MNEE and the caustic photon map off; smooth glass then casts the
 // approximate transparent shadow of rough glass (no focused spots, no black shadow).
 void rt_set_caustics(RtRenderer* ptr, int32_t enable);
@@ -692,8 +769,6 @@ static constexpr uint32_t RT_AOV_BUILTIN_GLOSSY = 101u;
 static constexpr uint32_t RT_AOV_BUILTIN_ALBEDO = 102u;
 static constexpr uint32_t RT_AOV_BUILTIN_NORMAL = 103u;
 
-void rt_log_tag(const char* msg);
-
 // --- Luna Raster viewport (engine/src/raster.rs): view modes, clay mask, pick ---
 // View modes (rostrum:rt:view_mode). Outside RENDERED, rt_render_interactive draws Luna Raster and the
 // BLAS / TLAS builds wait until RENDERED (or a final render) needs them.
@@ -729,7 +804,6 @@ void rt_udim_table(const uint32_t* tiles, uint32_t count, float* out);
 size_t rt_mtlx_lower(const char* text, char* out, size_t cap);
 int32_t rt_view_mode_from_str(const char* text);  // -1 = not a view mode
 void rt_set_view_mode(RtRenderer* ptr, int32_t mode);
-int32_t rt_get_view_mode(const RtRenderer* ptr);
 
 // --- Live viewport AI denoise (engine/src/dlss_rr.rs ViewportDlssMode): DLSS 4.5 Ray Reconstruction in
 // rt_render_interactive on an NVIDIA RTX GPU (rostrum:rt:viewport_dlss), else SVGF + OIDN idle refine ---
@@ -782,15 +856,6 @@ int32_t rt_set_raster_decals(
 );
 // count = the mesh's vertex count (rt_set_mesh order), or 0 / null to clear. Call after each rt_set_mesh.
 int32_t rt_set_mesh_mask_shade(RtRenderer* ptr, uint64_t mesh_id, const float* shade, uint32_t count);
-int32_t rt_render_raster(
-    RtRenderer* ptr,
-    uint32_t width,
-    uint32_t height,
-    const float* view_col_major,
-    const float* proj_col_major,
-    float* out_color_rgba32f,
-    float* out_depth_f32
-);
 // Region of the last raster frame, rows bottom-up. out_ids: 4 uint32 per pixel (object id | tags, instance,
 // Hydra face (rt_set_mesh_face_map; the triangle when the mesh has no table, RT_PICK_NO_ELEMENT past its end;
 // hair: 6 x its segment), triangle in mesh); out_depth: 1 float per pixel or null.
@@ -810,9 +875,7 @@ int32_t rt_set_mesh_face_map(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* 
 // Makes the pick target hold the width x height picture through view / proj (GL, column-major): the last raster
 // frame when it is that picture, else one pick-only raster frame (of any size: refused only while the live targets
 // are shared with another device at another size). 1 = ready for rt_pick_region; 0 = refused or failed.
-int32_t rt_pick_prepare(
-    RtRenderer* ptr, uint32_t width, uint32_t height, const float* view_col_major, const float* proj_col_major);
-// As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them; tag bits ignored) left out of
+// The objects `hidden` (object ids as rt_set_mesh gave them; tag bits ignored) are left out of
 // the pick frame, and so are single items of a mesh several share (`places`: every instance i of the object with
 // i % of == place). Either count > 0 always draws a pick-only raster frame without them, never kept for a later reuse.
 struct RtHiddenPlace { uint32_t object, place, of; };
@@ -841,7 +904,7 @@ int32_t rt_pick_normal(const RtRenderer* ptr, uint32_t object_id, uint32_t insta
 // --- Luna rank 15: GPU adaptive Catmull-Clark dicing (engine subdiv_gpu.rs + shaders/subdiv_dice.slang) ---
 // Step 1 (refinement, creases, UV topology) stays in hydra (subdiv_adaptive.h BuildGpuCage), uploaded once per refined
 // topology; each camera reruns only the GPU steps. Every call returns 0 when the GPU path cannot run (no dicer,
-// ROSTRUM_RT_SUBDIV_GPU=0, out of memory, a failed check): the caller dices / displaces on the CPU instead.
+// out of memory, a failed check): the caller dices / displaces on the CPU instead.
 
 // subdiv_adaptive.h GpuCage: counts = numVerts, numFaces, numEdges, numUvVerts, numUvEdges, numCornerSlots,
 // numEdgeSlots, hasUv, baseLevels; offsets = GpuCage::offsets.
@@ -955,5 +1018,16 @@ void rt_set_view_size(RtRenderer* ptr, uint32_t width, uint32_t height);
 int32_t rt_kept_size(const RtRenderer* ptr, uint32_t* width, uint32_t* height);
 int32_t rt_still_refining(const RtRenderer* ptr);
 int32_t rt_still_progress(const RtRenderer* ptr, uint32_t* samples, uint32_t* of);
+
+// Rays for a caller that draws nothing (engine ray_batch.rs; core bake_rt.cpp), on a device of its own: any thread, one at
+// a time. `counts[i]` triangles a set, 9 floats each, the sets one after another in `tri_verts`. Null: the card has no ray
+// tracing, or no room for them.
+struct RtRays;
+RtRays* rt_rays_create(const float* tri_verts, const uint64_t* counts, uint32_t sets);
+// `count` rays through the triangles of `set`: 8 floats each (origin, nearest, direction, farthest). A hit each: 4 floats
+// (distance, below 0 a miss; the triangle's number in its set, as bits; the weights of its second and third corner).
+// `any_hit` 1: the first triangle found, not the nearest. 1: traced; 0: the card failed.
+int32_t rt_trace_rays(RtRays* ptr, uint32_t set, const float* rays, uint32_t count, int32_t any_hit, float* hits);
+void rt_rays_destroy(RtRays* ptr);
 
 }  // extern "C"

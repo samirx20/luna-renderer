@@ -93,7 +93,7 @@
 // Luna Rank 12: the `_spectral` intersect / shade kernels (WF_SPECTRAL = 1, renderer.rs picks them for a final render
 // with `rostrum:rt:spectral`) carry four wavelengths per path (spectral.slang): WfTp, the throughput and every
 // colour factor along the path, is float4 there and float3 here. The wfSp* helpers below turn the RGB inputs into
-// the path's spectrum and a spectral contribution back into working RGB; in the RGB kernels each one is the identity,
+// the path's spectrum and a spectral contribution back into linear RGB; in the RGB kernels each one is the identity,
 // so those kernels compile to what they were.
 #ifndef WF_SPECTRAL
 #define WF_SPECTRAL 0
@@ -111,6 +111,8 @@ typedef float3 WfTp;
 // state's guideEmit.y holds the normal guide in its low 16 bits and the 4th wavelength's throughput in its high 16
 // (the shared refill and exit kernels read it at run time)
 static const uint WF_SCENE_SPECTRAL = 64u;
+// a see-through film is see-through behind sharp glass too (Cycles' Transparent Glass; aovFlags.x bit 1 is set with it)
+static const uint WF_SCENE_FILM_GLASS = 128u;
 
 // Luna (e): a spectral render's shadow rays keep their light at the path's four wavelengths in a side record of their
 // own (an SoA buffer beside gWfShadows, indexed by the same queue slot; renderer.rs allocates it only when a spectral
@@ -122,7 +124,7 @@ static const uint WF_SCENE_SPECTRAL = 64u;
 [[vk::binding(71, 0)]] RWStructuredBuffer<uint4> gWfShadowSpec;
 #endif
 
-// a working-space reflectance / multiplier (material, volume albedo, tint) at the path's wavelengths
+// a linear Rec.709 reflectance / multiplier (material, volume albedo, tint) at the path's wavelengths
 WfTp wfSpR(float3 c) {
 #if WF_SPECTRAL
     return specReflect(c);
@@ -131,7 +133,7 @@ WfTp wfSpR(float3 c) {
 #endif
 }
 
-// a working-space illuminant (the dome, emission, a light without a colour temperature)
+// a linear Rec.709 illuminant (the dome, emission, a light without a colour temperature)
 WfTp wfSpE(float3 c) {
 #if WF_SPECTRAL
     return specIlluminant(c);
@@ -157,7 +159,7 @@ WfTp wfSpClampLike(WfTp v, float3 rgb, float3 clamped) {
     return (m > 0.0) ? v * (max(clamped.r, max(clamped.g, clamped.b)) / m) : v * 0.0;
 }
 
-// a contribution at the path's wavelengths -> working RGB (the film's estimate)
+// a contribution at the path's wavelengths -> linear RGB (the film's estimate)
 float3 wfSpRgb(WfTp v) {
 #if WF_SPECTRAL
     return specToRgb(v);
@@ -174,7 +176,7 @@ float wfSpMax(WfTp v) {
 #endif
 }
 
-// Beer-Lambert over length t with absorption sigma (working-space colour)
+// Beer-Lambert over length t with absorption sigma (linear Rec.709 colour)
 WfTp wfSpTransmit(float3 sigma, float t) {
 #if WF_SPECTRAL
     return exp(-specReflect(sigma) * t);
@@ -265,9 +267,7 @@ static const uint WF_P2_EXT_SPLIT = 2048u;
 static const uint WF_P2_NEE_ONE = 4096u;
 // Wave 24: Russian roulette starts at bounce 2 for diffuse / glossy (non-delta) bounces and at bounce 4 for
 // transmission and near-mirror (roughness < 0.08) bounces; the survival probability stays Cycles' min(sqrt(max tp), 1)
-// (floored at 0.05), so it is unbiased (a survivor carries 1 / p) and a bright path is almost never cut. This bit
-// (host: ROSTRUM_RT_RR_EARLY=0) keeps the old rule: from bounce 4, never on transmission.
-static const uint WF_P2_RR_LATE = 16384u;
+// (floored at 0.05), so it is unbiased (a survivor carries 1 / p) and a bright path is almost never cut.
 // Wave 24 (csWfExit only): nobody reads this render's OIDN albedo / normal guides (renderer.rs wf_skip_guides: a
 // final frame read back now without denoise and without the albedo / normal AOV), so the exit skips their 6 FP32
 // atomics per path. The resolve's guide images are then 0.
@@ -678,11 +678,13 @@ void wfUnpackRadAB(uint4 p, out float3 a, out float3 b) {
 }
 
 // --- Path slot fields (common.slang WfPathState) ---
-// slotPx.y (M4 layout): bits 0..19 = the pixel's sample index (up to 1048575 samples per pixel), bit 20 = the
+// slotPx.y (M4 layout): bits 0..18 = the pixel's sample index (up to 524287 samples per pixel), bit 19 = the film is
+// see-through behind glass (WF_SCENE_FILM_GLASS) and every surface so far was sharp glass passed through, bit 20 = the
 // pixel filter's weight is negative (Mitchell's lobes; applied at accumulation), bits 21..23 = the guiding normal bin
 // (0..5, guide.slang guideNormalBin) of the vertex the current ray left, 7 = none, bits 24..27 = deep-sample slot
 // (bit 27 = claimed, bits 24..26 = slot 0..7), bits 28..31 = step (0..15; the host caps bounces at 12).
-static const uint WF_SPX_SAMPLE_MASK = 0xFFFFFu;
+static const uint WF_SPX_SAMPLE_MASK = 0x7FFFFu;
+static const uint WF_SPX_FILM_GLASS = 0x80000u;
 static const uint WF_SPX_FILTER_NEG = 0x100000u;
 static const uint WF_SPX_NBIN_SHIFT = 21u;
 static const uint WF_SPX_NBIN_NONE = 7u;
@@ -845,8 +847,7 @@ void wfContinuePath(uint slot, inout WfPathState st, uint maxSteps) {
 }
 
 // The beauty's luminance for the adaptive test: Rec.601 luma of the linear Rec.709 output (as before M2).
-float wfOutLum(float3 working) {
-    float3 c = workingToRec709(working);
+float wfOutLum(float3 c) {
     return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
 }
 
@@ -868,7 +869,7 @@ uint wfDirBin64(uint dirOct) {
 // (slot * W * H + p) * 4 + c. During a render every slot holds per-pixel SUMS over the pixel's samples (atomic adds
 // from intersect / shade / shadow / exit); csWfResolve's last checkpoint (nextSpp == 0) turns them into the means
 // the host reads (colour passes in linear Rec.709 like the beauty, w = 1), and a continued render turns them back.
-//   colour sums (trans, emit, bg, vol, diffDirect, lg0..lg7, lgRest): working space, xyz
+//   colour sums (trans, emit, bg, vol, diffDirect, lg0..lg7, lgRest): xyz
 //   pos / uv: xyz of the pixel's first real surface (uv: z = 0); ao: x = 0 / 1 per sample (no surface = 1)
 //   primMatDepthSc: x = asfloat(objectId), y = asfloat(materialIdx), z = hit distance of sample 0's first real
 //     surface (no surface: 0xFFFFFFFF, 0xFFFFFFFF, 1e10), w = shadow catcher sum (1 per sample, 0.25 when the
@@ -947,7 +948,7 @@ uint wfAovBase(uint slot, uint fullPx) {
     return (slot * gPush.width * gPush.height + fullPx) * 4u;
 }
 
-// Adds a colour (working space). Callers pass the contribution times the sample's pixel-filter sign (negative only
+// Adds a colour. Callers pass the contribution times the sample's pixel-filter sign (negative only
 // for Mitchell's negative lobes); non-finite parts are dropped.
 void wfAovAddColor(uint id, uint fullPx, float3 v) {
     uint s = wfAovSlot(id);
@@ -982,7 +983,7 @@ void wfAovAddLight(uint lgIdx, bool b0Trans, uint fullPx, float3 v) {
 // gDeepBuf holds one 68-word (272 B) record per pixel. While a render runs, word 4 + 8 k .. of slot k (0..7) are raw
 // per-surface accumulators: [0] asuint(zFront) (0 = empty; camera-space depth along the view axis, metres),
 // [1] asuint(zBack) (atomic max), [2] coverage (the samples' signed filter-weighted alpha), [3..5] colour sum
-// (working space: everything the sample's path and its shadow rays add), [6..7] 0. The render's last checkpoint
+// (everything the sample's path and its shadow rays add), [6..7] 0. The render's last checkpoint
 // turns the record into pixel_filter.slang's DeepPixelList: count, 3 zero words, then up to DEEP_MAX_SAMPLES
 // DeepSample front to back (alpha = coverage / n, premulRgb = colour / n, n = the pixel's samples). Paths that miss
 // every surface add no deep sample (their absence is the deep pixel's transparency).
@@ -1222,7 +1223,8 @@ void wfRefillOne(uint i) {
     st.diffTpB = float4(0.0, 0.0, 0.0, asfloat(packHalf2(float2(aw, 0.0)) & 0xFFFFu));  // blue = aw, no medium
     st.specFrac = float4(0.0, 0.0, 0.0, asfloat(wfPackFrac9(float3(1.0, 1.0, 1.0))));  // volume bounces 0
     st.slotPx = uint4(fullPx, (sampleIdx & WF_SPX_SAMPLE_MASK) | (WF_SPX_NBIN_NONE << WF_SPX_NBIN_SHIFT)
-                                  | (WF_SPX_DEEP_NONE << WF_SPX_DEEP_SHIFT) | ((fw < 0.0) ? WF_SPX_FILTER_NEG : 0u),
+                                  | (WF_SPX_DEEP_NONE << WF_SPX_DEEP_SHIFT) | ((fw < 0.0) ? WF_SPX_FILTER_NEG : 0u)
+                                  | (((gCam.sceneParams.z & WF_SCENE_FILM_GLASS) != 0u) ? WF_SPX_FILM_GLASS : 0u),
                       packRayCone(wfPrimaryCone()), 0u);
     st.guideEmit = uint4(0u, 0u, 0u, 0u);
     // Rank 12: a spectral render's 4th wavelength starts at the same filter weight (guideEmit.y's high half)
@@ -1306,8 +1308,8 @@ void wfResolveAovs(uint fullPx, uint mode, float n) {
             v.x = (mode == 1u) ? (v.x * n) : (v.x * inv);
             v = (mode == 1u) ? float4(v.x, 0.0, 0.0, 0.0) : float4(v.xxx, 1.0);
         } else if (wfAovIsColor(id)) {
-            // the beauty's output boundary: working space <-> linear Rec.709, gamut-compressed as the beauty
-            v.xyz = (mode == 1u) ? (toWorkingSpace(v.xyz) * n) : workingToRec709Compressed(v.xyz * inv);
+            // the beauty's output boundary: gamut-compressed as the beauty
+            v.xyz = (mode == 1u) ? (v.xyz * n) : rec709GamutCompress(v.xyz * inv);
             v.w = (mode == 1u) ? 0.0 : 1.0;
         } else {
             v.xyz *= scale;                     // position, uv
@@ -1375,16 +1377,16 @@ void csWfResolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 float4 dA = gAccum[px];
                 float4 sA = gGbufPosObj[px];
                 float4 cA = gOutColor[px];
-                float3 diff = toWorkingSpace(dA.rgb);
-                float3 spec = toWorkingSpace(sA.rgb);
-                float3 emit = toWorkingSpace(max(cA.rgb - dA.rgb - sA.rgb, float3(0.0)));
+                float3 diff = dA.rgb;
+                float3 spec = sA.rgb;
+                float3 emit = max(cA.rgb - dA.rgb - sA.rgb, float3(0.0));
                 wfStoreSum3(sb + WF_SUM_DIFF, diff * n);
                 wfStoreSum3(sb + WF_SUM_SPEC, spec * n);
                 wfStoreSum3(sb + WF_SUM_EMIT, emit * n);
                 wfStoreSum(sb + WF_SUM_ALPHA, cA.a * n);
                 wfStoreSum(sb + WF_SUM_LUM_E, stats.x * nE);
                 wfStoreSum(sb + WF_SUM_LUM_O, stats.y * nO);
-                wfStoreSum3(sb + WF_SUM_ALB, toWorkingSpace(gOutAlbedo[px].rgb) * n);
+                wfStoreSum3(sb + WF_SUM_ALB, gOutAlbedo[px].rgb * n);
                 wfStoreSum3(sb + WF_SUM_NRM, gOutNormal[px].xyz * n);
                 if (aovOn) wfResolveAovs(fullPx, 1u, n);
                 if (deepOn) wfDeepResolve(fullPx, 1u, n);
@@ -1400,12 +1402,11 @@ void csWfResolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float3 specW = wfLoadSum3(sb + WF_SUM_SPEC) * inv;
         float3 emitW = wfLoadSum3(sb + WF_SUM_EMIT) * inv;
         float alpha = saturate(wfLoadSum(sb + WF_SUM_ALPHA) * inv);
-        // The transport's output boundary (working space -> linear Rec.709): the mean is converted, then light outside
-        // Rec.709 is desaturated toward its own luminance (rec709GamutCompress: Y kept, saturated neon / emitters roll
-        // off into luminous cores) instead of clipped per channel. Each part is compressed alone so they still sum.
-        float3 diff = workingToRec709Compressed(diffW);
-        float3 spec = workingToRec709Compressed(specW);
-        float3 emit = workingToRec709Compressed(emitW);
+        // The transport's output boundary: light outside Rec.709 is desaturated toward its own luminance
+        // (rec709GamutCompress: Y kept, saturated neon / emitters roll off into luminous cores) instead of clipped per channel. Each part is compressed alone so they still sum.
+        float3 diff = rec709GamutCompress(diffW);
+        float3 spec = rec709GamutCompress(specW);
+        float3 emit = rec709GamutCompress(emitW);
         // Every add to the sums is gated (wfSumAddOk), so they stay finite; should one still not be, only that part
         // is dropped (never the whole pixel)
         diff = select(isfinite(diff), diff, float3(0.0));
@@ -1423,7 +1424,7 @@ void csWfResolve(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             float dl = length(dn);
             gOutNormal[px] = float4((dl > 1e-5) ? (dn / dl) : float3(0.0), 1.0);
         } else {
-            gOutAlbedo[px] = float4(saturate(workingToRec709(wfLoadSum3(sb + WF_SUM_ALB) * inv)), 1.0);
+            gOutAlbedo[px] = float4(saturate(wfLoadSum3(sb + WF_SUM_ALB) * inv), 1.0);
             float3 mn = wfLoadSum3(sb + WF_SUM_NRM) * inv;
             float ml = length(mn);
             gOutNormal[px] = float4((ml > 1e-5) ? (mn / ml) : mn, 1.0);
@@ -1792,7 +1793,7 @@ float wfEquiangularSample(float u, float delta, float D, float4 th, float dTh, f
 float wfFogLightWeight(GpuLight gl, float3 ro, float3 rd, float segT) {
     uint lflags = uint(gl.extra.z + 0.5);
     float intensity = max(gl.dirIntensity.w, 0.0);
-    float pwr = luma(toWorkingSpace(gl.colorArea.rgb)) *
+    float pwr = luma(gl.colorArea.rgb) *
                 ((lflags & 1u) != 0u ? intensity : intensity * max(gl.colorArea.w, 1e-4));
     if (pwr <= 0.0) return 0.0;
     float2 i0, i1;
@@ -1905,7 +1906,7 @@ WfTp wfSpSanitize(WfTp v) {
 // Kulla & Fajardo (2012) Equiangular Single-Scattering for World Fog (headlight beams, lantern halos, night mist)
 // Luna (e): the in-scattered light comes back at the path's wavelengths (WfTp): the fog's albedo upsampled, each
 // light's own spectrum (Planck's law where it has a colour temperature) and the glass a fog light sample's shadow ray
-// crosses at each wavelength (traceVisibilitySpectral4). The RGB kernels: exactly the working-space sum it was.
+// crosses at each wavelength (traceVisibilitySpectral4). The RGB kernels: exactly the linear Rec.709 sum it was.
 WfTp wfEvalEquiangularFog(
     uint2 px,
     uint qmcSample,
@@ -1921,7 +1922,7 @@ WfTp wfEvalEquiangularFog(
 ) {
     float fogD = gCam.fogParams0.w;
     if (fogD <= 1e-6 || segT <= 1e-3) return WfTp(0.0);
-    WfTp fogCol = wfSpR(max(toWorkingSpace(max(gCam.fogParams0.rgb, float3(0.0))), float3(0.0)));
+    WfTp fogCol = wfSpR(max(gCam.fogParams0.rgb, float3(0.0)));
     float anisoG = clamp(gCam.fogParams1.y, -0.92, 0.92);
     WfTp inScat = WfTp(0.0);
     uint vDim = 150u + bounce * 8u;
@@ -2133,9 +2134,9 @@ WfTp wfSpVolumeEmission(GpuVolume vol, float heatOrFlame) {
         float T = max(heatOrFlame * 1000.0, 0.0);
         float T2 = T * T;
         float power = 1.8049358e-14 * T2 * T2;  // as planckBlackbodyRadiance: luminance sigma T^4 (scene units)
-        return specPlanckNormalised(T) * (power * (-vol.emitColorStr.w)) * specReflect(toWorkingSpace(vol.emitColorStr.rgb));
+        return specPlanckNormalised(T) * (power * (-vol.emitColorStr.w)) * specReflect(vol.emitColorStr.rgb);
     }
-    return specIlluminant(toWorkingSpace(vol.emitColorStr.rgb * vol.emitColorStr.w) * heatOrFlame);
+    return specIlluminant((vol.emitColorStr.rgb * vol.emitColorStr.w) * heatOrFlame);
 #else
     return evalVolumeEmission(vol, heatOrFlame);
 #endif
@@ -2170,8 +2171,8 @@ bool wfSampleGridVolumes(
         if (volIsNanovdb(vol)) {
             // Phase 1A: emission, as a dense grid's (16-step transmittance-weighted quadrature, other volumes
             // attenuating it). The heat / flame value comes from the volume's second FloatGrid when it has one
-            // (dimsOffset.z = 1, its byte offset in dimsOffset.y: flame, or temperature in kK for blackbody mode),
-            // else from the density grid itself (emission x density).
+            // (dimsOffset.z = 1, its byte offset in dimsOffset.y: flame, or for blackbody mode the file's temperature,
+            // vol.heat to kK), else from the density grid itself (emission x density).
             if (abs(vol.emitColorStr.w) > 1e-5 && nanovdbGridValid(vol.dimsOffset.w)) {
                 NvdbAccessor nd = volNanovdbAccessor(vol);
                 bool hasFlame = vol.dimsOffset.z == 1u && nanovdbGridValid(vol.dimsOffset.y);
@@ -2190,7 +2191,8 @@ bool wfSampleGridVolumes(
                     }
                     float3 p = ro + rd * tm;
                     float d = nanovdbSampleWorld(nd, p, true);
-                    float heat = hasFlame ? nanovdbSampleWorld(nf, p, true) : d;
+                    float heat = d;
+                    if (hasFlame) heat = vol.heat.y > 0.0 ? volNanovdbFire(vol, nf, p) : nanovdbSampleWorld(nf, p, true) * vol.heat.x;
                     float segTau = d * dScale * dt;
                     WfTp em = wfSpVolumeEmission(vol, heat);
                     if (any(em > 0.0)) {
@@ -2227,7 +2229,8 @@ bool wfSampleGridVolumes(
                     otherTau += wfOtherVolumesTau(ro, rd, invDir, tPrev, tm, vi, numVol, 1u);
                     tPrev = tm;
                 }
-                float2 df = sampleVolumeGrid(vol, ro + rd * tm);
+                float2 df = vol.heat.y > 0.0 ? sampleVolumeFire(vol, ro + rd * tm, false)
+                                             : sampleVolumeGrid(vol, ro + rd * tm) * float2(1.0, vol.heat.x);
                 float segTau = df.x * dScale * dt;
                 WfTp em = wfSpVolumeEmission(vol, df.y);
                 if (any(em > 0.0)) {
@@ -2732,7 +2735,7 @@ void wfIntersectOne(uint i) {
         //    lights directly: lit surfaces (the bright floor pools), and the fog lit along the new ray (double
         //    scatter). Its direct light stays step 1's alone (WF_FOG_IND_PDF), so nothing is counted twice;
         //    volume_bounces 0 keeps single scattering and the analytic Beer-Lambert loss below, exactly as before.
-        float3 fogAlb = max(toWorkingSpace(max(gCam.fogParams0.rgb, float3(0.0))), float3(0.0));
+        float3 fogAlb = max(gCam.fogParams0.rgb, float3(0.0));
         uint fogVolB = wfVolBounces(st);
         if (fogVolB < wfMaxVolumeBounces() && any(fogAlb > 0.0)) {
             uint vRng = asuint(st.originRng.w);
@@ -2859,6 +2862,13 @@ void wfIntersectOne(uint i) {
 
     if (!gotHit) {
         wfIsectCold(slot, st, coldLoaded);
+        if (hitPrimary && (st.slotPx.y & WF_SPX_FILM_GLASS) != 0u && (flags & 0x8000u) == 0u) {
+            // seen through the glass there is nothing: no sun or dome, and the sample covers what the glass took
+            // (csWfExit: gotFirst without hitPrimary)
+            st.dirPdfTpFlags.w = flags & ~4u;
+            wfExitPath(slot, st);
+            return;
+        }
         // Wave 14 (Cycles integrate_sun_lights): a BSDF ray that leaves the scene inside a sun's disc hits the sun,
         // MIS-weighted against the NEE that sampled it from the vertex the ray left: the bounce-0 vertex samples every
         // sun (1 / firstLocal), deeper vertices and volume scatters pick the suns with wfSunPickProb. Camera rays never
@@ -3069,7 +3079,7 @@ float wfScoreLocalLight(GpuLight gl, float3 pos, float3 geomN, float3 shadeN) {
     }
     uint lflags = uint(gl.extra.z + 0.5);
     float area = max(gl.colorArea.w, 1e-4);
-    float pwr = max(luma(toWorkingSpace(gl.colorArea.rgb)) * gl.dirIntensity.w *
+    float pwr = max(luma(gl.colorArea.rgb) * gl.dirIntensity.w *
                         (((lflags & 1u) != 0u) ? 1.0 : area), 1e-4);
     float NoL_approx = max(dot(shadeN, dirApprox), 0.06);
     return pwr * coneW * NoL_approx / d2;
@@ -3108,7 +3118,7 @@ bool wfPickLocalLight(
 
 #if (WF_STAGE == 2) || (WF_STAGE == 3)
 // One fused shadow queue for every light and bounce (+ the MNEE queue for bounce-0 analytic rays when caustic glass
-// exists). radDiff / radSpec: the unoccluded contribution's diffuse / specular parts (working space); radSp: the whole
+// exists). radDiff / radSpec: the unoccluded contribution's diffuse / specular parts; radSp: the whole
 // of it at the path's wavelengths (Luna (e): a spectral kernel's side record; the RGB kernels ignore it). A full queue
 // (never expected: the host sizes it for the most rays one path emits in one step) drops the ray.
 void wfEnqueueShadow(
@@ -4024,6 +4034,18 @@ void wfShadeOne(uint i) {
     // camera sees (the same full-detail hits evaluateMaterial details); indirect hits keep the cone's isotropic mip,
     // whose blur no pixel shows, so a bounce costs what it did
     if (coneW > 0.0 && fullDetailHit) hitUvJacobian(hr.instIdx, hr.primIdx, hit.dUdP, hit.dVdP);
+    // Light Path's own words for this ray: the bounces less the see-through ones; what no diffuse or glossy bounce made was
+    // transmission, and of a mixed path the last bounce was one when it left a glass sharp or stands inside one
+    {
+        uint clear = (flags >> 4u) & 0x1Fu, dg = (flags >> 9u) & 7u;
+        uint depth = bounce - min(clear, bounce);
+        uint through = depth - min(dg, depth);
+        bool lastThrough = through > 0u && lastWasSpec && (dg == 0u || ((flags >> 22u) & 0x1Fu) != 0u);
+        gPathKind = depth == 0u ? 1u : (lastWasVolume ? 128u : (lastThrough ? 32u : (lastWasSpec ? 24u : 20u)));
+        if (depth > 0u && lastWasDelta) gPathKind |= 64u;
+        uint rough = lastWasSpec ? 0u : min(dg, 1u);
+        gPathDepth = min(depth, 63u) | (rough << 6u) | ((dg - rough) << 12u) | (clear << 18u) | (min(through, 63u) << 24u);
+    }
     EvalMaterial mat = evaluateMaterial(hit, fullDetailHit, rng);
 
     // Wave 12 MNEE partition (WF_MNEE_CULL): when seenRough is set, bit 0x2000u is WF_MNEE_CROSSED (crossed >= 1
@@ -4079,6 +4101,29 @@ void wfShadeOne(uint i) {
     }
 
     bool dlssRr = (gCam.aovFlags.x & 16u) != 0u;
+#if RT_ENABLE_SVM && SVM_RARE
+    // Blender's Ray Portal BSDF: the path goes on from the portal's other end, tinted (Cycles integrate_surface_ray_portal).
+    // A step of the path as a see-through layer is, and what it meets is the camera's own where the portal was. Light has
+    // no shorter way through it (a portal blocks shadow rays), so a light it meets counts whole: the delta flag.
+    if (gSvmPortal.w > 0.0 && ((flags >> 4u) & 0x1Fu) < 16u) {
+        uint step = (flags >> 4u) & 0x1Fu;
+        float uPortal = sobolBurley1D(qmcSample, qmcDimSeed(px, 2u + (bounce + step) * 16u + 15u, 0xA1FBu));
+        if (uPortal < gSvmPortal.w) {
+            bool direct = !seenRough && ((bounce == 0u) || ((flags & 0x4000u) != 0u));
+            bool guide = !dlssRr && !seenRough && (bounce <= 4u) && ((bounce == 0u) || ((flags & 0x2000u) != 0u));
+            float3 from, way;
+            svmPortalRay(hit, rayDir, from, way);
+            wfSetTp(st, throughput * wfSpR(gSvmPortal.rgb));
+            st.originRng = float4(from, asfloat(rng));
+            st.dirPdfTpFlags.x = wfPackOct(way);
+            st.dirPdfTpFlags.w = (flags & ~(0x1F0u | 0x1000u | 0x2000u | 0x4000u)) | ((step + 1u) << 4u) | 0x1000u
+                | (direct ? 0x4000u : 0u) | (guide ? 0x2000u : 0u);
+            st.slotPx.z = packRayCone(propagateRayCone(cone, hr.t, 0.0));
+            wfContinuePath(slot, st, maxBounces);
+            return;
+        }
+    }
+#endif
     // Stochastic opacity pass-through (up to 16 stacked semi-transparent layers)
     // Preserve direct-camera chain (0x4000) & delta flag (0x1000) across transparent passes so emissives
     // and lit surfaces behind semi-transparent panes (e.g. streetlamp lantern glass) stay unclamped like Cycles!
@@ -4214,9 +4259,9 @@ void wfShadeOne(uint i) {
         if (any(diffAlb > 0.0)) {
             float3 nFront = (dot(mat.normal, wo) >= 0.0) ? mat.normal : -mat.normal;
 #if WF_SPECTRAL
-            // follow-up (d): the map stores working-RGB flux, so its irradiance is an illuminant at the path's
+            // follow-up (d): the map stores linear RGB flux, so its irradiance is an illuminant at the path's
             // wavelengths (wfSpE) and the receiver's albedo a reflectance (wfSpR), as every other RGB input here;
-            // the film (wfSpRgb) turns the product back into working RGB. evalCausticPhotonGather = albedo / pi * E.
+            // the film (wfSpRgb) turns the product back into linear RGB. evalCausticPhotonGather = albedo / pi * E.
             float3 cc = wfSanitize(wfSpRgb(throughput * wfSpR(diffAlb) * wfSpE(evalCausticPhotonIrradiance(hit.pos, nFront) * INV_PI)));
 #else
             float3 cc = wfSanitize(throughput * evalCausticPhotonGather(hit.pos, nFront, diffAlb));
@@ -4448,12 +4493,11 @@ void wfShadeOne(uint i) {
     }
 
     throughput *= wfSpWeight(mat, bs.weight, bs.diffFrac, dot(mat.normal, wo));
-    // Wave 24 (WF_P2_RR_LATE): diffuse / glossy bounces from bounce 2; transmission and near-mirror bounces (fluted
+    // Wave 24: diffuse / glossy bounces from bounce 2; transmission and near-mirror bounces (fluted
     // crystal, an eye's cornea: throughput ~1, so p ~1 anyway) from bounce 4
-    bool rrLate = (gPush.p2 & WF_P2_RR_LATE) != 0u;
     bool rrDeltaLike = bs.isTransmission || (bs.isSpecular && mat.roughness < 0.08);
-    uint rrStart = (rrLate || rrDeltaLike) ? 4u : 2u;
-    if (bounce >= rrStart && !(rrLate && bs.isTransmission)) {
+    uint rrStart = rrDeltaLike ? 4u : 2u;
+    if (bounce >= rrStart) {
         // Wave 12 variance: Cycles' survival probability, min(sqrt(max |throughput|), 1) (integrator/path_state.h
         // path_state_continuation_probability). The old clamp(max, 0.05, 0.95) killed ~80 % of a Cornell box's
         // 4+-bounce paths (throughput ~0.2 there) and weighted the survivors x5, and cut 5 % of even full-strength
@@ -4496,6 +4540,8 @@ void wfShadeOne(uint i) {
         float tEx = wfHairExitT(hit.pos, bs.wi);
         if (tEx > 0.0) nextOrig = offsetRay(hit.pos + bs.wi * tEx, bs.wi);
     }
+    // Cycles' transparent_roughness_threshold, 0.1
+    if (!(bs.isTransmission && mat.roughness <= 0.1) || mat.isHair) st.slotPx.y &= ~WF_SPX_FILM_GLASS;
     // Wave 12 WF_MNEE_CULL: bounce 0 starts the chain when its analytic NEE went through MNEE (wfEmitNeeShadow ran:
     // not smooth glass itself, a light to sample) and this bounce is a rough (non-specular) reflection: MNEE weighs
     // the receiver BSDF on the straight shadow ray, right for a diffuse / rough lobe but ~0 for a sharp one, so a
@@ -4931,7 +4977,8 @@ void csWfExit(uint3 tid : SV_DispatchThreadID) {
         spec = float3(0.0);
         emit = float3(0.0);
     }
-    bool hitPrimary = (flags & 4u) != 0u;
+    bool leftByGlass = (flags & (4u | 8u)) == 8u;  // out of the scene through sharp glass alone, the film see-through
+    bool hitPrimary = (flags & 4u) != 0u || leftByGlass;
     bool transparentBg = (gCam.aovFlags.x & 2u) != 0u;
     bool domeVisible = (gCam.domeParams.y > 0.5) && !transparentBg;
     float alpha = (hitPrimary || domeVisible) ? 1.0 : 0.0;
@@ -4946,6 +4993,16 @@ void csWfExit(uint3 tid : SV_DispatchThreadID) {
     uint pfType = uint(round(gCam.fogParams1.w));
     float alphaW = (pfType == PIXEL_FILTER_MITCHELL) ? PF_MITCHELL_ABS_WEIGHT * PF_MITCHELL_ABS_WEIGHT
         : ((pfType == PIXEL_FILTER_GAUSSIAN) ? wfPixelFilterAbsWeight(st, gPush.p0) : 1.0);
+    if (leftByGlass) {
+        // what the glass let through, the filter's weight taken out. Not held to 1: the paths ended early make up for it
+        WfTp tp = wfGetTp(st);
+#if WF_SPECTRAL
+        float through = dot(tp, float4(0.25));
+#else
+        float through = dot(tp, float3(1.0 / 3.0));
+#endif
+        alpha -= through / max(alphaW, 1e-6);
+    }
     alpha *= fsign * alphaW;
 #if WF_ENABLE_AOVS
     // per sample: ambient occlusion of a sample with no surface is 1 (shade added 0 / 1 for the others); the shadow

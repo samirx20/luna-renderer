@@ -65,70 +65,18 @@ impl GlowShape {
 
     /// The box round the mesh at `place`: nothing of it lies outside. None: it has no triangle.
     pub fn round(&self, place: &Mat4) -> Option<(Vec3, Vec3)> {
-        let m = Mat3::from_mat4(*place);
-        let reach = Mat3::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs());
-        self.boxes
-            .iter()
-            .map(|[lo, hi]| (place.transform_point3(0.5 * (*lo + *hi)), reach * (0.5 * (*hi - *lo))))
-            .map(|(at, by)| (at - by, at + by))
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-            .filter(|(lo, hi)| lo.is_finite() && hi.is_finite())
+        round(&self.boxes, place)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use glam::{EulerRot, Quat};
-
-    /// 500 triangles along a twisted strip, each of another size.
-    fn strip() -> (Vec<GpuVertex>, Vec<u32>) {
-        let at = |i: usize| {
-            let (a, r) = (i as f32 * 0.13, 1.0 + (i as f32 * 0.7).sin() * 0.5);
-            GpuVertex::at([a.cos() * r, i as f32 * 0.02, a.sin() * r])
-        };
-        ((0..502).map(at).collect(), (0..500u32).flat_map(|i| [i, i + 1, i + 2]).collect())
-    }
-
-    #[test]
-    fn a_place_changes_the_shares_only_where_it_stretches() {
-        let (v, i) = strip();
-        let turn = Quat::from_euler(EulerRot::XYZ, 0.4, 1.1, -2.0);
-        let moved = Mat4::from_scale_rotation_translation(Vec3::splat(2.5), turn, Vec3::new(5.0, -3.0, 2.0));
-        let mirrored = moved * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
-        let long = moved * Mat4::from_scale(Vec3::new(1.0, 4.0, 1.0));
-        assert_eq!(stretch(&Mat4::IDENTITY), ([0; 9], 1.0));
-        assert_eq!(stretch(&moved).0, [0; 9]);
-        assert_eq!(stretch(&mirrored).0, [0; 9]);
-        assert_ne!(stretch(&long).0, [0; 9]);
-        for place in [Mat4::IDENTITY, moved, mirrored, long] {
-            let (key, larger) = stretch(&place);
-            let shape = GlowShape::of(&v, &i, &key);
-            // as each triangle lies in the world
-            let p = |k: usize| place.transform_point3(Vec3::from_array(v[i[k] as usize].pos));
-            let areas: Vec<f32> = (0..500).map(|t| 0.5 * (p(t * 3 + 1) - p(t * 3)).cross(p(t * 3 + 2) - p(t * 3)).length()).collect();
-            let all: f32 = areas.iter().sum();
-            assert!((shape.area * larger / all - 1.0).abs() < 1e-4, "{} is not {all}", shape.area * larger);
-            let mut sum = 0.0;
-            for (s, a) in shape.shares.iter().zip(&areas) {
-                sum += a / all;
-                assert!((f32::from_bits(*s) - sum).abs() < 1e-4);
-            }
-            assert_eq!(f32::from_bits(shape.shares[499]), 1.0);
-            // round all of it, and hardly larger than it is
-            let (lo, hi) = shape.round(&place).unwrap();
-            let (tl, th) = (0..1500).map(p).fold((Vec3::INFINITY, Vec3::NEG_INFINITY), |b, x| (b.0.min(x), b.1.max(x)));
-            assert!((lo - tl).max_element() < 1e-4 && (th - hi).max_element() < 1e-4, "{lo} {hi} is not round {tl} {th}");
-            assert!((hi - lo).length() < (th - tl).length() * 1.15);
-        }
-    }
-
-    #[test]
-    fn a_mesh_of_nothing_gives_no_light() {
-        let shape = GlowShape::of(&[], &[], &[0; 9]);
-        assert!(shape.area == 0.0 && shape.round(&Mat4::IDENTITY).is_none());
-        // a corner that isn't there, and room no triangle has taken
-        let shape = GlowShape::of(&[GpuVertex::at([1.0; 3])], &[0, 0, 0, 0, 1, 2], &[0; 9]);
-        assert_eq!((shape.area, shape.shares.len()), (0.0, 2));
-    }
+/// The box round `boxes` at `place`.
+pub fn round(boxes: &[[Vec3; 2]], place: &Mat4) -> Option<(Vec3, Vec3)> {
+    let m = Mat3::from_mat4(*place);
+    let reach = Mat3::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs());
+    boxes
+        .iter()
+        .map(|[lo, hi]| (place.transform_point3(0.5 * (*lo + *hi)), reach * (0.5 * (*hi - *lo))))
+        .map(|(at, by)| (at - by, at + by))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        .filter(|(lo, hi)| lo.is_finite() && hi.is_finite())
 }

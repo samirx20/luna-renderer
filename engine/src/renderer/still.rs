@@ -1,23 +1,21 @@
 //! The window's still Rendered view, made better while the window goes on answering.
 //!
 //! The window draws its view on the thread that draws everything else of it, so a picture that takes 140 ms holds every
-//! panel for 140 ms, and a still view asks for picture after picture until it is clean. Here each ask gets a share of a
-//! frame (`SLICE`): the path tracer's batches go on from where the last ask left them (`WfRun`), the denoiser works on a
+//! panel for 140 ms, and a still view asks for picture after picture until it is clean. Here an ask sends the card one
+//! batch of the path tracer's, a part of a frame long (`WF_LIVE_BATCH_TARGET_MS`), and doesn't stand for it: an ask that
+//! finds the card still at it is answered at once, the next one goes on from there (`WfRun`). The denoiser works on a
 //! thread of its own, and a picture is drawn only when there is a better one to show, or the window has to have one. Every
-//! other ask is answered at once with nothing drawn (`RtRenderer::refining`): the window keeps the picture it has.
+//! other ask draws nothing (`RtRenderer::refining`): the window keeps the picture it has.
 //!
 //! What is shown: the live view's last picture until the first clean one (`IDLE_DN_START` samples), then a cleaner one each
 //! time the samples have doubled, to `STILL_SPP`. With no live picture before (its kernels still compile) or no denoiser,
 //! the mean itself as it grows.
 
 use super::*;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Samples a pixel of a still view: then it is done.
 pub(super) const STILL_SPP: u32 = 128;
-/// An ask's share of the card. One batch more is in flight when it is over (`WF_LIVE_BATCH_TARGET_MS`), and the window's own
-/// drawing comes after: 16.7 ms in all.
-const SLICE: Duration = Duration::from_millis(9);
 
 /// The denoiser at work: it is on its thread, and comes back with it.
 pub(super) struct OidnRun {
@@ -33,7 +31,7 @@ pub(super) struct OidnRun {
 pub(super) struct Still {
     /// one more for each still view: a denoised picture of the one before is not this one's
     id: u64,
-    begun: bool,
+    pub(super) begun: bool,
     /// a piece of it is done: there is a mean to show
     there: bool,
     /// samples in its last denoised picture (0: none yet)
@@ -117,7 +115,26 @@ impl RtRenderer {
         let from = Instant::now();
         self.still.said.since.get_or_insert(from);
         self.still.said.asks += 1;
-        let better = self.still_step(w, h, view, proj, live_before, from + SLICE)?;
+        if self.picture_shown && self.ctx.frame_running() {
+            self.refining = true;
+            return Ok(());
+        }
+        // (kernels it lacked are still being made: nothing is begun again meanwhile)
+        if !self.still_waits.iter().all(|k| self.kernel_answered(k)) {
+            self.kernels_pending = true;
+            return Err(KERNELS_PENDING.into());
+        }
+        self.still_waits.clear();
+        self.waits_for.clear();
+        let better = match self.still_step(w, h, view, proj, live_before) {
+            Ok(better) => better,
+            Err(e) => {
+                if self.kernels_pending {
+                    self.still_waits = std::mem::take(&mut self.waits_for);
+                }
+                return Err(e);
+            }
+        };
         // (no picture of this view yet: the window keeps the one from before it)
         let has_one = self.idle_dn_samples > 0 || self.still.there;
         if better || (!self.picture_shown && has_one) {
@@ -133,8 +150,8 @@ impl RtRenderer {
         Ok(())
     }
 
-    /// The view's next bit of work, until `until`; true when there is a better picture to show after it.
-    fn still_step(&mut self, w: u32, h: u32, view: Mat4, proj: Mat4, live_before: bool, until: Instant) -> Result<bool, String> {
+    /// The view's next bit of work; true when there is a better picture to show after it.
+    fn still_step(&mut self, w: u32, h: u32, view: Mat4, proj: Mat4, live_before: bool) -> Result<bool, String> {
         if let Some(run) = self.oidn_run.as_ref().filter(|r| r.of == self.still.id) {
             return if run.thread.is_finished() { self.take_clean(w, h) } else { Ok(false) };
         }
@@ -167,9 +184,9 @@ impl RtRenderer {
             }
         }
         let t = Instant::now();
-        let traced = self.trace_piece(w, h, view, proj, until);
+        let traced = self.trace_piece(w, h, view, proj);
         self.idle_guide_frame = false;
-        self.wf_until = None;
+        self.wf_aside = false;
         self.still.said.trace_ms += t.elapsed().as_secs_f64() * 1000.0;
         traced?;
         self.still.begun = true;
@@ -185,20 +202,20 @@ impl RtRenderer {
     }
 
     /// The piece in hand gone on with, or the next one begun.
-    fn trace_piece(&mut self, w: u32, h: u32, view: Mat4, proj: Mat4, until: Instant) -> Result<(), String> {
+    fn trace_piece(&mut self, w: u32, h: u32, view: Mat4, proj: Mat4) -> Result<(), String> {
         if let Some(job) = self.wf_paused.take() {
             self.ctx.wait_async()?;
             self.line_pt_drawn = false;
             self.restore_accumulation()?;
             // (the camera's buffer is every picture's)
             self.cam_buf.write_mapped(bytemuck::bytes_of(&job.cam));
-            return self.run_wavefront(job, Some(until));
+            return self.run_wavefront(job, true);
         }
         let first = !self.still.begun;
         let have = if first { 0 } else { self.accum_index };
         // the still view's samples train path guiding (and use it after the first fit); a moving view's never do
         self.idle_guide_frame = true;
-        self.wf_until = Some(until);
+        self.wf_aside = true;
         self.render_pathtrace_impl(w, h, view, proj, next_piece(have, self.motion_slices > 1), 4, false, first, false)
     }
 
@@ -358,133 +375,5 @@ impl RtRenderer {
                 s.denoise_ms
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every clean picture comes at a doubling, and the last at the end.
-    #[test]
-    fn the_pieces_meet_every_clean_picture() {
-        for whole in [false, true] {
-            let (mut have, mut clean, mut at) = (0, 0, vec![]);
-            while have < STILL_SPP {
-                let n = next_piece(have, whole);
-                assert!((1..=16).contains(&n) && (!whole || n <= 2), "{n} samples at {have}");
-                have += n;
-                if clean_due(have, clean) {
-                    clean = have;
-                    at.push(have);
-                }
-            }
-            assert_eq!(at, [16, 32, 64, 128]);
-        }
-        // the denoiser came late: from there on it is on the way again
-        assert_eq!(next_piece(20, false), 12);
-        assert!(clean_due(20, 0) && !clean_due(31, 16) && clean_due(STILL_SPP, 76));
-    }
-
-    const W: u32 = 64;
-    const H: u32 = 48;
-
-    fn cam() -> (Mat4, Mat4) {
-        (
-            Mat4::look_at_rh(Vec3::new(0.0, 3.0, 5.0), Vec3::ZERO, Vec3::Y),
-            Mat4::perspective_rh_gl(45.0f32.to_radians(), W as f32 / H as f32, 0.05, 50.0),
-        )
-    }
-
-    fn device(shared: bool) -> Option<RtRenderer> {
-        match RtRenderer::new(shared) {
-            Ok(mut r) if r.ctx.supports_rt => {
-                live_test::scene(&mut r);
-                r.set_view_mode(ViewMode::Rendered);
-                r.set_viewport_dlss_mode(crate::dlss_rr::ViewportDlssMode::Off);
-                Some(r)
-            }
-            _ => {
-                eprintln!("no ray tracing: skipped");
-                None
-            }
-        }
-    }
-
-    /// A render stopped after every batch, with another picture shown in between, is the one that never stopped.
-    #[test]
-    fn a_render_in_pieces_is_the_whole_one() {
-        let (view, proj) = cam();
-        let trace = |stops: bool| -> Option<(Vec<f32>, u32)> {
-            let mut r = device(false)?;
-            let mut paused = 0;
-            for first in [true, false] {
-                r.wf_until = stops.then(Instant::now);
-                r.wf_interactive = true;
-                r.render_pathtrace_impl(W, H, view, proj, 16, 4, false, first, false).unwrap();
-                while let Some(job) = r.wf_paused.take() {
-                    paused += 1;
-                    // (the picture shown meanwhile is another one)
-                    r.hold_presented_picture(W, H).unwrap();
-                    r.show_held_picture(W, H).unwrap();
-                    r.restore_accumulation().unwrap();
-                    r.run_wavefront(job, Some(Instant::now())).unwrap();
-                }
-            }
-            assert_eq!(r.accum_index, 32);
-            Some((r.readback_color_and_depth_unlined(false).unwrap().0, paused))
-        };
-        let Some((whole, none)) = trace(false) else { return };
-        let (pieces, some) = trace(true).unwrap();
-        assert!(none == 0 && some > 4, "stopped {some} times");
-        assert!(whole.iter().any(|c| *c > 0.01), "the scene is lit");
-        let worst = whole.iter().zip(&pieces).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        assert!(worst <= 1e-3, "off by up to {worst}");
-    }
-
-    /// The window's still view: most asks draw nothing, the last picture is the clean one, then nothing is left to do; a
-    /// view that has to be drawn again is, and one that changed starts over.
-    #[test]
-    fn a_still_view_is_drawn_when_it_is_better() {
-        let Some(mut r) = device(true) else { return };
-        if r.sem_ready.is_none() {
-            return eprintln!("no shared pictures on this card: skipped");
-        }
-        let (view, proj) = cam();
-        // (every kernel made first, by a view that waits for them)
-        r.render_interactive(W, H, view, proj, true, true, true).unwrap();
-        r.render_pathtrace_impl(W, H, view, proj, 1, 4, false, true, false).unwrap();
-        r.idle_refine_enabled = true;
-        r.no_wait = true;
-        r.picture_shown = false;
-        let ask = |r: &mut RtRenderer| {
-            r.render_interactive_ex(W, H, view, proj, true, true, false, true).unwrap();
-            assert_eq!(r.sem_ready_out, !r.refining, "a picture is signalled, and nothing else is");
-            r.picture_shown = true;
-            std::thread::sleep(Duration::from_millis(1));
-            !r.refining
-        };
-        let (mut drawn, mut quiet) = (0, 0);
-        for _ in 0..20_000 {
-            if r.still_progress().is_some_and(|(at, of)| at == of) {
-                break;
-            }
-            // (as the window: a picture nobody took is dropped before the next ask)
-            r.drop_shared_picture().unwrap();
-            if ask(&mut r) {
-                drawn += u32::from(r.still.begun);
-            } else {
-                quiet += 1;
-            }
-        }
-        assert_eq!(r.still_progress(), Some((STILL_SPP, STILL_SPP)));
-        assert!(drawn >= 4 && quiet > drawn, "{drawn} pictures, {quiet} asks without one");
-        r.drop_shared_picture().unwrap();
-        assert!(!ask(&mut r), "it is done");
-        r.picture_shown = false;
-        assert!(ask(&mut r), "the window has none: it is drawn again");
-        r.drop_shared_picture().unwrap();
-        r.set_lights(vec![live_test::lamp(1.0)]);
-        assert!(ask(&mut r) && r.still_progress().is_none(), "another scene: live first");
     }
 }

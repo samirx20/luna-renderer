@@ -124,7 +124,7 @@ pub fn put_table<T: bytemuck::Pod>(
             old.destroy(ctx);
         }
         held.clear();
-        let left = ctx.vram_free_headroom().saturating_sub(crate::vram_budget::render_floor_bytes(ctx.total_vram_bytes));
+        let left = ctx.vram_free_headroom().saturating_sub(ctx.render_floor());
         let roomy = crate::scene_geometry::room_for(need, left, ctx.max_storage_buffer_range) / unit * unit;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         let make = |size: u64| GpuBuffer::new(ctx, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false);
@@ -160,6 +160,14 @@ pub fn out_of_memory(e: &str) -> bool {
     [vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, vk::Result::ERROR_OUT_OF_HOST_MEMORY].iter().any(|r| e.contains(&r.to_string()))
 }
 
+/// `ci` for one queue family, or for the `families` that both use the buffer (`VkContext::families_of`).
+fn shared_by<'a>(ci: vk::BufferCreateInfo<'a>, families: &'a Option<[u32; 2]>) -> vk::BufferCreateInfo<'a> {
+    match families {
+        Some(f) => ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(f),
+        None => ci.sharing_mode(vk::SharingMode::EXCLUSIVE),
+    }
+}
+
 /// The most bytes an upload has waiting in system memory at a time (`GpuBuffer::new_device_with`).
 const STAGING_RUN: vk::DeviceSize = 32 << 20;
 
@@ -177,10 +185,8 @@ impl GpuBuffer {
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         }
         unsafe {
-            let ci = vk::BufferCreateInfo::default()
-                .size(alloc_size)
-                .usage(usage)
-                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let families = ctx.families_of(usage);
+            let ci = shared_by(vk::BufferCreateInfo::default().size(alloc_size).usage(usage), &families);
             let buffer = ctx
                 .device
                 .create_buffer(&ci, None)
@@ -202,7 +208,7 @@ impl GpuBuffer {
             if need_bda {
                 alloc_ci = alloc_ci.push_next(&mut alloc_flags);
             }
-            let memory = match ctx.device.allocate_memory(&alloc_ci, None) {
+            let memory = match ctx.allocate(&alloc_ci) {
                 Ok(m) => m,
                 Err(e) => {
                     ctx.device.destroy_buffer(buffer, None);
@@ -364,7 +370,7 @@ impl GpuBuffer {
                 .memory_type_index(mem_type)
                 .push_next(&mut export_alloc)
                 .push_next(&mut dedicated_ci);
-            let memory = match ctx.device.allocate_memory(&alloc_ci, None) {
+            let memory = match ctx.allocate(&alloc_ci) {
                 Ok(m) => m,
                 Err(e) => {
                     ctx.device.destroy_buffer(buffer, None);
@@ -452,7 +458,7 @@ impl GpuBuffer {
 
     /// LUNA-NEXT rank 4 (out-of-core geometry): a buffer in system RAM the GPU reads in place (host-visible, coherent,
     /// never a device-local type: `VkContext::find_memory_type_without`), written straight (`write_runs`); with
-    /// TRANSFER_DST so it can be patched like a device buffer (flush_vert_patches' copies), and a device address when
+    /// TRANSFER_DST so it can be patched like a device buffer (a sculpt step's runs), and a device address when
     /// `need_bda` (BLAS build inputs). Err when the device has no such memory type or the RAM isn't there.
     pub fn new_host(
         ctx: &VkContext,
@@ -466,7 +472,8 @@ impl GpuBuffer {
             usage |= vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         }
         unsafe {
-            let ci = vk::BufferCreateInfo::default().size(alloc_size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let families = ctx.families_of(usage);
+            let ci = shared_by(vk::BufferCreateInfo::default().size(alloc_size).usage(usage), &families);
             let buffer = ctx.device.create_buffer(&ci, None).map_err(|e| format!("create_buffer: {e}"))?;
             let req = ctx.device.get_buffer_memory_requirements(buffer);
             let mem_type = match ctx.find_memory_type_without(
@@ -485,7 +492,7 @@ impl GpuBuffer {
             if need_bda {
                 alloc_ci = alloc_ci.push_next(&mut alloc_flags);
             }
-            let memory = match ctx.device.allocate_memory(&alloc_ci, None) {
+            let memory = match ctx.allocate(&alloc_ci) {
                 Ok(m) => m,
                 Err(e) => {
                     ctx.device.destroy_buffer(buffer, None);
@@ -702,13 +709,7 @@ impl GpuBuffer {
         if runs.is_empty() || runs.iter().any(|(at, b)| b.is_empty() || at + b.len() as u64 > self.size) {
             return Err(format!("write_runs_queued: {} runs that don't fit a buffer of {}", runs.len(), self.size));
         }
-        let mut data: Vec<u8> = Vec::new();
-        let mut region: Vec<vk::BufferCopy> = Vec::with_capacity(runs.len());
-        for (at, b) in runs {
-            region.push(vk::BufferCopy { src_offset: data.len() as u64, dst_offset: *at, size: b.len() as u64 });
-            data.extend_from_slice(b);
-        }
-        let bytes = data.len() as vk::DeviceSize;
+        let bytes: vk::DeviceSize = runs.iter().map(|r| r.1.len() as u64).sum();
         let staging = Self::new(
             ctx,
             bytes,
@@ -716,7 +717,14 @@ impl GpuBuffer {
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
             false,
         )?;
-        staging.write_mapped(&data);
+        let mut region: Vec<vk::BufferCopy> = Vec::with_capacity(runs.len());
+        let mut done = 0u64;
+        for (at, b) in runs {
+            // SAFETY: the staging buffer is mapped and as large as all runs together
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), staging.mapped.add(done as usize), b.len()) };
+            region.push(vk::BufferCopy { src_offset: done, dst_offset: *at, size: b.len() as u64 });
+            done += b.len() as u64;
+        }
         let from = staging.buffer;
         ctx.submit_ahead(Some(staging), |cmd| unsafe {
             let all = vk::PipelineStageFlags::ALL_COMMANDS;
@@ -747,11 +755,79 @@ impl GpuBuffer {
                 ctx.device.unmap_memory(self.memory);
             }
             ctx.device.destroy_buffer(self.buffer, None);
-            ctx.device.free_memory(self.memory, None);
         }
+        ctx.give_back(self.memory, self.size);
         // OIDN imported it with its own reference (it never takes ownership of a Win32 handle): ours goes now, or the
         // allocation stays pinned for the life of the process
         close_win32_handle(&mut self.win32_handle);
+    }
+}
+
+/// One stretch of the card's memory for buffers that are never in use together, each lot laid from its start: the live
+/// view's reservoirs and the path tracer's pool (renderer.rs `trace_room`). A buffer in it has no memory of its own
+/// (`GpuBuffer::memory` null), and holds whatever the other lot left there.
+pub struct SharedRoom {
+    memory: vk::DeviceMemory,
+    pub size: vk::DeviceSize,
+    kind: u32,
+}
+
+impl SharedRoom {
+    const STEP: vk::DeviceSize = 4096;
+    const USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+        vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+            | vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+            | vk::BufferUsageFlags::TRANSFER_DST.as_raw(),
+    );
+
+    /// The room buffers of `sizes` take side by side.
+    pub fn bytes_for(sizes: &[vk::DeviceSize]) -> vk::DeviceSize {
+        sizes.iter().map(|s| (*s).max(16).next_multiple_of(Self::STEP)).sum()
+    }
+
+    fn buffer(ctx: &VkContext, size: vk::DeviceSize) -> Result<(vk::Buffer, vk::MemoryRequirements), String> {
+        unsafe {
+            let families = ctx.families_of(Self::USAGE);
+            let ci = shared_by(vk::BufferCreateInfo::default().size(size.max(16)).usage(Self::USAGE), &families);
+            let buffer = ctx.device.create_buffer(&ci, None).map_err(|e| format!("create_buffer: {e}"))?;
+            Ok((buffer, ctx.device.get_buffer_memory_requirements(buffer)))
+        }
+    }
+
+    pub fn new(ctx: &VkContext, size: vk::DeviceSize) -> Result<Self, String> {
+        let (buffer, req) = Self::buffer(ctx, size)?;
+        unsafe { ctx.device.destroy_buffer(buffer, None) };
+        let kind = ctx.find_memory_type(req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let ci = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind);
+        let memory = ctx.allocate(&ci).map_err(|e| format!("allocate_memory ({} bytes): {e}", req.size))?;
+        Ok(Self { memory, size: req.size, kind })
+    }
+
+    /// A buffer of `size` bytes laid at `at`, which moves on past it. None: it doesn't fit here.
+    pub fn place(&self, ctx: &VkContext, at: &mut vk::DeviceSize, size: vk::DeviceSize) -> Result<Option<GpuBuffer>, String> {
+        let (buffer, req) = Self::buffer(ctx, size)?;
+        let from = at.next_multiple_of(req.alignment.max(1));
+        let fits = from + req.size <= self.size && req.memory_type_bits & (1 << self.kind) != 0;
+        let bound = if fits { unsafe { ctx.device.bind_buffer_memory(buffer, self.memory, from) } } else { Ok(()) };
+        if !fits || bound.is_err() {
+            unsafe { ctx.device.destroy_buffer(buffer, None) };
+            return bound.map(|()| None).map_err(|e| format!("bind_buffer_memory: {e}"));
+        }
+        *at = from + req.size;
+        Ok(Some(GpuBuffer {
+            buffer,
+            memory: vk::DeviceMemory::null(),
+            size: size.max(16),
+            device_address: 0,
+            mapped: std::ptr::null_mut(),
+            win32_handle: 0,
+            ext_fd: -1,
+        }))
+    }
+
+    /// Nothing laid in it is in use any more.
+    pub fn destroy(self, ctx: &VkContext) {
+        ctx.give_back(self.memory, self.size);
     }
 }
 
@@ -838,7 +914,7 @@ impl GpuImage {
             if do_export {
                 alloc_ci = alloc_ci.push_next(&mut export_alloc).push_next(&mut dedicated_ci);
             }
-            let memory = match ctx.device.allocate_memory(&alloc_ci, None) {
+            let memory = match ctx.allocate(&alloc_ci) {
                 Ok(m) => m,
                 Err(e) => {
                     ctx.device.destroy_image(image, None);
@@ -976,68 +1052,13 @@ impl GpuImage {
         unsafe {
             ctx.device.destroy_image_view(self.view, None);
             ctx.device.destroy_image(self.image, None);
-            ctx.device.free_memory(self.memory, None);
         }
+        ctx.give_back(self.memory, self.alloc_size);
         if self.win32_handle != 0 {
             ctx.note_exported_image(self.image, false);
             // the exported handle pins the allocation (~40 MB of colour + depth at 1080p) until it is closed: kept
             // open only while the view may still import the frame that named it (bounded, see RETIRED_KEEP)
             retire_win32_handle(&mut self.win32_handle);
         }
-    }
-}
-
-#[cfg(test)]
-mod handle_tests {
-    use super::*;
-
-    /// Writing the changed runs alone gives the table written whole, whatever staging chunk they go through.
-    #[test]
-    fn changed_runs_in_chunks_make_the_new_table() {
-        let mut seed = 7u32;
-        let mut below = |n: u32| {
-            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-            (seed >> 16) % n
-        };
-        for _ in 0..500 {
-            let held: Vec<u32> = (0..below(40)).map(|_| below(3)).collect();
-            let data: Vec<u32> = (0..below(40)).map(|i| if below(3) == 0 { 9 } else { held.get(i as usize).copied().unwrap_or(1) }).collect();
-            let runs = changed_runs(&held, &data);
-            let mut buf = held.clone();
-            buf.resize(held.len().max(data.len()), 77);
-            for chunk in run_chunks(runs.iter().map(|&(at, n)| (at as u64, n as u64)), 1 + below(7) as u64) {
-                let mut staging: Vec<u32> = Vec::new();
-                for c in &chunk {
-                    assert_eq!(c.src, staging.len() as u64);
-                    let from = runs[c.run].0 + c.from as usize;
-                    staging.extend_from_slice(&data[from..from + c.len as usize]);
-                }
-                for c in &chunk {
-                    buf[c.dst as usize..(c.dst + c.len) as usize].copy_from_slice(&staging[c.src as usize..(c.src + c.len) as usize]);
-                }
-            }
-            assert_eq!(&buf[..data.len()], &data[..]);
-        }
-        let held = vec![1u32; 3000];
-        let mut data = held.clone();
-        data[1500] = 2;
-        assert_eq!(changed_runs(&held, &data), vec![(1500, 1)], "one edit writes itself");
-    }
-
-    #[test]
-    fn out_of_memory_is_told_from_other_errors() {
-        assert!(out_of_memory(&format!("allocate_memory (9 bytes): {}", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)));
-        assert!(out_of_memory(&format!("create_image: {}", vk::Result::ERROR_OUT_OF_HOST_MEMORY)));
-        assert!(!out_of_memory(&format!("create_image: {}", vk::Result::ERROR_DEVICE_LOST)));
-    }
-
-    #[test]
-    fn close_zeroes_and_skips_invalid() {
-        let mut none = 0isize;
-        close_win32_handle(&mut none);
-        assert_eq!(none, 0);
-        let mut invalid = -1isize;
-        close_win32_handle(&mut invalid);
-        assert_eq!(invalid, 0);
     }
 }

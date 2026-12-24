@@ -356,7 +356,7 @@ float3 svmHsvToRgb(float3 hsv) {
 // Cycles svm_node_blackbody: Rec.709 blackbody colour normalised to luminance 1, clamped >= 0, into the working
 // space (Wave 16: was Tanner Helland's sRGB fit ^2.2, un-normalised, so 1500 K read ~3x too dim and off-hue).
 float3 svmBlackbody(float kelvin) {
-    return toWorkingSpace(blackbodyChromaRec709(kelvin));
+    return blackbodyChromaRec709(kelvin);
 }
 
 float3 svmRotateEuler(float3 v, float3 euler) {
@@ -367,6 +367,8 @@ float3 svmRotateEuler(float3 v, float3 euler) {
     v = float3(v.x * cy + v.z * sy, v.y, -v.x * sy + v.z * cy);
     return float3(v.x * cz - v.y * sz, v.x * sz + v.y * cz, v.z);
 }
+
+#include "svm_more.slang"
 
 float svmWave(float3 p, uint mode, float scale, float distortion, float detail, float detailScale, float detailRoughness, float phase) {
     uint waveType = mode & 3u;
@@ -503,6 +505,29 @@ static float gSvmExportVal = 0.0;
 // surface program computed (world space), (0, 0, 0) = none authored (the coat follows the surface tangent). Reset by
 // evaluateMaterial before the surface program runs.
 static float3 gSvmCoatTangent = float3(0.0, 0.0, 0.0);
+#if SVM_MORE
+// The Principled's inputs few graphs feed (SET_BSDF slots 24 to 27), w or y 1 where one does: Specular Tint, Anisotropic
+// Rotation (turns), Thin Film Thickness (nm) and Coat Normal (world space). Reset with the coat's tangent.
+static float4 gSvmSpecTint = float4(0.0, 0.0, 0.0, 0.0);
+static float2 gSvmAnisoTurn = float2(0.0, 0.0);
+static float2 gSvmThinFilm = float2(0.0, 0.0);
+static float4 gSvmCoatNormal = float4(0.0, 0.0, 0.0, 0.0);
+#endif
+#if SVM_RARE
+// Blender's Ray Portal BSDF (SET_BSDF slots 21 to 23): where a ray that meets the surface goes on from and which way (world
+// space; w 0 = as it came), and its colour with its share of the surface in w. Reset with the coat's tangent.
+static float4 gSvmPortalPos = float4(0.0, 0.0, 0.0, 0.0);
+static float4 gSvmPortalDir = float4(0.0, 0.0, 0.0, 0.0);
+static float4 gSvmPortal = float4(0.0, 0.0, 0.0, 0.0);
+
+// The ray that goes on through the portal: from beside the surface where the place is the point hit (as Cycles, 1e-9 m2).
+void svmPortalRay(HitSurface hit, float3 rayDir, out float3 origin, out float3 dir) {
+    dir = gSvmPortalDir.w > 0.0 ? gSvmPortalDir.xyz : rayDir;
+    float3 to = gSvmPortalPos.xyz - hit.pos;
+    origin = (gSvmPortalPos.w > 0.0 && dot(to, to) > 1e-9)
+        ? gSvmPortalPos.xyz : offsetRay(hit.pos, dot(dir, hit.geomNormal) >= 0.0 ? hit.geomNormal : -hit.geomNormal);
+}
+#endif
 
 // Compute tangent-space/world-space hit normal & run SVM bytecode cleanly
 float4 svmRunGraph(
@@ -566,7 +591,7 @@ float4 svmRunGraph(
                 if (subOp == 0u) res0 = float4(hit.uv, 0.0, 1.0);
                 else if (subOp == 1u) res0 = float4(hit.localPos, 1.0);
                 else if (subOp == 2u) res0 = float4(hit.localPos * 0.5 + 0.5, 1.0);
-                else if (subOp == 3u) res0 = float4(hit.shadeNormal, 0.0);
+                else if (subOp == 3u) res0 = float4(svmNormalToObject(gInstances[hit.instanceIdx], hit.shadeNormal), 0.0);
                 else if (subOp == 4u) res0 = float4(hit.pos, 1.0);
                 else if (subOp == 5u) res0 = float4(-worldRayDir, 0.0);
                 else if (subOp == 7u) res0 = float4(hit.uv1, 0.0, 1.0);
@@ -584,11 +609,11 @@ float4 svmRunGraph(
                 uint vtype = uint(round(d0.w));
                 if (vtype == 1u) {
                     // Texture inverse mapping: invScale * rotateInv(v - loc)
-                    v = svmRotateEuler((v - d0.xyz), -d1.xyz) / max(abs(d2.xyz), float3(1e-5));
+                    v = svmSafeDiv3(svmRotateEulerBack(v - d0.xyz, d1.xyz), d2.xyz);
                 } else if (vtype == 2u) {
                     v = svmRotateEuler(v * d2.xyz, d1.xyz);
                 } else if (vtype == 3u) {
-                    v = normalize(svmRotateEuler(v / max(abs(d2.xyz), float3(1e-5)), d1.xyz));
+                    v = svmSafeNormalize(svmRotateEuler(svmSafeDiv3(v, d2.xyz), d1.xyz));
                 } else {
                     v = svmRotateEuler(v * d2.xyz, d1.xyz) + d0.xyz;
                 }
@@ -797,7 +822,7 @@ float4 svmRunGraph(
                 else if (subOp == 2u) outV = a * b;
                 else if (subOp == 3u) outV = (abs(b) > 1e-7) ? (a / b) : 0.0;
                 else if (subOp == 4u) outV = a * b + c;
-                else if (subOp == 5u) outV = (a > 0.0) ? pow(a, b) : 0.0;
+                else if (subOp == 5u) outV = svmPow(a, b);
                 else if (subOp == 6u) outV = (a > 1e-7 && b > 1e-7 && abs(b - 1.0) > 1e-5) ? (log(a) / log(b)) : 0.0;
                 else if (subOp == 7u) outV = sqrt(max(a, 0.0));
                 else if (subOp == 8u) outV = abs(a);
@@ -806,7 +831,7 @@ float4 svmRunGraph(
                 else if (subOp == 11u) outV = (a < b) ? 1.0 : 0.0;
                 else if (subOp == 12u) outV = (a > b) ? 1.0 : 0.0;
                 else if (subOp == 13u) outV = (a > 0.0) ? 1.0 : ((a < 0.0) ? -1.0 : 0.0);
-                else if (subOp == 14u) outV = round(a);
+                else if (subOp == 14u) outV = floor(a + 0.5);
                 else if (subOp == 15u) outV = floor(a);
                 else if (subOp == 16u) outV = ceil(a);
                 else if (subOp == 17u) outV = frac(a);
@@ -814,12 +839,13 @@ float4 svmRunGraph(
                 else if (subOp == 19u) outV = sin(a);
                 else if (subOp == 20u) outV = cos(a);
                 else if (subOp == 21u) outV = tan(a);
-                else if (subOp == 22u) {
-                    float h = max(c, 1e-5);
-                    float u = max(h - abs(a - b), 0.0) / h;
-                    outV = min(a, b) - u * u * h * 0.25;
-                } else if (subOp == 23u) outV = exp(clamp(a, -40.0, 40.0));
+                else if (subOp == 22u) outV = svmSmoothMin(a, b, c);
+                else if (subOp == 23u) outV = exp(clamp(a, -40.0, 40.0));
+#if SVM_MORE
+                else outV = svmMathMore(subOp, a, b, c);
+#else
                 else outV = a;
+#endif
                 if (ins.p0.w > 0.5) outV = saturate(outV);
                 res0 = float4(outV, outV, outV, 1.0);
                 break;
@@ -851,6 +877,11 @@ float4 svmRunGraph(
                 else if (subOp == 18u) ov = tan(a);
                 else if (subOp == 19u) ov = ceil(a);
                 else if (subOp == 20u) ov = a - b * floor(a / max(abs(b), float3(1e-6)) * sign(b + 1e-12));
+#if SVM_MORE
+                else ov = svmVectorMathMore(subOp, a, b, (r3 < SVM_REG_COUNT) ? reg[r3].xyz : gSvmData[dataOff].xyz, s);
+#else
+                else ov = a;
+#endif
                 if (subOp >= 5u && subOp <= 7u) ov = float3(os, os, os);
                 res0 = float4(ov, 1.0);
                 res1 = float4(os, os, os, 1.0);
@@ -873,7 +904,7 @@ float4 svmRunGraph(
                 break;
             }
             case SVM_MIX_COLOR: {
-                float fac = saturate((r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p1.x);
+                float3 fac = float3(saturate((r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p1.x));
                 float3 a = (r1 < SVM_REG_COUNT) ? reg[r1].rgb : ins.p0.rgb;
                 float3 b = (r2 < SVM_REG_COUNT) ? reg[r2].rgb : float3(ins.p0.w, ins.p1.y, ins.p1.z);
                 float3 blended = b;
@@ -896,6 +927,7 @@ float4 svmRunGraph(
                 } else if (subOp == 9u) blended = a - b;
                 else if (subOp == 10u) blended = a / max(b, float3(1e-4));
                 else if (subOp == 11u) blended = abs(a - b);
+                else if (r0 < SVM_REG_COUNT) fac = saturate(reg[r0].xyz);  // 12: each axis by its own share
                 float3 o = lerp(a, blended, fac);
                 if (ins.p1.w > 0.5) o = clamp(o, float3(0.0), float3(1.0));
                 res0 = float4(o, 1.0);
@@ -928,7 +960,7 @@ float4 svmRunGraph(
                     float f = saturate((r1 < SVM_REG_COUNT) ? reg[r1].x : ins.p1.x);
                     c = lerp(c, float3(1.0) - c, f);
                 } else {
-                    float bw = luma709(c); // node graphs work on linear Rec.709 input colours
+                    float bw = luma(c); // node graphs work on linear Rec.709 input colours
                     c = float3(bw, bw, bw);
                 }
                 res0 = float4(c, 1.0);
@@ -1113,6 +1145,30 @@ float4 svmRunGraph(
                     else if (subOp == 18u) subsurfColor = clamp(val.rgb, float3(0.0), float3(1.0));
                     else if (subOp == 19u) aniso = clamp(val.x, -1.0, 1.0);
                     else if (subOp == 20u) gSvmCoatTangent = val.xyz;
+#if SVM_MORE
+                    else if (subOp == 24u) gSvmSpecTint = float4(max(val.rgb, float3(0.0)), 1.0);
+                    else if (subOp == 25u) gSvmAnisoTurn = float2(val.x, 1.0);
+                    else if (subOp == 26u) gSvmThinFilm = float2(max(val.x, 0.0), 1.0);
+                    else if (subOp == 27u) {
+                        float l = length(val.xyz);
+                        gSvmCoatNormal = l > 1e-4 ? float4(val.xyz / l, 1.0) : float4(0.0);
+                    }
+#endif
+#if SVM_RARE
+                    else if (subOp == 21u) gSvmPortalPos = float4(val.xyz, 1.0);
+                    else if (subOp == 22u) {
+                        float l = length(val.xyz);
+                        gSvmPortalDir = l > 0.0 ? float4(val.xyz / l, 1.0) : float4(0.0);
+                    } else if (subOp == 23u) {
+                        // the mix's factor (p1.x where nothing is wired), from the other side where the portal is shader A
+                        float share = saturate((r1 < SVM_REG_COUNT) ? reg[r1].x : ins.p1.x);
+                        if (ins.p1.y > 0.5) share = 1.0 - share;
+                        gSvmPortal = float4(max(val.rgb, float3(0.0)), share);
+#ifdef LUNA_RASTER
+                        opacity *= 1.0 - share;  // no ray to send on: see-through, as Blender's Material view has it
+#endif
+                    }
+#endif
                 }
                 res0 = (r0 < SVM_REG_COUNT) ? reg[r0] : ins.p0;
                 break;
@@ -1258,8 +1314,17 @@ float4 svmRunGraph(
 #endif
                 break;
             }
-            default:
+            default: {
+#if SVM_MORE
+                uint wired = (r0 < SVM_REG_COUNT ? 1u : 0u) | (r1 < SVM_REG_COUNT ? 2u : 0u)
+                           | (r2 < SVM_REG_COUNT ? 4u : 0u) | (r3 < SVM_REG_COUNT ? 8u : 0u);
+                res0 = svmMore(ins, hit, worldRayDir, wired, reg[min(r0, SVM_REG_COUNT - 1u)], reg[min(r1, SVM_REG_COUNT - 1u)],
+                               reg[min(r2, SVM_REG_COUNT - 1u)], reg[min(r3, SVM_REG_COUNT - 1u)], res1);
+#else
+                res0 = float4(0.0, 0.0, 0.0, 1.0);
+#endif
                 break;
+            }
         }
 
         if (dst0 < SVM_REG_COUNT) reg[dst0] = res0;
@@ -1468,9 +1533,15 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
             }
             case SVM_TEX_COORD: {
                 if (subOp == 0u) { v0 = float4(hit.uv, 0.0, 1.0); t0 = float4(gSvmBumpUvT, 0.0, 0.0); b0 = float4(gSvmBumpUvB, 0.0, 0.0); }
-                else if (subOp == 1u) { v0 = float4(hit.localPos, 1.0); t0 = float4(T, 0.0); b0 = float4(B, 0.0); }
-                else if (subOp == 2u) { v0 = float4(hit.localPos * 0.5 + 0.5, 1.0); t0 = float4(T * 0.5, 0.0); b0 = float4(B * 0.5, 0.0); }
-                else if (subOp == 3u) v0 = float4(hit.shadeNormal, 0.0);
+                else if (subOp == 1u || subOp == 2u) {
+                    // a metre along T or B in the item's own space: it may be turned and scaled
+                    GpuInstance inst = gInstances[hit.instanceIdx];
+                    float k = subOp == 1u ? 1.0 : 0.5;
+                    v0 = float4(hit.localPos * k + (1.0 - k), 1.0);
+                    t0 = float4(instWorldToObjectDir(inst, T) * k, 0.0);
+                    b0 = float4(instWorldToObjectDir(inst, B) * k, 0.0);
+                }
+                else if (subOp == 3u) v0 = float4(svmNormalToObject(gInstances[hit.instanceIdx], hit.shadeNormal), 0.0);
                 else if (subOp == 4u) { v0 = float4(hit.pos, 1.0); t0 = float4(T, 0.0); b0 = float4(B, 0.0); }
                 else if (subOp == 5u) v0 = float4(hit.incoming, 0.0);
                 else if (subOp == 7u) v0 = float4(hit.uv1, 0.0, 1.0);
@@ -1487,10 +1558,10 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 float4 d2 = gSvmData[dataOff + 2u];
                 uint vtype = uint(round(d0.w));
                 if (vtype == 1u) {
-                    float3 is = 1.0 / max(abs(d2.xyz), float3(1e-5));
-                    v = svmRotateEuler((v - d0.xyz), -d1.xyz) * is;
-                    dt = svmRotateEuler(dt, -d1.xyz) * is;
-                    db = svmRotateEuler(db, -d1.xyz) * is;
+                    float3 is = svmSafeDiv3(float3(1.0), d2.xyz);
+                    v = svmRotateEulerBack(v - d0.xyz, d1.xyz) * is;
+                    dt = svmRotateEulerBack(dt, d1.xyz) * is;
+                    db = svmRotateEulerBack(db, d1.xyz) * is;
                 } else if (vtype == 2u) {
                     v = svmRotateEuler(v * d2.xyz, d1.xyz);
                     dt = svmRotateEuler(dt * d2.xyz, d1.xyz);
@@ -1629,6 +1700,8 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                     if (a > 0.0) {
                         o = pow(a, b);
                         d = b * pow(a, b - 1.0) * da + o * log(a) * db;
+                    } else {
+                        return false;  // a whole power of a number below 0: finite differences
                     }
                 }
                 else if (subOp == 7u) { o = sqrt(max(a, 0.0)); d = (a > 1e-8) ? da * (0.5 / o) : float2(0.0); }
@@ -1757,52 +1830,3 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
     return haveOut;
 }
 #endif  // RT_ENABLE_BUMP
-
-float3 evalSvmBumpNormal(HitSurface hit, float3 worldRayDir, float3 baseN, uint bumpStart, uint bumpCount, bool interactive) {
-    if (interactive && length(hit.pos - gCam.camPosNear.xyz) > 35.0) return baseN;
-    float3 T, B;
-    buildOnb(baseN, T, B);
-    float eps = 0.015;
-    float dummyS = 0.0;
-    float3 dummyV = float3(0.0);
-
-    float h0 = 0.0;
-    float htVal = 0.0;
-    float hbVal = 0.0;
-    float str = 0.0;
-    float dist = 0.02;
-
-    [loop]
-    for (uint tap = 0u; tap < 3u; ++tap) {
-        HitSurface hTap = hit;
-        if (tap == 1u) {
-            hTap.pos += T * eps;
-            hTap.localPos += T * eps;
-            hTap.uv += float2(eps, 0.0);
-        } else if (tap == 2u) {
-            hTap.pos += B * eps;
-            hTap.localPos += B * eps;
-            hTap.uv += float2(0.0, eps);
-        }
-        float4 o = svmRunGraph(hTap, worldRayDir, bumpStart, bumpCount, interactive,
-            dummyV, dummyS, dummyS, dummyS, dummyS, dummyV, dummyS, dummyS, dummyS, dummyS, dummyV, dummyS, dummyS, dummyS, dummyV, dummyS, dummyS, dummyV, dummyS, dummyV, dummyS, false, false);
-        if (tap == 0u) {
-            h0 = o.x;
-            str = clamp(o.y, 0.0, 8.0);
-            dist = max(o.z, 0.02);
-            if (str < 1e-5) return baseN;
-        } else if (tap == 1u) {
-            htVal = o.x;
-        } else {
-            hbVal = o.x;
-        }
-    }
-
-    float dT = (htVal - h0) / eps;
-    float dB = (hbVal - h0) / eps;
-    float3 Np = normalize(baseN - (T * dT + B * dB) * dist);
-    float3 N = (str <= 1.0) ? normalize(lerp(baseN, Np, str))
-                            : normalize(baseN - (T * dT + B * dB) * (str * dist));
-    if (dot(N, hit.geomNormal) < 0.0) N = hit.geomNormal;
-    return N;
-}

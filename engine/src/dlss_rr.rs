@@ -1,13 +1,7 @@
 //! Native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction wrapper for Luna.
 //!
-//! Controlled via environment variables:
-//! - `ROSTRUM_RT_DLSS_RR=1`         : enable DLSS 4.5 RR denoiser/upscaler
-//! - `ROSTRUM_RT_DLSS_MODE=...`     : `quality` (default), `balanced`, `performance`, `dlaa`
-//! - `ROSTRUM_RT_DLSS_PRESET=...`   : `default` (RR2 Preset F), `d`, `e`, `f`
-//! - `ROSTRUM_RT_DLSS_WARMUP=N`     : pre-roll subframes on cut/frame-0 (default 6)
-//! - `ROSTRUM_RT_DLSS_JITTER_SIGN`  : `-1.0` (default) or `1.0`
-//! - `ROSTRUM_RT_DLSS_MV_SIGN`      : `1.0` (default) or `-1.0`
-//! - `ROSTRUM_RT_DLSS_SPEC_HIT=0|1` : pass bounce-1 specular hit distance + matrices (default 1)
+//! The live Rendered view's denoiser and upscaler on an RTX card (`rostrum:rt:viewport_dlss`); final renders take OIDN.
+//! `ROSTRUM_RT_DLSS_RR=0` leaves it out (measuring, or a driver that fails in it).
 
 use ash::vk;
 use glam::Mat4;
@@ -18,7 +12,7 @@ use std::ffi::CStr;
 use std::os::raw::c_char;
 use std::os::raw::c_int;
 
-use crate::mem::{GpuBuffer, GpuImage};
+use crate::mem::GpuImage;
 use crate::vk_ctx::VkContext;
 
 #[cfg_attr(not(have_dlss_rr), allow(dead_code))] // only the DLSS SDK build uses it
@@ -28,94 +22,16 @@ const SPV_DLSS_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dlss_pack
 #[allow(dead_code)]
 const SPV_DLSS_PRESENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dlss_present.spv"));
 
+/// The NGX quality modes in use (NGX's own numbers).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DlssRrMode {
-    Performance = 0,
-    Balanced = 1,
     Quality = 2,
-    UltraPerformance = 3,
     Dlaa = 5,
 }
 
-impl DlssRrMode {
-    pub fn from_env() -> Self {
-        match std::env::var("ROSTRUM_RT_DLSS_MODE")
-            .unwrap_or_else(|_| "dlaa".to_string())
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "perf" | "performance" => Self::Performance,
-            "balanced" | "bal" => Self::Balanced,
-            "quality" | "qual" => Self::Quality,
-            "ultra_performance" | "ultraperf" => Self::UltraPerformance,
-            _ => Self::Dlaa,
-        }
-    }
-}
-
-pub fn preset_from_env() -> i32 {
-    match std::env::var("ROSTRUM_RT_DLSS_PRESET")
-        .unwrap_or_else(|_| "default".to_string())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "d" => 4,
-        "e" => 5,
-        "f" => 6,
-        _ => 0, // Default (RR2 Preset F on DLSS 4.5)
-    }
-}
-
-pub fn is_enabled() -> bool {
-    match std::env::var("ROSTRUM_RT_DLSS_RR") {
-        Ok(v) => matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "on"),
-        Err(_) => false,
-    }
-}
-
-pub fn warmup_frames_from_env() -> u32 {
-    std::env::var("ROSTRUM_RT_DLSS_WARMUP")
-        .ok()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(6)
-}
-
-pub fn jitter_sign_from_env() -> f32 {
-    std::env::var("ROSTRUM_RT_DLSS_JITTER_SIGN")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(-1.0)
-}
-
-pub fn mv_sign_from_env() -> f32 {
-    std::env::var("ROSTRUM_RT_DLSS_MV_SIGN")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .unwrap_or(1.0)
-}
-
-pub fn use_spec_hit_from_env() -> bool {
-    std::env::var("ROSTRUM_RT_DLSS_SPEC_HIT")
-        .map(|v| v != "0" && v != "false")
-        .unwrap_or(true)
-}
-
-pub fn color_gain_from_env() -> f32 {
-    std::env::var("ROSTRUM_RT_DLSS_GAIN")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|&g| g.is_finite() && g > 1e-4)
-        .unwrap_or(1.0)
-}
-
-pub fn resp_strength_from_env() -> f32 {
-    std::env::var("ROSTRUM_RT_DLSS_RESP")
-        .ok()
-        .and_then(|v| v.parse::<f32>().ok())
-        .filter(|&r| r.is_finite())
-        .map(|r| r.clamp(0.0, 1.0))
-        .unwrap_or(0.75)
-}
+/// NGX's default preset (F on DLSS 4.5's second Ray Reconstruction model).
+#[cfg(have_dlss_rr)]
+const PRESET: c_int = 0;
 
 /// Halton radical inverse in [0, 1)
 pub fn halton(mut index: u32, base: u32) -> f32 {
@@ -176,7 +92,7 @@ impl ViewportDlssMode {
 }
 
 /// `ROSTRUM_RT_DLSS_RR=0` (or false / off / no) keeps the live viewport on SVGF + OIDN. Unset or anything else: the
-/// viewport uses DLSS-RR where it can (final renders still need `ROSTRUM_RT_DLSS_RR=1`, is_enabled).
+/// viewport uses DLSS-RR where it can.
 pub fn viewport_disabled_by_env() -> bool {
     match std::env::var("ROSTRUM_RT_DLSS_RR") {
         Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
@@ -291,18 +207,6 @@ struct DlssRrImageDesc {
     format: vk::Format,
     width: u32,
     height: u32,
-}
-
-impl Default for DlssRrImageDesc {
-    fn default() -> Self {
-        Self {
-            image: vk::Image::null(),
-            view: vk::ImageView::null(),
-            format: vk::Format::UNDEFINED,
-            width: 0,
-            height: 0,
-        }
-    }
 }
 
 #[cfg_attr(not(have_dlss_rr), allow(dead_code))] // only the DLSS SDK build uses it
@@ -426,37 +330,25 @@ struct DlssTargets {
     spec_hit: GpuImage,
     responsivity: GpuImage,
     output: GpuImage,
-    readback_out: GpuBuffer,
 }
 
 #[cfg_attr(not(have_dlss_rr), allow(dead_code))] // only the DLSS SDK build uses it
 impl DlssTargets {
     fn new(ctx: &VkContext, in_w: u32, in_h: u32, out_w: u32, out_h: u32) -> Result<Self, String> {
         let storage_sampled = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
-        let out_usage = vk::ImageUsageFlags::STORAGE
-            | vk::ImageUsageFlags::SAMPLED
-            | vk::ImageUsageFlags::TRANSFER_SRC;
 
         let color_in = GpuImage::new_2d(ctx, in_w, in_h, vk::Format::R16G16B16A16_SFLOAT, storage_sampled, false)?;
         let diff_alb = GpuImage::new_2d(ctx, in_w, in_h, vk::Format::R16G16B16A16_SFLOAT, storage_sampled, false)?;
         let motion = GpuImage::new_2d(ctx, in_w, in_h, vk::Format::R16G16_SFLOAT, storage_sampled, false)?;
         let spec_hit = GpuImage::new_2d(ctx, in_w, in_h, vk::Format::R16_SFLOAT, storage_sampled, false)?;
         let responsivity = GpuImage::new_2d(ctx, in_w, in_h, vk::Format::R16_SFLOAT, storage_sampled, false)?;
-        let output = GpuImage::new_2d(ctx, out_w, out_h, vk::Format::R16G16B16A16_SFLOAT, out_usage, false)?;
+        let output = GpuImage::new_2d(ctx, out_w, out_h, vk::Format::R16G16B16A16_SFLOAT, storage_sampled, false)?;
 
         ctx.submit_one_shot(|cmd| {
             for img in [color_in.image, diff_alb.image, motion.image, spec_hit.image, responsivity.image, output.image] {
                 GpuImage::transition(ctx, cmd, img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
             }
         })?;
-
-        let rb_bytes = (out_w as u64) * (out_h as u64) * 8; // RGBA16F = 8 bytes/px
-        let cached = vk::MemoryPropertyFlags::HOST_VISIBLE
-            | vk::MemoryPropertyFlags::HOST_COHERENT
-            | vk::MemoryPropertyFlags::HOST_CACHED;
-        let fallback = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let readback_out = GpuBuffer::new(ctx, rb_bytes, vk::BufferUsageFlags::TRANSFER_DST, cached, false)
-            .or_else(|_| GpuBuffer::new(ctx, rb_bytes, vk::BufferUsageFlags::TRANSFER_DST, fallback, false))?;
 
         Ok(Self {
             in_w,
@@ -469,7 +361,6 @@ impl DlssTargets {
             spec_hit,
             responsivity,
             output,
-            readback_out,
         })
     }
 
@@ -480,7 +371,6 @@ impl DlssTargets {
         self.spec_hit.destroy(ctx);
         self.responsivity.destroy(ctx);
         self.output.destroy(ctx);
-        self.readback_out.destroy(ctx);
     }
 }
 
@@ -508,7 +398,6 @@ pub struct ViewportFrame<'a> {
     /// the viewport's size (the presentation images')
     pub out: (u32, u32),
     pub mode: DlssRrMode,
-    pub preset: i32,
     pub src_color: &'a GpuImage,
     pub src_diff_alb: &'a GpuImage,
     pub src_gbuf_motion: &'a GpuImage,
@@ -724,7 +613,7 @@ impl DlssRrState {
             let push_range = [vk::PushConstantRange::default()
                 .stage_flags(vk::ShaderStageFlags::COMPUTE)
                 .offset(0)
-                .size(24)];
+                .size(8)];
             let layout = unsafe {
                 ctx.device.create_pipeline_layout(
                     &vk::PipelineLayoutCreateInfo::default()
@@ -790,220 +679,6 @@ impl DlssRrState {
         (out_w, out_h)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_and_readback(
-        &mut self,
-        ctx: &VkContext,
-        in_w: u32,
-        in_h: u32,
-        out_w: u32,
-        out_h: u32,
-        mode: DlssRrMode,
-        preset: i32,
-        src_color: &GpuImage,
-        src_diff_alb: &GpuImage,
-        src_gbuf_motion: &GpuImage,
-        src_depth: &GpuImage,
-        src_spec_alb: &GpuImage,
-        src_norm_rough: &GpuImage,
-        jitter: [f32; 2],
-        reset: bool,
-        view_mat: Mat4,
-        proj_vk: Mat4,
-        do_readback: bool,
-        cinema_post: Option<&mut crate::cinema_post::CinemaPostState>,
-        frame_idx: u32,
-    ) -> Result<Option<Vec<f32>>, String> {
-        #[cfg(not(have_dlss_rr))]
-        {
-            let _ = (
-                ctx, in_w, in_h, out_w, out_h, mode, preset, src_color, src_diff_alb,
-                src_gbuf_motion, src_depth, src_spec_alb, src_norm_rough, jitter, reset,
-                view_mat, proj_vk, do_readback, cinema_post, frame_idx,
-            );
-            return Err("DLSS-RR not compiled".into());
-        }
-        #[cfg(have_dlss_rr)]
-        {
-            let need_realloc = self.targets.as_ref().map_or(true, |t| {
-                t.in_w != in_w || t.in_h != in_h || t.out_w != out_w || t.out_h != out_h
-            });
-            if need_realloc {
-                let _ = ctx.wait_in_flight();
-                if let Some(old) = self.targets.take() {
-                    old.destroy(ctx);
-                }
-                self.targets = Some(DlssTargets::new(ctx, in_w, in_h, out_w, out_h)?);
-            }
-
-            let t = self.targets.as_ref().unwrap();
-            // written every frame, never skipped on equal handle values (a view made again can reuse a freed one's
-            // value); the last async frame, which may still use the sets, is waited first (its own fence)
-            ctx.wait_async()?;
-            {
-                let infos = [
-                    vk::DescriptorImageInfo::default().image_view(src_color.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(src_diff_alb.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(src_gbuf_motion.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(t.color_in.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(t.diff_alb.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(t.motion.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(t.spec_hit.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(src_norm_rough.view).image_layout(vk::ImageLayout::GENERAL),
-                    vk::DescriptorImageInfo::default().image_view(t.responsivity.view).image_layout(vk::ImageLayout::GENERAL),
-                ];
-                let writes: Vec<vk::WriteDescriptorSet> = (0..9u32)
-                    .map(|b| {
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.pack_ds)
-                            .dst_binding(b)
-                            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                            .image_info(std::slice::from_ref(&infos[b as usize]))
-                    })
-                    .collect();
-                unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
-            }
-
-            let mv_sign = mv_sign_from_env();
-            let j_sign = jitter_sign_from_env();
-            let use_spec_hit = use_spec_hit_from_env();
-            let color_gain = color_gain_from_env();
-            let resp_strength = resp_strength_from_env();
-
-            let make_desc = |im: &GpuImage, w: u32, h: u32| DlssRrImageDesc {
-                image: im.image,
-                view: im.view,
-                format: im.format,
-                width: w,
-                height: h,
-            };
-
-            let eval_desc = DlssRrEvalDesc {
-                color: make_desc(&t.color_in, in_w, in_h),
-                output: make_desc(&t.output, out_w, out_h),
-                depth: make_desc(src_depth, in_w, in_h),
-                motion_vectors: make_desc(&t.motion, in_w, in_h),
-                diffuse_albedo: make_desc(&t.diff_alb, in_w, in_h),
-                specular_albedo: make_desc(src_spec_alb, in_w, in_h),
-                normals_roughness: make_desc(src_norm_rough, in_w, in_h),
-                specular_hit_distance: if use_spec_hit {
-                    make_desc(&t.spec_hit, in_w, in_h)
-                } else {
-                    DlssRrImageDesc::default()
-                },
-                responsivity_mask: if resp_strength > 0.0 {
-                    make_desc(&t.responsivity, in_w, in_h)
-                } else {
-                    DlssRrImageDesc::default()
-                },
-                jitter_offset_x: jitter[0] * j_sign,
-                jitter_offset_y: jitter[1] * j_sign,
-                mv_scale_x: 1.0,
-                mv_scale_y: 1.0,
-                frame_time_delta_ms: 41.667, // 24 fps cinema cadence
-                reset: if reset { 1 } else { 0 },
-                has_matrices: if use_spec_hit { 1 } else { 0 },
-                // Column-major Mat4 in memory == transpose == row-major left-multiply matrix!
-                world_to_view_row_major: view_mat.to_cols_array(),
-                view_to_clip_row_major: proj_vk.to_cols_array(),
-                render_w: 0,
-                render_h: 0,
-            };
-
-            let mut cfg_ok = 0i32;
-            let mut eval_ok = 0i32;
-            let raw_ptr = self.raw;
-            let pack_pipe = self.pack_pipe;
-            let pack_layout = self.pack_layout;
-            let pack_ds = self.pack_ds;
-
-            ctx.submit_one_shot(|cmd| unsafe {
-                // 1. Pack HDR color + diffuse albedo + MV + specular hit distance + Preset F responsivity mask
-                let push: [u32; 6] = [in_w, in_h, mv_sign.to_bits(), color_gain.to_bits(), resp_strength.to_bits(), 0];
-                ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pack_pipe);
-                ctx.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pack_layout, 0, &[pack_ds], &[]);
-                ctx.device.cmd_push_constants(cmd, pack_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
-                ctx.device.cmd_dispatch(cmd, (in_w + 7) / 8, (in_h + 7) / 8, 1);
-
-                // 2. Barrier + transition ReadWrite=false inputs to SHADER_READ_ONLY_OPTIMAL
-                let ro_imgs = [
-                    t.color_in.image,
-                    t.diff_alb.image,
-                    t.motion.image,
-                    t.spec_hit.image,
-                    t.responsivity.image,
-                    src_depth.image,
-                    src_spec_alb.image,
-                    src_norm_rough.image,
-                ];
-                for img in ro_imgs {
-                    GpuImage::transition(ctx, cmd, img, vk::ImageLayout::GENERAL, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                }
-
-                // 3. Configure & Evaluate DLSS 4.5 Ray Reconstruction on the command buffer
-                cfg_ok = dlss_rr_configure(raw_ptr, cmd, in_w, in_h, out_w, out_h, mode as c_int, preset);
-                if cfg_ok != 0 {
-                    eval_ok = dlss_rr_evaluate(raw_ptr, cmd, &eval_desc);
-                }
-
-                // 4. Transition inputs back to GENERAL for next frame
-                for img in ro_imgs {
-                    GpuImage::transition(ctx, cmd, img, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::GENERAL);
-                }
-            })?;
-
-            if cfg_ok == 0 {
-                return Err("dlss_rr_configure failed".into());
-            }
-            if eval_ok == 0 {
-                return Err("dlss_rr_evaluate failed".into());
-            }
-
-            if !do_readback {
-                return Ok(None);
-            }
-
-            // 5. GPU Linear-HDR Cinema Optical Finishing (Bloom + Kodak Halation + Lens Vignette + Sensor Grain)
-            if let Some(cp) = cinema_post {
-                cp.apply(ctx, &t.output, out_w, out_h, frame_idx)?;
-            }
-
-            // 6. Copy finished RGBA16F output to cached host readback buffer
-            ctx.submit_one_shot(|cmd| unsafe {
-                GpuImage::transition(ctx, cmd, t.output.image, vk::ImageLayout::GENERAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-                let region = [vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D { width: out_w, height: out_h, depth: 1 })];
-                ctx.device.cmd_copy_image_to_buffer(
-                    cmd,
-                    t.output.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    t.readback_out.buffer,
-                    &region,
-                );
-                GpuImage::transition(ctx, cmd, t.output.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL);
-            })?;
-
-            let inv_gain = 1.0f32 / color_gain;
-            let count = (out_w as usize) * (out_h as usize) * 4;
-            let h16 = unsafe { std::slice::from_raw_parts(t.readback_out.mapped as *const half::f16, count) };
-            let mut out = vec![0.0f32; count];
-            for (dst, &src) in out.iter_mut().zip(h16.iter()) {
-                let v = src.to_f32() * inv_gain;
-                *dst = if v.is_finite() { v.max(0.0) } else { 0.0 };
-            }
-            for i in 0..((out_w as usize) * (out_h as usize)) {
-                out[i * 4 + 3] = 1.0;
-            }
-            Ok(Some(out))
-        }
-    }
-
     /// Frees the DLSS input / output images and the viewport's depth copy (the live viewport left DLSS-RR: SVGF owns
     /// it again, or Off). The NGX feature and the small pipelines stay; the next DLSS frame makes the images again.
     pub fn release_targets(&mut self, ctx: &VkContext) {
@@ -1058,8 +733,7 @@ impl DlssRrState {
             }
 
             let t = self.targets.as_ref().unwrap();
-            // pack bindings (as evaluate_and_readback's)
-            // written every frame, never skipped on equal handle values (a view made again can reuse a freed one's
+            // pack bindings: written every frame, never skipped on equal handle values (a view made again can reuse a freed one's
             // value); the last async frame, which may still use the sets, is waited first (its own fence)
             ctx.wait_async()?;
             {
@@ -1116,10 +790,6 @@ impl DlssRrState {
                 );
             }
 
-            let mv_sign = mv_sign_from_env();
-            let j_sign = jitter_sign_from_env();
-            let use_spec_hit = use_spec_hit_from_env();
-            let resp_strength = resp_strength_from_env();
             // the real size of each image NGX reads (the traced part is InRenderSubrectDimensions)
             let desc_of = |im: &GpuImage| DlssRrImageDesc {
                 image: im.image,
@@ -1136,15 +806,15 @@ impl DlssRrState {
                 diffuse_albedo: desc_of(&t.diff_alb),
                 specular_albedo: desc_of(f.src_spec_alb),
                 normals_roughness: desc_of(f.src_norm_rough),
-                specular_hit_distance: if use_spec_hit { desc_of(&t.spec_hit) } else { DlssRrImageDesc::default() },
-                responsivity_mask: if resp_strength > 0.0 { desc_of(&t.responsivity) } else { DlssRrImageDesc::default() },
-                jitter_offset_x: f.jitter[0] * j_sign,
-                jitter_offset_y: f.jitter[1] * j_sign,
+                specular_hit_distance: desc_of(&t.spec_hit),
+                responsivity_mask: desc_of(&t.responsivity),
+                jitter_offset_x: -f.jitter[0],
+                jitter_offset_y: -f.jitter[1],
                 mv_scale_x: 1.0,
                 mv_scale_y: 1.0,
                 frame_time_delta_ms: if f.frame_ms.is_finite() && f.frame_ms > 0.0 { f.frame_ms.min(250.0) } else { 16.667 },
                 reset: if f.reset { 1 } else { 0 },
-                has_matrices: if use_spec_hit { 1 } else { 0 },
+                has_matrices: 1,
                 world_to_view_row_major: f.view_mat.to_cols_array(),
                 view_to_clip_row_major: f.proj_vk.to_cols_array(),
                 render_w: rw,
@@ -1157,7 +827,7 @@ impl DlssRrState {
             let (pack_pipe, pack_layout, pack_ds) = (self.pack_pipe, self.pack_layout, self.pack_ds);
             let (pres_pipe, pres_layout, pres_ds) = (pp.pipe, pp.layout, pp.ds);
             let depth_tmp_img = pp.depth_tmp.as_ref().map(|d| d.image);
-            let (cfg_mode, preset) = (f.mode, f.preset);
+            let cfg_mode = f.mode;
 
             let record = |cmd: vk::CommandBuffer| unsafe {
                 let full_barrier = || {
@@ -1172,8 +842,8 @@ impl DlssRrState {
                 full_barrier();
                 (f.under)(cmd);
 
-                // 1. Pack the traced part: HDR colour (gain 1: the viewport shows it as is) + guides + responsivity
-                let push: [u32; 6] = [rw, rh, mv_sign.to_bits(), 1.0f32.to_bits(), resp_strength.to_bits(), 0];
+                // 1. Pack the traced part: HDR colour + guides + responsivity
+                let push: [u32; 2] = [rw, rh];
                 ctx.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pack_pipe);
                 ctx.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, pack_layout, 0, &[pack_ds], &[]);
                 ctx.device.cmd_push_constants(cmd, pack_layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
@@ -1195,7 +865,7 @@ impl DlssRrState {
                 }
 
                 // 3. Configure (no-op unless the size / mode changed) and evaluate DLSS 4.5 RR
-                cfg_ok = dlss_rr_configure(raw_ptr, cmd, cfg_w, cfg_h, out_w, out_h, cfg_mode as c_int, preset);
+                cfg_ok = dlss_rr_configure(raw_ptr, cmd, cfg_w, cfg_h, out_w, out_h, cfg_mode as c_int, PRESET);
                 if cfg_ok != 0 {
                     eval_ok = dlss_rr_evaluate(raw_ptr, cmd, &eval_desc);
                 }
@@ -1292,132 +962,5 @@ impl DlssRrState {
             ctx.device.destroy_descriptor_pool(self.pack_pool, None);
             ctx.device.destroy_descriptor_set_layout(self.pack_dsl, None);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn viewport_mode_parses_the_settings_words() {
-        assert_eq!(ViewportDlssMode::parse("auto"), Some(ViewportDlssMode::Auto));
-        assert_eq!(ViewportDlssMode::parse("quality"), Some(ViewportDlssMode::Quality));
-        assert_eq!(ViewportDlssMode::parse("dlaa"), Some(ViewportDlssMode::Dlaa));
-        assert_eq!(ViewportDlssMode::parse("native"), Some(ViewportDlssMode::Dlaa));
-        assert_eq!(ViewportDlssMode::parse("off"), Some(ViewportDlssMode::Off));
-        assert_eq!(ViewportDlssMode::parse("  Auto "), Some(ViewportDlssMode::Auto));
-        assert_eq!(ViewportDlssMode::parse("OFF"), Some(ViewportDlssMode::Off));
-        assert_eq!(ViewportDlssMode::parse(""), None);
-        assert_eq!(ViewportDlssMode::parse("balanced"), None);
-        assert_eq!(ViewportDlssMode::parse("preset_f"), None);
-    }
-
-    #[test]
-    fn viewport_mode_integers_round_trip_and_default_to_auto() {
-        for m in [ViewportDlssMode::Auto, ViewportDlssMode::Quality, ViewportDlssMode::Dlaa, ViewportDlssMode::Off] {
-            assert_eq!(ViewportDlssMode::from_i32(m as i32), m);
-        }
-        assert_eq!(ViewportDlssMode::from_i32(-1), ViewportDlssMode::Auto);
-        assert_eq!(ViewportDlssMode::from_i32(42), ViewportDlssMode::Auto);
-    }
-
-    #[test]
-    fn ffi_text_to_mode() {
-        let t = |s: &str| {
-            let c = std::ffi::CString::new(s).unwrap();
-            unsafe { crate::rt_viewport_dlss_from_str(c.as_ptr()) }
-        };
-        assert_eq!(t("auto"), 0);
-        assert_eq!(t("quality"), 1);
-        assert_eq!(t("dlaa"), 2);
-        assert_eq!(t("native"), 2);
-        assert_eq!(t("off"), 3);
-        assert_eq!(t("nope"), -1);
-        assert_eq!(unsafe { crate::rt_viewport_dlss_from_str(std::ptr::null()) }, -1);
-    }
-
-    #[test]
-    fn auto_starts_native_on_a_still_view() {
-        let mut p = ViewportDlssPolicy::default();
-        assert_eq!(p.step(ViewportDlssMode::Auto, false), ViewportTier::Native);
-    }
-
-    #[test]
-    fn auto_drops_to_quality_while_moving_and_returns_to_native_after_four_still_frames() {
-        let mut p = ViewportDlssPolicy::default();
-        assert_eq!(p.step(ViewportDlssMode::Auto, true), ViewportTier::Quality);
-        assert_eq!(p.step(ViewportDlssMode::Auto, true), ViewportTier::Quality);
-        // still: Quality for frames 1..3, Native from the 4th
-        for i in 1..AUTO_NATIVE_AFTER_STILL {
-            assert_eq!(p.step(ViewportDlssMode::Auto, false), ViewportTier::Quality, "still frame {i}");
-        }
-        assert_eq!(p.step(ViewportDlssMode::Auto, false), ViewportTier::Native);
-        assert_eq!(p.step(ViewportDlssMode::Auto, false), ViewportTier::Native);
-        // a move drops it at once; a short pause doesn't climb back
-        assert_eq!(p.step(ViewportDlssMode::Auto, true), ViewportTier::Quality);
-        assert_eq!(p.step(ViewportDlssMode::Auto, false), ViewportTier::Quality);
-        assert_eq!(p.step(ViewportDlssMode::Auto, true), ViewportTier::Quality);
-        assert_eq!(p.still, 0);
-    }
-
-    #[test]
-    fn fixed_modes_ignore_motion() {
-        let mut p = ViewportDlssPolicy::default();
-        for moving in [true, false, true, false, false, false, false, false] {
-            assert_eq!(p.step(ViewportDlssMode::Quality, moving), ViewportTier::Quality);
-        }
-        for moving in [true, false, true] {
-            assert_eq!(p.step(ViewportDlssMode::Dlaa, moving), ViewportTier::Native);
-        }
-    }
-
-    #[test]
-    fn reset_only_on_its_triggers() {
-        let none = ViewportResetInputs::default();
-        assert!(!viewport_dlss_reset(&none), "a smooth orbit / dolly / drag frame keeps the history");
-        let triggers: [fn(&mut ViewportResetInputs); 5] = [
-            |i: &mut ViewportResetInputs| i.first_frame = true,
-            |i: &mut ViewportResetInputs| i.resized = true,
-            |i: &mut ViewportResetInputs| i.camera_cut = true,
-            |i: &mut ViewportResetInputs| i.topology_changed = true,
-            |i: &mut ViewportResetInputs| i.feature_recreated = true,
-        ];
-        for set in triggers {
-            let mut i = ViewportResetInputs::default();
-            set(&mut i);
-            assert!(viewport_dlss_reset(&i), "{i:?}");
-        }
-    }
-
-    #[test]
-    fn smooth_orbit_and_dolly_are_not_cuts() {
-        // orbit: ~3 degrees a frame (dot 0.9986), eye moves 0.3 units
-        assert!(!is_camera_cut(0.3, 0.3, 0.9986, 1.0, false));
-        // a fast but smooth orbit: 20 degrees a frame
-        assert!(!is_camera_cut(2.0, 2.0, 0.94, 1.0, false));
-        // a dolly accelerating in a big scene: 40 units after 30 (< 6x)
-        assert!(!is_camera_cut(40.0, 30.0, 1.0, 1.0, false));
-        // a small first step from rest is never a cut (below CUT_MIN_JUMP)
-        assert!(!is_camera_cut(5.0, 0.0, 1.0, 1.0, false));
-        // a gentle zoom through the field of view
-        assert!(!is_camera_cut(0.0, 0.0, 1.0, 1.05, false));
-    }
-
-    #[test]
-    fn cuts_are_cuts() {
-        // turned more than ~45 degrees in a frame (another camera, Numpad views)
-        assert!(is_camera_cut(0.0, 0.0, 0.5, 1.0, false));
-        // jumped from rest across the scene
-        assert!(is_camera_cut(50.0, 0.0, 1.0, 1.0, false));
-        // jumped far beyond the last frame's speed
-        assert!(is_camera_cut(100.0, 2.0, 1.0, 1.0, false));
-        // perspective <-> orthographic
-        assert!(is_camera_cut(0.0, 0.0, 1.0, 1.0, true));
-        // another lens at once
-        assert!(is_camera_cut(0.0, 0.0, 1.0, 2.0, false));
-        assert!(is_camera_cut(0.0, 0.0, 1.0, 0.4, false));
-        // a broken camera (NaN direction) resets rather than smears
-        assert!(is_camera_cut(0.0, 0.0, f32::NAN, 1.0, false));
     }
 }

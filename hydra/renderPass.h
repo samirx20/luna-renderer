@@ -1,5 +1,6 @@
 #pragma once
 
+#include <pxr/base/gf/matrix3d.h>
 #include <pxr/base/gf/matrix4f.h>
 #include <pxr/base/gf/vec3d.h>
 #include <pxr/base/vt/dictionary.h>
@@ -19,6 +20,7 @@
 
 #include "material_table.h"
 #include "rostrum_rt_ffi.h"
+#include "sent_volumes.h"
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -40,17 +42,15 @@ struct RtFileStamp {
 };
 RtFileStamp RtStampOf(std::string const &path);
 
-// Sculpt fast path (RtWriteMeshRows -> rt_update_mesh_verts): what each mesh's engine copy holds. `version` =
-// the geomVersion uploaded; `base` / `cursor` = the mesh's rowsBase then and how many of its rowsDirty entries
-// were already in that upload; `vertexCount` / `plain` = the upload was m.vertices one-to-one (no camera dicing,
-// no displacement), so a welded vertex index is the engine's vertex index. Set by every upload.
+// What each mesh's engine copy is, for its next moves (rt_move_mesh_verts): `vertexCount` / `plain` = the upload was
+// m.vertices one-to-one (no camera dicing, no displacement), so a welded vertex index is the engine's vertex index. Set by
+// every upload.
 struct MeshRowsSync {
-    uint32_t version = 0;
-    uint32_t base = 0;
-    size_t cursor = 0;
     size_t vertexCount = 0;
     bool plain = false;
     bool displaced = false;  // ... and displaced: another look may be another surface
+    // ... by vectors of the world's: the object's turn and size then, for turned it is another surface too
+    std::optional<GfMatrix3d> worldMove;
 };
 // A clay as the engine holds it (clay_pool.h): the pool and its version, and all else it was sent with. The same but
 // for the version: only the pool's changed runs go (rt_patch_mesh).
@@ -66,11 +66,11 @@ struct ClaySync {
     static constexpr uint32_t kAll = UINT32_MAX;
     uint32_t vSent = kAll, iSent = kAll;
     bool Whole() const { return vSent == kAll && iSent == kAll; }
-    bool SameLook(ClaySync const &o) const
-    {
-        return surface == o.surface && material == o.material && flags == o.flags && color == o.color &&
-               primvars == o.primvars;
-    }
+    // the drag it draws the clay in (Surface::Carry::key; 0: none), and whether the card moves the vertices or they are sent
+    uint64_t carry = 0;
+    bool cardCarries = false;
+    bool SameShape(ClaySync const &o) const { return surface == o.surface && primvars == o.primvars; }
+    bool SameLook(ClaySync const &o) const { return material == o.material && flags == o.flags && color == o.color; }
 };
 // What the engine holds of each mesh of the scene: its id, and the versions it was last sent with (none: not sent,
 // or to be sent again). One entry a mesh, in RtScene::meshes' order, so _SyncScene walks the two side by side: a
@@ -87,6 +87,7 @@ struct MeshSync {
     uint64_t rig = 0;   // RtRig::key of the rig it is drawn from (0: as sent)
     uint64_t grab = 0;  // RtGrab::key of the drag it was given (0: none), and whether any of its vertices moves with it
     bool grabbed = false;
+    uint64_t slide = 0;  // RtSlide::key of what it wears that goes with a drag (0: nothing)
     void Resend() { geom.reset(); xform.reset(); }
 };
 
@@ -126,6 +127,8 @@ public:
     bool MovingReady();
     // core's rostrum:rt:say_memory: what is held of the scene here, and by the engine, in the log (MEMORY.md)
     bool SayMemory(std::string const &at);
+    // core's rostrum:rt:stream_ram_most: the most RAM the streamed textures' levels may take
+    bool StreamRamMost(uint64_t bytes);
     // False while strands or triangles this engine needs are to be read again (_Sync): the host draws once more.
     bool IsConverged() const override { return !_arraysMissing; }
 
@@ -155,8 +158,12 @@ private:
     // Releases (rt_release_textures) every owned texture no user references and forgets its cache entries.
     void _ReleaseUnusedTextures();
     void _ObjectsUnder(pxr::SdfPathVector const &paths, std::vector<uint32_t> *objects, std::vector<RtHiddenPlace> *places) const;
+    // The pictures being painted on (held_pictures.h): what changed of each since the last frame sent to its texture.
+    void _SendHeldPictures();
     // A cached picture (texture, light texture, dome HDRI) changed on disk: marks its users for a re-sync.
     void _CheckTextureFiles();
+    int32_t _AskedViewMode() const;  // the live view's rostrum:rt:view_mode (RT_VIEW_*), or -1: none, or a final render
+    bool _DrawsUnlit() const;        // Solid or Wireframe: no light of the scene is read
 
     HdRostrumRTDelegate *_delegate = nullptr;
     RtRenderer *_rt = nullptr;
@@ -193,7 +200,10 @@ private:
     void _SyncRigs(RtScene &scene);
     std::map<SdfPath, uint32_t> _grabSync;  // the drags the engine was given (RtScene::grabs), and the version of each one's move
     void _SyncGrabs(RtScene &scene);
+    std::map<SdfPath, uint32_t> _slideSync;  // RtScene::slides the same way
+    void _SyncSlides(RtScene &scene);
     bool _arraysMissing = false;
+    bool _clayPartly = false;  // a clay the engine has in part, or not at all yet (rostrum:rt:clay_shares, clay_waits)
     // Whether this render dices Catmull-Clark meshes by its settings, and whether the last one that did had a camera and a
     // size to dice for: the cages let go (RtMeshData::goneCage) are read again before the next.
     bool _MayDice() const;
@@ -213,7 +223,7 @@ private:
     struct FloatHeightImage {
         int width = 0;
         int height = 0;
-        std::vector<float> pixels;
+        std::vector<float> pixels;  // a height a pixel; a vector displacement's: all its reds, greens, then blues
     };
     std::map<std::string, FloatHeightImage> _heightCache;
     // Texture caches: (path, sRGB) / path -> the bindless id and the file stamp it was loaded from (RtFileStamp; a
@@ -221,7 +231,9 @@ private:
     struct TexEntry {
         uint32_t id = RT_TEX_NONE;
         RtFileStamp stamp;
+        uint64_t held = 0;  // the held picture's version it shows (held_pictures.h); 0: the file's
     };
+    uint64_t _heldSerial = 0;  // rostrum_held::Pictures::Serial at the last look
     std::map<std::pair<std::string, bool>, TexEntry> _texCache;
     std::map<std::string, TexEntry> _lightTexCache;  // M3 light emission / gobo images
     std::map<std::string, uint32_t> _iesTexCache;     // M3 IES profile grids
@@ -249,12 +261,17 @@ private:
     uint32_t _syncedMatVer = 0;
     uint32_t _syncedLightVer = 0;
     std::string _syncedDomeFile;
+    uint32_t _syncedSolid = 0;  // RtScene::solidVersion the engine's meshes are coloured by
     std::string _syncedStudio;  // the viewport's studio last synced: its strength and picture ("" = a scene dome)
-    uint64_t _syncedVolHash = 0;
+    rostrum_volumes::SentVolumes<uint32_t> _sentVols;  // Core's dense grids last sent (rostrum:rt:volumes_meta / _voxels)
+    std::vector<float> _sentMeshVols;                  // ... and the records of the meshes that are volumes, sent with them
+    std::vector<uint32_t> _sentMeshVox;                // ... and their cells
     // adaptive dicing's per-mesh triangle cap (RtSubdivCamera::TriangleBudget of the free VRAM at the first final
     // render), held so the diced-mesh cache keys stay put while the free memory moves; 0 = not measured yet
     size_t _diceTriBudget = 0;
-    uint64_t _syncedNvdbHash = 0;  // the NanoVDB volumes last sent (rostrum:rt:nanovdb_meta / _bytes), 0 = none
+    rostrum_volumes::SentParts _sentNvdb;  // the NanoVDB grids last sent (rostrum:rt:nanovdb_parts / _at)
+    VtArray<float> _sentNvdbMeta;          // ... their volumes' records (rostrum:rt:nanovdb_meta)
+    VtArray<unsigned char> _sentNvdbMaps;  // ... and where the grids lie in the world (rostrum:rt:nanovdb_maps)
     // rostrum:decals:* as last sent to Luna (rt_set_raster_decals: Raster and the path tracer), and the mesh count
     // their targets saw
     std::array<VtValue, 6> _decalSettings;

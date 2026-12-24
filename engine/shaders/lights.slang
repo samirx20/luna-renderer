@@ -37,7 +37,7 @@ float3 domeUvToDir(float2 uv) {
     return normalize(float3(c * dr.x + s * dr.z, dr.y, -s * dr.x + c * dr.z));
 }
 
-// Dome radiance at an equirect UV, in the working space (exact UsdLux intensity: 1.0 = HDR values directly).
+// Dome radiance at an equirect UV (exact UsdLux intensity: 1.0 = HDR values directly).
 float3 evalDomeUv(float2 uv) {
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
     if (furnace) return float3(1.0, 1.0, 1.0);
@@ -52,7 +52,7 @@ float3 evalDomeUv(float2 uv) {
         if (texH > 0.0) uv.y = clamp(uv.y, 0.5 / texH, 1.0 - 0.5 / texH);
         col *= gDomeTex.SampleLevel(uv, 0.0).rgb;
     }
-    return max(toWorkingSpace(max(col, float3(0.0))), float3(0.0));
+    return max(col, float3(0.0));
 }
 
 float3 evalDome(float3 dir) {
@@ -598,9 +598,9 @@ bool emissiveMeshSamplePoint(GpuLight l, float2 u, out float3 sampleP, out float
 float3 emissiveMeshRadiance(GpuLight l, float2 uv, uint matId) {
     GpuMaterial mat = gMaterials[matId];
     if (mat.texIds1.x != TEX_NONE) {
-        return toWorkingSpace(max(sampleSparseTex(mat.texIds1.x, uv, 0.0).rgb, float3(0.0))) * l.dirIntensity.w;
+        return max(sampleSparseTex(mat.texIds1.x, uv, 0.0).rgb, float3(0.0)) * l.dirIntensity.w;
     }
-    return toWorkingSpace(l.colorArea.rgb) * l.dirIntensity.w;
+    return l.colorArea.rgb * l.dirIntensity.w;
 }
 
 // Sample a specific analytic or emissive-triangle light index at world point `P`
@@ -608,7 +608,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
     ls = (LightSample)0;
     GpuLight l = gLights[lightIdx];
     uint ltype = asuint(l.posType.w);
-    float3 Lcol = toWorkingSpace(l.colorArea.rgb);
+    float3 Lcol = l.colorArea.rgb;
     float intensity = l.dirIntensity.w;
     uint lflags = uint(l.extra.z + 0.5);
     bool normalizeArea = (lflags & 1u) != 0u;
@@ -683,7 +683,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         float3 texRgb = lightTexRgb(l, luv);
         ls.dir = dir;
         ls.dist = dist;
-        ls.radiance = toWorkingSpace(l.colorArea.rgb * texRgb) * (rad * spreadFactor * iesFactor(l, -dir));
+        ls.radiance = (l.colorArea.rgb * texRgb) * (rad * spreadFactor * iesFactor(l, -dir));
         ls.pdf = usedSolidAngle ? (1.0 / max(solidAngle, 1e-8)) : (dist2 * max(texDens, 1e-8) / max(area * cosL, 1e-8));
         ls.lightPos = sampleP;
         ls.lightNormal = lNorm;
@@ -775,7 +775,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         float rad = normalizeArea ? (intensity / area) : intensity;
         ls.dir = dir;
         ls.dist = dist;
-        ls.radiance = toWorkingSpace(l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, -dir));
+        ls.radiance = (l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, -dir));
         ls.pdf = dist2 * max(areaPdfScale, 1e-8) / max(area * cosL, 1e-8);
         ls.lightPos = sampleP;
         ls.lightNormal = lNorm;
@@ -822,7 +822,7 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
             if (ltype == LIGHT_SPOT) shaping *= spotGoboRgb(l, -dir);
             ls.dir = dir;
             ls.dist = dist;
-            ls.radiance = toWorkingSpace(l.colorArea.rgb * shaping) * rad;
+            ls.radiance = (l.colorArea.rgb * shaping) * rad;
             ls.pdf = 1.0 / max(omega, 1e-8);
             ls.lightPos = P + dir * dist;
             ls.lightNormal = normalize(ls.lightPos - center);
@@ -869,7 +869,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
         uint lflags = uint(l.extra.z + 0.5);
         bool normalizeArea = (lflags & 1u) != 0u;
         float intensity = l.dirIntensity.w;
-        float3 Lcol = toWorkingSpace(l.colorArea.rgb);
+        float3 Lcol = l.colorArea.rgb;
 
         if (ltype == LIGHT_RECT) {
             float3 lNorm = normalize(l.dirIntensity.xyz);
@@ -892,7 +892,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
                 hitLightIdx = i;
                 float rad = normalizeArea ? (intensity / area) : intensity;
                 float2 luv = float2(u / max(W, 1e-8) + 0.5, v / max(H, 1e-8) + 0.5);
-                radiance = toWorkingSpace(l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, dir));
+                radiance = (l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, dir));
                 if (l.texIes.y != 0u) {
                     lightPdf = (t * t) * max(lightTexDensity(l.texIes.y, luv), 1e-8) / max(area * cosL, 1e-8);
                 } else {
@@ -918,7 +918,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
                 hitLightIdx = i;
                 float rad = normalizeArea ? (intensity / area) : intensity;
                 float2 luv = float2(dot(p, l.tangentWidth.xyz), dot(p, l.bitangentHeight.xyz)) / max(2.0 * R, 1e-8) + 0.5;
-                radiance = toWorkingSpace(l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, dir));
+                radiance = (l.colorArea.rgb * lightTexRgb(l, luv)) * (rad * spreadFactor * iesFactor(l, dir));
                 float areaPdfScale = (l.texIes.y != 0u)
                     ? (lightTexDensity(l.texIes.y, luv) * area / max(4.0 * R * R, 1e-8))
                     : 1.0;
@@ -954,7 +954,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
             float rad = normalizeArea ? (intensity / max(surfaceArea, 1e-8)) : intensity;
             float3 shaping = float3(spotFactor * iesFactor(l, dir));
             if (ltype == LIGHT_SPOT) shaping *= spotGoboRgb(l, dir);
-            radiance = toWorkingSpace(l.colorArea.rgb * shaping) * rad;
+            radiance = (l.colorArea.rgb * shaping) * rad;
             lightPdf = 1.0 / max(omega, 1e-8);
         }
     }
@@ -982,7 +982,7 @@ bool evalDistantLightHit(uint lightIdx, float3 dir, uint hideFlags, out float3 r
     float3 toSun = normalize(-l.dirIntensity.xyz);
     if (dot(dir, toSun) < cosMax) return false;
     float omega = max(TWO_PI * (1.0 - cosMax), 1e-8);
-    radiance = toWorkingSpace(l.colorArea.rgb) * (l.dirIntensity.w / omega);
+    radiance = l.colorArea.rgb * (l.dirIntensity.w / omega);
     solidAnglePdf = 1.0 / omega;
     return any(radiance > 0.0);
 }

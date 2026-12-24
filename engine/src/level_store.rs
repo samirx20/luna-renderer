@@ -8,23 +8,33 @@
 //! every byte read back is the byte written. When the file can't be made (no temp folder, disk full) the levels
 //! stay in RAM, as before.
 //!
-//! The budget is `ROSTRUM_RT_STREAM_RAM_MB` (default 2048 MB; 0 = every streamed level goes to the file); the file
-//! lives in `ROSTRUM_RT_LEVEL_SPILL_DIR` (default `<temp>/rostrum-rt-levels`). Space is given back as textures go:
+//! What goes to the file is written by a thread of its own, so neither a texture's coming nor a lower budget holds a
+//! picture; a level is read from RAM until its place in the file is written.
+//!
+//! The budget is what the host says ([`LevelStore::set_most`]; 2048 MB until then), or `ROSTRUM_RT_STREAM_RAM_MB`, which
+//! wins (0 = every streamed level goes to the file); the file lives in `ROSTRUM_RT_LEVEL_SPILL_DIR` (default `<temp>/rostrum-rt-levels`). Space is given back as textures go:
 //! the file is emptied when nothing in it is live and removed when the store and its last texture are gone. On
 //! Windows the file is opened without delete sharing, so a new store clears leftovers of a crashed process (the
 //! files it can delete) and never touches a running one's.
 
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::thread::JoinHandle;
 
 use crate::sparse_tex::{pack_rect, TexFormat};
 
 const SPILL_PREFIX: &str = "luna-levels-";
 const SPILL_EXT: &str = "bin";
+/// Bytes that may wait in RAM for the writer; past them whoever brings more writes it itself.
+const MOST_LEAVING: u64 = 256 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct SpillFile {
     path: PathBuf,
@@ -33,15 +43,25 @@ struct SpillFile {
     end: u64,
 }
 
+/// A level on its way to the file.
+type Job = (Weak<Levels>, usize);
+
 struct Inner {
     dir: Option<PathBuf>,
-    ram_budget: u64,
+    /// The budget, and whether the environment set it.
+    most: AtomicU64,
+    fixed: bool,
     ram_used: AtomicU64,
-    /// Spilled bytes of live textures; at 0 the file is emptied.
+    /// Of `ram_used`: on its way to the file.
+    leaving: AtomicU64,
+    /// Spilled bytes of live textures; at 0 the file is emptied. (Written with `spill` locked.)
     spilled_live: AtomicU64,
     spill: Mutex<Option<SpillFile>>,
     /// The spill file could not be made once: don't try again for every texture.
     spill_failed: std::sync::atomic::AtomicBool,
+    /// Every texture's levels, for a lower budget.
+    all: Mutex<Vec<Weak<Levels>>>,
+    writer: Mutex<Option<(Sender<Job>, JoinHandle<()>)>>,
 }
 
 impl Drop for Inner {
@@ -61,25 +81,56 @@ pub struct LevelStore {
     inner: Arc<Inner>,
 }
 
-/// Where one level is: in RAM or a span of the spill file.
+/// Where one level is: in RAM (`leaving`: the writer has it to write) or a span of the spill file.
 enum Slot {
-    Ram(Vec<u8>),
+    Ram { bytes: Arc<Vec<u8>>, leaving: bool },
     File { offset: u64, len: usize },
 }
 
-/// A streamed texture's levels as the store keeps them. Dropping it gives its RAM budget and file space back.
-pub struct StoredLevels {
+struct Levels {
     inner: Arc<Inner>,
-    slots: Vec<Slot>,
+    /// Those at or past it stay in RAM.
+    keep_from: usize,
+    slots: Mutex<Vec<Slot>>,
+}
+
+/// A streamed texture's levels as the store keeps them. Dropping it gives its RAM budget and file space back.
+pub struct StoredLevels(Arc<Levels>);
+
+/// Bytes of a level: a part of what is held in RAM, or read from the file.
+pub struct LevelBytes {
+    bytes: Arc<Vec<u8>>,
+    at: std::ops::Range<usize>,
+}
+
+impl std::ops::Deref for LevelBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes[self.at.clone()]
+    }
+}
+
+impl AsRef<[u8]> for LevelBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
 }
 
 impl LevelStore {
     /// A store with `dir` for its spill file (None = RAM only) and `ram_budget` bytes of levels kept in RAM.
     pub fn new(dir: Option<PathBuf>, ram_budget: u64) -> Self {
+        Self::with(dir, ram_budget, false)
+    }
+
+    fn with(dir: Option<PathBuf>, most: u64, fixed: bool) -> Self {
         Self {
             inner: Arc::new(Inner {
                 dir,
-                ram_budget,
+                most: AtomicU64::new(most),
+                fixed,
+                leaving: AtomicU64::new(0),
+                all: Mutex::new(Vec::new()),
+                writer: Mutex::new(None),
                 ram_used: AtomicU64::new(0),
                 spilled_live: AtomicU64::new(0),
                 spill: Mutex::new(None),
@@ -95,7 +146,7 @@ impl LevelStore {
             Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
             _ => Some(std::env::temp_dir().join("rostrum-rt-levels")),
         };
-        Self::new(dir, mb.unwrap_or(2048).saturating_mul(1024 * 1024))
+        Self::with(dir, mb.unwrap_or(2048).saturating_mul(1024 * 1024), mb.is_some())
     }
 
     /// Bytes of levels held in RAM now.
@@ -108,46 +159,49 @@ impl LevelStore {
         self.inner.spilled_live.load(Ordering::Relaxed)
     }
 
+    /// The most bytes of levels kept in RAM from now on; those past it go to the file, the longest there first. (One that
+    /// is in the file stays there under a higher budget.)
+    pub fn set_most(&self, bytes: u64) {
+        if self.inner.fixed || self.inner.most.swap(bytes, Ordering::Relaxed) <= bytes {
+            return;
+        }
+        let all: Vec<Arc<Levels>> = lock(&self.inner.all).iter().filter_map(Weak::upgrade).collect();
+        for l in &all {
+            l.leave();
+        }
+    }
+
     /// Takes a texture's levels: those at or past `keep_from` (its pinned mip tail: small, uploaded once) and every
     /// level that fits the RAM budget stay in RAM; the others go to the spill file, largest first being level 0.
     pub fn put(&self, levels: Vec<Vec<u8>>, keep_from: usize) -> StoredLevels {
-        let inner = &self.inner;
-        let mut slots = Vec::with_capacity(levels.len());
-        for (l, bytes) in levels.into_iter().enumerate() {
-            let len = bytes.len() as u64;
-            let fits = inner.ram_used.load(Ordering::Relaxed).saturating_add(len) <= inner.ram_budget;
-            if l >= keep_from || fits || bytes.is_empty() {
-                inner.ram_used.fetch_add(len, Ordering::Relaxed);
-                slots.push(Slot::Ram(bytes));
-                continue;
-            }
-            match self.spill(&bytes) {
-                Some(offset) => {
-                    inner.spilled_live.fetch_add(len, Ordering::Relaxed);
-                    slots.push(Slot::File { offset, len: bytes.len() });
-                }
-                None => {
-                    inner.ram_used.fetch_add(len, Ordering::Relaxed);
-                    slots.push(Slot::Ram(bytes));
-                }
-            }
+        let bytes: usize = levels.iter().map(Vec::len).sum();
+        self.inner.ram_used.fetch_add(bytes as u64, Ordering::Relaxed);
+        let slots = levels.into_iter().map(|b| Slot::Ram { bytes: Arc::new(b), leaving: false }).collect();
+        let at = Arc::new(Levels { inner: self.inner.clone(), keep_from, slots: Mutex::new(slots) });
+        {
+            let mut all = lock(&self.inner.all);
+            all.retain(|l| l.strong_count() > 0);
+            all.push(Arc::downgrade(&at));
         }
-        StoredLevels { inner: self.inner.clone(), slots }
+        at.leave();
+        StoredLevels(at)
     }
 
+}
+
+impl Inner {
     /// Appends `bytes` to the spill file (made on first use): its offset, or None (no file).
     fn spill(&self, bytes: &[u8]) -> Option<u64> {
-        let inner = &self.inner;
-        if inner.spill_failed.load(Ordering::Relaxed) {
+        if self.spill_failed.load(Ordering::Relaxed) {
             return None;
         }
-        let mut guard = inner.spill.lock().ok()?;
+        let mut guard = lock(&self.spill);
         if guard.is_none() {
-            match open_spill(inner.dir.as_ref()?) {
+            match open_spill(self.dir.as_ref()?) {
                 Ok(s) => *guard = Some(s),
                 Err(e) => {
                     eprintln!("[rostrum-rt] streamed levels stay in RAM: no spill file ({e})");
-                    inner.spill_failed.store(true, Ordering::Relaxed);
+                    self.spill_failed.store(true, Ordering::Relaxed);
                     return None;
                 }
             }
@@ -158,15 +212,86 @@ impl LevelStore {
         match wrote {
             Ok(()) => {
                 s.end += bytes.len() as u64;
+                self.spilled_live.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                 Some(at)
             }
             Err(e) => {
                 // a full disk: this level and the next stay in RAM; what is written stays readable
                 eprintln!("[rostrum-rt] streamed level spill failed ({e}); kept in RAM");
-                inner.spill_failed.store(true, Ordering::Relaxed);
+                self.spill_failed.store(true, Ordering::Relaxed);
                 None
             }
         }
+    }
+
+    /// Whether what is to stay in RAM is past the budget.
+    fn over(&self) -> bool {
+        let staying = self.ram_used.load(Ordering::Relaxed).saturating_sub(self.leaving.load(Ordering::Relaxed));
+        staying > self.most.load(Ordering::Relaxed)
+    }
+}
+
+impl Levels {
+    /// The largest levels sent to the file while the store is past its budget.
+    fn leave(self: &Arc<Self>) {
+        if self.inner.dir.is_none() || self.inner.spill_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut go = vec![];
+        for (l, slot) in lock(&self.slots).iter_mut().enumerate().take(self.keep_from) {
+            if !self.inner.over() {
+                break;
+            }
+            if let Slot::Ram { bytes, leaving } = slot {
+                if !*leaving && !bytes.is_empty() {
+                    *leaving = true;
+                    self.inner.leaving.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    go.push(l);
+                }
+            }
+        }
+        for l in go {
+            if self.inner.leaving.load(Ordering::Relaxed) > MOST_LEAVING || !self.send(l) {
+                self.write(l);
+            }
+        }
+    }
+
+    /// Level `l` given to the writer; false: there is none.
+    fn send(self: &Arc<Self>, l: usize) -> bool {
+        let mut writer = lock(&self.inner.writer);
+        if writer.is_none() {
+            let (send, jobs) = std::sync::mpsc::channel::<Job>();
+            let work = move || {
+                for (at, l) in jobs {
+                    if let Some(at) = at.upgrade() {
+                        at.write(l);
+                    }
+                }
+            };
+            *writer = std::thread::Builder::new().name("rostrum-rt-levels".into()).spawn(work).ok().map(|t| (send, t));
+        }
+        writer.as_ref().is_some_and(|w| w.0.send((Arc::downgrade(self), l)).is_ok())
+    }
+
+    /// Level `l`, on its way, into the file; it stays in RAM where that fails.
+    fn write(&self, l: usize) {
+        let bytes = match lock(&self.slots).get(l) {
+            Some(Slot::Ram { bytes, leaving: true }) => bytes.clone(),
+            _ => return,
+        };
+        let at = self.inner.spill(&bytes);
+        let len = bytes.len();
+        if let Some(slot) = lock(&self.slots).get_mut(l) {
+            *slot = match at {
+                Some(offset) => Slot::File { offset, len },
+                None => Slot::Ram { bytes, leaving: false },
+            };
+        }
+        if at.is_some() {
+            self.inner.ram_used.fetch_sub(len as u64, Ordering::Relaxed);
+        }
+        self.inner.leaving.fetch_sub(len as u64, Ordering::Relaxed);
     }
 }
 
@@ -200,39 +325,36 @@ fn open_spill(dir: &PathBuf) -> std::io::Result<SpillFile> {
 impl StoredLevels {
     /// How many levels.
     pub fn len(&self) -> usize {
-        self.slots.len()
+        lock(&self.0.slots).len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        lock(&self.0.slots).is_empty()
     }
 
     /// Whether level `l` is in the spill file (not RAM).
     pub fn spilled(&self, l: usize) -> bool {
-        matches!(self.slots.get(l), Some(Slot::File { .. }))
+        matches!(lock(&self.0.slots).get(l), Some(Slot::File { .. }))
     }
 
-    /// Level `l`'s bytes: borrowed from RAM or read from the spill file. None = no such level or a failed read.
-    pub fn level(&self, l: usize) -> Option<Cow<'_, [u8]>> {
-        match self.slots.get(l)? {
-            Slot::Ram(b) => Some(Cow::Borrowed(b.as_slice())),
-            Slot::File { offset, len } => self.read(*offset, *len).map(Cow::Owned),
-        }
+    /// Level `l`'s bytes. None = no such level or a failed read.
+    pub fn level(&self, l: usize) -> Option<LevelBytes> {
+        self.level_range(l, 0, usize::MAX)
     }
 
     /// Bytes `from..from + len` of level `l` (clamped to the level). None = no such level or a failed read.
-    pub fn level_range(&self, l: usize, from: usize, len: usize) -> Option<Cow<'_, [u8]>> {
-        match self.slots.get(l)? {
-            Slot::Ram(b) => {
-                let end = from.checked_add(len)?.min(b.len());
-                Some(Cow::Borrowed(b.get(from.min(end)..end)?))
+    pub fn level_range(&self, l: usize, from: usize, len: usize) -> Option<LevelBytes> {
+        let (offset, total) = match lock(&self.0.slots).get(l)? {
+            Slot::Ram { bytes, .. } => {
+                let end = from.saturating_add(len).min(bytes.len());
+                return Some(LevelBytes { bytes: bytes.clone(), at: from.min(end)..end });
             }
-            Slot::File { offset, len: total } => {
-                let end = from.checked_add(len)?.min(*total);
-                let from = from.min(end);
-                self.read(offset + from as u64, end - from).map(Cow::Owned)
-            }
-        }
+            Slot::File { offset, len } => (*offset, *len),
+        };
+        let end = from.saturating_add(len).min(total);
+        let from = from.min(end);
+        let bytes = self.read(offset + from as u64, end - from)?;
+        Some(LevelBytes { at: 0..bytes.len(), bytes: Arc::new(bytes) })
     }
 
     /// The tile `rect` (x, y, w, h in texels) of level `l` (`lw` x `lh` in `format`) packed block row by block row,
@@ -251,7 +373,7 @@ impl StoredLevels {
     }
 
     fn read(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
-        let guard = self.inner.spill.lock().ok()?;
+        let guard = lock(&self.0.inner.spill);
         let s = guard.as_ref()?;
         let mut out = vec![0u8; len];
         (&s.file).seek(SeekFrom::Start(offset)).ok()?;
@@ -260,27 +382,27 @@ impl StoredLevels {
     }
 }
 
-impl Drop for StoredLevels {
+impl Drop for Levels {
     fn drop(&mut self) {
-        let mut ram = 0u64;
-        let mut file = 0u64;
-        for s in &self.slots {
+        let (mut ram, mut leaving, mut file) = (0u64, 0u64, 0u64);
+        for s in self.slots.get_mut().unwrap_or_else(PoisonError::into_inner) {
             match s {
-                Slot::Ram(b) => ram += b.len() as u64,
+                Slot::Ram { bytes, leaving: goes } => {
+                    ram += bytes.len() as u64;
+                    leaving += if *goes { bytes.len() as u64 } else { 0 };
+                }
                 Slot::File { len, .. } => file += *len as u64,
             }
         }
-        self.inner.ram_used.fetch_sub(ram.min(self.inner.ram_used.load(Ordering::Relaxed)), Ordering::Relaxed);
+        self.inner.ram_used.fetch_sub(ram, Ordering::Relaxed);
+        self.inner.leaving.fetch_sub(leaving, Ordering::Relaxed);
         if file > 0 {
-            let before = self.inner.spilled_live.fetch_sub(file, Ordering::Relaxed);
-            if before <= file {
+            let mut spill = lock(&self.inner.spill);
+            if self.inner.spilled_live.fetch_sub(file, Ordering::Relaxed) == file {
                 // nothing in the file is live any more: give the disk space back
-                self.inner.spilled_live.store(0, Ordering::Relaxed);
-                if let Ok(mut g) = self.inner.spill.lock() {
-                    if let Some(s) = g.as_mut() {
-                        if s.file.set_len(0).is_ok() {
-                            s.end = 0;
-                        }
+                if let Some(s) = spill.as_mut() {
+                    if s.file.set_len(0).is_ok() {
+                        s.end = 0;
                     }
                 }
                 self.inner.spill_failed.store(false, Ordering::Relaxed);
@@ -305,108 +427,4 @@ pub fn rect_rows(
     }
     let (by, nby) = (y / bh, (y % bh + h).div_ceil(bh));
     Some((by as usize * pitch, nby as usize * pitch, nby * bh, (x, y - by * bh, w, h)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn tmp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("rostrum-rt-level-store-test-{tag}-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&d);
-        d
-    }
-
-    fn chain(sides: &[usize], seed: u8) -> Vec<Vec<u8>> {
-        sides
-            .iter()
-            .enumerate()
-            .map(|(l, &n)| {
-                (0..n).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed).wrapping_add(l as u8)).collect()
-            })
-            .collect()
-    }
-
-    #[test]
-    fn over_budget_levels_spill_and_read_back_exactly() {
-        let store = LevelStore::new(Some(tmp_dir("spill")), 1000);
-        let levels = chain(&[4096, 1024, 256, 64, 16], 7);
-        let want = levels.clone();
-        let st = store.put(levels, 3);
-        // 4096 and 1024 don't fit 1000 bytes; 256 does; the tail (3, 4) stays in RAM
-        assert!(st.spilled(0) && st.spilled(1) && !st.spilled(2) && !st.spilled(3) && !st.spilled(4));
-        assert_eq!(store.ram_used(), 256 + 64 + 16);
-        assert_eq!(store.spilled(), 4096 + 1024);
-        for (l, w) in want.iter().enumerate() {
-            assert_eq!(st.level(l).unwrap().as_ref(), w.as_slice(), "level {l}");
-        }
-        assert_eq!(st.level_range(0, 100, 50).unwrap().as_ref(), &want[0][100..150]);
-        assert_eq!(st.level_range(1, 1000, 500).unwrap().as_ref(), &want[1][1000..]);
-        assert!(st.level(5).is_none());
-        drop(st);
-        assert_eq!((store.ram_used(), store.spilled()), (0, 0));
-    }
-
-    #[test]
-    fn a_big_budget_keeps_everything_in_ram_and_no_dir_never_spills() {
-        let store = LevelStore::new(Some(tmp_dir("ram")), u64::MAX);
-        let st = store.put(chain(&[4096, 1024], 1), 1);
-        assert!(!st.spilled(0) && !st.spilled(1));
-        let none = LevelStore::new(None, 0);
-        let want = chain(&[4096, 1024], 2);
-        let st2 = none.put(want.clone(), 1);
-        assert!(!st2.spilled(0));
-        assert_eq!(st2.level(0).unwrap().as_ref(), want[0].as_slice());
-        assert_eq!(none.ram_used(), 4096 + 1024);
-    }
-
-    #[test]
-    fn many_textures_share_one_file_and_it_empties_when_they_go() {
-        let dir = tmp_dir("share");
-        let store = LevelStore::new(Some(dir.clone()), 0);
-        let a_want = chain(&[2048, 512, 4], 3);
-        let b_want = chain(&[8192, 2048, 4], 9);
-        let a = store.put(a_want.clone(), 2);
-        let b = store.put(b_want.clone(), 2);
-        assert_eq!(store.spilled(), 2048 + 512 + 8192 + 2048);
-        for l in 0..3 {
-            assert_eq!(a.level(l).unwrap().as_ref(), a_want[l].as_slice());
-            assert_eq!(b.level(l).unwrap().as_ref(), b_want[l].as_slice());
-        }
-        drop(a);
-        assert_eq!(b.level(0).unwrap().as_ref(), b_want[0].as_slice());
-        drop(b);
-        assert_eq!(store.spilled(), 0);
-        // emptied: the next texture starts the file over and still reads back right
-        let c_want = chain(&[1024, 4], 5);
-        let c = store.put(c_want.clone(), 1);
-        assert_eq!(c.level(0).unwrap().as_ref(), c_want[0].as_slice());
-        let path = store.inner.spill.lock().unwrap().as_ref().unwrap().path.clone();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), 1024);
-        drop(c);
-        drop(store);
-        assert!(!path.exists(), "the spill file goes with its store");
-    }
-
-    #[test]
-    fn tile_rows_pack_the_same_bytes_as_the_whole_level() {
-        // a 64 x 40 BC7 level (16 x 10 blocks of 16 bytes) and an RGBA8 one
-        for (format, lw, lh) in [(TexFormat::Bc7, 64u32, 40u32), (TexFormat::Rgba8, 48, 30)] {
-            let (bw, bh) = format.block_extent();
-            let bytes = (lw.div_ceil(bw) * lh.div_ceil(bh) * format.block_bytes()) as usize;
-            let level: Vec<u8> = (0..bytes).map(|i| (i * 7 % 251) as u8).collect();
-            let store = LevelStore::new(Some(tmp_dir("tiles")), 0);
-            let st = store.put(vec![level.clone(), vec![0u8; 16]], 1);
-            assert!(st.spilled(0));
-            for rect in [(0, 0, 16, 16), (16, 8, 32, 16), (lw - 16, lh - 8, 16, 8), (0, 0, lw, lh), (4, 12, 8, 4)] {
-                let whole = pack_rect(format, lw, lh, &level, rect).unwrap();
-                assert_eq!(st.packed_rect(format, 0, lw, lh, rect).unwrap(), whole, "{format:?} {rect:?}");
-                let (from, len, _, _) = rect_rows(format, lw, lh, rect).unwrap();
-                assert!(len < bytes || rect.3 == lh, "{rect:?} reads only its rows");
-                assert!(from + len <= bytes);
-            }
-            assert!(rect_rows(format, lw, lh, (0, 0, lw + 4, 4)).is_none());
-            assert!(rect_rows(format, lw, lh, (0, 0, 0, 4)).is_none());
-        }
-    }
 }

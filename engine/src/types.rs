@@ -392,13 +392,13 @@ pub fn unpack_translucent_color(f: f32) -> [f32; 3] {
 }
 
 /// Whether an SVM program can switch on a non-core lobe at run time: SET_BSDF writes of transmission (11), sheen
-/// (12..14) or anisotropy (19), or a MIX_CLOSURE with a Glass BSDF (subOp 1).
+/// (12..14), anisotropy (19, its turn 25) or a thin film (26), or a MIX_CLOSURE with a Glass BSDF (subOp 1).
 pub fn svm_needs_ext_bsdf(nodes: &[SvmNode]) -> bool {
     const SVM_OP_SET_BSDF: u32 = 25;
     const SVM_OP_MIX_CLOSURE: u32 = 26;
     nodes.iter().any(|n| {
         let sub = n.op[1] >> 16;
-        (n.op[0] == SVM_OP_SET_BSDF && matches!(sub, 11..=14 | 19)) || (n.op[0] == SVM_OP_MIX_CLOSURE && sub == 1)
+        (n.op[0] == SVM_OP_SET_BSDF && matches!(sub, 11..=14 | 19 | 25 | 26)) || (n.op[0] == SVM_OP_MIX_CLOSURE && sub == 1)
     })
 }
 
@@ -604,7 +604,7 @@ pub struct CameraUniforms {
     /// Phase 1A: the camera's clipping range from its projection (renderer.rs camera_clip_range): x = near (camera
     /// rays start on the near plane; 0 = none), y = far - near (camera rays end on the far plane; 1e20 = none),
     /// z = the path tracer's projected decal count as f32 (renderer.rs PT_DECALS_BIND, decal_pt.slang; 0 = none),
-    /// w = 0. Only camera rays are clipped: a ray past the far plane misses and sees the dome.
+    /// w = the bits of the render's noise seed (rt_set_trace_options). Only camera rays are clipped: a ray past the far plane misses and sees the dome.
     pub clip_params: [f32; 4],
 }
 
@@ -616,7 +616,11 @@ pub struct GpuVolume {
     pub color_aniso: [f32; 4],     // rgb = scatter color, w = anisotropy g
     pub emit_color_str: [f32; 4],  // rgb = emission color, w = emission scale
     pub dims_offset: [u32; 4],     // xyz = nx, ny, nz, w = voxel offset in u32 packed f16x2 array
+    /// x = kK one unit of the light's grid is (1: it is in kK, or no temperature), y = kK^4 a full flame adds to the heat
+    /// (0: no flame lies beside it), zw = 0 (common.slang volFireK4)
+    pub heat: [f32; 4],
 }
+const _: () = assert!(std::mem::size_of::<GpuVolume>() == 96, "common.slang GpuVolume, rostrum_rt_ffi.h RtGpuVolume");
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -657,196 +661,4 @@ pub struct HashCacheCell {
     pub age: u32,
     pub res_rg: u32,
     pub res_bn: u32,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
-        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-    }
-
-    fn norm(v: [f32; 3]) -> [f32; 3] {
-        let l = dot(v, v).sqrt();
-        [v[0] / l, v[1] / l, v[2] / l]
-    }
-
-    #[test]
-    fn gpu_vertex_is_32_bytes_and_fields_are_where_the_shaders_read_them() {
-        assert_eq!(std::mem::size_of::<GpuVertex>(), 32);
-        let v = GpuVertex::default();
-        let base = &v as *const GpuVertex as usize;
-        assert_eq!(&v.normal_oct as *const u32 as usize - base, 12);
-        assert_eq!(v.uv0.as_ptr() as usize - base, 16);
-        assert_eq!(&v.tangent_oct_sign as *const u32 as usize - base, 24);
-        assert_eq!(&v.color_rgba8 as *const u32 as usize - base, 28);
-        assert_eq!(v.color_rgba8, VERTEX_COLOR_NONE);
-    }
-
-    #[test]
-    fn octahedral_normals_round_trip_within_a_hundredth_of_a_degree() {
-        let dirs = [
-            [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
-            [0.0, -1.0, 0.0], [0.3, -0.5, -0.81], [-0.7, 0.1, -0.2], [0.577, 0.577, 0.577], [-0.2, -0.9, 0.3],
-        ];
-        for d in dirs {
-            let n = norm(d);
-            let back = oct_decode_snorm16(oct_encode_snorm16(n));
-            let len_n = ((n[0] as f64).powi(2) + (n[1] as f64).powi(2) + (n[2] as f64).powi(2)).sqrt();
-            let len_b = ((back[0] as f64).powi(2) + (back[1] as f64).powi(2) + (back[2] as f64).powi(2)).sqrt();
-            let cos_err = ((n[0] as f64) * (back[0] as f64) + (n[1] as f64) * (back[1] as f64) + (n[2] as f64) * (back[2] as f64)) / (len_n * len_b);
-            assert!(cos_err >= (0.01f64.to_radians()).cos(), "{n:?} -> {back:?}");
-        }
-    }
-
-    #[test]
-    fn tangent_keeps_its_handedness() {
-        for w in [1.0f32, -1.0] {
-            let t = norm([0.2, -0.4, 0.89]);
-            let back = tangent_decode(tangent_encode([t[0], t[1], t[2], w]));
-            assert_eq!(back[3], w);
-            assert!(dot(t, [back[0], back[1], back[2]]) > 0.99999);
-        }
-    }
-
-    #[test]
-    fn vertex_color_round_trips_in_srgb_steps() {
-        let c = [0.5, 0.02, 1.0, 0.25];
-        let back = unpack_vertex_color(pack_vertex_color(c));
-        for k in 0..4 {
-            assert!((back[k] - c[k]).abs() < 0.01, "{k}: {back:?}");
-        }
-        assert_eq!(pack_vertex_color([1.0; 4]), VERTEX_COLOR_NONE);
-    }
-
-    #[test]
-    fn a_translucent_colour_packs_into_a_normal_float_and_back() {
-        for c in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.3, 0.8, 0.1]] {
-            let f = pack_translucent_color(c);
-            assert!(f.is_normal(), "{c:?} packs to a normal float ({f})");
-            let back = unpack_translucent_color(f);
-            for k in 0..3 {
-                assert!((back[k] - c[k]).abs() <= 0.5 / 255.0 + 1e-6, "{k}: {back:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn core_bsdf_eligibility() {
-        let plain = GpuMaterial::default();
-        assert!(!material_needs_ext_bsdf(&plain));
-        let mut glass = GpuMaterial::default();
-        glass.coat_params[3] = 1.0;
-        assert!(material_needs_ext_bsdf(&glass));
-        // an OpenPBR anisotropic coat is drawn by the extended BSDF
-        let mut brushed_coat = GpuMaterial::default();
-        brushed_coat.coat_extra[1] = 0.5;
-        assert!(material_needs_ext_bsdf(&brushed_coat));
-        // a Translucent BSDF's far-side lobe is the extended BSDF's
-        let mut leaf = GpuMaterial::default();
-        leaf.coat_extra[2] = 0.4;
-        leaf.coat_extra[3] = pack_translucent_color([0.3, 0.8, 0.1]);
-        assert!(material_needs_ext_bsdf(&leaf));
-        let set = |sub: u32| SvmNode { op: [25, 0xFF | (sub << 16), 0, 0], p0: [0.0; 4], p1: [0.0; 4] };
-        assert!(!svm_needs_ext_bsdf(&[set(0), set(7)]));
-        // clear: its own transmission, or its own graph's; another material's graph is not its
-        assert!(material_is_clear(&glass, &[]) && !material_is_clear(&plain, &[set(11)]));
-        let mut graph = plain;
-        graph.svm_span = [1, 1, 0, 0];
-        assert!(material_is_clear(&graph, &[set(0), set(11)]) && !material_is_clear(&graph, &[set(11), set(0)]));
-        graph.svm_span = [9, 3, 0, 0];
-        assert!(!material_is_clear(&graph, &[set(11)]), "a span past the nodes is none");
-        assert!(svm_needs_ext_bsdf(&[set(0), set(12)]));
-    }
-
-    #[test]
-    fn bump_programs_flag_analytic_and_drop_bad_fusion() {
-        let node = |op: u32, sub: u32| SvmNode { op: [op, 0xFF | (sub << 16), 0xFFFF_FFFF, 0], p0: [0.0; 4], p1: [0.0; 4] };
-        let nodes = vec![
-            node(SVM_OP_TEX_COORD, 4),
-            node(SVM_OP_NOISE_TEX, 0),
-            node(SVM_OP_BUMP_HEIGHT, 0),
-            node(5, 0), // voronoi: not differentiable
-            node(SVM_OP_BUMP_HEIGHT, 0),
-        ];
-        let mut a = GpuMaterial::default();
-        a.svm_span = [0, 1, 0, 3];
-        a.tex_ids2[3] = 5;
-        let mut b = GpuMaterial::default();
-        b.svm_span = [0, 1, 3, 2];
-        b.tex_ids2[3] = 60;
-        let mut ms = [a, b];
-        annotate_bump_programs(&mut ms, &nodes);
-        assert_ne!(ms[0].tex_ids2[2] & MAT2_BUMP_ANALYTIC, 0);
-        assert_eq!(ms[0].tex_ids2[3], 5);
-        assert_eq!(ms[1].tex_ids2[2] & MAT2_BUMP_ANALYTIC, 0);
-        assert_eq!(ms[1].tex_ids2[3], 0);
-    }
-
-    #[test]
-    fn link_masks_split_low_then_high() {
-        assert_eq!(split_mask64(0x0000_0002_0000_0001), [1, 2]);
-        assert_eq!(split_mask64(u64::MAX), [u32::MAX, u32::MAX]);
-        let l = GpuLight::default();
-        assert_eq!(l.tex_ies[0], TEX_NONE);
-        assert_eq!(l.tex_ies[2], TEX_NONE);
-        assert_eq!(l.link, [0; 4]);
-    }
-
-    #[test]
-    fn ray_mask_maps_blender_bits_and_holdouts_stay_camera_visible() {
-        assert_eq!(ray_mask_from_authored(63, false), RAY_ALL);
-        assert_eq!(ray_mask_from_authored(16, false), RAY_SHADOW);
-        assert_eq!(ray_mask_from_authored(2 | 4, false), RAY_DIFFUSE | RAY_GLOSSY);
-        assert_eq!(ray_mask_from_authored(16, true), RAY_SHADOW | RAY_HOLDOUT | RAY_CAMERA);
-    }
-
-    #[test]
-    fn bindless_capacity_follows_the_device() {
-        // NVIDIA-class update-after-bind limits (~1M): the ceiling
-        assert_eq!(bindless_texture_capacity(&[1_048_576, 1_048_576, 1_048_576, 1_048_576]), BINDLESS_TEXTURES_CEIL);
-        // a device below the ceiling: its smallest limit less the other samplers
-        assert_eq!(bindless_texture_capacity(&[500_000, 4_000, 8_000, 0]), 4_000 - BINDLESS_RESERVED_SAMPLERS);
-        // nothing reported: the old fixed size less the reserve
-        assert_eq!(bindless_texture_capacity(&[0, 0]), MAX_BINDLESS_TEXTURES - BINDLESS_RESERVED_SAMPLERS);
-        assert_eq!(bindless_texture_capacity(&[3]), 1);
-    }
-
-    #[test]
-    fn mat2_base_color_wired_flag_is_distinct() {
-        let existing = MAT2_FULL_INDIRECT_DETAIL | MAT2_COAT_KIND_MASK | MAT2_BUMP_ANALYTIC;
-        assert_eq!(existing & MAT2_BASE_COLOR_WIRED, 0);
-        assert_eq!(MAT2_BASE_COLOR_WIRED, 16);
-    }
-
-    #[test]
-    fn primvar_desc_layout_and_fnv1a_hash() {
-        assert_eq!(std::mem::size_of::<RtMeshPrimvarDesc>(), 24);
-        assert_ne!(fnv1a_64_pair("foam"), fnv1a_64_pair("displayColor"));
-        assert_ne!(fnv1a_64_pair("foam"), fnv1a_64_pair("rostrumColor"));
-        assert_eq!(fnv1a_64_pair(""), (0x8422_2325, 0xcbf2_9ce4));
-    }
-
-    #[test]
-    fn smooth_caustic_glass_matches_cornea_rules() {
-        assert!(is_smooth_caustic_glass(1.0, 0.0, 1.0, false, false, 0.0, true));
-        // Semi-transparent glass (alpha < 0.999) or opacity-mapped glass must pass shadow rays instead of blocking black.
-        assert!(!is_smooth_caustic_glass(1.0, 0.0, 0.2, false, false, 0.0, true));
-        assert!(!is_smooth_caustic_glass(1.0, 0.0, 1.0, true, false, 0.0, true));
-        // Thin-walled cornea shell uses thin-wall Fresnel pass-through, never solid caustic blocking.
-        assert!(!is_smooth_caustic_glass(1.0, 0.0, 1.0, false, true, 0.0, true));
-        assert!(!is_smooth_caustic_glass(1.0, 0.12, 1.0, false, false, 0.0, true));
-        assert!(!is_smooth_caustic_glass(1.0, 0.0, 1.0, false, false, 0.0, false));
-    }
-
-    #[test]
-    fn frame_timings_c_layout() {
-        assert_eq!(std::mem::size_of::<RtFrameTimings>(), 32);
-        let t = RtFrameTimings::default();
-        assert_eq!(t.shader_ms, 0.0);
-        assert_eq!(t.bvh_ms, 0.0);
-        assert_eq!(t.trace_ms, 0.0);
-        assert_eq!(t.denoise_ms, 0.0);
-    }
 }

@@ -10,6 +10,8 @@
 // While a stroke is drawn on the card (`Card`), its bricks' meshes lie in a range of the pool that only the card writes: here
 // it holds triangles that aren't there, and an engine that draws the surface without them says so (`refused`).
 //
+// While the clay's free part is dragged (`Carry`) the pool stays as it was: who draws it moves the vertices.
+//
 // Standard: Blender's sculpt mode has one vertex buffer a node of the mesh's tree and re-sends the dirty ones; ours is
 // one buffer, so a clay is one mesh, one instance and one draw however many blocks it has.
 #pragma once
@@ -69,6 +71,19 @@ struct Surface {
 
     using Runs = std::vector<std::pair<uint32_t, uint32_t>>;  // (first, end), in order, apart
 
+    // The part its mask leaves free, dragged: each vertex goes where `by` has it as far as its weight lets it (rt_clay_move).
+    // Nothing above changes while one is there
+    struct Carry {
+        uint64_t key = 0;              // each drag's own in the process; 0: none
+        uint32_t first = 0;            // the vertex `weight` begins with
+        std::vector<uint16_t> weight;  // 65535: all the way
+        Runs verts, tris;              // of the blocks that move, one a block
+        float by[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};  // three rows: a turn or scale, and what is added
+    } carry;
+
+    // The card draws some of it otherwise than it lies here
+    bool OnCard() const { return card.draw.bricks > 0 || carry.key != 0; }
+
     // What changed since version `held`; false: too much, or the arrays are others.
     bool Since(uint32_t held, Runs &verts, Runs &idx) const
     {
@@ -127,6 +142,10 @@ class Surfaces {
         std::atomic<bool> there{false};
         std::atomic<uint64_t> free{0}, most{0};
         std::atomic<uint32_t> groups{0};
+        // rt_clay_read: what a stroke's RT_CLAY_READ lines read back, for any thread. Null until the first is there
+        std::atomic<int32_t (*)(uint32_t ticket, uint8_t *out, uint64_t bytes, uint32_t wait_ms)> read{nullptr};
+        // rt_clay_kernels: whether a stroke begun now can run there at once. Null until the first is there
+        std::atomic<int32_t (*)()> kernels{nullptr};
     } card;
 
     // a clay sent in shares (renderPass.cpp PatchClay) has some left: the view is to be drawn again

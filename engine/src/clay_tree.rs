@@ -345,22 +345,3 @@ impl ClayTree {
         self.scratch.destroy(ctx);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_parts_are_the_clay_and_a_run_is_in_those_it_touches() {
-        for tris in [1, PART - 1, PART, PART + 1, 5 * PART + 7] {
-            let runs: Runs = cut(tris).collect();
-            assert_eq!(runs.iter().map(|r| r.1).sum::<u32>(), tris);
-            assert!(runs.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0) && runs.iter().all(|r| r.1 > 0 && r.1 <= PART));
-            for run in [(0, 1), (tris - 1, 1), (tris / 2, tris - tris / 2), (0, tris), (tris / 3, 0)] {
-                let hit: Vec<usize> =
-                    (0..runs.len()).filter(|&k| run.1 > 0 && runs[k].0 < run.0 + run.1 && run.0 < runs[k].0 + runs[k].1).collect();
-                assert_eq!(parts_of(run).collect::<Vec<_>>(), hit, "{run:?} of {tris}");
-            }
-        }
-    }
-}

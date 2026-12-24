@@ -7,6 +7,14 @@ if not exist "%SDK%\usd\include\pxr\pxr.h" (echo build.bat: no OpenUSD in "%SDK%
 
 call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 
+rem (a release checks everything first: the renderer's Rust only, and nothing is built or installed)
+if "%ROSTRUM_CONFIGURE_ONLY%"=="1" (
+  pushd "%HERE%engine"
+  cargo check --release --lib --bin luna_kernels || (popd & exit /b 1)
+  popd
+  exit /b 0
+)
+
 pushd "%HERE%engine"
 cargo build --release --lib --bin luna_kernels || (popd & exit /b 1)
 popd

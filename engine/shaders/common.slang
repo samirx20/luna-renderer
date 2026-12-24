@@ -16,14 +16,6 @@
 #define WF_NEED_MOTION 1
 #endif
 
-// ROSTRUM_RT_KEEP_CALLS=1 at build time (build.rs): the large functions below stay functions in the SPIR-V instead of a copy
-// at each call (csIndirectGi holds five of traceClosest). Off: for measuring what the driver's compile then costs.
-#ifdef RT_KEEP_CALLS
-#define RT_CALL [noinline]
-#else
-#define RT_CALL
-#endif
-
 // Luna v3 M2 §4: ray-cone texture / procedural LOD (RayCone, packRayCone, computeTriUvAreaRatio, ...).
 #include "ray_cones.slang"
 #include "pixel_filter.slang"
@@ -160,6 +152,8 @@ struct GpuVolume {
     float4 colorAniso;             // rgb = scatter color, w = anisotropy g
     float4 emitColorStr;           // rgb = emission color, w = emission scale
     uint4 dimsOffset;              // xyz = nx, ny, nz, w = voxel offset in u32 packed f16x2 array (NanoVDB: volIsNanovdb)
+    float4 heat;                   // x = kK one unit of the light's grid is (1: it is in kK, or no temperature),
+                                   // y = kK^4 a full flame adds to the heat (0: no flame lies beside it), zw = 0
 };
 
 struct SvmNode {
@@ -202,7 +196,7 @@ struct CameraUniforms {
     float4 domeColorIntensity;     // rgb = dome tint, w = dome intensity
     float4 domeParams;             // x = domeRotRad, y = domeVisible (0/1), z = domeWidth, w = domeHeight
     uint4 frameParams;             // x = width, y = height, z = frameIndex, w = accumIndex
-    uint4 sceneParams;             // x = numLights, y = maxBounces (bits 0..7 total, 8..15 diffuse, 16..23 glossy, 24..31 maxVolumeBounces + 1, 0 = 4), z = flags (bit0=whiteFurnace, bit1=hasDomeTex, bit2=interactive, bit3=ortho, bit4=ACEScg working space), w = sppPerDispatch
+    uint4 sceneParams;             // x = numLights, y = maxBounces (bits 0..7 total, 8..15 diffuse, 16..23 glossy, 24..31 maxVolumeBounces + 1, 0 = 4), z = flags (bit0=whiteFurnace, bit1=hasDomeTex, bit2=interactive, bit3=ortho), w = sppPerDispatch
     float4 orthoParams;            // x = ReSTIR GI ping-pong half (0/1) of gGiRes, y = scene motion (1 = an instance moved since the last frame), z = clampIndirect, w = clampDirect
     float4 lensParams;             // x = blades, y = rotationRad, z = ratio, w = filterWidth
     float4 panoParams;             // x = panoType (-1=none, 0=equirect, 1=fisheyeEquidist, 2=fisheyeEquisolid), y = fovRad, z = lensMm, w = evGain
@@ -215,7 +209,7 @@ struct CameraUniforms {
     uint4 aovFlags;                // x: bit0=castShadows, bit1=transparentBg, bit2=allOpaque, bit3=hasAnyAov; y=lg3 slot
     uint4 aovSlots4;               // [0]=lg4, [1]=lg5, [2]=lg6, [3]=lg7
     uint4 aovSlots5;               // [0]=lgRest, [1]=domeLg1Based (0=rest, 1..8=lg0..lg7), [2]=portal table word offset in gLightGrid (0 = none), [3]=portal count (M3)
-    float4 clipParams;             // x = camera near clip (0 = none), y = far - near (1e20 = none) (cameraClipTMax), z = projected decal count (decal_pt.slang, 0 = none), w = 0
+    float4 clipParams;             // x = camera near clip (0 = none), y = far - near (1e20 = none) (cameraClipTMax), z = projected decal count (decal_pt.slang, 0 = none), w = the render's noise seed (its bits: noiseSeed)
 };
 
 struct DiReservoir {
@@ -273,7 +267,7 @@ struct HashCacheCell {
 static const float HASH_RAD_SCALE = 1024.0;
 
 // Luna v3 M2 streaming path pool: one WfPathState per path SLOT (not per pixel). 96 bytes, std430 (six 16-byte
-// rows). Radiance is in the working space (ACEScg or Rec.709, see wsAcescg); every indirect contribution is split
+// rows). Radiance is linear Rec.709; every indirect contribution is split
 // into the diffuse / specular parts at the moment it is added, with the first real surface's BSDF diffuse fraction.
 struct WfPathState {
     float4 originRng;        // xyz = ray origin (world), w = asfloat(rng)
@@ -311,10 +305,10 @@ struct WfHitRecord {
 struct WfShadowRay {
     float4 originTmax;       // xyz = origin, w = tMax
     uint4  dirRngPxMeta;     // x = oct(dir), y = asuint(glassRng), z = full-frame pixel index, w = meta (bit0=isBounce0, bit1=odd sampleIdx)
-    uint4  radAB;            // radA = diffuse part, radB = specular part (working space): x = half2(radA.rg), y = half2(radA.b, radB.r), z = half2(radB.gb), w = 0
+    uint4  radAB;            // radA = diffuse part, radB = specular part: x = half2(radA.rg), y = half2(radA.b, radB.r), z = half2(radB.gb), w = 0
 };
 
-// gWfAccum: per-pixel sums of the current render (working space), WF_SUM_STRIDE floats per pixel at fullPx * stride.
+// gWfAccum: per-pixel sums of the current render, WF_SUM_STRIDE floats per pixel at fullPx * stride.
 // Written only by atomic adds (wfAtomicAddF) from csWfExit (a path's own radiance at exit) and csWfShadow (unoccluded
 // NEE), read and rewritten by csWfResolve (sums -> means every <= 8 samples).
 static const uint WF_SUM_DIFF   = 0u;   // 3 floats
@@ -505,7 +499,7 @@ void wfStoreSum(uint idx, float v) {
 }
 #endif
 
-// Adds a working-space colour to three consecutive sums (skips exact zeros: no atomic traffic for black).
+// Adds a linear Rec.709 colour to three consecutive sums (skips exact zeros: no atomic traffic for black).
 void wfAtomicAddF3(uint idx, float3 v) {
     if (v.x != 0.0) wfAtomicAddF(idx + 0u, v.x);
     if (v.y != 0.0) wfAtomicAddF(idx + 1u, v.y);
@@ -519,8 +513,13 @@ uint pcgHash(uint v) {
     return (word >> 22u) ^ word;
 }
 
+// a render's seed (rt_set_trace_options; 0 = the same noise as ever)
+uint noiseSeed() {
+    return asuint(gCam.clipParams.w) * 0x6C8E9CF5u;
+}
+
 uint initRng(uint2 px, uint frame, uint salt) {
-    return pcgHash(px.x + pcgHash(px.y + pcgHash(frame * 17u + salt)));
+    return pcgHash(px.x + pcgHash(px.y + pcgHash(frame * 17u + salt + noiseSeed())));
 }
 
 float rand01(inout uint state) {
@@ -576,50 +575,14 @@ float2 sobolBurley2D(uint sampleIdx, uint dimSeed) {
 }
 
 uint qmcDimSeed(uint2 px, uint dimPair, uint frameSalt) {
-    return pcgHash(px.x + pcgHash(px.y + pcgHash(dimPair * 0x9e3779b9u + frameSalt)));
+    return pcgHash(px.x + pcgHash(px.y + pcgHash(dimPair * 0x9e3779b9u + frameSalt + noiseSeed())));
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// Working colour space. Final wavefront renders can carry light in ACEScg (AP1 primaries, D60-ish white, the space
-// Arnold/RenderMan call "ACEScg"): colours enter the transport converted from linear Rec.709 (material colours,
-// lights, dome, fog, spectral weights) and leave it in csWfAccumulate converted back, so everything outside the
-// tracer (OIDN, tone mapping, OCIO view, file output) still sees linear Rec.709, the 3D colour config's scene_linear.
-// sceneParams.z bit4 set = ACEScg (ROSTRUM_RT_WORKING_SPACE=acescg); clear = linear Rec.709, the default, the space
-// Cycles renders in (renderer.rs working_space_acescg_from: Wave 17 measured AP1's bounce products drifting from
-// Cycles'), and always for raster, interactive and DLSS-RR. Every weight of a working-space colour uses luma(), the
-// working space's luminance, never luma709.
-// Matrices: linear Rec.709 (D65) <-> ACEScg with the Bradford D65 -> D60 adaptation (OCIO / colour-science).
-// ---------------------------------------------------------------------------------------------------------------
-bool wsAcescg() {
-    return (gCam.sceneParams.z & 16u) != 0u;
-}
+// Light is carried in linear Rec.709, the space every input colour is authored in and the one Cycles renders in: a
+// bounce's product of colours depends on the primaries (Wave 17: ACEScg's drifted from Cycles', orange with every bounce).
 
-float3 rec709ToAcescg(float3 c) {
-    return float3(
-        dot(float3(0.6130974, 0.3395231, 0.0473795), c),
-        dot(float3(0.0701937, 0.9163539, 0.0134524), c),
-        dot(float3(0.0206156, 0.1095698, 0.8698151), c));
-}
-
-float3 acescgToRec709(float3 c) {
-    return float3(
-        dot(float3(1.7050510, -0.6217921, -0.0832590), c),
-        dot(float3(-0.1302565, 1.1408048, -0.0105483), c),
-        dot(float3(-0.0240034, -0.1289690, 1.1529724), c));
-}
-
-// Linear Rec.709 input colour -> the working space.
-float3 toWorkingSpace(float3 c) {
-    return wsAcescg() ? rec709ToAcescg(c) : c;
-}
-
-// Working-space colour -> linear Rec.709 (the transport's output boundary).
-float3 workingToRec709(float3 c) {
-    return wsAcescg() ? acescgToRec709(c) : c;
-}
-
-// Cycles film_clamp_light (kernel/film/light_passes.h): one light contribution (throughput x radiance x MIS, working
-// space) held by the SUM of its absolute linear Rec.709 channels against the kernel limit, reduce_add(fabs(L)) >
+// Cycles film_clamp_light (kernel/film/light_passes.h): one light contribution (throughput x radiance x MIS)
+// held by the SUM of its absolute linear Rec.709 channels against the kernel limit, reduce_add(fabs(L)) >
 // limit -> L *= limit / sum. Hue is kept. `limit` is the shot's sample_clamp_direct / _indirect (raw scene units,
 // <= 0 = off), and Cycles' kernel limit is THREE times it: scene/integrator.cpp sets kintegrator->sample_clamp_* =
 // sample_clamp_* * 3.0f (the user value stays a per-channel level). So: sum > 3 x limit, i.e. the channel average
@@ -629,61 +592,42 @@ float3 workingToRec709(float3 c) {
 // bounces: walls lit by 2+ bounces came out 0.66x with R 0.98 / G 0.49 / B 0.28.
 float3 clampLightSum(float3 c, float limit) {
     if (limit <= 0.0) return c;
-    float3 r = abs(workingToRec709(c));
+    float3 r = abs(c);
     float sum = r.r + r.g + r.b;
     float kernelLimit = 3.0 * limit;
     return (sum > kernelLimit) ? c * (kernelLimit / sum) : c;
 }
 
 // Luminance (Y) of a linear Rec.709 colour.
-float luma709(float3 c) {
+float luma(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
-// Luminance-preserving gamut compression of a linear Rec.709 colour with negative channels (ACEScg light outside
-// Rec.709: saturated neon / emitters): desaturate toward its own luminance Y = max(luma709, 0) just enough that the
+// Luminance-preserving gamut compression of a linear Rec.709 colour with negative channels (light outside
+// Rec.709: saturated neon / emitters): desaturate toward its own luminance Y = max(luma, 0) just enough that the
 // lowest channel lands on 0, so a bright saturated core rolls off into a luminous, lighter core with Y unchanged,
 // instead of a per-channel clip (which adds luminance on some channels' expense and shifts the hue).
 // In-gamut colours (min >= 0) are returned unchanged; Y <= 0 is black.
 float3 rec709GamutCompress(float3 rec) {
     float m = min(rec.r, min(rec.g, rec.b));
     if (m >= 0.0) return rec;
-    float Y = max(luma709(rec), 0.0);
+    float Y = max(luma(rec), 0.0);
     if (Y <= 0.0) return float3(0.0);
     float k = Y / max(Y - m, 1e-12);
     return max(float3(Y) + (rec - float3(Y)) * k, float3(0.0));
 }
 
-// Working space -> linear Rec.709 at the transport's output boundary, gamut-compressed (rec709GamutCompress).
-float3 workingToRec709Compressed(float3 c) {
-    return rec709GamutCompress(workingToRec709(c));
-}
-
-// Luminance (Y) of a working-space colour. The ACEScg row is luma709 x acescgToRec709, so a colour's luminance
-// is the same in both spaces.
-float luma(float3 c) {
-    return wsAcescg() ? dot(c, float3(0.2676014, 0.6743990, 0.0579996)) : luma709(c);
-}
-
-// CIE XYZ (D65-referred, Y = 1 white) -> the working space.
-float3 xyzToWorking(float3 xyz) {
-    if (wsAcescg()) {
-        return float3(
-            dot(float3(1.6602622, -0.3151333, -0.2414483), xyz),
-            dot(float3(-0.6599827, 1.6084477, 0.0173085), xyz),
-            dot(float3(0.0090011, -0.0035997, 0.9138662), xyz));
-    }
+// CIE XYZ (D65-referred, Y = 1 white) -> linear Rec.709.
+float3 xyzToRec709(float3 xyz) {
     return float3(
         dot(float3(3.2404542, -1.5371385, -0.4985314), xyz),
         dot(float3(-0.9692660, 1.8760108, 0.0415560), xyz),
         dot(float3(0.0556434, -0.2040259, 1.0572252), xyz));
 }
 
-// Per-channel normalisation of a clamped XYZ -> working-space hero-wavelength weight so its mean over the 63
-// uniform bins of [425, 660] nm is (1, 1, 1) (Rec.709 values as before; ACEScg from the same 63-bin mean).
-float3 spectralWeightNorm() {
-    return wsAcescg() ? float3(1.9734142, 2.1748660, 2.6270109) : float3(1.4053181, 2.0699773, 2.3682660);
-}
+// Per-channel normalisation of a clamped XYZ -> Rec.709 hero-wavelength weight so its mean over the 63 uniform bins of
+// [425, 660] nm is (1, 1, 1).
+static const float3 SPECTRAL_WEIGHT_NORM = float3(1.4053181, 2.0699773, 2.3682660);
 
 float3 fresnelSchlick(float cosTheta, float3 F0) {
     float x = clamp(1.0 - cosTheta, 0.0, 1.0);
@@ -711,10 +655,10 @@ float3 glassSigmaA(GpuMaterial mat) {
     return max(mat.sigmaA.rgb, float3(0.0));
 }
 
-// Dielectric surface transmission tint when Beer-Lambert absorption is off (working space base colour in [0, 1]).
+// Dielectric surface transmission tint when Beer-Lambert absorption is off (linear Rec.709 base colour in [0, 1]).
 float3 glassSurfaceTint(GpuMaterial mat) {
     if ((gCam.sceneParams.z & 1u) != 0u) return float3(1.0);
-    return clamp(toWorkingSpace(mat.baseColorAlpha.rgb), float3(0.0), float3(1.0));
+    return clamp(mat.baseColorAlpha.rgb, float3(0.0), float3(1.0));
 }
 
 // Orthonormal basis (Duff et al. 2017)
@@ -903,19 +847,17 @@ float hitTexLod(HitSurface hit, uint texId) {
 // Big textures (>= 2048 texels on a side) live in a Vulkan sparse-residency image whose fine levels stream in and out
 // of a fixed page pool (sparse_tex.rs / textures.rs SparseTexturePool). Every lookup that goes through
 // sampleSparseTex
-//   * reports the mip it wanted: InterlockedMin(gTexFeedback[texId], floor(lod)); the host clears the buffer to
-//     0xFFFFFFFF after reading it once a frame and streams in what was asked for;
-//   * never samples a level that is not bound: its LOD is clamped to gTexResidency[1 + texId] (the finest resident
-//     level; 0 = a texture that is not streamed).
-// gTexResidency[0] = the number of bindless slots the two buffers cover; 0 (the zeroed dummy buffer the host binds
-// while no texture streams) turns both off.
-// LUNA-NEXT rank 4, tiled textures (renderer.rs sparse_cell_layout / write_cell_residency): a slot word with the top
-// bit set is a texture resident tile by tile. Its low 31 bits are an offset `at` past the slots: gTexResidency[1 + n +
-// at] = (cells across << 16) | cells down, then one word per cell (row-major) = the finest level a lookup in that cell
-// may sample (every tile under it and its neighbours resident from there to the tail). The lookup's cell is taken at
-// both its wrapped and its clamped UV (the sampler's address mode isn't known here) and the coarser of the two kept;
-// the level it wanted goes to gTexFeedback[n + at + 1 + cell] of the wrapped cell (the clamped one too when other). RT_SPARSE_TEX=0 (raster.slang: its own descriptor layout, it samples the
-// ordinary preview copies) compiles sampleSparseTex down to a plain SampleLevel.
+//   * reports the mip it wanted, for the cell of the texture's grid it falls in: InterlockedMin into gTexFeedback; the
+//     host clears the buffer to 0xFFFFFFFF after reading it once a frame and streams in the tiles that were asked for;
+//   * never samples a tile that is not bound: its LOD is clamped to the finest level its cell may sample.
+// gTexResidency[0] = the number of bindless slots it covers, 0 (the zeroed dummy buffer the host binds while no texture
+// streams) turns both off. gTexResidency[1 + texId] = where the texture's words begin, 0 = it is not streamed; there
+// (renderer.rs sparse_cell_layout / write_cell_residency) (cells across << 16) | cells down, then one word per cell
+// (row-major) = the finest level a lookup in that cell may sample (every tile under it and its neighbours resident from
+// there to the tail). gTexFeedback has the same words without the slots before them. The lookup's cell is taken at both
+// its wrapped and its clamped UV (the sampler's address mode isn't known here), the coarser of the two kept and both
+// told. RT_SPARSE_TEX=0 (raster.slang: its own descriptor layout, it samples the ordinary preview copies) compiles
+// sampleSparseTex down to a plain SampleLevel.
 #ifndef RT_SPARSE_TEX
 #define RT_SPARSE_TEX 1
 #endif
@@ -925,30 +867,24 @@ float hitTexLod(HitSurface hit, uint texId) {
 #endif
 
 #if RT_SPARSE_TEX
-// The cell of a tiled texture's g.x x g.y grid holding uv (in [0, 1) after the caller's wrap or clamp).
+// The cell of a streamed texture's g.x x g.y grid holding uv (in [0, 1) after the caller's wrap or clamp).
 uint sparseCellOf(float2 uv, uint2 g) {
     uint2 c = min(uint2(max(uv, 0.0) * float2(g)), g - 1u);
     return c.y * g.x + c.x;
 }
 
-// The finest level a lookup of streamed slot texId (< gTexResidency[0]) at uv may sample, whole-level or tiled; a finer
-// `want` is reported to the host. The ONE reader of a slot's word: a tiled one is a flag and an offset, never a level.
+// The finest level a lookup of slot texId (< slots = gTexResidency[0]) at uv may sample (0: it is not streamed); a finer
+// `want` is told to the host (only a level the cell lacks is news: it keeps the atomics off the common path).
 uint sparseFinest(uint slots, uint texId, float2 uv, uint want) {
-    uint word = gTexResidency[1u + texId];
-    if ((word & 0x80000000u) == 0u) {
-        // only a level the texture lacks is news to the host (keeps the atomics off the common path)
-        if (want < word) InterlockedMin(gTexFeedback[texId], want);
-        return word;
-    }
-    uint at = word & 0x7FFFFFFFu;
-    uint head = gTexResidency[1u + slots + at];
-    uint2 g = uint2(max(head >> 16, 1u), max(head & 0xFFFFu, 1u));
+    uint head = gTexResidency[1u + texId];
+    if (head == 0u) return 0u;
+    uint2 g = uint2(max(gTexResidency[head] >> 16, 1u), max(gTexResidency[head] & 0xFFFFu, 1u));
     uint cw = sparseCellOf(uv - floor(uv), g);
     uint cc = sparseCellOf(saturate(uv), g);
-    uint fw = gTexResidency[2u + slots + at + cw];
-    uint fc = gTexResidency[2u + slots + at + cc];
-    if (want < fw) InterlockedMin(gTexFeedback[slots + at + 1u + cw], want);
-    if (cc != cw && want < fc) InterlockedMin(gTexFeedback[slots + at + 1u + cc], want);
+    uint fw = gTexResidency[head + 1u + cw];
+    uint fc = gTexResidency[head + 1u + cc];
+    if (want < fw) InterlockedMin(gTexFeedback[head - slots + cw], want);
+    if (cc != cw && want < fc) InterlockedMin(gTexFeedback[head - slots + cc], want);
     return max(fw, fc);
 }
 #endif
@@ -1031,6 +967,17 @@ float4 sampleHitTex(HitSurface hit, uint texId, float2 uv) {
 // The procedural footprint every SVM noise node of the current material evaluation fades its octaves against
 // (world units; 0 = no fading). evaluateMaterial sets it from HitSurface.coneWidth.
 static float gRcFootprint = 0.0;
+// The ray that brought us to the surface being shaded, for the Light Path block (svm_more.slang svmRayInfo), as Cycles
+// counts it. gPathKind: 1 the camera's, 2 a shadow's, 4 diffuse, 8 glossy, 16 reflected, 32 transmitted, 64 singular,
+// 128 scattered in a volume. gPathDepth, 6 bits each: bounces, diffuse, glossy, see-through, transmitted.
+static uint gPathKind = 1u;
+static uint gPathDepth = 0u;
+void pathIsDiffuse(uint bounces) { gPathKind = 4u | 16u; gPathDepth = min(bounces, 63u) * 65u; }
+void pathIsGlossy(uint bounces, bool through) {
+    uint n = min(bounces, 63u);
+    gPathKind = through ? 32u : (8u | 16u);
+    gPathDepth = n | (through ? n << 24u : n << 12u);
+}
 // Wave 13: UV change per metre along the bump frame's T / B (bsdf.slang hitBumpFrame), for svmRunBumpDual's UV
 // derivatives; set by evaluateMaterial right before the dual pass.
 static float2 gSvmBumpUvT = float2(1.0, 0.0);
@@ -1516,7 +1463,7 @@ float computeWindowDepth(float3 worldPos) {
 
 #ifdef LUNA_RASTER
 // Raster profile: no acceleration structure. Nothing is hit, everything is visible (an AO node reads 1).
-RT_CALL bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
+bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
     hit = (HitSurface)0;
     return false;
 }
@@ -1525,7 +1472,7 @@ bool traceVisibility(float3 origin, float3 dir, float tMin, float tMax, float gl
 }
 #else
 // Inline RayQuery closest hit (with alpha-threshold cutout support)
-RT_CALL bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
+bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
@@ -1643,7 +1590,7 @@ uint traceVisibilityLinked(RayDesc ray, float3 dir, float glassRng, uint linkTag
 // Inline RayQuery shadow / visibility ray: returns 0u if UNOCCLUDED, 1u if blocked by opaque/rough/thin-wall,
 // 2u if blocked by smooth solid glass (eligible for bounce-0 MNEE refractive caustics)
 // linkTag (M3 shadow linking): 0 = every occluder blocks; light index + 1 = only that light's blocker sets block.
-RT_CALL uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float glassRng = -1.0, uint linkTag = 0u) {
+uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float glassRng = -1.0, uint linkTag = 0u) {
     if ((gCam.aovFlags.x & 1u) == 0u) return 0u;
     RayDesc ray;
     ray.Origin = origin;
@@ -1910,8 +1857,8 @@ float3 mneeSpectralWeight(float wlNm) {
     float v1 = (wlNm - 437.0) * ((wlNm < 437.0) ? 0.0845 : 0.0278);
     float v2 = (wlNm - 459.0) * ((wlNm < 459.0) ? 0.0385 : 0.0725);
     float Z = 1.217 * exp(-0.5 * v1 * v1) + 0.681 * exp(-0.5 * v2 * v2);
-    float3 rgb = max(xyzToWorking(float3(X, Y, Z)), float3(0.0));
-    return rgb * spectralWeightNorm();
+    float3 rgb = max(xyzToRec709(float3(X, Y, Z)), float3(0.0));
+    return rgb * SPECTRAL_WEIGHT_NORM;
 }
 
 float mneeDispersiveIor(float iorD, float dispScale, float abbeVd, float wlNm) {
@@ -2342,6 +2289,43 @@ float volNanovdbTransmittance(GpuVolume vol, float3 ro, float3 rd, float t0, flo
 }
 #endif
 
+// A fire's two lights as one blackbody's, in kK^4: its heat's (sigma T^4) and its flame's, vol.heat.y a full one. The
+// grids are as their file has them, so its temperature and its flame's strength are the record's alone.
+float volFireK4(GpuVolume vol, float heat, float flame) {
+    float t = max(heat * vol.heat.x, 0.0);
+    return t * t * t * t + max(flame, 0.0) * vol.heat.y;
+}
+
+#if RT_ENABLE_NANOVDB
+// The temperature (kK) of a fire with a flame, `a` its heat's accessor: folded at each voxel, then blended. The flames lie
+// after the heat grid's own bytes: 512 halves a leaf, in the order of its leaves (volume_grids.cpp load_sparse).
+float volNanovdbFire(GpuVolume vol, inout NvdbAccessor a, float3 worldPos) {
+    uint tree = a.grid + NVDB_GRID_SIZE;
+    uint leaves = tree + nvdbReadOffset(tree + NVDB_TREE_OFF_LEAF);
+    uint flames = a.grid + nvdbReadU32(a.grid + NVDB_GRID_OFF_GRID_SIZE);
+    float3 ip = nanovdbWorldToIndex(a.grid, worldPos);
+    float3 lo = floor(ip);
+    float3 w = ip - lo;
+    float kK = 0.0;
+    [loop]
+    for (int k = 0; k < 8; ++k) {
+        int3 up = int3(k >> 2, k >> 1, k) & 1;
+        int3 c = int3(lo) + up;
+        NvdbLoc loc = nvdbLocate(a, c);
+        float heat = loc.value, flame = 0.0;
+        if (loc.isLeaf) {
+            uint n = nvdbLeafIndex(c);
+            heat = nvdbReadF32(loc.addr + NVDB_LEAF_OFF_TABLE + 4u * n);
+            float2 two = unpackHalf2(nvdbReadU32(flames + (loc.addr - leaves) / NVDB_LEAF_SIZE * 1024u + 4u * (n >> 1u)));
+            flame = (n & 1u) != 0u ? two.y : two.x;
+        }
+        float3 share = lerp(1.0 - w, w, float3(up));
+        kK += share.x * share.y * share.z * sqrt(sqrt(volFireK4(vol, heat, flame)));
+    }
+    return kK;
+}
+#endif
+
 // Trilinear sample of packed half2 (normalized density, flame) from 3D volume grid
 float2 sampleVolumeGrid(GpuVolume vol, float3 worldPos) {
     float3 uvw = (worldPos - vol.bboxMinDens.xyz) / max(vol.bboxMaxMaxExt.xyz - vol.bboxMinDens.xyz, float3(1e-5));
@@ -2370,6 +2354,30 @@ float2 sampleVolumeGrid(GpuVolume vol, float3 worldPos) {
     return lerp(lerp(c00, c10, fracP.y), lerp(c01, c11, fracP.y), fracP.z);
 }
 
+// As sampleVolumeGrid, of a dense blackbody: the density and its temperature (kK), or its light (kK^4) with `light`, each
+// cell's own, blended. The flames (vol.heat.y > 0) lie after the volume's cells, one a cell in the same order.
+float2 sampleVolumeFire(GpuVolume vol, float3 worldPos, bool light) {
+    float3 uvw = (worldPos - vol.bboxMinDens.xyz) / max(vol.bboxMaxMaxExt.xyz - vol.bboxMinDens.xyz, float3(1e-5));
+    uint3 n = vol.dimsOffset.xyz;
+    if (any(uvw < 0.0) || any(uvw > 1.0) || any(n == 0u)) return float2(0.0, 0.0);
+    float3 f = uvw * float3(n - 1u);
+    uint3 lo = min(uint3(floor(f)), n - 1u);
+    float3 w = f - float3(lo);
+    float2 sum = float2(0.0, 0.0);
+    [loop]
+    for (uint k = 0u; k < 8u; ++k) {
+        uint3 up = uint3(k, k >> 1u, k >> 2u) & 1u;
+        uint3 c = min(lo + up, n - 1u);
+        uint at = vol.dimsOffset.w + c.x + n.x * (c.y + n.y * c.z);
+        float2 cell = unpackHalf2(gVolumeVoxels[at]);
+        float flame = vol.heat.y > 0.0 ? unpackHalf2(gVolumeVoxels[at + n.x * n.y * n.z]).x : 0.0;
+        float k4 = volFireK4(vol, cell.y, flame);
+        float3 share = lerp(1.0 - w, w, float3(up));
+        sum += share.x * share.y * share.z * float2(cell.x, light ? k4 : sqrt(sqrt(k4)));
+    }
+    return sum;
+}
+
 float evalFogOpticalDepth(float3 ro, float3 rd, float dist) {
     float d = gCam.fogParams0.w;
     if (d <= 1e-6) return 0.0;
@@ -2383,7 +2391,7 @@ float evalFogOpticalDepth(float3 ro, float3 rd, float dist) {
     return d * exp(-y0 / h) * (exp(-k * len) - 1.0) / (-k);
 }
 
-// Blackbody volume emission radiance (Rec.709 linear RGB -> working space) for Kelvin temperature T, as Cycles'
+// Blackbody volume emission radiance (linear Rec.709) for Kelvin temperature T, as Cycles'
 // Principled Volume emits it (svm_node_principled_volume): colour = blackbody chromaticity normalised to Rec.709
 // luminance 1 (svm_math_blackbody_color_rec709), intensity = Stefan-Boltzmann sigma * T^4 with
 // sigma = 5.670373e-8 * 1e-6 / pi (W/(m^2 sr K^4) scaled into Cycles' scene units). T = 1500 K -> 0.091,
@@ -2440,16 +2448,16 @@ float3 planckBlackbodyRadiance(float kelvin) {
     float T = max(kelvin, 0.0);
     float T2 = T * T;
     float power = 1.8049358e-14 * T2 * T2; // 5.670373e-8 * 1e-6 / pi
-    return toWorkingSpace(blackbodyChromaRec709(T) * power);
+    return blackbodyChromaRec709(T) * power;
 }
 
 float3 evalVolumeEmission(GpuVolume vol, float heatOrFlame) {
     if (heatOrFlame <= 1e-4 || abs(vol.emitColorStr.w) <= 1e-5) return float3(0.0);
     if (vol.emitColorStr.w < 0.0) {
         // Planck Blackbody mode: heatOrFlame stores Kelvin * 0.001, emitColorStr.rgb = tint, -w = blackbody_intensity
-        return planckBlackbodyRadiance(heatOrFlame * 1000.0) * toWorkingSpace(vol.emitColorStr.rgb) * (-vol.emitColorStr.w);
+        return planckBlackbodyRadiance(heatOrFlame * 1000.0) * vol.emitColorStr.rgb * (-vol.emitColorStr.w);
     }
-    return toWorkingSpace(vol.emitColorStr.rgb * vol.emitColorStr.w) * heatOrFlame;
+    return (vol.emitColorStr.rgb * vol.emitColorStr.w) * heatOrFlame;
 }
 
 float evalMediaTransmittance(float3 ro, float3 rd, float dist) {

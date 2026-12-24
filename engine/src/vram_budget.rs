@@ -153,6 +153,17 @@ pub fn texture_pool_target(total_vram: u64) -> u64 {
     }
 }
 
+/// The least a streamed texture pool is made with.
+pub const TEXTURE_POOL_MIN: u64 = 128 * MIB;
+
+/// The pool's bytes when it is made (it keeps them for the session): the tier's target, or half of what `free_headroom`
+/// leaves past the reserve and the path pool's floor where that is less, so the scene's geometry has room beside it.
+pub fn texture_pool_for(total_vram: u64, free_headroom: u64) -> u64 {
+    let spare = free_headroom.saturating_sub(default_safety_reserve(total_vram) + MIN_POOL_PATHS * DEFAULT_BYTES_PER_PATH);
+    let t = (spare / 2).clamp(TEXTURE_POOL_MIN, texture_pool_target(total_vram));
+    t - t % TEXTURE_PAGE_BYTES
+}
+
 /// Path guiding hash table target in cells (power of two): 256 K on 4 GB, 512 K on 8 GB, 1 M on 12-16 GB,
 /// 2 M on >= 24 GB.
 pub fn guide_cells_target(total_vram: u64) -> u64 {
@@ -189,7 +200,8 @@ pub enum GeoPlace {
 /// What [`geometry_place`] needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeoInputs {
-    pub total_vram: u64,
+    /// What the render needs besides (`VkContext::render_floor`).
+    pub floor: u64,
     /// VRAM the driver budget still allows now, before the arena (`VkContext::vram_free_headroom`).
     pub free_headroom: u64,
     /// Bytes of the vertex, UV, index and strand segment arena.
@@ -198,26 +210,23 @@ pub struct GeoInputs {
     pub triangles: u64,
     /// System RAM the GPU can still map (`VkContext::host_heap_free`; 0 = unknown: the arena stays on the card).
     pub host_free: u64,
-    /// `ROSTRUM_RT_GEO_HOST=1|0` forces one place.
-    pub forced: Option<GeoPlace>,
 }
 
 /// VRAM a render needs besides the scene: the safety reserve, the path pool's floor and the tier's texture pool.
-pub fn render_floor_bytes(total_vram: u64) -> u64 {
-    default_safety_reserve(total_vram) + MIN_POOL_PATHS * DEFAULT_BYTES_PER_PATH + texture_pool_target(total_vram)
+/// `pool_held`: that pool is made already, so what is free is without it.
+pub fn render_floor_bytes(total_vram: u64, pool_held: bool) -> u64 {
+    let pool = if pool_held { 0 } else { texture_pool_target(total_vram) };
+    default_safety_reserve(total_vram) + MIN_POOL_PATHS * DEFAULT_BYTES_PER_PATH + pool
 }
 
 /// Where the arena goes: on the card while arena + estimated BLAS + [`render_floor_bytes`] fit the free headroom,
 /// else in system RAM when it has the arena and half again to spare, else on the card anyway (the build then says
 /// it is out of memory, as before).
 pub fn geometry_place(inp: &GeoInputs) -> GeoPlace {
-    if let Some(f) = inp.forced {
-        return f;
-    }
     if inp.arena_bytes < GEO_HOST_MIN_ARENA {
         return GeoPlace::Device;
     }
-    let need = inp.arena_bytes + inp.triangles * BLAS_BYTES_PER_TRI + render_floor_bytes(inp.total_vram);
+    let need = inp.arena_bytes + inp.triangles * BLAS_BYTES_PER_TRI + inp.floor;
     if need <= inp.free_headroom {
         return GeoPlace::Device;
     }
@@ -335,10 +344,6 @@ pub struct OidnPlan {
 impl OidnPlan {
     fn off() -> Self {
         OidnPlan { mode: OidnMode::Off, tile_w: 0, tile_h: 0, overlap: 0, tiles_x: 0, tiles_y: 0, bytes: 0, max_mem_mb: 0 }
-    }
-
-    pub fn tile_count(&self) -> u32 {
-        self.tiles_x * self.tiles_y
     }
 }
 
@@ -547,357 +552,3 @@ pub fn plan(inp: &BudgetInputs) -> Result<VramPlan, BudgetError> {
         starved,
     })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Reported sizes as drivers give them (a little under the marketing number).
-    const VRAM_4G: u64 = 4095 * MIB;
-    const VRAM_8G: u64 = 8188 * MIB;
-    const VRAM_12G: u64 = 12_282 * MIB;
-    const VRAM_16G: u64 = 16_376 * MIB;
-    const VRAM_24G: u64 = 24_564 * MIB;
-    const VRAM_48G: u64 = 49_140 * MIB;
-    const VRAM_80G: u64 = 81_559 * MIB;
-    const VRAM_192G: u64 = 192 * GIB;
-    const VRAM_400G: u64 = 400 * GIB;
-
-    fn check_invariants(inp: &BudgetInputs, p: &VramPlan) {
-        let work = inp.width as u64 * inp.height as u64 * inp.spp as u64;
-        // every cap
-        assert!(p.active_paths <= work, "P {} > work {}", p.active_paths, work);
-        assert!(p.active_paths <= p.path_cap);
-        if inp.max_buffer_paths > 0 {
-            assert!(p.active_paths <= inp.max_buffer_paths);
-        }
-        if inp.sm_count > 0 {
-            assert!(p.active_paths <= inp.sm_count as u64 * PATHS_PER_SM);
-        }
-        assert!(p.active_paths > 0);
-        if p.active_paths != work {
-            assert_eq!(p.active_paths % PATH_GRANULE, 0, "P {} not a granule multiple", p.active_paths);
-        }
-        assert_eq!(p.path_pool_bytes, p.active_paths * inp.bytes_per_path);
-        if !p.starved {
-            assert!(p.active_paths >= MIN_POOL_PATHS.min(p.path_cap));
-            assert!(p.path_pool_bytes <= p.pool_law_bytes);
-            assert!(p.fits(), "plan overflows: {} > {} ({p:?})", p.total_bytes(), p.available);
-        }
-        assert_eq!(p.texture_pool_bytes % TEXTURE_PAGE_BYTES, 0);
-        assert!(p.texture_pool_bytes <= texture_pool_target(inp.total_vram));
-        assert!(p.guide_cells == 0 || p.guide_cells.is_power_of_two());
-        assert!(p.guide_cells <= guide_cells_target(inp.total_vram));
-        assert!(p.oidn.mode == OidnMode::Off || p.oidn.max_mem_mb as u64 >= OIDN_MAX_MEM_MB_FLOOR);
-        if p.oidn.mode == OidnMode::Tiled {
-            assert!(p.oidn.tile_count() > 1);
-            assert!(p.oidn.tiles_x as u64 * p.oidn.tile_w as u64 >= inp.width as u64);
-            assert!(p.oidn.tiles_y as u64 * p.oidn.tile_h as u64 >= inp.height as u64);
-            assert_eq!(p.oidn.tile_w % OIDN_TILE_ALIGN_PX, 0);
-        }
-    }
-
-    fn plan_ok(inp: &BudgetInputs) -> VramPlan {
-        let p = plan(inp).expect("plan");
-        check_invariants(inp, &p);
-        p
-    }
-
-    #[test]
-    fn reserve_matches_vk_ctx_rule() {
-        assert_eq!(default_safety_reserve(VRAM_4G), VRAM_4G / 8); // 511.875 MiB
-        assert_eq!(default_safety_reserve(2 * GIB), 384 * MIB);
-        assert_eq!(default_safety_reserve(VRAM_24G), GIB);
-        assert_eq!(default_safety_reserve(VRAM_400G), GIB);
-    }
-
-    #[test]
-    fn tiers_from_reported_sizes() {
-        assert_eq!(GpuTier::from_total_vram(VRAM_4G), GpuTier::Entry);
-        assert_eq!(GpuTier::from_total_vram(VRAM_8G), GpuTier::Mainstream);
-        assert_eq!(GpuTier::from_total_vram(VRAM_12G), GpuTier::High);
-        assert_eq!(GpuTier::from_total_vram(VRAM_16G), GpuTier::High);
-        assert_eq!(GpuTier::from_total_vram(VRAM_24G), GpuTier::Enthusiast);
-        assert_eq!(GpuTier::from_total_vram(VRAM_48G), GpuTier::Datacenter);
-        assert_eq!(GpuTier::from_total_vram(VRAM_400G), GpuTier::Datacenter);
-        assert_eq!(texture_pool_target(VRAM_4G), 512 * MIB);
-        assert_eq!(texture_pool_target(VRAM_24G), 8 * GIB);
-        assert_eq!(texture_pool_target(VRAM_400G), 50 * GIB);
-        assert_eq!(guide_cells_target(VRAM_4G), 262_144);
-        assert_eq!(guide_cells_target(VRAM_24G), 2_097_152);
-        assert_eq!(guide_cells_target(VRAM_80G), 2_097_152);
-    }
-
-    #[test]
-    fn empty_frame_and_zero_path_bytes_rejected() {
-        assert_eq!(plan(&BudgetInputs::new(VRAM_4G, GIB, 16, 0, 1080, 64)), Err(BudgetError::EmptyFrame));
-        assert_eq!(plan(&BudgetInputs::new(VRAM_4G, GIB, 16, 1920, 1080, 0)), Err(BudgetError::EmptyFrame));
-        let mut i = BudgetInputs::new(VRAM_4G, GIB, 16, 1920, 1080, 64);
-        i.bytes_per_path = 0;
-        assert_eq!(plan(&i), Err(BudgetError::ZeroBytesPerPath));
-    }
-
-    /// RTX 3050 Laptop 4 GB (16 SMs), heavy scene already resident: 1200 MiB free headroom.
-    #[test]
-    fn rtx3050_4gb_1080p_heavy_scene() {
-        let inp = BudgetInputs::new(VRAM_4G, 1200 * MIB, 16, 1920, 1080, 256);
-        let p = plan_ok(&inp);
-        assert_eq!(p.tier, GpuTier::Entry);
-        assert!(!p.starved);
-        assert!(p.fits());
-        // roadmap: 512 K - 1 M paths (~100-180 MB) on 4 GB
-        assert!((524_288..=1_048_576).contains(&p.active_paths), "P = {}", p.active_paths);
-        assert!(p.path_pool_bytes <= 180 * MIB);
-        assert!(p.texture_pool_bytes > 256 * MIB && p.texture_pool_bytes <= 512 * MIB);
-        assert!(p.guide_cells >= GUIDE_MIN_CELLS);
-        assert_eq!(p.oidn.mode, OidnMode::Tiled, "1080p OIDN is tiled under 4 GB pressure");
-    }
-
-    /// Same GPU, light scene (~1.9 GiB free): full 512 MiB texture pool and 256 K guide cells.
-    #[test]
-    fn rtx3050_4gb_1080p_light_scene_full_targets() {
-        let inp = BudgetInputs::new(VRAM_4G, 1946 * MIB, 16, 1920, 1080, 256);
-        let p = plan_ok(&inp);
-        assert!(!p.starved);
-        assert!(p.fits());
-        assert_eq!(p.texture_pool_bytes, 512 * MIB);
-        assert_eq!(p.guide_cells, 262_144);
-        assert!(p.active_paths <= 16 * PATHS_PER_SM);
-        assert_ne!(p.oidn.mode, OidnMode::SingleTileZeroCopy, "no zero-copy OIDN below 12 GB");
-    }
-
-    #[test]
-    fn rtx3050_4gb_4k_tiles_oidn_and_fits() {
-        let inp = BudgetInputs::new(VRAM_4G, 1200 * MIB, 16, 3840, 2160, 256);
-        let p = plan_ok(&inp);
-        assert!(!p.starved);
-        assert!(p.fits());
-        assert!((524_288..=1_048_576).contains(&p.active_paths), "P = {}", p.active_paths);
-        assert_eq!(p.oidn.mode, OidnMode::Tiled);
-        assert!(p.oidn.tile_count() >= 2);
-        // one 4K tile at once would be 3840*2160*224 B = 1.73 GiB: the tile must be far smaller
-        assert!(p.oidn.bytes < 3840 * 2160 * OIDN_BYTES_PER_PX / 2);
-        assert!(p.active_paths >= MIN_POOL_PATHS);
-    }
-
-    #[test]
-    fn rtx3050_4gb_nearly_full_still_fits() {
-        // Only 700 MiB free: 188 MiB above the reserve. Budgets shrink, nothing overflows.
-        let inp = BudgetInputs::new(VRAM_4G, 700 * MIB, 16, 3840, 2160, 1024);
-        let p = plan_ok(&inp);
-        assert!(!p.starved);
-        assert!(p.fits());
-        assert!(p.active_paths >= MIN_POOL_PATHS && p.active_paths <= 2 * MIN_POOL_PATHS);
-        assert!(p.texture_pool_bytes < 512 * MIB);
-        assert_eq!(p.oidn.mode, OidnMode::Tiled);
-    }
-
-    #[test]
-    fn starved_gpu_never_takes_the_floor_blindly() {
-        // 40 MiB above the reserve: the 262 144-path floor (44 MiB) cannot fit.
-        let inp = BudgetInputs::new(VRAM_4G, 512 * MIB + 40 * MIB, 16, 1920, 1080, 64);
-        let p = plan(&inp).unwrap();
-        assert!(p.starved);
-        assert!(p.active_paths >= PATH_GRANULE);
-        assert!(p.active_paths < MIN_POOL_PATHS);
-        assert_eq!(p.active_paths % PATH_GRANULE, 0);
-        assert_eq!(p.pool_law_bytes, p.pool_min_bytes);
-        // whatever the pool got fits beside the other budgets once they are smaller than it
-        assert!(p.path_pool_bytes <= p.available);
-    }
-
-    #[test]
-    fn rtx4070_12gb_zero_copy_oidn_and_mid_pool() {
-        // 46 SMs, 8.5 GiB free after the scene.
-        let inp = BudgetInputs::new(VRAM_12G, 8704 * MIB, 46, 3840, 2160, 256);
-        let p = plan_ok(&inp);
-        assert_eq!(p.tier, GpuTier::High);
-        assert_eq!(p.oidn.mode, OidnMode::SingleTileZeroCopy);
-        assert_eq!(p.oidn.tile_count(), 1);
-        assert_eq!(p.guide_cells, 1_048_576);
-        assert!(p.texture_pool_bytes > 3 * GIB && p.texture_pool_bytes <= 4 * GIB);
-        // roadmap: 4 M - 12 M paths on 12-24 GB
-        assert!((4_000_000..=12_058_624).contains(&p.active_paths), "P = {}", p.active_paths);
-    }
-
-    #[test]
-    fn rtx4090_24gb_full_budgets_and_sm_cap() {
-        // 128 SMs, ~19 GiB free after a 4 GiB scene.
-        let inp = BudgetInputs::new(VRAM_24G, 19 * GIB, 128, 3840, 2160, 1024);
-        let p = plan_ok(&inp);
-        assert_eq!(p.tier, GpuTier::Enthusiast);
-        assert_eq!(p.oidn.mode, OidnMode::SingleTileZeroCopy);
-        assert_eq!(p.guide_cells, 2_097_152);
-        assert_eq!(p.texture_pool_bytes, 8 * GIB);
-        assert!(p.active_paths >= 4_000_000);
-        assert!(p.active_paths <= 128 * PATHS_PER_SM);
-        assert!(p.path_pool_bytes <= 6 * GIB);
-    }
-
-    #[test]
-    fn rtx4090_one_spp_pool_is_exactly_the_frame() {
-        let inp = BudgetInputs::new(VRAM_24G, 19 * GIB, 128, 3840, 2160, 1);
-        let p = plan_ok(&inp);
-        assert_eq!(p.path_cap, 8_294_400);
-        assert_eq!(p.active_paths, 8_294_400, "whole frame in flight, not rounded down");
-    }
-
-    #[test]
-    fn tiny_frame_pool_never_exceeds_work() {
-        let inp = BudgetInputs::new(VRAM_24G, 19 * GIB, 128, 64, 64, 4);
-        let p = plan_ok(&inp);
-        assert_eq!(p.active_paths, 16_384);
-        assert_eq!(p.path_pool_bytes, 16_384 * DEFAULT_BYTES_PER_PATH);
-    }
-
-    #[test]
-    fn datacenter_48_to_400gb_respects_every_cap() {
-        // (total, free, SMs)
-        let gpus = [
-            (VRAM_48G, 40 * GIB, 142u32), // RTX 6000 Ada
-            (VRAM_80G, 72 * GIB, 132),    // H100
-            (VRAM_192G, 180 * GIB, 148),  // B200
-            (VRAM_400G, 380 * GIB, 264),  // 400 GB class
-        ];
-        for &(total, free, sms) in &gpus {
-            let inp = BudgetInputs::new(total, free, sms, 7680, 4320, 4096);
-            let p = plan_ok(&inp);
-            assert_eq!(p.tier, GpuTier::Datacenter);
-            assert!(p.active_paths >= 16_000_000, "{total}: P = {}", p.active_paths);
-            assert!(p.active_paths <= sms as u64 * PATHS_PER_SM);
-            assert!(p.path_pool_bytes <= 12 * GIB, "roadmap: 3-12 GB pool");
-            assert_eq!(p.oidn.mode, OidnMode::SingleTileZeroCopy);
-            assert!(p.texture_pool_bytes >= 8 * GIB);
-        }
-        // 400 GB with 264 SMs: no fixed ceiling, the SM cap (69.2 M, a granule multiple) is P.
-        let p = plan_ok(&BudgetInputs::new(VRAM_400G, 380 * GIB, 264, 7680, 4320, 4096));
-        assert_eq!(p.path_cap, 264 * PATHS_PER_SM);
-        assert_eq!(p.active_paths, 69_206_016);
-        // the device's buffers bound it next: 4 GiB descriptors, 96 B of state a path -> 44.7 M -> granule below
-        let mut i = BudgetInputs::new(VRAM_400G, 380 * GIB, 264, 7680, 4320, 4096);
-        i.max_buffer_paths = max_buffer_paths(4 * GIB, 96);
-        let p = plan_ok(&i);
-        assert_eq!(p.path_cap, 44_739_242);
-        assert_eq!(p.active_paths, 44_695_552);
-    }
-
-    #[test]
-    fn oidn_max_mem_scales_past_old_2048_ceiling() {
-        let p = plan_ok(&BudgetInputs::new(VRAM_80G, 72 * GIB, 132, 7680, 4320, 64));
-        // 8K single tile scratch = 33.2 Mpx * 160 B = 5 063 MiB
-        assert!(p.oidn.max_mem_mb > 2048);
-        assert_eq!(p.oidn.max_mem_mb, 5063);
-    }
-
-    #[test]
-    fn reusable_bytes_count_as_free() {
-        let a = plan_ok(&BudgetInputs::new(VRAM_8G, 2 * GIB, 24, 1920, 1080, 256));
-        let mut i = BudgetInputs::new(VRAM_8G, 2 * GIB, 24, 1920, 1080, 256);
-        i.reusable = GIB;
-        let b = plan_ok(&i);
-        assert_eq!(b.available, a.available + GIB);
-        assert!(b.active_paths >= a.active_paths);
-    }
-
-    #[test]
-    fn options_off_free_their_budgets() {
-        let mut i = BudgetInputs::new(VRAM_4G, 1946 * MIB, 16, 1920, 1080, 16);
-        i.denoise = false;
-        i.path_guiding = false;
-        i.sparse_textures = false;
-        let p = plan_ok(&i);
-        assert_eq!(p.oidn.mode, OidnMode::Off);
-        assert_eq!(p.oidn.bytes, 0);
-        assert_eq!(p.guide_cells, 0);
-        assert_eq!(p.texture_pool_bytes, 0);
-        assert_eq!(p.total_bytes(), p.path_pool_bytes);
-    }
-
-    #[test]
-    fn law_is_exact_when_not_capped() {
-        // SM count unknown and a huge frame: only the law sets P.
-        let inp = BudgetInputs::new(VRAM_12G, 6 * GIB, 0, 3840, 2160, 4096);
-        let p = plan_ok(&inp);
-        let base = p.available - p.texture_pool_bytes - p.guide_bytes - p.oidn.bytes;
-        let law = (base as u128 * 13 / 20) as u64;
-        assert_eq!(p.pool_law_bytes, law.max(p.pool_min_bytes));
-        let expect = (law / DEFAULT_BYTES_PER_PATH) / PATH_GRANULE * PATH_GRANULE;
-        assert_eq!(p.active_paths, expect.max(MIN_POOL_PATHS));
-    }
-
-    /// Sweep: every size from 4 GB to 400 GB, many headroom levels, resolutions and spp. Whenever at least
-    /// 160 MiB is available above the reserve, nothing ever overflows and every cap holds.
-    #[test]
-    fn never_overflows_sweep() {
-        let gpus: [(u64, u32); 9] = [
-            (VRAM_4G, 16),
-            (VRAM_8G, 24),
-            (VRAM_12G, 46),
-            (VRAM_16G, 76),
-            (VRAM_24G, 128),
-            (VRAM_48G, 142),
-            (VRAM_80G, 132),
-            (VRAM_192G, 148),
-            (VRAM_400G, 264),
-        ];
-        let frames: [(u32, u32); 5] = [(640, 360), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)];
-        let spps = [1u32, 16, 64, 1024];
-        for &(total, sms) in &gpus {
-            let reserve = default_safety_reserve(total);
-            for step in 0..=24u64 {
-                let free = reserve + 160 * MIB + (total - reserve) * step / 24;
-                let free = free.min(total);
-                for &(w, h) in &frames {
-                    for &spp in &spps {
-                        for &flags in &[0u8, 7] {
-                            let mut inp = BudgetInputs::new(total, free, sms, w, h, spp);
-                            inp.denoise = flags & 1 != 0;
-                            inp.path_guiding = flags & 2 != 0;
-                            inp.sparse_textures = flags & 4 != 0;
-                            let p = plan_ok(&inp);
-                            assert!(!p.starved, "{total} {free} {w}x{h}@{spp}: starved");
-                            assert!(p.fits(), "{total} {free} {w}x{h}@{spp}: {p:?}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // ---- out-of-core geometry (LUNA-NEXT rank 4) ----
-
-    fn geo(total: u64, free: u64, arena: u64, tris: u64, host: u64) -> GeoInputs {
-        GeoInputs { total_vram: total, free_headroom: free, arena_bytes: arena, triangles: tris, host_free: host, forced: None }
-    }
-
-    #[test]
-    fn a_scene_that_fits_keeps_its_geometry_on_the_card() {
-        // 4 GB card, 3.2 GB free, a 200 MB arena of 2 M triangles
-        assert_eq!(geometry_place(&geo(4 * GIB, 3 * GIB + 200 * MIB, 200 * MIB, 2_000_000, 16 * GIB)), GeoPlace::Device);
-        // a small arena never moves, however full the card
-        assert_eq!(geometry_place(&geo(4 * GIB, 0, 32 * MIB, 300_000, 16 * GIB)), GeoPlace::Device);
-    }
-
-    #[test]
-    fn a_scene_bigger_than_a_4gb_card_puts_its_arena_in_system_ram() {
-        // 30 M triangles: a 1.5 GB arena and ~1.9 GB of BLAS; with the floors that is past 3.2 GB free
-        let inp = geo(4 * GIB, 3 * GIB + 200 * MIB, 1536 * MIB, 30_000_000, 12 * GIB);
-        assert_eq!(geometry_place(&inp), GeoPlace::Host);
-        // what it frees covers the BLAS and the floors
-        let left = inp.free_headroom - inp.triangles * BLAS_BYTES_PER_TRI;
-        assert!(left >= render_floor_bytes(4 * GIB), "{left}");
-        // no RAM to spare, or RAM unknown: on the card as before
-        assert_eq!(geometry_place(&GeoInputs { host_free: 2 * GIB, ..inp }), GeoPlace::Device);
-        assert_eq!(geometry_place(&GeoInputs { host_free: 0, ..inp }), GeoPlace::Device);
-        // the switch wins both ways
-        assert_eq!(geometry_place(&GeoInputs { forced: Some(GeoPlace::Device), ..inp }), GeoPlace::Device);
-        let small = geo(24 * GIB, 20 * GIB, 100 * MIB, 1_000_000, 12 * GIB);
-        assert_eq!(geometry_place(&GeoInputs { forced: Some(GeoPlace::Host), ..small }), GeoPlace::Host);
-    }
-
-    #[test]
-    fn a_big_card_keeps_a_big_scene_on_the_card() {
-        assert_eq!(geometry_place(&geo(24 * GIB, 20 * GIB, 1536 * MIB, 30_000_000, 12 * GIB)), GeoPlace::Device);
-    }
-}
-

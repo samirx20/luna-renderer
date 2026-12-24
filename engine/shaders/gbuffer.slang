@@ -39,9 +39,28 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
     HitSurface hit;
     bool gotHit = traceClosest(origin, dir, 1e-4, cameraClipTMax(dir), hit);  // Phase 1A: camera clip range
 
+    float3 through = float3(1.0);
+#if RT_ENABLE_SVM && SVM_RARE
+    // Blender's Ray Portal BSDF: the picture there is what its other end sees, tinted (wavefront.slang wfShadeOne). The
+    // pixel keeps the portal's own depth and motion.
+    HitSurface front = hit;
+    EvalMaterial mat;
+    [loop]
+    for (uint ends = 0u; gotHit; ++ends) {
+        mat = evaluateMaterial(hit);
+        if (ends >= 8u || gSvmPortal.w <= 0.0 || rand01(rng) >= gSvmPortal.w) break;
+        through *= gSvmPortal.rgb;
+        float3 from, way;
+        svmPortalRay(hit, dir, from, way);
+        origin = from;
+        dir = way;
+        gotHit = traceClosest(origin, dir, 0.0, 1e30, hit);
+    }
+#endif
+
     if (!gotHit) {
         bool domeVis = gCam.domeParams.y > 0.5;
-        float3 sky = domeVis ? evalDome(dir) : float3(0.0);
+        float3 sky = domeVis ? evalDome(dir) * through : float3(0.0);
         gOutDepth[px] = 1.0;
         gOutAlbedo[px] = float4(0.0, 0.0, 0.0, 0.0);
         gOutNormal[px] = float4(0.0, 0.0, 0.0, 0.0);
@@ -53,12 +72,18 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
+#if RT_ENABLE_SVM && SVM_RARE
+    mat.baseColor *= through;
+    mat.emission *= through;
+#else
     EvalMaterial mat = evaluateMaterial(hit);
-    float depth = computeWindowDepth(hit.pos);
+    HitSurface front = hit;
+#endif
+    float depth = computeWindowDepth(front.pos);
 
     // Screen-space motion vector: prevUV - currUV
-    float4 currClip = mul(gCam.viewProj, float4(hit.pos, 1.0));
-    float4 prevClip = mul(gCam.prevViewProj, float4(hit.prevPos, 1.0));
+    float4 currClip = mul(gCam.viewProj, float4(front.pos, 1.0));
+    float4 prevClip = mul(gCam.prevViewProj, float4(front.prevPos, 1.0));
     float2 currUv = (currClip.xy / max(abs(currClip.w), 1e-6)) * 0.5 + 0.5;
     float2 prevUv = (prevClip.xy / max(abs(prevClip.w), 1e-6)) * 0.5 + 0.5;
     float2 motion = prevUv - currUv;

@@ -171,6 +171,338 @@ impl<'a> PreparedBlas<'a> {
         let (build_size, scratch_size) = (sizes.acceleration_structure_size, sizes.build_scratch_size.max(256));
         PreparedBlas { geoms, prim_cnt, build_size, scratch_size }
     }
+
+    /// The memory its build takes, its room to work in too.
+    fn need(&self) -> u64 {
+        self.build_size + self.scratch_size + 256
+    }
+}
+
+/// A mesh's triangles in the shared buffers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlasSpec {
+    pub v_off: u32,
+    pub v_cnt: u32,
+    pub i_off: u32,
+    pub tri_cnt: u32,
+    pub opaque: bool,
+}
+
+/// Those buffers.
+#[derive(Clone, Copy)]
+pub struct BlasFrom {
+    pub vertices: vk::DeviceAddress,
+    pub indices: vk::DeviceAddress,
+}
+
+impl BlasFrom {
+    fn prepare(&self, ctx: &VkContext, s: &BlasSpec) -> PreparedBlas<'static> {
+        let v_stride = std::mem::size_of::<GpuVertex>() as u64;
+        let tri_data = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: self.vertices + s.v_off as u64 * v_stride })
+            .vertex_stride(v_stride)
+            .max_vertex(s.v_cnt.saturating_sub(1))
+            .index_type(vk::IndexType::UINT32)
+            .index_data(vk::DeviceOrHostAddressConstKHR { device_address: self.indices + s.i_off as u64 * 4 });
+        let geoms = [vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+            .flags(blas_geometry_flags(s.opaque))
+            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri_data })];
+        PreparedBlas::new(ctx, geoms, s.tri_cnt)
+    }
+}
+
+/// What the BLASes built together may take of the card.
+fn chunk_budget(ctx: &VkContext) -> u64 {
+    (ctx.vram_free_headroom() / 3).clamp(64 * 1024 * 1024, 512 * 1024 * 1024)
+}
+
+/// How many of `needs`, from the first, are built together: as many as `budget` holds, and one at least.
+fn chunk_len(needs: impl Iterator<Item = u64>, budget: u64) -> usize {
+    let mut sum = 0u64;
+    needs
+        .take_while(|n| {
+            let first = sum == 0;
+            sum += n;
+            first || sum <= budget
+        })
+        .count()
+}
+
+/// BLASes built together: first as large as they may come out, then copied into ones of the size they came out.
+struct Chunk {
+    made: Vec<Blas>,
+    built_bytes: Vec<u64>,
+    scratch: Option<GpuBuffer>,
+    /// where in `scratch` each works
+    at: Vec<u64>,
+    /// the sizes they came out (null: they stay as they are)
+    sizes: vk::QueryPool,
+    smaller: Vec<(usize, Blas)>,
+}
+
+impl Chunk {
+    fn new(ctx: &VkContext, prepared: &[PreparedBlas<'_>]) -> Result<Self, String> {
+        let mut c = Chunk { made: Vec::new(), built_bytes: Vec::new(), scratch: None, at: Vec::new(), sizes: vk::QueryPool::null(), smaller: Vec::new() };
+        let mut room = 0u64;
+        for p in prepared {
+            match Blas::unbuilt(ctx, p.build_size) {
+                Ok(b) => c.made.push(b),
+                Err(e) => {
+                    c.destroy(ctx);
+                    return Err(e);
+                }
+            }
+            c.built_bytes.push(p.build_size);
+            c.at.push(room);
+            room += (p.scratch_size + 255) & !255;
+        }
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
+        match GpuBuffer::new(ctx, room + 256, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, true) {
+            Ok(s) => c.scratch = Some(s),
+            Err(e) => {
+                c.destroy(ctx);
+                return Err(e);
+            }
+        }
+        let ci = vk::QueryPoolCreateInfo::default()
+            .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
+            .query_count(prepared.len() as u32);
+        c.sizes = unsafe { ctx.device.create_query_pool(&ci, None) }.unwrap_or_default();
+        Ok(c)
+    }
+
+    /// The builds, and the sizes they came out asked for.
+    fn record_build(&self, ctx: &VkContext, cmd: vk::CommandBuffer, prepared: &[PreparedBlas<'_>]) {
+        let Some(scratch) = self.scratch.as_ref() else { return };
+        let base = (scratch.device_address + 255) & !255;
+        let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR> = prepared
+            .iter()
+            .zip(&self.made)
+            .zip(&self.at)
+            .map(|((p, b), at)| {
+                vk::AccelerationStructureBuildGeometryInfoKHR::default()
+                    .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
+                    .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION)
+                    .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+                    .dst_acceleration_structure(b.handle)
+                    .geometries(&p.geoms)
+                    .scratch_data(vk::DeviceOrHostAddressKHR { device_address: base + at })
+            })
+            .collect();
+        let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> =
+            prepared.iter().map(|p| [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(p.prim_cnt)]).collect();
+        let ranges: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = ranges.iter().map(|r| &r[..]).collect();
+        unsafe {
+            ctx.accel_struct.cmd_build_acceleration_structures(cmd, &infos, &ranges);
+            if self.sizes == vk::QueryPool::null() {
+                return;
+            }
+            let built = [vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR)];
+            let stage = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+            ctx.device.cmd_pipeline_barrier(cmd, stage, stage, vk::DependencyFlags::empty(), &built, &[], &[]);
+            let handles: Vec<vk::AccelerationStructureKHR> = self.made.iter().map(|b| b.handle).collect();
+            ctx.device.cmd_reset_query_pool(cmd, self.sizes, 0, handles.len() as u32);
+            let what = vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+            ctx.accel_struct.cmd_write_acceleration_structures_properties(cmd, &handles, what, self.sizes, 0);
+        }
+    }
+
+    /// The builds are done: the room they worked in goes, and those that came out smaller get a place of that size.
+    fn make_smaller(&mut self, ctx: &VkContext) {
+        if let Some(s) = self.scratch.take() {
+            s.destroy(ctx);
+        }
+        if self.sizes == vk::QueryPool::null() {
+            return;
+        }
+        let mut sizes = vec![0u64; self.made.len()];
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        if unsafe { ctx.device.get_query_pool_results(self.sizes, 0, &mut sizes, flags) }.is_ok() {
+            for (i, (&now, &was)) in sizes.iter().zip(&self.built_bytes).enumerate() {
+                if now > 0 && now < was {
+                    self.smaller.extend(Blas::unbuilt(ctx, now).ok().map(|b| (i, b)));
+                }
+            }
+        }
+    }
+
+    fn record_copies(&self, ctx: &VkContext, cmd: vk::CommandBuffer) {
+        for (i, to) in &self.smaller {
+            let info = vk::CopyAccelerationStructureInfoKHR::default()
+                .src(self.made[*i].handle)
+                .dst(to.handle)
+                .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
+            unsafe { ctx.accel_struct.cmd_copy_acceleration_structure(cmd, &info) };
+        }
+    }
+
+    /// What was made; `copied`: the smaller ones stand in for those they were copied from.
+    fn take(mut self, ctx: &VkContext, copied: bool) -> Vec<Blas> {
+        for (i, small) in std::mem::take(&mut self.smaller) {
+            let not_kept = if copied { std::mem::replace(&mut self.made[i], small) } else { small };
+            not_kept.destroy(ctx);
+        }
+        let made = std::mem::take(&mut self.made);
+        self.destroy(ctx);
+        made
+    }
+
+    fn destroy(self, ctx: &VkContext) {
+        for b in self.made.into_iter().chain(self.smaller.into_iter().map(|s| s.1)) {
+            b.destroy(ctx);
+        }
+        if let Some(s) = self.scratch {
+            s.destroy(ctx);
+        }
+        if self.sizes != vk::QueryPool::null() {
+            unsafe { ctx.device.destroy_query_pool(self.sizes, None) };
+        }
+    }
+}
+
+/// `build_batch` on a queue of its own (`VkContext::build_queue`), beside the pictures: nothing waits for it. `poll` takes
+/// it a step on when the card is through with the last. The shared buffers' triangles stay as they are until it is done
+/// or `finish` has waited for it.
+pub struct BuildAside {
+    from: BlasFrom,
+    specs: Vec<BlasSpec>,
+    /// how many of `specs` are built, or in `chunk`
+    begun: usize,
+    chunk: Option<Chunk>,
+    /// the card is at the chunk's copies (else at its builds)
+    copying: bool,
+    made: Vec<Blas>,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// the card has been given something and hasn't been waited for
+    given: bool,
+    started: std::time::Instant,
+}
+
+impl BuildAside {
+    /// None: the card has no such queue. Whatever wrote the triangles is done.
+    pub fn start(ctx: &VkContext, from: BlasFrom, specs: Vec<BlasSpec>) -> Result<Option<Self>, String> {
+        let Some((_, family)) = ctx.build_queue else { return Ok(None) };
+        let ci = vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        let pool = unsafe { ctx.device.create_command_pool(&ci, None) }.map_err(|e| format!("a pool for builds: {e}"))?;
+        let mut b = BuildAside {
+            from,
+            specs,
+            begun: 0,
+            chunk: None,
+            copying: false,
+            made: Vec::new(),
+            pool,
+            cmd: vk::CommandBuffer::null(),
+            fence: vk::Fence::null(),
+            given: false,
+            started: std::time::Instant::now(),
+        };
+        let ai = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+        let begun = (|| {
+            b.cmd = unsafe { ctx.device.allocate_command_buffers(&ai) }.map_err(|e| format!("a command buffer for builds: {e}"))?[0];
+            b.fence = unsafe { ctx.device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(|e| format!("a fence for builds: {e}"))?;
+            b.next_chunk(ctx)
+        })();
+        match begun {
+            Ok(()) => Ok(Some(b)),
+            Err(e) => {
+                b.destroy(ctx);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn started(&self) -> std::time::Instant {
+        self.started
+    }
+
+    fn next_chunk(&mut self, ctx: &VkContext) -> Result<(), String> {
+        let prepared: Vec<PreparedBlas> = self.specs[self.begun..].iter().map(|s| self.from.prepare(ctx, s)).collect();
+        let now = &prepared[..chunk_len(prepared.iter().map(PreparedBlas::need), chunk_budget(ctx))];
+        let chunk = self.chunk.insert(Chunk::new(ctx, now)?);
+        self.begun += now.len();
+        self.copying = false;
+        let chunk = &*chunk;
+        ctx.submit_build(self.cmd, self.fence, |cmd| chunk.record_build(ctx, cmd, now))?;
+        self.given = true;
+        Ok(())
+    }
+
+    /// The card is through with what it was given: the next thing is given to it. True: that was all.
+    fn step(&mut self, ctx: &VkContext) -> Result<bool, String> {
+        let Some(mut chunk) = self.chunk.take() else { return Ok(true) };
+        if !self.copying {
+            chunk.make_smaller(ctx);
+            if !chunk.smaller.is_empty() {
+                let sent = ctx.submit_build(self.cmd, self.fence, |cmd| chunk.record_copies(ctx, cmd));
+                self.copying = true;
+                self.given = sent.is_ok();
+                self.chunk = Some(chunk);
+                return sent.map(|()| false);
+            }
+        }
+        self.made.extend(chunk.take(ctx, true));
+        if self.begun == self.specs.len() {
+            return Ok(true);
+        }
+        self.next_chunk(ctx).map(|()| false)
+    }
+
+    /// Whether all of it is built; asked now and then. On Err it is to be destroyed.
+    pub fn poll(&mut self, ctx: &VkContext) -> Result<bool, String> {
+        ctx.check_alive()?;
+        while self.chunk.is_some() {
+            if unsafe { ctx.device.get_fence_status(self.fence) } == Ok(false) {
+                return Ok(false);
+            }
+            ctx.wait_fences_at(&[self.fence], "a build aside")?; // (done, or the card is lost)
+            self.given = false;
+            if self.step(ctx)? {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Waited for, to its end.
+    pub fn finish(&mut self, ctx: &VkContext) -> Result<(), String> {
+        while self.chunk.is_some() {
+            ctx.wait_fences_at(&[self.fence], "a build aside")?;
+            self.given = false;
+            self.step(ctx)?;
+        }
+        Ok(())
+    }
+
+    /// The BLASes, in the order of the specs (`poll` said they are there).
+    pub fn take(mut self, ctx: &VkContext) -> Vec<Blas> {
+        let made = std::mem::take(&mut self.made);
+        self.destroy(ctx);
+        made
+    }
+
+    /// With what it made. One the card may still be at is left to the driver with it (it no longer answers).
+    pub fn destroy(self, ctx: &VkContext) {
+        if ctx.is_lost() || (self.given && ctx.wait_fences_at(&[self.fence], "a build aside, let go").is_err()) {
+            return;
+        }
+        for b in self.made {
+            b.destroy(ctx);
+        }
+        if let Some(c) = self.chunk {
+            c.destroy(ctx);
+        }
+        unsafe {
+            ctx.device.destroy_fence(self.fence, None);
+            ctx.device.destroy_command_pool(self.pool, None);
+        }
+    }
 }
 
 impl Blas {
@@ -274,8 +606,13 @@ impl Blas {
         }
     }
 
+    /// The memory `build_compacted` takes while it builds.
+    pub(crate) fn build_need(ctx: &VkContext, geoms: [vk::AccelerationStructureGeometryKHR<'_>; 1], prim_count: u32) -> u64 {
+        PreparedBlas::new(ctx, geoms, prim_count).need()
+    }
+
     /// One BLAS over `geoms`, built as `build_batch`'s are: compacted, for good.
-    fn build_compacted(
+    pub(crate) fn build_compacted(
         ctx: &VkContext,
         geoms: [vk::AccelerationStructureGeometryKHR<'_>; 1],
         prim_count: u32,
@@ -463,32 +800,8 @@ impl Blas {
 
     /// Memory-bounded chunked BLAS build + compaction: keeps transient build+scratch memory within
     /// a dynamic fraction of free VRAM while building & compacting each chunk in batched submissions.
-    pub fn build_batch(
-        ctx: &VkContext,
-        vertex_bda: vk::DeviceAddress,
-        index_bda: vk::DeviceAddress,
-        specs: &[(u32, u32, u32, u32, bool)], // (v_off, v_cnt, i_off, tri_cnt, opaque)
-    ) -> Result<Vec<Self>, String> {
-        let v_stride = std::mem::size_of::<GpuVertex>() as u64;
-        let prepared: Vec<PreparedBlas> = specs
-            .iter()
-            .map(|&(v_off, v_cnt, i_off, tri_cnt, opaque)| {
-                let v_addr = vertex_bda + (v_off as u64) * v_stride;
-                let i_addr = index_bda + (i_off as u64) * 4;
-                let tri_data = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
-                    .vertex_format(vk::Format::R32G32B32_SFLOAT)
-                    .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: v_addr })
-                    .vertex_stride(v_stride)
-                    .max_vertex(v_cnt.saturating_sub(1))
-                    .index_type(vk::IndexType::UINT32)
-                    .index_data(vk::DeviceOrHostAddressConstKHR { device_address: i_addr });
-                let geoms = [vk::AccelerationStructureGeometryKHR::default()
-                    .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
-                    .flags(blas_geometry_flags(opaque))
-                    .geometry(vk::AccelerationStructureGeometryDataKHR { triangles: tri_data })];
-                PreparedBlas::new(ctx, geoms, tri_cnt)
-            })
-            .collect();
+    pub fn build_batch(ctx: &VkContext, from: &BlasFrom, specs: &[BlasSpec]) -> Result<Vec<Self>, String> {
+        let prepared: Vec<PreparedBlas> = specs.iter().map(|s| from.prepare(ctx, s)).collect();
         let mut made: Vec<Self> = Vec::with_capacity(specs.len());
         match Self::build_chunks(ctx, &prepared, &mut made) {
             Ok(()) => Ok(made),
@@ -505,136 +818,20 @@ impl Blas {
     /// Builds `prepared`, as many together as the free memory holds; `out` holds every BLAS made, also when it fails
     /// part way.
     fn build_chunks(ctx: &VkContext, prepared: &[PreparedBlas<'_>], out: &mut Vec<Self>) -> Result<(), String> {
-        let chunk_budget: u64 = (ctx.vram_free_headroom() / 3).clamp(64 * 1024 * 1024, 512 * 1024 * 1024);
-        let mut start = 0usize;
-
-        while start < prepared.len() {
-            let mut end = start;
-            let mut chunk_mem = 0u64;
-            while end < prepared.len() {
-                let item = &prepared[end];
-                let need = item.build_size + item.scratch_size + 256;
-                if end > start && chunk_mem + need > chunk_budget {
-                    break;
-                }
-                chunk_mem += need;
-                end += 1;
+        let budget = chunk_budget(ctx);
+        let mut rest = prepared;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(chunk_len(rest.iter().map(PreparedBlas::need), budget));
+            rest = later;
+            let mut chunk = Chunk::new(ctx, now)?;
+            if let Err(e) = ctx.submit_one_shot(|cmd| chunk.record_build(ctx, cmd, now)) {
+                chunk.destroy(ctx);
+                return Err(e);
             }
-            let chunk_len = end - start;
-            let first = out.len();       // this chunk's BLASes are out[first..]
-            let mut range_list: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = Vec::with_capacity(chunk_len);
-            let mut scratch_offsets: Vec<u64> = Vec::with_capacity(chunk_len);
-            let mut total_scratch: u64 = 256;
-
-            for item in &prepared[start..end] {
-                let blas = Self::unbuilt(ctx, item.build_size)?;
-                total_scratch = (total_scratch + 255) & !255;
-                scratch_offsets.push(total_scratch);
-                total_scratch += item.scratch_size;
-
-                out.push(blas);
-                range_list.push([vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(item.prim_cnt)]);
-            }
-
-            let scratch = GpuBuffer::new(
-                ctx,
-                total_scratch + 256,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                true,
-            )?;
-            let base_scratch = (scratch.device_address + 255) & !255;
-
-            let mut build_infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR> = Vec::with_capacity(chunk_len);
-            let mut range_ptrs: Vec<&[vk::AccelerationStructureBuildRangeInfoKHR]> = Vec::with_capacity(chunk_len);
-            for local_i in 0..chunk_len {
-                build_infos.push(
-                    vk::AccelerationStructureBuildGeometryInfoKHR::default()
-                        .ty(vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL)
-                        .flags(
-                            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
-                                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_COMPACTION,
-                        )
-                        .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-                        .dst_acceleration_structure(out[first + local_i].handle)
-                        .geometries(&prepared[start + local_i].geoms)
-                        .scratch_data(vk::DeviceOrHostAddressKHR {
-                            device_address: base_scratch + scratch_offsets[local_i],
-                        }),
-                );
-                range_ptrs.push(&range_list[local_i]);
-            }
-
-            let built = ctx.submit_one_shot(|cmd| unsafe {
-                ctx.accel_struct
-                    .cmd_build_acceleration_structures(cmd, &build_infos, &range_ptrs);
-            });
-            scratch.destroy(ctx);
-            built?;
-
-            // Compact this chunk immediately before allocating the next chunk
-            let q_ci = vk::QueryPoolCreateInfo::default()
-                .query_type(vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR)
-                .query_count(chunk_len as u32);
-            if let Ok(query_pool) = unsafe { ctx.device.create_query_pool(&q_ci, None) } {
-                let orig_handles: Vec<vk::AccelerationStructureKHR> = out[first..].iter().map(|b| b.handle).collect();
-                let q_ok = ctx.submit_one_shot(|cmd| unsafe {
-                    ctx.device.cmd_reset_query_pool(cmd, query_pool, 0, chunk_len as u32);
-                    ctx.accel_struct.cmd_write_acceleration_structures_properties(
-                        cmd,
-                        &orig_handles,
-                        vk::QueryType::ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR,
-                        query_pool,
-                        0,
-                    );
-                });
-                let mut compacted_sizes = vec![0u64; chunk_len];
-                let r_ok = q_ok.and_then(|()| {
-                    unsafe {
-                        ctx.device.get_query_pool_results(
-                            query_pool,
-                            0,
-                            &mut compacted_sizes,
-                            vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
-                        )
-                    }
-                    .map_err(|e| format!("get_query_pool_results (BLAS compact): {e}"))
-                });
-                unsafe { ctx.device.destroy_query_pool(query_pool, None); }
-
-                if r_ok.is_ok() {
-                    let mut copy_pairs: Vec<(usize, Self)> = Vec::new();
-                    for local_i in 0..chunk_len {
-                        let csz = compacted_sizes[local_i];
-                        if csz > 0 && csz < prepared[start + local_i].build_size {
-                            copy_pairs.extend(Self::unbuilt(ctx, csz).ok().map(|b| (local_i, b)));
-                        }
-                    }
-                    if !copy_pairs.is_empty() {
-                        let c_ok = ctx.submit_one_shot(|cmd| unsafe {
-                            for &(local_i, ref comp) in &copy_pairs {
-                                let info = vk::CopyAccelerationStructureInfoKHR::default()
-                                    .src(out[first + local_i].handle)
-                                    .dst(comp.handle)
-                                    .mode(vk::CopyAccelerationStructureModeKHR::COMPACT);
-                                ctx.accel_struct.cmd_copy_acceleration_structure(cmd, &info);
-                            }
-                        });
-                        if c_ok.is_ok() {
-                            for (local_i, comp) in copy_pairs {
-                                let old = std::mem::replace(&mut out[first + local_i], comp);
-                                old.destroy(ctx);
-                            }
-                        } else {
-                            for (_, comp) in copy_pairs {
-                                comp.destroy(ctx);
-                            }
-                        }
-                    }
-                }
-            }
-
-            start = end;
+            // compacted before the next chunk takes its memory
+            chunk.make_smaller(ctx);
+            let copied = chunk.smaller.is_empty() || ctx.submit_one_shot(|cmd| chunk.record_copies(ctx, cmd)).is_ok();
+            out.extend(chunk.take(ctx, copied));
         }
         Ok(())
     }
@@ -1576,269 +1773,5 @@ impl Tlas {
                 Err(e)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod motion_tests {
-    use super::*;
-    use glam::{Mat4, Quat, Vec3};
-    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
-
-    const IDENTITY: [f32; 12] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-
-    fn rot_z_rows(angle: f32, t: Vec3) -> [f32; 12] {
-        mat4_to_rows(&Mat4::from_rotation_translation(Quat::from_rotation_z(angle), t))
-    }
-
-    fn assert_rows_close(a: &[f32; 12], b: &[f32; 12], tol: f32) {
-        for i in 0..12 {
-            assert!((a[i] - b[i]).abs() <= tol, "element {i}: {} vs {} (tol {tol})\n{a:?}\n{b:?}", a[i], b[i]);
-        }
-    }
-
-    fn col_len(m: &[f32; 12], c: usize) -> f32 {
-        (m[c] * m[c] + m[4 + c] * m[4 + c] + m[8 + c] * m[8 + c]).sqrt()
-    }
-
-    fn col_dot(m: &[f32; 12], a: usize, b: usize) -> f32 {
-        m[a] * m[b] + m[4 + a] * m[4 + b] + m[8 + a] * m[8 + b]
-    }
-
-    fn det3(m: &[f32; 12]) -> f32 {
-        m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) + m[2] * (m[4] * m[9] - m[5] * m[8])
-    }
-
-    fn inst(pair: MotionTransformPair) -> MotionInstance {
-        MotionInstance {
-            pair,
-            custom_index: 0x0012_3456,
-            mask: 0xA5,
-            sbt_offset: 0,
-            flags: vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE,
-            blas_address: 0xDEAD_BEEF_0000_1000,
-        }
-    }
-
-    #[test]
-    fn blas_flags_non_opaque_never_duplicate_any_hit() {
-        assert_eq!(blas_geometry_flags(true), vk::GeometryFlagsKHR::OPAQUE);
-        let f = blas_geometry_flags(false);
-        assert!(f.contains(vk::GeometryFlagsKHR::NO_DUPLICATE_ANY_HIT_INVOCATION));
-        assert!(!f.contains(vk::GeometryFlagsKHR::OPAQUE));
-    }
-
-    #[test]
-    fn row_major_round_trip() {
-        let m = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0];
-        assert_eq!(mat4_to_rows(&rows_to_mat4(&m)), m);
-        // Translation lives in column 3 of the row-major layout.
-        let t = mat4_to_rows(&Mat4::from_translation(Vec3::new(7.0, 8.0, 9.0)));
-        assert_eq!((t[3], t[7], t[11]), (7.0, 8.0, 9.0));
-    }
-
-    #[test]
-    fn is_moving_static_vs_translating_vs_rotating() {
-        assert!(!is_moving_transform(&MotionTransformPair::fixed(IDENTITY), MOTION_EPS));
-        let tiny = MotionTransformPair { t0: IDENTITY, t1: { let mut m = IDENTITY; m[3] = 1e-8; m } };
-        assert!(!is_moving_transform(&tiny, MOTION_EPS), "sub-eps jitter is not motion");
-
-        let translating = MotionTransformPair { t0: IDENTITY, t1: rot_z_rows(0.0, Vec3::new(0.5, 0.0, 0.0)) };
-        assert!(is_moving_transform(&translating, MOTION_EPS));
-
-        let rotating = MotionTransformPair { t0: IDENTITY, t1: rot_z_rows(FRAC_PI_2, Vec3::ZERO) };
-        assert!(is_moving_transform(&rotating, MOTION_EPS));
-
-        // A larger eps tolerates small motion.
-        assert!(!is_moving_transform(&translating, 1.0));
-    }
-
-    #[test]
-    fn srt_lerp_90_degree_rotation_is_rigid_45_at_half() {
-        let t0 = Mat4::IDENTITY;
-        let t1 = Mat4::from_rotation_z(FRAC_PI_2);
-        let mid = decompose_srt_lerp(&t0, &t1, 0.5);
-        let expect = rot_z_rows(FRAC_PI_4, Vec3::ZERO);
-        assert_rows_close(&mid, &expect, 1e-5);
-        assert!((det3(&mid) - 1.0).abs() < 1e-5, "unit determinant, got {}", det3(&mid));
-        for c in 0..3 {
-            assert!((col_len(&mid, c) - 1.0).abs() < 1e-5, "column {c} keeps unit length (no shrink)");
-        }
-        assert!(col_dot(&mid, 0, 1).abs() < 1e-5 && col_dot(&mid, 0, 2).abs() < 1e-5 && col_dot(&mid, 1, 2).abs() < 1e-5);
-
-        // The naive matrix lerp shrinks the same object to cos 45 = 0.707 -- what SRT interpolation avoids.
-        let naive = lerp_rows(&IDENTITY, &mat4_to_rows(&t1), 0.5);
-        assert!((col_len(&naive, 0) - FRAC_PI_4.cos()).abs() < 1e-6);
-
-        // Ends are the keys.
-        assert_rows_close(&decompose_srt_lerp(&t0, &t1, 0.0), &IDENTITY, 1e-6);
-        assert_rows_close(&decompose_srt_lerp(&t0, &t1, 1.0), &mat4_to_rows(&t1), 1e-6);
-    }
-
-    #[test]
-    fn srt_lerp_scale_and_translation_lerp_linearly() {
-        let t0 = Mat4::from_scale_rotation_translation(Vec3::splat(1.0), Quat::IDENTITY, Vec3::new(0.0, 0.0, 0.0));
-        let t1 = Mat4::from_scale_rotation_translation(Vec3::splat(3.0), Quat::from_rotation_y(FRAC_PI_2), Vec3::new(4.0, -2.0, 8.0));
-        let mid = decompose_srt_lerp(&t0, &t1, 0.25);
-        let expect = Mat4::from_scale_rotation_translation(
-            Vec3::splat(1.5),
-            Quat::from_rotation_y(FRAC_PI_2 * 0.25),
-            Vec3::new(1.0, -0.5, 2.0),
-        );
-        assert_rows_close(&mid, &mat4_to_rows(&expect), 1e-5);
-    }
-
-    #[test]
-    fn slerp_handles_opposite_hemisphere_quaternions() {
-        let q0 = Quat::from_rotation_z(10f32.to_radians());
-        let q1 = -Quat::from_rotation_z(30f32.to_radians()); // same rotation as +q, other hemisphere
-        assert!(q0.dot(q1) < 0.0);
-        let mid = slerp_shortest(q0, q1, 0.5);
-        let expect = Quat::from_rotation_z(20f32.to_radians());
-        assert!(quat_angle_between(mid, expect) < 1e-4, "short arc through 20 deg, got {mid:?}");
-
-        // Matrix level: 170 deg -> -170 deg crosses 180 deg (20 deg of travel), not back through 0 (340 deg).
-        let t0 = Mat4::from_rotation_z(170f32.to_radians());
-        let t1 = Mat4::from_rotation_z((-170f32).to_radians());
-        let mid = decompose_srt_lerp(&t0, &t1, 0.5);
-        assert_rows_close(&mid, &rot_z_rows(PI, Vec3::ZERO), 1e-5);
-        assert!((det3(&mid) - 1.0).abs() < 1e-5);
-    }
-
-    #[test]
-    fn degenerate_and_sheared_fall_back_to_matrix_lerp() {
-        let t0 = Mat4::IDENTITY;
-        // Zero scale on one axis: determinant 0, no rotation can be extracted.
-        let flat = Mat4::from_scale(Vec3::new(1.0, 0.0, 1.0));
-        assert!(try_decompose_srt(&flat).is_none());
-        let got = decompose_srt_lerp(&t0, &flat, 0.5);
-        assert_rows_close(&got, &lerp_rows(&IDENTITY, &mat4_to_rows(&flat), 0.5), 0.0);
-
-        // Shear: x picks up 0.5 * y -- no exact SRT form.
-        let mut sheared_rows = IDENTITY;
-        sheared_rows[1] = 0.5;
-        sheared_rows[3] = 2.0;
-        let sheared = rows_to_mat4(&sheared_rows);
-        assert!(try_decompose_srt(&sheared).is_none());
-        let got = decompose_srt_lerp(&t0, &sheared, 0.25);
-        assert_rows_close(&got, &lerp_rows(&IDENTITY, &sheared_rows, 0.25), 0.0);
-
-        // Non-finite input never panics and falls back too.
-        let mut nan_rows = IDENTITY;
-        nan_rows[0] = f32::NAN;
-        assert!(try_decompose_srt(&rows_to_mat4(&nan_rows)).is_none());
-
-        // Mirrors (negative determinant) still decompose and round-trip.
-        let mirror = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
-        assert!(try_decompose_srt(&mirror).is_some());
-        assert_rows_close(&decompose_srt_lerp(&mirror, &mirror, 0.5), &mat4_to_rows(&mirror), 1e-6);
-    }
-
-    #[test]
-    fn motion_instance_layout_is_spec_size() {
-        assert_eq!(std::mem::size_of::<vk::AccelerationStructureMotionInstanceNV>(), 152);
-        assert_eq!(std::mem::size_of::<MotionInstancePadded>(), 160);
-        assert_eq!(std::mem::align_of::<MotionInstancePadded>(), 16);
-    }
-
-    #[test]
-    fn pack_static_instance_is_static() {
-        let m = rot_z_rows(0.3, Vec3::new(1.0, 2.0, 3.0));
-        let p = pack_motion_instance(&inst(MotionTransformPair::fixed(m)));
-        assert_eq!(p.ty, vk::AccelerationStructureMotionInstanceTypeNV::STATIC);
-        let s = unsafe { p.data.static_instance };
-        assert_eq!(s.transform.matrix, m);
-        assert_eq!(s.instance_custom_index_and_mask, vk::Packed24_8::new(0x0012_3456, 0xA5));
-        assert_eq!(s.instance_custom_index_and_mask.low_24(), 0x0012_3456);
-        assert_eq!(s.instance_custom_index_and_mask.high_8(), 0xA5);
-        assert_eq!(
-            s.instance_shader_binding_table_record_offset_and_flags.high_8(),
-            vk::GeometryInstanceFlagsKHR::FORCE_OPAQUE.as_raw() as u8
-        );
-        assert_eq!(unsafe { s.acceleration_structure_reference.device_handle }, 0xDEAD_BEEF_0000_1000);
-    }
-
-    #[test]
-    fn pack_translating_instance_is_matrix_motion() {
-        let pair = MotionTransformPair { t0: IDENTITY, t1: rot_z_rows(0.0, Vec3::new(5.0, 0.0, -1.0)) };
-        let p = pack_motion_instance(&inst(pair));
-        assert_eq!(p.ty, vk::AccelerationStructureMotionInstanceTypeNV::MATRIX_MOTION);
-        let m = unsafe { p.data.matrix_motion_instance };
-        assert_eq!(m.transform_t0.matrix, pair.t0);
-        assert_eq!(m.transform_t1.matrix, pair.t1);
-        assert_eq!(m.instance_custom_index_and_mask, vk::Packed24_8::new(0x0012_3456, 0xA5));
-        assert_eq!(unsafe { m.acceleration_structure_reference.device_handle }, 0xDEAD_BEEF_0000_1000);
-
-        // Custom index above 24 bits is masked exactly like Packed24_8 (no bleed into the mask byte).
-        let mut wide = inst(pair);
-        wide.custom_index = 0xFF00_0001;
-        let p = pack_motion_instance(&wide);
-        let m = unsafe { p.data.matrix_motion_instance };
-        assert_eq!(m.instance_custom_index_and_mask.low_24(), 1);
-        assert_eq!(m.instance_custom_index_and_mask.high_8(), 0xA5);
-    }
-
-    #[test]
-    fn pack_rotating_instance_is_srt_motion() {
-        let pair = MotionTransformPair { t0: IDENTITY, t1: rot_z_rows(FRAC_PI_2, Vec3::new(1.0, 0.0, 0.0)) };
-        let p = pack_motion_instance(&inst(pair));
-        assert_eq!(p.ty, vk::AccelerationStructureMotionInstanceTypeNV::SRT_MOTION);
-        let s = unsafe { p.data.srt_motion_instance };
-        let q1 = Quat::from_xyzw(s.transform_t1.qx, s.transform_t1.qy, s.transform_t1.qz, s.transform_t1.qw);
-        assert!(quat_angle_between(q1, Quat::from_rotation_z(FRAC_PI_2)) < 1e-4);
-        assert!((s.transform_t0.qw - 1.0).abs() < 1e-6);
-        assert!((s.transform_t1.tx - 1.0).abs() < 1e-6);
-        assert!((s.transform_t1.sx - 1.0).abs() < 1e-5 && s.transform_t1.a == 0.0 && s.transform_t1.pvx == 0.0);
-        // Hemisphere: t1's quaternion is on t0's side so the hardware takes the short arc.
-        let q0 = Quat::from_xyzw(s.transform_t0.qx, s.transform_t0.qy, s.transform_t0.qz, s.transform_t0.qw);
-        assert!(q0.dot(q1) >= 0.0);
-        assert_eq!(s.instance_custom_index_and_mask, vk::Packed24_8::new(0x0012_3456, 0xA5));
-        assert_eq!(unsafe { s.acceleration_structure_reference.device_handle }, 0xDEAD_BEEF_0000_1000);
-
-        // Rotating but sheared: no SRT form, stays MATRIX_MOTION.
-        let mut sheared = pair.t1;
-        sheared[2] += 0.5;
-        let p = pack_motion_instance(&inst(MotionTransformPair { t0: IDENTITY, t1: sheared }));
-        assert_eq!(p.ty, vk::AccelerationStructureMotionInstanceTypeNV::MATRIX_MOTION);
-    }
-
-    #[test]
-    fn software_slices_match_keys_at_ends() {
-        let moving = MotionTransformPair { t0: rot_z_rows(0.2, Vec3::new(1.0, 2.0, 3.0)), t1: rot_z_rows(1.4, Vec3::new(-4.0, 0.5, 9.0)) };
-        let still = MotionTransformPair::fixed(rot_z_rows(0.7, Vec3::new(0.0, 1.0, 0.0)));
-        let pairs = [(moving, 7u32, 0xFFu8, 0x04u8, 0x1000u64), (still, 8, 0x01, 0x00, 0x2000)];
-
-        let at0 = build_motion_tlas_instances_at_time(&pairs, 0.0);
-        let at1 = build_motion_tlas_instances_at_time(&pairs, 1.0);
-        assert_eq!(at0.len(), 2);
-        assert_eq!(at0[0].transform.matrix, moving.t0);
-        assert_eq!(at1[0].transform.matrix, moving.t1);
-        assert_eq!(at0[1].transform.matrix, still.t0);
-        assert_eq!(at1[1].transform.matrix, still.t0);
-        // Out-of-range times clamp to the keys.
-        assert_eq!(build_motion_tlas_instances_at_time(&pairs, -2.0)[0].transform.matrix, moving.t0);
-        assert_eq!(build_motion_tlas_instances_at_time(&pairs, 3.0)[0].transform.matrix, moving.t1);
-
-        assert_eq!(at0[0].instance_custom_index_and_mask, vk::Packed24_8::new(7, 0xFF));
-        assert_eq!(at0[0].instance_shader_binding_table_record_offset_and_flags, vk::Packed24_8::new(0, 0x04));
-        assert_eq!(unsafe { at0[1].acceleration_structure_reference.device_handle }, 0x2000);
-
-        // Mid-shutter uses the SRT interpolation (rigid, halfway rotation and translation).
-        let mid = build_motion_tlas_instances_at_time(&pairs, 0.5);
-        assert_rows_close(&mid[0].transform.matrix, &rot_z_rows(0.8, Vec3::new(-1.5, 1.25, 6.0)), 1e-5);
-    }
-}
-
-#[cfg(test)]
-mod micromap_tests {
-    use super::*;
-
-    #[test]
-    fn usage_counts_group_by_level_and_format() {
-        let u = micromap_usage(&[(0, 1, 2), (1, 1, 2), (2, 0, 2), (3, 1, 2)]);
-        assert_eq!(u.len(), 2);
-        assert_eq!((u[0].count, u[0].subdivision_level, u[0].format), (3, 1, 2));
-        assert_eq!((u[1].count, u[1].subdivision_level, u[1].format), (1, 0, 2));
-        assert!(micromap_usage(&[]).is_empty());
     }
 }

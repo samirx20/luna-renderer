@@ -5,24 +5,14 @@ use std::sync::OnceLock;
 
 use crate::mem::{full_mip_count, mip_extent, GpuBuffer, GpuImage};
 use crate::sparse_tex::{
-    pack_rect, tile_rect, FrameUpdate, LevelBind, LevelEvict, Registration, SparseTexConfig, SparseTextureManager,
-    TexFormat, TextureDesc, TextureId, TextureLayout, TileBind, TileEvict, PAGE_BYTES,
+    tile_rect, FrameUpdate, Registration, SparseTextureManager, TexFormat, TextureDesc, TextureId, TileBind, TileEvict,
+    PAGE_BYTES,
 };
 use crate::vk_ctx::VkContext;
 
 /// Textures smaller than this on either side stay uncompressed (BC blocks would cost more than they save, and tiny
 /// textures are often UI / ramp lookups where 4x4 block artefacts show).
 pub const BC_MIN_SIDE: u32 = 256;
-
-/// `ROSTRUM_RT_TEX_COMPRESS`: unset or anything but `0` / `false` / `off` = compress sampled textures (BC7 / BC6H)
-/// on GPUs with BC support. Read once per process, so A/B quality checks are one environment variable.
-pub fn compression_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("ROSTRUM_RT_TEX_COMPRESS") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-        Err(_) => true,
-    })
-}
 
 /// What a texture holds, for its format and mip filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -57,7 +47,7 @@ impl GpuTexture {
     }
 
     /// An 8-bit sampled texture with its full mip chain: BC7 (sRGB for colour, UNORM for data / normal maps) when
-    /// compression is on, the GPU has BC and both sides are >= BC_MIN_SIDE; else RGBA8 with GPU-blitted mips
+    /// the GPU has BC and both sides are >= BC_MIN_SIDE; else RGBA8 with GPU-blitted mips
     /// (CPU-filtered for normal maps, which need renormalising). A 1 x 1 texture is one level.
     pub fn from_rgba8_kind(
         ctx: &VkContext,
@@ -384,67 +374,68 @@ impl GpuTexture {
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &region,
             );
-            for level in 1..mips {
-                let src = level - 1;
-                GpuImage::transition_mips(
-                    ctx,
-                    cmd,
-                    image.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    src,
-                    1,
-                );
-                let corner = |l: u32| vk::Offset3D {
-                    x: mip_extent(image.width, l) as i32,
-                    y: mip_extent(image.height, l) as i32,
-                    z: 1,
-                };
-                let layers = |l: u32| vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: l,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                let blit = [vk::ImageBlit::default()
-                    .src_subresource(layers(src))
-                    .src_offsets([vk::Offset3D::default(), corner(src)])
-                    .dst_subresource(layers(level))
-                    .dst_offsets([vk::Offset3D::default(), corner(level)])];
-                ctx.device.cmd_blit_image(
-                    cmd,
-                    image.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    image.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &blit,
-                    vk::Filter::LINEAR,
-                );
-                GpuImage::transition_mips(
-                    ctx,
-                    cmd,
-                    image.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    src,
-                    1,
-                );
-            }
-            GpuImage::transition_mips(
-                ctx,
-                cmd,
-                image.image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                mips - 1,
-                1,
-            );
+            fill_mips(ctx, cmd, &image, [0, 0, image.width, image.height]);
         });
         if let Err(e) = res {
             image.destroy(ctx);
             return Err(e);
         }
         Ok(Self { image })
+    }
+
+    /// A picture that is painted on: RGBA8 whatever its size (`update` writes parts of it), its mips made on the card.
+    pub fn plain(ctx: &VkContext, width: u32, height: u32, rgba: &[u8], srgb: bool) -> Result<Self, String> {
+        let need = (width as usize) * (height as usize) * 4;
+        if width == 0 || height == 0 || width.max(height) > ctx.max_image_side || rgba.len() < need {
+            return Err(format!("plain texture {width}x{height}: {} bytes, need {need}, at most {} a side", rgba.len(), ctx.max_image_side));
+        }
+        let format = if srgb { vk::Format::R8G8B8A8_SRGB } else { vk::Format::R8G8B8A8_UNORM };
+        let mips = if can_blit_mips(ctx, format) { full_mip_count(width, height) } else { 1 };
+        Self::upload_gpu_mips(ctx, width, height, format, &rgba[..need], mips)
+    }
+
+    /// The boxes [x, y, w, h] of a `plain` texture given the picture's (`rgba`: all of it, the texture's size) texels, and
+    /// the mips under them, ahead of the next frame and after every one submitted; nobody waits.
+    pub fn update(&self, ctx: &VkContext, rgba: &[u8], boxes: &[[u32; 4]]) -> Result<(), String> {
+        let image = &self.image;
+        let (w, h) = (image.width, image.height);
+        let plain = matches!(image.format, vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM);
+        let whole = image.mip_levels == full_mip_count(w, h) || image.mip_levels == 1;
+        let inside = |b: &[u32; 4]| b[2] > 0 && b[3] > 0 && b[0].saturating_add(b[2]) <= w && b[1].saturating_add(b[3]) <= h;
+        if !plain || !whole || rgba.len() < w as usize * h as usize * 4 || !boxes.iter().all(inside) {
+            return Err(format!("texture update: {} boxes that don't fit a {w}x{h} {:?}", boxes.len(), image.format));
+        }
+        let Some(round) = box_round(boxes) else { return Ok(()) };
+        let mut data = Vec::with_capacity(boxes.iter().map(|b| b[2] as usize * b[3] as usize * 4).sum());
+        let mut regions = Vec::with_capacity(boxes.len());
+        for &[x, y, bw, bh] in boxes {
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(data.len() as u64)
+                    .image_subresource(colour_level(0))
+                    .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
+                    .image_extent(vk::Extent3D { width: bw, height: bh, depth: 1 }),
+            );
+            for row in y..y + bh {
+                let at = (row as usize * w as usize + x as usize) * 4;
+                data.extend_from_slice(&rgba[at..at + bw as usize * 4]);
+            }
+        }
+        let staging = GpuBuffer::new(
+            ctx,
+            data.len() as vk::DeviceSize,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            false,
+        )?;
+        staging.write_mapped(&data);
+        let from = staging.buffer;
+        ctx.submit_ahead(Some(staging), |cmd| unsafe {
+            let (shown, written) = (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            GpuImage::transition_mips(ctx, cmd, image.image, shown, written, 0, image.mip_levels);
+            ctx.device.cmd_copy_buffer_to_image(cmd, from, image.image, written, &regions);
+            fill_mips(ctx, cmd, image, round);
+        })
     }
 
     pub fn destroy(self, ctx: &VkContext) {
@@ -454,22 +445,58 @@ impl GpuTexture {
     }
 }
 
-/// `ROSTRUM_RT_SYNC_TEX_UPLOAD=1`: every texture upload waits for its copy (the old behaviour, for A/B checks). By
-/// default the copies are queued without a wait (VkContext::submit_upload_deferred), so a scene with many pictures
-/// doesn't stall the CPU (mips, BC encode of the next picture) on each copy.
-fn sync_texture_uploads() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("ROSTRUM_RT_SYNC_TEX_UPLOAD").map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true")))
+fn colour_level(level: u32) -> vk::ImageSubresourceLayers {
+    vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: level, base_array_layer: 0, layer_count: 1 }
 }
 
-/// Records and submits a texture upload reading `staging`, which this call owns: freed once the copy is done
-/// (deferred) or right after it (synchronous). Queue order puts the copy before every later frame.
-fn submit_texture_upload<F: FnOnce(vk::CommandBuffer)>(ctx: &VkContext, staging: GpuBuffer, f: F) -> Result<(), String> {
-    if sync_texture_uploads() {
-        let res = ctx.submit_one_shot(f);
-        staging.destroy(ctx);
-        return res;
+/// The box round all of them ([x, y, w, h]); None: there are none.
+fn box_round(boxes: &[[u32; 4]]) -> Option<[u32; 4]> {
+    let far = boxes.iter().map(|b| [b[0], b[1], b[0] + b[2], b[1] + b[3]]);
+    let r = far.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])?;
+    Some([r[0], r[1], r[2] - r[0], r[3] - r[1]])
+}
+
+/// The part of a level half as big that box `b` ([x, y, w, h]) of a `src` level (w, h) reaches, and what of `src` it is made
+/// from: (that, this), as [x0, y0, x1, y1]. A level that isn't exactly half (an odd side) is made whole.
+fn half_box(b: [u32; 4], src: (u32, u32)) -> ([u32; 4], [u32; 4]) {
+    let dst = ((src.0 / 2).max(1), (src.1 / 2).max(1));
+    let even = |s: u32, d: u32| s == 2 * d || s == 1;
+    if !even(src.0, dst.0) || !even(src.1, dst.1) {
+        return ([0, 0, dst.0, dst.1], [0, 0, src.0, src.1]);
     }
+    let to = [b[0] / 2, b[1] / 2, (b[0] + b[2]).div_ceil(2).min(dst.0), (b[1] + b[3]).div_ceil(2).min(dst.1)];
+    (to, [to[0] * 2, to[1] * 2, (to[2] * 2).min(src.0), (to[3] * 2).min(src.1)])
+}
+
+/// The mips of `image` under the box `b` ([x, y, w, h]) of its first level, each a linear-filtered blit of the one above
+/// (Vulkan blits decode sRGB formats to linear before filtering and re-encode after, so sRGB mips don't darken). Every
+/// level is TRANSFER_DST before and SHADER_READ_ONLY after.
+fn fill_mips(ctx: &VkContext, cmd: vk::CommandBuffer, image: &GpuImage, mut b: [u32; 4]) {
+    use vk::ImageLayout as L;
+    for level in 1..image.mip_levels {
+        let src = level - 1;
+        GpuImage::transition_mips(ctx, cmd, image.image, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, src, 1);
+        let (to, from) = half_box(b, (mip_extent(image.width, src), mip_extent(image.height, src)));
+        let corners = |c: [u32; 4]| [vk::Offset3D { x: c[0] as i32, y: c[1] as i32, z: 0 }, vk::Offset3D { x: c[2] as i32, y: c[3] as i32, z: 1 }];
+        let blit = [vk::ImageBlit::default()
+            .src_subresource(colour_level(src))
+            .src_offsets(corners(from))
+            .dst_subresource(colour_level(level))
+            .dst_offsets(corners(to))];
+        // SAFETY: both levels are the image's own, in the layouts just given them
+        unsafe {
+            ctx.device.cmd_blit_image(cmd, image.image, L::TRANSFER_SRC_OPTIMAL, image.image, L::TRANSFER_DST_OPTIMAL, &blit, vk::Filter::LINEAR);
+        }
+        GpuImage::transition_mips(ctx, cmd, image.image, L::TRANSFER_SRC_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, src, 1);
+        b = [to[0], to[1], to[2] - to[0], to[3] - to[1]];
+    }
+    GpuImage::transition_mips(ctx, cmd, image.image, L::TRANSFER_DST_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, image.mip_levels - 1, 1);
+}
+
+/// Records and submits a texture upload reading `staging`, which this call owns: freed once the copy is done. The copy
+/// is queued without a wait (VkContext::submit_upload_deferred), so a scene with many pictures doesn't stall the CPU
+/// (mips, BC encode of the next picture) on each one; queue order puts it before every later frame.
+fn submit_texture_upload<F: FnOnce(vk::CommandBuffer)>(ctx: &VkContext, staging: GpuBuffer, f: F) -> Result<(), String> {
     // finish any async frame first, as submit_one_shot does, so the copy never races a frame in flight on the image
     if let Err(e) = ctx.wait_async() {
         staging.destroy(ctx);
@@ -528,26 +555,8 @@ impl TexSlots {
     pub fn live(&self, table_len: usize) -> usize {
         table_len.saturating_sub(self.free.len())
     }
-
-    /// The table was emptied (rt_clear_textures): no slot is free.
-    pub fn clear(&mut self) {
-        self.free.clear();
-    }
 }
 
-/// The texture ids a release frees: the ones `owned` that no user still references (`live`), each once, in order.
-/// The host (hydra renderPass.cpp) keeps the same rule; this copy is for Rust callers and tests.
-pub fn unreferenced_textures(owned: &[u32], live: &[u32]) -> Vec<u32> {
-    let live: std::collections::HashSet<u32> = live.iter().copied().collect();
-    let mut seen = std::collections::HashSet::new();
-    owned
-        .iter()
-        .copied()
-        .filter(|t| *t != crate::types::TEX_NONE && !live.contains(t) && seen.insert(*t))
-        .collect()
-}
-
-/// BC applies: compression on, the device enabled `textureCompressionBC` (vk_ctx `supports_bc`), both sides large.
 /// Pictures with fewer texels than this skip the disk cache (their mips + blocks cost less than hashing + a file).
 pub const CACHE_MIN_TEXELS: u64 = 256 * 256;
 
@@ -630,7 +639,7 @@ fn route_f32(ctx: &VkContext, width: u32, height: u32, kind: TexKind) -> Route {
 
 /// BC compression applies to large pictures on this device: what a stamp key records (tex_cache::TexStamp::key).
 pub fn bc_allowed(ctx: &VkContext) -> bool {
-    compression_enabled() && ctx.supports_bc
+    ctx.supports_bc
 }
 
 /// Whether a cached chain under `key`, looked up by a stamp with upload `flags` (as rt_add_texture_rgba8 /
@@ -746,7 +755,7 @@ fn disk_cached_chain(
 }
 
 fn use_bc(ctx: &VkContext, width: u32, height: u32) -> bool {
-    compression_enabled() && ctx.supports_bc && width >= BC_MIN_SIDE && height >= BC_MIN_SIDE
+    ctx.supports_bc && width >= BC_MIN_SIDE && height >= BC_MIN_SIDE
 }
 
 /// The format can be the source and target of a linear-filtered blit (optimal tiling): GPU mips are possible.
@@ -793,37 +802,12 @@ pub fn create_linear_sampler(ctx: &VkContext) -> Result<vk::Sampler, String> {
 // Spaces and units:
 // * pool memory: one `VkDeviceMemory` of `manager.budget_bytes()`; page `p` = bytes `p * PAGE_BYTES ..+ PAGE_BYTES`;
 // * a streamed level's tile `(tx, ty)` covers texels `[tx * tile_w, min((tx + 1) * tile_w, level_w))` x same in y,
-//   origin top-left of mip level `l`, bound to page `pages[ty * tiles_x + tx]`;
+//   origin top-left of mip level `l`, bound to a page of its own;
 // * the mip tail is bound opaquely: tail page `i` covers image bytes `mip_tail_offset + i * PAGE_BYTES ..`.
 //
-// Applying a frame: [`SparseTexturePool::update`] = manager update + [`SparseTexturePool::apply_sparse_ops`]
-// (evictions unbound, then binds bound, one `vkQueueBindSparse` waited on a fence); then the caller uploads each
-// `FrameUpdate::binds` level with [`SparseTexturePool::upload_level`] (Vulkan: memory must be bound before a copy
-// writes it, so bind comes first, upload second).
-
-/// The logical device enables `sparseBinding` + `sparseResidencyImage2D` at `vkCreateDevice` whenever the GPU and
-/// its queue family support them (vk_ctx.rs, `VkContext::supports_sparse_residency`). Sparse images on a device
-/// without them are invalid usage, so [`SparseFeatures::enabled`] also requires that per-context flag.
-pub const DEVICE_ENABLES_SPARSE_FEATURES: bool = true;
-
-/// `ROSTRUM_RT_SPARSE=0|false|off|no`: no texture streaming even on sparse-capable devices (A/B checks).
-pub fn sparse_residency_allowed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("ROSTRUM_RT_SPARSE") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-        Err(_) => true,
-    })
-}
-
-/// `ROSTRUM_RT_SPARSE_TILES=0|false|off|no`: streamed textures stream whole levels (the pre-rank-4 policy) instead
-/// of tile by tile (A/B checks, and the fallback if a driver mishandles single-tile binds).
-pub fn sparse_tiles_allowed() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("ROSTRUM_RT_SPARSE_TILES") {
-        Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"),
-        Err(_) => true,
-    })
-}
+// Applying a frame: [`SparseTexturePool::update`] = manager update + [`SparseTexturePool::apply_tile_ops`] (evictions
+// unbound, then binds bound, waited on a fence); then the caller uploads the `FrameUpdate::binds` tiles with
+// [`SparseTexturePool::upload_tiles`] (Vulkan: memory must be bound before a copy writes it).
 
 /// What the device offers for sparse residency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -859,11 +843,10 @@ impl SparseFeatures {
         }
     }
 
-    /// What this process may use: [`Self::supported`] when the device enabled the features
-    /// ([`DEVICE_ENABLES_SPARSE_FEATURES`] and `ctx.supports_sparse_residency`) and `ROSTRUM_RT_SPARSE` allows it;
-    /// else none (no streaming).
+    /// What this process may use: [`Self::supported`] when the logical device enabled the features
+    /// (`ctx.supports_sparse_residency`), else none (no streaming).
     pub fn enabled(ctx: &VkContext) -> Self {
-        if DEVICE_ENABLES_SPARSE_FEATURES && ctx.supports_sparse_residency && sparse_residency_allowed() {
+        if ctx.supports_sparse_residency {
             Self::supported(ctx)
         } else {
             Self::default()
@@ -935,40 +918,6 @@ pub struct SparseOpaqueBind {
     pub memory_offset: Option<u64>,
 }
 
-/// The tile binds of streamed level `level` (row-major: tile `(tx, ty)` = `pages[ty * tiles_x + tx]`). Edge tiles
-/// are clipped to the level (Vulkan allows a non-granular extent only where it reaches the subresource edge).
-pub fn level_tile_binds(
-    layout: &TextureLayout,
-    level: u8,
-    pages: &[u32],
-    bind: bool,
-) -> Result<Vec<SparseTileBind>, String> {
-    if level >= layout.first_tail {
-        return Err(format!("level_tile_binds: level {level} is in the mip tail (first tail {})", layout.first_tail));
-    }
-    let (tiles_x, tiles_y) = layout.tiles(level);
-    if pages.len() != (tiles_x * tiles_y) as usize {
-        return Err(format!("level_tile_binds: level {level} has {tiles_x}x{tiles_y} tiles, got {} pages", pages.len()));
-    }
-    let (lw, lh) = layout.level_extent(level);
-    let mut out = Vec::with_capacity(pages.len());
-    for ty in 0..tiles_y {
-        for tx in 0..tiles_x {
-            let (x, y) = (tx * layout.tile_w, ty * layout.tile_h);
-            let page = pages[(ty * tiles_x + tx) as usize];
-            out.push(SparseTileBind {
-                level: level as u32,
-                x,
-                y,
-                width: layout.tile_w.min(lw - x),
-                height: layout.tile_h.min(lh - y),
-                memory_offset: bind.then_some(page as u64 * PAGE_BYTES),
-            });
-        }
-    }
-    Ok(out)
-}
-
 /// The opaque binds of a mip tail of `tail_size` bytes at image offset `tail_offset` (both from
 /// `vkGetImageSparseMemoryRequirements`) onto `pages`: one bind per page, the last one partial. Pages beyond the
 /// tail size stay allocated but unbound. Err when the pages are too few.
@@ -995,29 +944,7 @@ pub fn mip_tail_binds(
         .collect())
 }
 
-/// One frame's tile binds per texture, evictions (unbinds) first, then binds, in the order the manager returned
-/// them. Textures no longer live are skipped (their images are gone, so nothing is left to unbind).
-pub fn plan_sparse_frame(
-    manager: &SparseTextureManager,
-    evictions: &[LevelEvict],
-    binds: &[LevelBind],
-) -> Result<(Vec<(TextureId, Vec<SparseTileBind>)>, Vec<(TextureId, Vec<SparseTileBind>)>), String> {
-    let mut unbind = Vec::with_capacity(evictions.len());
-    for e in evictions {
-        if let Ok(layout) = manager.layout(e.texture) {
-            unbind.push((e.texture, level_tile_binds(layout, e.level, &e.pages, false)?));
-        }
-    }
-    let mut bind = Vec::with_capacity(binds.len());
-    for b in binds {
-        if let Ok(layout) = manager.layout(b.texture) {
-            bind.push((b.texture, level_tile_binds(layout, b.level, &b.pages, true)?));
-        }
-    }
-    Ok((unbind, bind))
-}
-
-/// The tile binds of single tiles (LUNA-NEXT rank 4: per-tile residency): each `(texture, level, tile, page)` as its
+/// The tile binds of single tiles (LUNA-NEXT rank 4): each `(texture, level, tile, page)` as its
 /// texel rectangle (`sparse_tex::tile_rect`) bound to its page, or unbound. Textures no longer live are skipped.
 pub fn single_tile_binds(
     manager: &SparseTextureManager,
@@ -1087,7 +1014,7 @@ impl SparseTexturePool {
         if !features.vulkan_sparse() {
             return Err("sparse texture pool: the device has no Vulkan sparse residency".into());
         }
-        let manager = SparseTextureManager::new(SparseTexConfig::new(pool_bytes));
+        let manager = SparseTextureManager::new(pool_bytes);
         if manager.total_pages() == 0 {
             return Err(format!("sparse texture pool of {pool_bytes} bytes holds no {PAGE_BYTES}-byte page"));
         }
@@ -1104,7 +1031,7 @@ impl SparseTexturePool {
     /// left as before.
     pub fn register(&mut self, ctx: &VkContext, desc: TextureDesc, srgb: bool) -> Result<Registration, String> {
         let reg = self.manager.register(desc).map_err(|e| e.to_string())?;
-        self.apply_sparse_ops(ctx, &reg.evictions, &[])?;
+        self.apply_tile_ops(ctx, &reg.evictions, &[])?;
         if let Err(e) = self.create_sparse_image(ctx, reg.id, &reg.tail_pages, srgb) {
             let _ = self.manager.unregister(reg.id);
             return Err(e);
@@ -1112,27 +1039,11 @@ impl SparseTexturePool {
         Ok(reg)
     }
 
-    /// [`Self::register`] for a texture made resident tile by tile (`SparseTextureManager::register_tiled`).
-    pub fn register_tiled(&mut self, ctx: &VkContext, desc: TextureDesc, srgb: bool) -> Result<Registration, String> {
-        let reg = self.manager.register_tiled(desc).map_err(|e| e.to_string())?;
-        self.apply_sparse_ops(ctx, &reg.evictions, &[])?;
-        self.apply_tile_ops(ctx, &reg.tile_evictions, &[])?;
-        if let Err(e) = self.create_sparse_image(ctx, reg.id, &reg.tail_pages, srgb) {
-            let _ = self.manager.unregister(reg.id);
-            return Err(e);
-        }
-        Ok(reg)
-    }
-
-    /// One frame of whole-level and tiled textures (`SparseTextureManager::update_tiled`): every unbind (levels,
-    /// then tiles) before every bind. Upload each returned level with [`Self::upload_level`] and the tiles with
-    /// [`Self::upload_tiles`].
-    pub fn update_tiled(&mut self, ctx: &VkContext, whole: &[u32], cells: &[(TextureId, Vec<u32>)]) -> Result<FrameUpdate, String> {
-        let upd = self.manager.update_tiled(whole, cells);
-        self.apply_sparse_ops(ctx, &upd.evictions, &[])?;
-        self.apply_tile_ops(ctx, &upd.tile_evictions, &[])?;
-        self.apply_sparse_ops(ctx, &[], &upd.binds)?;
-        self.apply_tile_ops(ctx, &[], &upd.tile_binds)?;
+    /// One frame of what the cells asked for (`SparseTextureManager::update`): every unbind before every bind. Upload the
+    /// returned tiles with [`Self::upload_tiles`].
+    pub fn update(&mut self, ctx: &VkContext, cells: &[(TextureId, Vec<u32>)]) -> Result<FrameUpdate, String> {
+        let upd = self.manager.update(cells);
+        self.apply_tile_ops(ctx, &upd.evictions, &upd.binds)?;
         Ok(upd)
     }
 
@@ -1172,19 +1083,11 @@ impl SparseTexturePool {
         self.submit_bind_sparse(ctx, &batches)
     }
 
-    /// Uploads resident tiles, all in one staging buffer and one submit: each `(texture, level, tile, the whole
-    /// level's bytes)` packs its tile out of the level (`sparse_tex::pack_rect`) and copies it in place; the rest of
-    /// the level is kept (SHADER_READ_ONLY -> TRANSFER_DST -> SHADER_READ_ONLY on that level). Err when a tile is not
-    /// resident or a level is short.
-    pub fn upload_tiles(&self, ctx: &VkContext, tiles: &[(TextureId, u8, u32, &[u8])]) -> Result<(), String> {
-        let ids: Vec<(TextureId, u8, u32)> = tiles.iter().map(|&(id, level, tile, _)| (id, level, tile)).collect();
-        self.upload_tiles_with(ctx, &ids, |i, format, lw, lh, rect| pack_rect(format, lw, lh, tiles[i].3, rect))
-    }
-
-    /// [`Self::upload_tiles`] with each tile's packed bytes from `pack(index into tiles, format, level width,
-    /// level height, texel rect)` (None = its level is short or unreadable): a streamed texture whose levels wait in
-    /// a `level_store::LevelStore` reads only the block rows each tile spans.
-    pub fn upload_tiles_with(
+    /// Uploads resident tiles, all in one staging buffer and one submit: each `(texture, level, tile)`'s packed bytes come
+    /// from `pack(index into tiles, format, level width, level height, texel rect)` (None = its level is short or
+    /// unreadable) and are copied in place; the rest of the level is kept (SHADER_READ_ONLY -> TRANSFER_DST ->
+    /// SHADER_READ_ONLY on that level). Err when a tile is not resident or a level is short.
+    pub fn upload_tiles(
         &self,
         ctx: &VkContext,
         tiles: &[(TextureId, u8, u32)],
@@ -1258,14 +1161,6 @@ impl SparseTexturePool {
         Ok(())
     }
 
-    /// One frame: feeds the raw GPU feedback buffer (`buf[slot]` = finest requested mip or `FEEDBACK_NONE`) to the
-    /// manager and applies its binds / evictions. Upload every returned `binds` level with [`Self::upload_level`].
-    pub fn update(&mut self, ctx: &VkContext, feedback: &[u32]) -> Result<FrameUpdate, String> {
-        let upd = self.manager.update_from_gpu_buffer(feedback);
-        self.apply_sparse_ops(ctx, &upd.evictions, &upd.binds)?;
-        Ok(upd)
-    }
-
     /// Creates the `SPARSE_BINDING | SPARSE_RESIDENCY` image of a registered texture, checks the driver's sparse
     /// layout matches the manager's (granularity = tile, same first tail level, tail fits its pages), allocates the
     /// pool memory on first use, binds the tail and moves every level to SHADER_READ_ONLY_OPTIMAL.
@@ -1332,9 +1227,10 @@ impl SparseTexturePool {
             let ai = vk::MemoryAllocateInfo::default()
                 .allocation_size(self.manager.budget_bytes())
                 .memory_type_index(mem_type);
-            match unsafe { ctx.device.allocate_memory(&ai, None) } {
+            match ctx.allocate(&ai) {
                 Ok(m) => {
                     self.memory = m;
+                    ctx.texture_pool_held.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.memory_type_bits = 1 << mem_type;
                 }
                 Err(e) => return fail(format!("allocate sparse pool ({} bytes): {e}", self.manager.budget_bytes())),
@@ -1395,50 +1291,6 @@ impl SparseTexturePool {
         Ok(())
     }
 
-    /// Executes a frame's residency changes: one `vkQueueBindSparse` with two batches, unbinds (evictions) first,
-    /// then binds, waited on a fence.
-    pub fn apply_sparse_ops(
-        &mut self,
-        ctx: &VkContext,
-        evictions: &[LevelEvict],
-        binds: &[LevelBind],
-    ) -> Result<(), String> {
-        if evictions.is_empty() && binds.is_empty() {
-            return Ok(());
-        }
-        let (unbind, bind) = plan_sparse_frame(&self.manager, evictions, binds)?;
-        let memory = self.memory;
-        let to_vk = |plan: &[(TextureId, Vec<SparseTileBind>)]| -> Vec<(vk::Image, Vec<vk::SparseImageMemoryBind>)> {
-            plan.iter()
-                .filter_map(|(id, tiles)| {
-                    let img = self.images.get(&id.slot)?;
-                    Some((img.image, tiles.iter().map(|t| to_vk_tile_bind(t, memory)).collect()))
-                })
-                .collect()
-        };
-        let unbind_vk = to_vk(&unbind);
-        let bind_vk = to_vk(&bind);
-        let unbind_infos: Vec<vk::SparseImageMemoryBindInfo> = unbind_vk
-            .iter()
-            .map(|(img, b)| vk::SparseImageMemoryBindInfo::default().image(*img).binds(b))
-            .collect();
-        let bind_infos: Vec<vk::SparseImageMemoryBindInfo> = bind_vk
-            .iter()
-            .map(|(img, b)| vk::SparseImageMemoryBindInfo::default().image(*img).binds(b))
-            .collect();
-        let mut batches = Vec::with_capacity(2);
-        if !unbind_infos.is_empty() {
-            batches.push(vk::BindSparseInfo::default().image_binds(&unbind_infos));
-        }
-        if !bind_infos.is_empty() {
-            batches.push(vk::BindSparseInfo::default().image_binds(&bind_infos));
-        }
-        if batches.is_empty() {
-            return Ok(());
-        }
-        self.submit_bind_sparse(ctx, &batches)
-    }
-
     fn submit_bind_sparse(&self, ctx: &VkContext, batches: &[vk::BindSparseInfo]) -> Result<(), String> {
         unsafe {
             let fence = ctx
@@ -1466,12 +1318,12 @@ impl SparseTexturePool {
         }
     }
 
-    /// Uploads one resident level of a texture: `bytes` = the whole level tightly packed (texels, or 4x4 blocks for
-    /// BC; `format.level_bytes(w, h)` bytes): one copy into the bound level. Err when the level is not resident.
+    /// Uploads one level of a texture's pinned mip tail: `bytes` = the whole level tightly packed (texels, or 4x4 blocks for
+    /// BC; `format.level_bytes(w, h)` bytes): one copy into the bound level. Err for a level above the tail.
     pub fn upload_level(&self, ctx: &VkContext, id: TextureId, level: u8, bytes: &[u8]) -> Result<(), String> {
         let layout = self.manager.layout(id).map_err(|e| e.to_string())?;
-        if !self.manager.is_resident(id, level).map_err(|e| e.to_string())? {
-            return Err(format!("upload_level: level {level} of slot {} is not resident", id.slot));
+        if !(layout.first_tail..layout.mip_levels).contains(&level) {
+            return Err(format!("upload_level: level {level} of slot {} is not in the mip tail", id.slot));
         }
         let fmt = layout.desc.format;
         let (lw, lh) = layout.level_extent(level);
@@ -1503,6 +1355,7 @@ impl SparseTexturePool {
             }
             if self.memory != vk::DeviceMemory::null() {
                 ctx.device.free_memory(self.memory, None);
+                ctx.texture_pool_held.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -1837,87 +1690,9 @@ pub fn dome_halvings(mut w: u32, mut h: u32, most_side: u32, card_bytes: u64) ->
     n
 }
 
-#[cfg(test)]
-mod stream_route_tests {
-    use super::*;
-    use crate::renderer::{streams_texture, SPARSE_PREVIEW_SIDE, SPARSE_STREAM_MIN_SIDE};
 
-    #[test]
-    fn every_big_texture_streams_and_small_ones_stay_whole() {
-        // § 4 item 1: the FFI entries (8-bit, float, stamped, cached) all ask this one rule
-        assert!(streams_texture(SPARSE_STREAM_MIN_SIDE, 16, 16384));
-        assert!(streams_texture(8192, 8192, 16384));
-        assert!(!streams_texture(SPARSE_STREAM_MIN_SIDE - 1, SPARSE_STREAM_MIN_SIDE - 1, 16384));
-        // larger than the device takes: halved to fit by the ordinary upload, never streamed whole
-        assert!(!streams_texture(32768, 512, 16384));
-    }
 
-    #[test]
-    fn the_streamed_format_is_the_ordinary_uploads() {
-        assert_eq!(stream_format(true, false, false), TexFormat::Bc7);
-        assert_eq!(stream_format(true, false, true), TexFormat::Bc7);
-        assert_eq!(stream_format(false, false, false), TexFormat::Rgba8);
-        assert_eq!(stream_format(true, true, false), TexFormat::Bc6h);
-        // BC6H has no normal-map form (route_f32): RGBA16F
-        assert_eq!(stream_format(true, true, true), TexFormat::Rgba16f);
-        assert_eq!(stream_format(false, true, false), TexFormat::Rgba16f);
-    }
 
-    #[test]
-    fn the_preview_is_the_first_level_within_its_side() {
-        // 8192 x 4096: levels 8192, 4096, 2048, 1024 -> level 3
-        let n = full_mip_count(8192, 4096) as usize;
-        assert_eq!(preview_level(8192, 4096, n, SPARSE_PREVIEW_SIDE), 3);
-        assert_eq!(preview_level(1024, 1024, 11, SPARSE_PREVIEW_SIDE), 0);
-        // a chain cut short ends at its last level
-        assert_eq!(preview_level(8192, 8192, 2, SPARSE_PREVIEW_SIDE), 1);
-    }
-
-    #[test]
-    fn a_cached_chain_streams_as_its_own_format() {
-        // the disk cache's BC7 sRGB chain is streamed as it is (tex_format_of), never re-encoded
-        assert_eq!(tex_format_of(vk::Format::BC7_SRGB_BLOCK), Some((TexFormat::Bc7, true)));
-        assert_eq!(tex_format_of(vk::Format::R16G16B16A16_SFLOAT), Some((TexFormat::Rgba16f, false)));
-    }
-}
-
-#[cfg(test)]
-mod fit_tests {
-    use super::*;
-
-    const PLAIN: TexKind = TexKind { srgb: false, normal_map: false };
-
-    #[test]
-    fn a_picture_over_the_devices_largest_side_is_halved_until_it_fits() {
-        let px = vec![200u8; 64 * 8 * 4];
-        let made = fitted(16, (64, 8, &px[..]), |w, h, p| half_rgba8(w, h, p, PLAIN), |w, h, p, whole| Ok((w, h, p[0], p.len(), whole)));
-        assert_eq!(made, Ok((16, 2, 200, 16 * 2 * 4, true)));
-        let made = fitted(64, (64, 8, &px[..]), |_, _, _| unreachable!(), |w, h, _, _| Ok((w, h)));
-        assert_eq!(made, Ok((64, 8)), "one that fits goes up as it is");
-    }
-
-    #[test]
-    fn a_picture_the_card_has_no_room_for_is_halved_and_any_other_error_is_not() {
-        let full = format!("allocate_memory: {}", vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
-        let px = vec![0.5f32; 2048 * 2 * 4];
-        let half = |w: u32, h: u32, p: &[f32]| half_f32(w, h, p, PLAIN);
-        let made = fitted(4096, (2048, 2, &px[..]), half, |w, _, _, whole| if w > 1024 { Err(full.clone()) } else { Ok((w, whole)) });
-        assert_eq!(made, Ok((1024, false)));
-        let refused: Result<(), String> = fitted(4096, (2048, 2, &px[..]), half, |_, _, _, _| Err(full.clone()));
-        assert_eq!(refused, Err(full.clone()), "not below the smallest size");
-        let lost: Result<(), String> = fitted(4096, (2048, 2, &px[..]), half, |_, _, _, _| Err("lost".into()));
-        assert_eq!(lost, Err("lost".to_string()));
-    }
-
-    #[test]
-    fn the_sky_leaves_room_for_the_scene() {
-        let gb = 1u64 << 30;
-        assert_eq!(dome_halvings(8192, 4096, 32768, 4 * gb), 0);
-        assert_eq!(dome_halvings(16384, 8192, 32768, 4 * gb), 1);
-        assert_eq!(dome_halvings(16384, 8192, 32768, 16 * gb), 0);
-        assert_eq!(dome_halvings(16384, 8192, 8192, 64 * gb), 1);
-    }
-}
 
 /// Levels (or block rows) smaller than this many elements are filled on the calling thread: spawning costs more.
 const PAR_MIN_ELEMS: usize = 1 << 16;
@@ -2300,457 +2075,4 @@ pub fn bc6h_mode11_block(px: &[[f32; 3]; 16]) -> [u8; 16] {
         bits.put(i, 4);
     }
     bits.bytes()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn released_slots_are_reused_lowest_first() {
-        let mut slots = TexSlots::default();
-        assert_eq!(slots.take(), None, "an empty free list appends");
-        assert!(slots.release(5, 8));
-        assert!(slots.release(2, 8));
-        assert!(slots.release(7, 8));
-        assert_eq!(slots.len(), 3);
-        assert_eq!(slots.live(8), 5);
-        assert_eq!(slots.take(), Some(2));
-        assert_eq!(slots.take(), Some(5));
-        assert!(!slots.is_free(5));
-        assert!(slots.is_free(7));
-        assert_eq!(slots.take(), Some(7));
-        assert_eq!(slots.take(), None);
-    }
-
-    #[test]
-    fn a_slot_is_released_once_and_only_inside_the_table() {
-        let mut slots = TexSlots::default();
-        assert!(slots.release(3, 4));
-        assert!(!slots.release(3, 4), "a second release of the same slot changes nothing");
-        assert!(!slots.release(4, 4), "past the table's end");
-        assert!(!slots.release(u32::MAX, 4));
-        assert_eq!(slots.len(), 1);
-        slots.clear();
-        assert!(slots.is_empty());
-        assert_eq!(slots.take(), None);
-    }
-
-    /// The HYPER-ION leak: every edit of a textured material loaded its picture again (same path, new contents) into a
-    /// new slot and never freed the old one. With release + reuse the table stays as big as the live set.
-    #[test]
-    fn repeated_texture_edits_keep_the_table_at_the_live_size() {
-        let mut slots = TexSlots::default();
-        let mut table_len = 0usize;
-        let add = |slots: &mut TexSlots, table_len: &mut usize| -> u32 {
-            slots.take().unwrap_or_else(|| {
-                *table_len += 1;
-                (*table_len - 1) as u32
-            })
-        };
-        // a scene of 3 textured materials
-        let mut live: Vec<u32> = (0..3).map(|_| add(&mut slots, &mut table_len)).collect();
-        for _edit in 0..200 {
-            // the first material's picture is overwritten: a new texture, the old one no longer referenced
-            let fresh = add(&mut slots, &mut table_len);
-            let owned: Vec<u32> = live.iter().copied().chain([fresh]).collect();
-            live[0] = fresh;
-            for t in unreferenced_textures(&owned, &live) {
-                assert!(slots.release(t, table_len));
-            }
-            assert_eq!(slots.live(table_len), 3);
-        }
-        assert!(table_len <= 4, "the table grew to {table_len} slots for 3 live textures");
-    }
-
-    #[test]
-    fn unreferenced_textures_skip_live_none_and_repeats() {
-        let none = crate::types::TEX_NONE;
-        assert_eq!(unreferenced_textures(&[4, 1, 9, 4, none, 2], &[1, 2]), vec![4, 9]);
-        assert!(unreferenced_textures(&[], &[1]).is_empty());
-        assert!(unreferenced_textures(&[3], &[3]).is_empty());
-    }
-
-    fn read_bits(v: u128, at: &mut u32, n: u32) -> u32 {
-        let r = ((v >> *at) & ((1u128 << n) - 1)) as u32;
-        *at += n;
-        r
-    }
-
-    /// Reference BC7 mode-6 decoder (Khronos Data Format spec) for the round-trip tests.
-    fn decode_bc7_mode6(b: [u8; 16]) -> [[u8; 4]; 16] {
-        let v = u128::from_le_bytes(b);
-        let mut at = 0;
-        assert_eq!(read_bits(v, &mut at, 7), 1 << 6);
-        let mut e = [[0u32; 4]; 2];
-        for c in 0..4 {
-            e[0][c] = read_bits(v, &mut at, 7);
-            e[1][c] = read_bits(v, &mut at, 7);
-        }
-        let p0 = read_bits(v, &mut at, 1);
-        let p1 = read_bits(v, &mut at, 1);
-        for c in 0..4 {
-            e[0][c] = (e[0][c] << 1) | p0;
-            e[1][c] = (e[1][c] << 1) | p1;
-        }
-        std::array::from_fn(|i| {
-            let k = read_bits(v, &mut at, if i == 0 { 3 } else { 4 });
-            let w = WEIGHTS4[k as usize];
-            std::array::from_fn(|c| ((e[0][c] * (64 - w) + e[1][c] * w + 32) >> 6) as u8)
-        })
-    }
-
-    fn decode_bc6h_mode11(b: [u8; 16]) -> [[f32; 3]; 16] {
-        let v = u128::from_le_bytes(b);
-        let mut at = 0;
-        assert_eq!(read_bits(v, &mut at, 5), 3);
-        let mut e = [[0i32; 3]; 2];
-        for s in 0..2 {
-            for c in 0..3 {
-                e[s][c] = read_bits(v, &mut at, 10) as i32;
-            }
-        }
-        std::array::from_fn(|i| {
-            let k = read_bits(v, &mut at, if i == 0 { 3 } else { 4 });
-            std::array::from_fn(|c| f16::from_bits(bc6h_value(e[0][c], e[1][c], WEIGHTS4[k as usize]) as u16).to_f32())
-        })
-    }
-
-    #[test]
-    fn bc7_gradient_round_trips_within_a_few_steps() {
-        let px: [[u8; 4]; 16] = std::array::from_fn(|i| {
-            let t = (i * 17) as u8;
-            [t, 255 - t, t / 2 + 40, 255]
-        });
-        let back = decode_bc7_mode6(bc7_mode6_block(&px));
-        for i in 0..16 {
-            for c in 0..4 {
-                let d = (back[i][c] as i32 - px[i][c] as i32).abs();
-                assert!(d <= 6, "texel {i} channel {c}: {} vs {}", back[i][c], px[i][c]);
-            }
-        }
-    }
-
-    /// Opaque blocks of many RGB shapes (flat even / odd values, gradients, noise, two-colour) must decode with
-    /// every alpha exactly 255: an opacity of 254/255 lets rays through solid walls (Atelier Lumiere plaster leak).
-    #[test]
-    fn bc7_mode6_opaque_block_decodes_exact_255_alpha() {
-        let mut blocks: Vec<[[u8; 4]; 16]> = vec![
-            [[200, 120, 64, 255]; 16], // even RGB: an unlocked search picks p = 0 (exact RGB, alpha 254)
-            [[0, 0, 0, 255]; 16],
-            [[254, 254, 254, 255]; 16],
-            [[2, 100, 252, 255]; 16],
-            [[201, 121, 65, 255]; 16],
-            std::array::from_fn(|i| [(i * 16) as u8, (i * 8) as u8, (i * 4) as u8, 255]),
-            std::array::from_fn(|i| if i % 3 == 0 { [10, 220, 30, 255] } else { [240, 12, 180, 255] }),
-        ];
-        let mut s = 0x1234_5678u32;
-        for _ in 0..64 {
-            blocks.push(std::array::from_fn(|_| {
-                let mut c = [255u8; 4];
-                for v in c.iter_mut().take(3) {
-                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                    *v = (s >> 24) as u8 & 0xFE; // even values, the case that used to pick p = 0
-                }
-                c
-            }));
-        }
-        for (b, px) in blocks.iter().enumerate() {
-            let enc = bc7_mode6_block(px);
-            let back = decode_bc7_mode6(enc);
-            for (i, t) in back.iter().enumerate() {
-                assert_eq!(t[3], 255, "block {b} texel {i}: alpha {} (rgb {:?})", t[3], &t[..3]);
-            }
-            // the alpha endpoints and p-bits themselves: q = 127, p0 = p1 = 1
-            let v = u128::from_le_bytes(enc);
-            let mut at = 7 + 6 * 7;
-            assert_eq!(read_bits(v, &mut at, 7), 127, "block {b}: alpha endpoint 0");
-            assert_eq!(read_bits(v, &mut at, 7), 127, "block {b}: alpha endpoint 1");
-            assert_eq!(read_bits(v, &mut at, 1), 1, "block {b}: p0");
-            assert_eq!(read_bits(v, &mut at, 1), 1, "block {b}: p1");
-            // the RGB stays close (the lock costs at most a step of the forced p-bit)
-            if b < 5 {
-                for t in back {
-                    for c in 0..3 {
-                        assert!((t[c] as i32 - px[0][c] as i32).abs() <= 1, "block {b}: {:?} vs {:?}", t, px[0]);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn bc7_mode6_transparent_block_decodes_exact_0_alpha() {
-        let blocks: [[[u8; 4]; 16]; 3] = [
-            [[201, 121, 65, 0]; 16],
-            [[255, 255, 255, 0]; 16],
-            std::array::from_fn(|i| [(i * 16) as u8, 255 - (i * 8) as u8, 77, 0]),
-        ];
-        for (b, px) in blocks.iter().enumerate() {
-            for (i, t) in decode_bc7_mode6(bc7_mode6_block(px)).iter().enumerate() {
-                assert_eq!(t[3], 0, "block {b} texel {i}: alpha {}", t[3]);
-            }
-        }
-    }
-
-    #[test]
-    fn mip_chain_keeps_opaque_alpha_exact() {
-        let (w, h) = (8u32, 6u32);
-        let rgba: Vec<u8> = (0..w * h).flat_map(|i| [(i * 37) as u8, (i * 11) as u8, (i * 5) as u8, 255]).collect();
-        for kind in [
-            TexKind { srgb: true, normal_map: false },
-            TexKind { srgb: false, normal_map: false },
-            TexKind { srgb: false, normal_map: true },
-        ] {
-            for (lw, lh, px) in mip_chain_rgba8(w, h, &rgba, kind) {
-                assert!(px.chunks(4).all(|t| t[3] == 255), "level {lw}x{lh}: opaque alpha lost");
-            }
-        }
-    }
-
-    #[test]
-    fn bc7_flat_block_is_exact_enough() {
-        let px = [[200u8, 13, 77, 128]; 16];
-        let back = decode_bc7_mode6(bc7_mode6_block(&px));
-        for t in back {
-            for c in 0..4 {
-                assert!((t[c] as i32 - px[0][c] as i32).abs() <= 1);
-            }
-        }
-    }
-
-    #[test]
-    fn bc6h_hdr_block_keeps_relative_error_small() {
-        let px: [[f32; 3]; 16] = std::array::from_fn(|i| {
-            let v = 0.05 * (1.35f32).powi(i as i32);
-            [v, v * 0.5, v * 2.0]
-        });
-        let back = decode_bc6h_mode11(bc6h_mode11_block(&px));
-        for i in 0..16 {
-            for c in 0..3 {
-                let rel = (back[i][c] - px[i][c]).abs() / px[i][c].max(1e-3);
-                assert!(rel < 0.2, "texel {i} channel {c}: {} vs {}", back[i][c], px[i][c]);
-            }
-        }
-    }
-
-    #[test]
-    fn srgb_mips_average_in_linear_light() {
-        // a black / white checker: its 1 x 1 mip is linear 0.5 = sRGB ~188, not 128 (which would darken)
-        let px: Vec<u8> = (0..4).flat_map(|i| if i == 0 || i == 3 { [255u8; 4] } else { [0, 0, 0, 255] }).collect();
-        let levels = mip_chain_rgba8(2, 2, &px, TexKind { srgb: true, normal_map: false });
-        assert_eq!(levels.len(), 2);
-        let v = levels[1].2[0];
-        assert!((186..=190).contains(&v), "{v}");
-        assert_eq!(levels[1].2[3], 255);
-    }
-
-    #[test]
-    fn normal_map_mips_stay_unit_length() {
-        let px: Vec<u8> = [[255u8, 128, 128, 255], [0, 128, 128, 255], [128, 128, 255, 255], [128, 128, 255, 255]]
-            .concat();
-        let levels = mip_chain_rgba8(2, 2, &px, TexKind { srgb: false, normal_map: true });
-        let t = &levels[1].2;
-        let n: Vec<f32> = (0..3).map(|c| t[c] as f32 / 127.5 - 1.0).collect();
-        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        assert!((l - 1.0).abs() < 0.02, "{l}");
-    }
-
-    #[test]
-    fn par_rows_writes_every_row_once_in_order() {
-        for &(rows, len) in &[(1usize, 5usize), (7, 3), (600, 400)] {
-            let mut v = vec![0u32; rows * len];
-            par_rows(&mut v, len, |y, row| {
-                for (x, e) in row.iter_mut().enumerate() {
-                    *e += y * 100_000 + x as u32 + 1;
-                }
-            });
-            for (i, e) in v.iter().enumerate() {
-                assert_eq!(*e, (i / len) as u32 * 100_000 + (i % len) as u32 + 1);
-            }
-        }
-    }
-
-    #[test]
-    fn threaded_mips_match_and_chain_shape_checks() {
-        // big enough that par_rows threads level 1; odd sides exercise the repeated edge texels
-        let (w, h) = (513u32, 301u32);
-        let px: Vec<u8> = (0..w * h * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
-        let kind = TexKind { srgb: true, normal_map: false };
-        let chain = mip_chain_rgba8(w, h, &px, kind);
-        // level 1 texel (x, y) by hand: the plain 2x2 filter
-        let lut = srgb_lut();
-        let l1 = &chain[1];
-        for &(x, y) in &[(0u32, 0u32), (255, 149), (100, 77)] {
-            for c in 0..4usize {
-                let mut acc = 0.0f32;
-                for sy in [(2 * y).min(h - 1), (2 * y + 1).min(h - 1)] {
-                    for sx in [(2 * x).min(w - 1), (2 * x + 1).min(w - 1)] {
-                        let b = px[((sy * w + sx) * 4) as usize + c];
-                        acc += if c < 3 { lut[b as usize] } else { b as f32 / 255.0 };
-                    }
-                }
-                acc *= 0.25;
-                if c < 3 {
-                    acc = linear_to_srgb(acc);
-                }
-                let want = (acc.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                assert_eq!(l1.2[((y * l1.0 + x) * 4) as usize + c], want);
-            }
-        }
-        let levels: Vec<Vec<u8>> = chain.into_iter().map(|l| l.2).collect();
-        assert!(chain_shape_ok(&levels, w, h, vk::Format::R8G8B8A8_SRGB));
-        assert!(!chain_shape_ok(&levels[..levels.len() - 1], w, h, vk::Format::R8G8B8A8_SRGB));
-        assert!(!chain_shape_ok(&levels, w, h, vk::Format::R16G16B16A16_SFLOAT));
-        assert!(!chain_shape_ok(&levels, w + 1, h, vk::Format::R8G8B8A8_SRGB));
-        // BC chain: block-sized levels down to 1 x 1
-        let bc: Vec<Vec<u8>> = (0..10u32)
-            .map(|l| vec![0u8; level_bytes(vk::Format::BC7_UNORM_BLOCK, (512 >> l).max(1), (256 >> l).max(1)).unwrap()])
-            .collect();
-        assert!(chain_shape_ok(&bc, 512, 256, vk::Format::BC7_UNORM_BLOCK));
-        assert_eq!(level_bytes(vk::Format::BC6H_UFLOAT_BLOCK, 5, 1), Some(32));
-        assert_eq!(level_bytes(vk::Format::R32G32B32A32_SFLOAT, 4, 4), None);
-    }
-
-    #[test]
-    fn mip_counts_and_flags() {
-        assert_eq!(full_mip_count(1, 1), 1);
-        assert_eq!(full_mip_count(256, 256), 9);
-        assert_eq!(full_mip_count(1920, 1080), 11);
-        assert_eq!(mip_extent(1080, 10), 1);
-        assert_eq!(TexKind::from_flags(1), TexKind { srgb: true, normal_map: false });
-        assert_eq!(TexKind::from_flags(3), TexKind { srgb: false, normal_map: true });
-    }
-
-    // --- sparse virtual texture pool (pure parts: no device) ---
-
-    use crate::sparse_tex::{TexFeedback, FEEDBACK_NONE};
-
-    fn sparse_layout(w: u32, h: u32, f: TexFormat) -> TextureLayout {
-        TextureLayout::new(TextureDesc { width: w, height: h, format: f }).unwrap()
-    }
-
-    #[test]
-    fn sparse_features_need_all_three() {
-        let all = SparseFeatures { sparse_binding: true, sparse_residency_image2d: true, queue_sparse_binding: true };
-        assert!(all.vulkan_sparse());
-        for missing in [
-            SparseFeatures { sparse_binding: false, ..all },
-            SparseFeatures { sparse_residency_image2d: false, ..all },
-            SparseFeatures { queue_sparse_binding: false, ..all },
-            SparseFeatures::default(),
-        ] {
-            assert!(!missing.vulkan_sparse(), "{missing:?}");
-        }
-    }
-
-    #[test]
-    fn vk_formats_round_trip() {
-        for f in [
-            TexFormat::Bc1,
-            TexFormat::Bc4,
-            TexFormat::Bc5,
-            TexFormat::Bc6h,
-            TexFormat::Bc7,
-            TexFormat::R8,
-            TexFormat::Rg8,
-            TexFormat::R16f,
-            TexFormat::Rgba8,
-            TexFormat::R32f,
-            TexFormat::Rgba16f,
-            TexFormat::Rgba32f,
-        ] {
-            let lin = vk_format_of(f, false);
-            assert_eq!(tex_format_of(lin), Some((f, false)), "{f:?}");
-            let s = vk_format_of(f, true);
-            let (back, srgb) = tex_format_of(s).unwrap();
-            assert_eq!(back, f);
-            assert_eq!(srgb, s != lin, "{f:?}: sRGB flag only where an sRGB variant exists");
-        }
-        assert_eq!(vk_format_of(TexFormat::Bc7, true), vk::Format::BC7_SRGB_BLOCK);
-        assert_eq!(tex_format_of(vk::Format::D32_SFLOAT), None);
-    }
-
-    #[test]
-    fn level_binds_cover_the_level_row_major_with_clipped_edges() {
-        // 1000 x 600 RGBA8: 128 x 128 tiles -> level 0 is 8 x 5 tiles, edge tiles 104 wide / 88 tall
-        let l = sparse_layout(1000, 600, TexFormat::Rgba8);
-        let pages: Vec<u32> = (0..40).map(|i| 1000 + i * 3).collect();
-        let b = level_tile_binds(&l, 0, &pages, true).unwrap();
-        assert_eq!(b.len(), 40);
-        assert_eq!(b[0], SparseTileBind { level: 0, x: 0, y: 0, width: 128, height: 128, memory_offset: Some(1000 * PAGE_BYTES) });
-        // tile (7, 0) is the right edge; tile (0, 1) starts the second row
-        assert_eq!((b[7].x, b[7].width, b[7].height), (896, 104, 128));
-        assert_eq!((b[8].x, b[8].y), (0, 128));
-        assert_eq!(b[8].memory_offset, Some(pages[8] as u64 * PAGE_BYTES));
-        let last = b[39];
-        assert_eq!((last.x, last.y, last.width, last.height), (896, 512, 104, 88));
-        // the tiles cover the level exactly once
-        let area: u64 = b.iter().map(|t| t.width as u64 * t.height as u64).sum();
-        assert_eq!(area, 1000 * 600);
-        // unbinds carry no memory
-        let u = level_tile_binds(&l, 1, &pages[..12], false).unwrap();
-        assert!(u.iter().all(|t| t.memory_offset.is_none() && t.level == 1));
-        assert_eq!((u[3].width, u[11].height), (500 - 384, 300 - 256));
-    }
-
-    #[test]
-    fn level_binds_reject_bad_input() {
-        let l = sparse_layout(1024, 1024, TexFormat::Rgba8);
-        assert!(level_tile_binds(&l, 0, &[0; 63], true).is_err(), "page count must match the tile count");
-        assert!(level_tile_binds(&l, l.first_tail, &[0], true).is_err(), "tail levels are bound opaquely");
-    }
-
-    #[test]
-    fn mip_tail_binds_one_per_page_last_partial() {
-        // 8K BC7: 21 872-byte tail in one page
-        let t = mip_tail_binds(0x10_0000, 21_872, &[7], true).unwrap();
-        assert_eq!(t, vec![SparseOpaqueBind { resource_offset: 0x10_0000, size: 21_872, memory_offset: Some(7 * PAGE_BYTES) }]);
-        // 2.5 pages over 3 scattered pool pages
-        let size = 2 * PAGE_BYTES + PAGE_BYTES / 2;
-        let t = mip_tail_binds(4096, size, &[9, 2, 30], true).unwrap();
-        assert_eq!(t.len(), 3);
-        assert_eq!(t[1], SparseOpaqueBind { resource_offset: 4096 + PAGE_BYTES, size: PAGE_BYTES, memory_offset: Some(2 * PAGE_BYTES) });
-        assert_eq!((t[2].size, t[2].memory_offset), (PAGE_BYTES / 2, Some(30 * PAGE_BYTES)));
-        assert_eq!(t.iter().map(|b| b.size).sum::<u64>(), size);
-        // extra pages stay unbound; too few pages is an error; no tail = no binds
-        assert_eq!(mip_tail_binds(0, 100, &[1, 2, 3], true).unwrap().len(), 1);
-        assert!(mip_tail_binds(0, PAGE_BYTES + 1, &[1], true).is_err());
-        assert!(mip_tail_binds(0, 0, &[1], true).unwrap().is_empty());
-        assert!(mip_tail_binds(0, 100, &[5], false).unwrap()[0].memory_offset.is_none());
-    }
-
-    #[test]
-    fn frame_plan_unbinds_evictions_before_binds() {
-        // pool: 2 tails + one fully streamed 1K RGBA8 (85 pages) + 1 spare
-        let mut m = SparseTextureManager::new(SparseTexConfig::new((2 + 85 + 1) * PAGE_BYTES));
-        let desc = TextureDesc { width: 1024, height: 1024, format: TexFormat::Rgba8 };
-        let a = m.register(desc).unwrap().id;
-        let b = m.register(desc).unwrap().id;
-        let u = m.update(&[TexFeedback { texture: a, min_requested_mip: 0 }]);
-        let (unbind, bind) = plan_sparse_frame(&m, &u.evictions, &u.binds).unwrap();
-        assert!(unbind.is_empty());
-        assert_eq!(bind.iter().map(|(_, t)| t.len()).sum::<usize>(), 85);
-        assert!(bind.iter().all(|(id, t)| *id == a && t.iter().all(|x| x.memory_offset.is_some())));
-        // B needs A's pages: A's levels are unbound first, with the exact pages the manager freed
-        let u = m.update(&[TexFeedback { texture: b, min_requested_mip: 0 }]);
-        assert!(!u.evictions.is_empty());
-        let (unbind, bind) = plan_sparse_frame(&m, &u.evictions, &u.binds).unwrap();
-        assert_eq!(unbind.len(), u.evictions.len());
-        for ((id, tiles), e) in unbind.iter().zip(&u.evictions) {
-            assert_eq!(*id, a);
-            assert_eq!(tiles.len(), e.pages.len());
-            assert!(tiles.iter().all(|t| t.memory_offset.is_none() && t.level == e.level as u32));
-        }
-        let freed: std::collections::BTreeSet<u64> =
-            u.evictions.iter().flat_map(|e| e.pages.iter().map(|&p| p as u64 * PAGE_BYTES)).collect();
-        let reused = bind.iter().flat_map(|(_, t)| t.iter().filter_map(|x| x.memory_offset)).filter(|o| freed.contains(o)).count();
-        assert!(reused > 0, "freed pages are rebound in the same frame");
-        // an unregistered texture's stale evictions are skipped
-        let stale = u.evictions.clone();
-        m.unregister(a).unwrap();
-        let (unbind, _) = plan_sparse_frame(&m, &stale, &[]).unwrap();
-        assert!(unbind.is_empty());
-        assert_eq!(m.residency_table()[a.slot as usize], FEEDBACK_NONE);
-    }
 }

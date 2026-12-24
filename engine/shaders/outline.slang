@@ -4,7 +4,8 @@
 //
 //   red    bit 0 a selected item is at the pixel, bit 1 a hovered one, bit 2 the picture shows it there (off: something
 //          stands before it, and the view draws no line along that part of its edge)
-//   green  the item's hash, never 0 where red is not: the view draws a seam where two flagged items meet
+//   green  the item's hash, never 0 where red is not: the view draws a seam where two flagged items meet; 255 for hair
+//          and fur, which make none (outline.rs STRANDS_HASH)
 #define LUNA_OUTLINE 1
 #include "raster.slang"
 
@@ -23,9 +24,9 @@ static const uint HIDDEN = 0u;  // something stands before it
 static const uint SHOWN = 1u;
 static const uint OPEN = 2u;    // the picture shows what is behind it: a pixel its material, or a thinned drag, left out
 
-// Knuth's multiplicative hash's top byte, 0 lifted to 1 (outline.rs mask_hash)
+// Knuth's multiplicative hash's top byte, 0 lifted to 1, 255 the strands' (outline.rs mask_hash)
 uint maskHash(uint id) {
-    return max((id * 2654435761u) >> 24u, 1u);
+    return clamp((id * 2654435761u) >> 24u, 1u, 254u);
 }
 
 // Against a frame of Luna Raster's: the ids say it, and where they name another item, which of the two is nearer.

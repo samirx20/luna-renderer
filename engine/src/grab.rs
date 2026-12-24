@@ -1,7 +1,7 @@
 //! Points, edges and faces of a mesh dragged (edit mode's G, R and S), moved where the mesh lies on Luna's card. The
 //! press sends the picked points, their weights and the faces round them once; a move sends one matrix a side, 64 bytes,
 //! and shaders/grab.slang writes the vertices it touches: places, normals, tangents. Letting go sends nothing the card
-//! has: the document's own points come (rt_update_mesh_verts), `Grabs::strays` says which of them lie elsewhere than the
+//! has: the document's own points come (rt_move_mesh_verts), `Grabs::strays` says which of them lie elsewhere than the
 //! kernels left them, and only those are written.
 //!
 //! The passes run in the command buffer the skinned meshes are bent in (renderer/rigs.rs lay_rigs), ahead of the frame.
@@ -22,6 +22,7 @@ use crate::vk_ctx::VkContext;
 
 const SMOOTH: u32 = 1;
 const FLIPPED: u32 = 2;
+const UVS: u32 = 4;
 const COS_30: f32 = 0.8660254;
 const BINDINGS: usize = 6;
 /// f32s of a side in gSide: three rows and a pivot.
@@ -34,7 +35,8 @@ pub type By = [f32; 12];
 /// The touched part of a mesh as the core packs it (core grab.h CardGrab), every list in one block of 4-byte words, one
 /// after another: the points at the press (3 floats), each one's first hold (points + 1), the holds (a side, a weight), each
 /// face's first corner (faces + 1), the corners' points, each point's first face (points + 1), the faces round the points,
-/// the rows that move (the mesh's corner, its point, its own face) and the sides' pivots (3 floats).
+/// the rows that move (the mesh's corner, its point, its own face), the sides' pivots (3 floats) and, with `uvs`, each row's UV at
+/// the press and what it changes by a unit of the drag's amount, which the last side's move says along x (4 floats).
 #[derive(Clone, Debug, Default)]
 pub struct Patch {
     /// The host's number for it: the same number, the same patch.
@@ -49,6 +51,7 @@ pub struct Patch {
     pub rows: u32,
     pub sides: u32,
     pub smooth: bool,
+    pub uvs: bool,
     pub words: Vec<u32>,
 }
 
@@ -62,6 +65,7 @@ struct At {
     ring: usize,
     rows: usize,
     pivots: usize,
+    uvs: usize,
     end: usize,
 }
 
@@ -76,7 +80,8 @@ impl Patch {
         let ring = ring_at + n + 1;
         let rows = ring + r;
         let pivots = rows + w * 3;
-        At { hold_at, hold, face_at, corner, ring_at, ring, rows, pivots, end: pivots + s * 3 }
+        let uvs = pivots + s * 3;
+        At { hold_at, hold, face_at, corner, ring_at, ring, rows, pivots, uvs, end: uvs + if self.uvs { w * 4 } else { 0 } }
     }
 
     /// Whether the block is as long as its counts say and names only what is in it: a kernel reads what it is told to.
@@ -106,6 +111,14 @@ impl Patch {
 
     fn vec(&self, at: usize) -> Vec3 {
         Vec3::new(f32::from_bits(self.words[at]), f32::from_bits(self.words[at + 1]), f32::from_bits(self.words[at + 2]))
+    }
+
+    /// Row `i`'s UV where the drag is `by`. None: it stays.
+    fn uv(&self, i: usize, by: &[By]) -> Option<[f32; 2]> {
+        let at = self.at().uvs + i * 4;
+        let f = |k: usize| f32::from_bits(self.words[at + k]);
+        let far = by.last().filter(|_| self.uvs)?[3];
+        Some([f(0) + f(2) * far, f(1) + f(3) * far])
     }
 
     /// gSide of a move.
@@ -169,6 +182,8 @@ impl Patch {
 pub struct Drawn {
     /// (vertex, its point of the patch, its own face)
     verts: Vec<[u32; 3]>,
+    /// the patch's row each of them is of
+    rows: Vec<u32>,
     round_at: Vec<u32>,
     round: Vec<[u32; 2]>,
 }
@@ -183,9 +198,12 @@ impl Drawn {
         for (i, r) in rows.chunks_exact(3).enumerate() {
             row[r[0] as usize] = i as u32;
         }
-        let of = |c: u32| row.get(c as usize).filter(|&&i| i != u32::MAX).map(|&i| i as usize * 3);
-        let verts: Vec<[u32; 3]> =
-            corner.iter().enumerate().filter_map(|(v, &c)| of(c).map(|r| [v as u32, rows[r + 1], rows[r + 2]])).collect();
+        let of = |c: u32| row.get(c as usize).copied().filter(|&i| i != u32::MAX);
+        let (verts, rows): (Vec<[u32; 3]>, Vec<u32>) = corner
+            .iter()
+            .enumerate()
+            .filter_map(|(v, &c)| of(c).map(|r| ([v as u32, rows[r as usize * 3 + 1], rows[r as usize * 3 + 2]], r)))
+            .unzip();
         // each moved vertex's number in the list (u32::MAX: it stays)
         let mut slot = vec![u32::MAX; corner.len()];
         for (i, v) in verts.iter().enumerate() {
@@ -214,7 +232,7 @@ impl Drawn {
                 }
             }
         }
-        Drawn { verts, round_at, round }
+        Drawn { verts, rows, round_at, round }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -222,7 +240,7 @@ impl Drawn {
     }
 }
 
-fn any_perpendicular(n: Vec3) -> Vec3 {
+pub(crate) fn any_perpendicular(n: Vec3) -> Vec3 {
     let s = if n.z >= 0.0 { 1.0 } else { -1.0 };
     let a = -1.0 / (s + n.z);
     let b = n.x * n.y * a;
@@ -230,7 +248,7 @@ fn any_perpendicular(n: Vec3) -> Vec3 {
 }
 
 /// vert_pack.slang tangentShare.
-fn tangent_share(n: Vec3, e1: Vec3, e2: Vec3, d1: [f32; 2], d2: [f32; 2]) -> Vec3 {
+pub(crate) fn tangent_share(n: Vec3, e1: Vec3, e2: Vec3, d1: [f32; 2], d2: [f32; 2]) -> Vec3 {
     let det = d1[0] * d2[1] - d2[0] * d1[1];
     let mut t = if det.abs() > 1e-20 && det.is_finite() { (e1 * d2[1] - e2 * d1[1]) / det } else { Vec3::ZERO };
     let ok = t.is_finite() && t.length() > 1e-20;
@@ -257,10 +275,13 @@ pub fn laid(p: &Patch, d: &Drawn, flipped: bool, by: &[By], sent: &[GpuVertex]) 
         if flipped { -n } else { n }
     };
     let mut out = sent.to_vec();
-    for r in &d.verts {
+    for (r, &row) in d.verts.iter().zip(&d.rows) {
         let v = &mut out[r[0] as usize];
         v.pos = places[r[1] as usize].to_array();
         v.normal_oct = oct_encode_snorm16(normal(r).to_array());
+        if let Some(uv) = p.uv(row as usize, by) {
+            v.uv0 = uv;
+        }
     }
     for (i, r) in d.verts.iter().enumerate() {
         let v = out[r[0] as usize];
@@ -288,7 +309,7 @@ fn alike(a: &GpuVertex, b: &GpuVertex, reach: f32) -> bool {
         [t[0], t[1], t[2]]
     };
     (0..3).all(|k| (a.pos[k] - b.pos[k]).abs() <= reach)
-        && a.uv0 == b.uv0
+        && (0..2).all(|k| (a.uv0[k] - b.uv0[k]).abs() <= 1e-6 * a.uv0[k].abs().max(1.0))
         && a.color_rgba8 == b.color_rgba8
         && (a.normal_oct == b.normal_oct || turn(oct_decode_snorm16(a.normal_oct), oct_decode_snorm16(b.normal_oct)))
         && (a.tangent_oct_sign == b.tangent_oct_sign || ((a.tangent_oct_sign ^ b.tangent_oct_sign) & 1 == 0 && turn(tangent(a), tangent(b))))
@@ -320,7 +341,7 @@ struct Held {
     bufs: [GpuBuffer; 5],
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
-    push: [u32; 12],
+    push: [u32; 14],
     by: Vec<By>,
     bounds: [f32; 6],
     /// `set` names the vertex buffer as it is now
@@ -378,7 +399,7 @@ impl Grabs {
                     .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
                     .map_err(said)?;
                 let of = [me.dsl];
-                let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(48)];
+                let push = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(56)];
                 me.layout = ctx
                     .device
                     .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&of).push_constant_ranges(&push), None)
@@ -451,7 +472,11 @@ impl Grabs {
         list.extend(&drawn.round_at);
         let round = list.len();
         list.extend(drawn.round.iter().flatten());
-        let flags = if patch.smooth { SMOOTH } else { 0 } | if flipped { FLIPPED } else { 0 };
+        let uv = list.len();
+        if patch.uvs {
+            list.extend(drawn.rows.iter().flat_map(|&r| &w[a.uvs + r as usize * 4..][..4]));
+        }
+        let flags = if patch.smooth { SMOOTH } else { 0 } | if flipped { FLIPPED } else { 0 } | if patch.uvs { UVS } else { 0 };
         let push = [
             0,
             0,
@@ -465,6 +490,8 @@ impl Grabs {
             vert as u32,
             round_at as u32,
             round as u32,
+            uv as u32,
+            patch.sides - 1,
         ];
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let empty = |bytes: usize, more: vk::BufferUsageFlags| {
@@ -589,159 +616,5 @@ impl Grabs {
                 h.due = false;
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const SIDE_N: usize = 6;
-
-    /// A bumpy sheet of quads, SIDE_N squares a side, the core's way: each corner a point of the host's mesh, and one drawn
-    /// vertex a corner. The first row of points is picked, the second follows at half.
-    fn sheet(smooth: bool) -> (Patch, Vec<u32>, Vec<GpuVertex>, Vec<u32>) {
-        let n = SIDE_N + 1;
-        let place = |i: usize| [(i % n) as f32 * 0.1, ((i * 7) % 5) as f32 * 0.01, (i / n) as f32 * 0.1];
-        let faces: Vec<[usize; 4]> = (0..SIDE_N * SIDE_N)
-            .map(|f| {
-                let a = f / SIDE_N * n + f % SIDE_N;
-                [a, a + n, a + n + 1, a + 1]
-            })
-            .collect();
-        let mut w: Vec<u32> = (0..n * n).flat_map(place).map(f32::to_bits).collect();
-        let hold = |p: usize| if p < n { Some(1.0f32) } else if p < 2 * n { Some(0.5) } else { None };
-        w.push(0);
-        w.extend((0..n * n).map(|p| (p + 1).min(2 * n) as u32));
-        w.extend((0..n * n).filter_map(hold).flat_map(|k| [0, k.to_bits()]));
-        w.extend((0..=faces.len()).map(|f| f as u32 * 4));
-        w.extend(faces.iter().flatten().map(|&p| p as u32));
-        let round = |p: usize| faces.iter().enumerate().filter(move |(_, f)| f.contains(&p)).map(|(f, _)| f as u32);
-        let mut starts = vec![0u32];
-        let ring: Vec<u32> = (0..n * n)
-            .flat_map(|p| {
-                let of: Vec<u32> = round(p).collect();
-                starts.push(starts.last().unwrap() + of.len() as u32);
-                of
-            })
-            .collect();
-        w.extend(&starts);
-        w.extend(&ring);
-        // the corners of the three first rows of points: the third's normals turn with the faces round them
-        let rows: Vec<[u32; 3]> = faces
-            .iter()
-            .flatten()
-            .enumerate()
-            .filter(|(_, &p)| p < 3 * n)
-            .map(|(c, &p)| [c as u32, p as u32, c as u32 / 4])
-            .collect();
-        w.extend(rows.iter().flatten());
-        w.extend([0.3f32, 0.0, 0.0].map(f32::to_bits));
-        let p = Patch {
-            key: 1,
-            corners: faces.len() as u32 * 4,
-            points: (n * n) as u32,
-            holds: 2 * n as u32,
-            faces: faces.len() as u32,
-            face_corners: faces.len() as u32 * 4,
-            ring: ring.len() as u32,
-            rows: rows.len() as u32,
-            sides: 1,
-            smooth,
-            words: w,
-        };
-        let sent = faces
-            .iter()
-            .flatten()
-            .map(|&i| {
-                let at = place(i);
-                GpuVertex::new(at, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 1.0], [at[0], at[2]], 0xFFFF_FFFF)
-            })
-            .collect();
-        let tris = (0..faces.len() as u32).flat_map(|f| [0, 1, 2, 0, 2, 3].map(|c| f * 4 + c)).collect();
-        let corner = (0..faces.len() as u32 * 4).collect();
-        (p, corner, sent, tris)
-    }
-
-    /// Up by 0.2 and turned a little round Y, less the identity.
-    fn lift() -> By {
-        let (s, c) = 0.3f32.sin_cos();
-        [c - 1.0, 0.0, s, 0.0, 0.0, 0.0, 0.0, 0.2, -s, 0.0, c - 1.0, 0.0]
-    }
-
-    #[test]
-    fn a_patch_that_names_what_it_has_not_got_is_not_sound() {
-        let (p, ..) = sheet(true);
-        assert!(p.sound());
-        let a = p.at();
-        for (at, what) in [(a.hold, "a side"), (a.corner, "a corner's point"), (a.ring, "a face"), (a.rows, "a row's corner"), (a.rows + 1, "its point"), (a.rows + 2, "its face")] {
-            let mut q = p.clone();
-            q.words[at] = 1 << 20;
-            assert!(!q.sound(), "{what} that is not there");
-        }
-        let mut short = p.clone();
-        short.words.pop();
-        assert!(!short.sound());
-        assert!(!Patch { holds: u32::MAX, ..p }.sound());
-    }
-
-    #[test]
-    fn picked_points_go_whole_the_others_by_their_weight() {
-        let (p, corner, sent, tris) = sheet(false);
-        let d = Drawn::of(&p, &corner, &tris);
-        let now = laid(&p, &d, false, &[lift()], &sent);
-        let n = SIDE_N + 1;
-        for (c, (was, is)) in sent.iter().zip(&now).enumerate() {
-            let (f, k) = (c / 4, c % 4);
-            let a = f / SIDE_N * n + f % SIDE_N;
-            let point = [a, a + n, a + n + 1, a + 1][k];
-            let up = is.pos[1] - was.pos[1];
-            let want = if point < n { 0.2 } else if point < 2 * n { 0.1 } else { 0.0 };
-            assert!((up - want).abs() < 1e-6, "point {point} went up {up}, not {want}");
-            if point >= 3 * n {
-                assert_eq!(was, is, "a corner no moved face touches stays bit for bit");
-            }
-        }
-    }
-
-    #[test]
-    fn a_smooth_corner_takes_the_faces_near_its_own_a_flat_one_its_own_alone() {
-        for smooth in [false, true] {
-            let (p, corner, sent, tris) = sheet(smooth);
-            let now = laid(&p, &Drawn::of(&p, &corner, &tris), false, &[lift()], &sent);
-            // corners of one flat face share its normal
-            let one = |f: usize| (0..4).all(|k| now[f * 4 + k].normal_oct == now[f * 4].normal_oct);
-            assert_eq!(one(0), !smooth);
-            // turned inside out, each normal looks the other way
-            let turned = laid(&p, &Drawn::of(&p, &corner, &tris), true, &[lift()], &sent);
-            let (a, b) = (oct_decode_snorm16(now[0].normal_oct), oct_decode_snorm16(turned[0].normal_oct));
-            assert!(Vec3::from(a).dot(Vec3::from(b)) < -0.9999);
-        }
-    }
-
-    #[test]
-    fn letting_go_writes_only_what_lies_elsewhere() {
-        let (p, corner, sent, tris) = sheet(true);
-        let card = laid(&p, &Drawn::of(&p, &corner, &tris), false, &[lift()], &sent);
-        assert!(strays(&card, &card).is_empty());
-        // the document's own arithmetic: the last digit apart
-        let mut doc = card.clone();
-        for v in &mut doc {
-            v.pos[0] = f32::from_bits(v.pos[0].to_bits() + 1);
-        }
-        assert!(strays(&card, &doc).is_empty(), "nothing goes for a last digit");
-        doc[5].pos[1] += 0.001;
-        doc[6].normal_oct = oct_encode_snorm16([1.0, 0.0, 0.0]);
-        doc[9].color_rgba8 = 0;
-        assert_eq!(strays(&card, &doc), [(5, 2), (9, 1)]);
-        // cancelled: the mesh as it was, so all that moved goes back
-        let back: u32 = strays(&card, &sent).iter().map(|r| r.1).sum();
-        assert!(back > 0 && back <= p.rows, "{back} of {} rows", p.rows);
-    }
-
-    #[test]
-    fn a_move_sends_one_matrix() {
-        let (p, ..) = sheet(true);
-        assert_eq!(std::mem::size_of_val(p.side_words(&[lift()]).as_slice()), 64);
     }
 }

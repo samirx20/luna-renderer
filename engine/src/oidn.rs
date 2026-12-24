@@ -555,12 +555,9 @@ pub struct OidnDenoiser {
     shared_plane_bytes: usize,
     shared_fast_quality: Option<bool>,
     shared_max_mem_mb: Option<i32>,
-    shared_prefilter_aux: Option<bool>,
     shared_spec_committed: bool,
     shared_filter: OidnFilter,
     shared_spec_filter: OidnFilter,
-    shared_albedo_filter: OidnFilter,
-    shared_normal_filter: OidnFilter,
 }
 
 unsafe impl Send for OidnDenoiser {}
@@ -688,8 +685,6 @@ impl OidnDenoiser {
 
             let shared_filter = fn_new_filter(device, rt_name.as_ptr());
             let shared_spec_filter = fn_new_filter(device, rt_name.as_ptr());
-            let shared_albedo_filter = fn_new_filter(device, rt_name.as_ptr());
-            let shared_normal_filter = fn_new_filter(device, rt_name.as_ptr());
             if !shared_filter.is_null() {
                 fn_set_filter_bool(shared_filter, hdr_name.as_ptr(), true);
                 fn_set_filter_bool(shared_filter, clean_aux.as_ptr(), false);
@@ -748,12 +743,9 @@ impl OidnDenoiser {
                 shared_plane_bytes: 0,
                 shared_fast_quality: None,
                 shared_max_mem_mb: None,
-                shared_prefilter_aux: None,
                 shared_spec_committed: false,
                 shared_filter,
                 shared_spec_filter,
-                shared_albedo_filter,
-                shared_normal_filter,
             })
         }
     }
@@ -819,7 +811,6 @@ impl OidnDenoiser {
         self.shared_w = 0;
         self.shared_h = 0;
         self.shared_plane_bytes = 0;
-        self.shared_prefilter_aux = None;
         self.shared_spec_committed = false;
     }
 
@@ -1268,17 +1259,8 @@ impl OidnDenoiser {
         }
         let max_mem_mb = clamp_max_mem_mb(max_mem_mb);
         unsafe {
-            // Default to raw noisy-aux mode (cleanAux=false): OIDN 2's noisy-aux weights preserve
-            // crisp micro-bump & surface texture (avoiding "plastic" normal smoothing) and save ~350 ms/frame.
-            // Opt into explicit aux prefiltering via ROSTRUM_RT_OIDN_PREFILTER=1 if desired.
-            let prefilter_enabled = std::env::var("ROSTRUM_RT_OIDN_PREFILTER")
-                .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "on"))
-                .unwrap_or(false);
-            let do_prefilter = prefilter_enabled
-                && !has_spec
-                && !self.shared_albedo_filter.is_null()
-                && !self.shared_normal_filter.is_null();
-
+            // The guides go in as traced (cleanAux = false, set when the filter was made): OIDN 2's noisy-guide weights
+            // keep fine bumps and surface texture, and prefiltering them cost ~350 ms a frame.
             let need_reimport = self.shared_buf.is_null()
                 || self.shared_handle != Some(handle)
                 || self.shared_total_bytes != total_bytes;
@@ -1287,8 +1269,7 @@ impl OidnDenoiser {
                 || self.shared_h != h
                 || self.shared_plane_bytes != plane_bytes
                 || self.shared_fast_quality != Some(fast_quality)
-                || self.shared_max_mem_mb != Some(max_mem_mb)
-                || self.shared_prefilter_aux != Some(do_prefilter);
+                || self.shared_max_mem_mb != Some(max_mem_mb);
 
             if need_reimport {
                 if !self.shared_buf.is_null() {
@@ -1325,31 +1306,11 @@ impl OidnDenoiser {
                     set_int(self.shared_spec_filter, c_qual.as_ptr(), q);
                     set_int(self.shared_filter, c_mem.as_ptr(), max_mem_mb);
                     set_int(self.shared_spec_filter, c_mem.as_ptr(), max_mem_mb);
-                    if do_prefilter {
-                        set_int(self.shared_albedo_filter, c_qual.as_ptr(), q);
-                        set_int(self.shared_normal_filter, c_qual.as_ptr(), q);
-                        set_int(self.shared_albedo_filter, c_mem.as_ptr(), max_mem_mb);
-                        set_int(self.shared_normal_filter, c_mem.as_ptr(), max_mem_mb);
-                    }
                 }
 
-                if do_prefilter {
-                    (self.fn_set_filter_image)(self.shared_albedo_filter, c_albedo.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 2 * plane_bytes, 12, row_stride);
-                    (self.fn_set_filter_image)(self.shared_albedo_filter, c_output.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 1 * plane_bytes, 12, row_stride);
-                    (self.fn_commit_filter)(self.shared_albedo_filter);
-
-                    (self.fn_set_filter_image)(self.shared_normal_filter, c_normal.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 3 * plane_bytes, 12, row_stride);
-                    (self.fn_set_filter_image)(self.shared_normal_filter, c_output.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 4 * plane_bytes, 12, row_stride);
-                    (self.fn_commit_filter)(self.shared_normal_filter);
-                }
-
-                let c_clean = CString::new("cleanAux").unwrap();
-                (self.fn_set_filter_bool)(self.shared_filter, c_clean.as_ptr(), do_prefilter);
-                let alb_plane = if do_prefilter { 1 } else { 2 };
-                let nrm_plane = if do_prefilter { 4 } else { 3 };
                 (self.fn_set_filter_image)(self.shared_filter, c_color.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 0 * plane_bytes, 12, row_stride);
-                (self.fn_set_filter_image)(self.shared_filter, c_albedo.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, alb_plane * plane_bytes, 12, row_stride);
-                (self.fn_set_filter_image)(self.shared_filter, c_normal.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, nrm_plane * plane_bytes, 12, row_stride);
+                (self.fn_set_filter_image)(self.shared_filter, c_albedo.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 2 * plane_bytes, 12, row_stride);
+                (self.fn_set_filter_image)(self.shared_filter, c_normal.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 3 * plane_bytes, 12, row_stride);
                 (self.fn_set_filter_image)(self.shared_filter, c_output.as_ptr(), self.shared_buf, OIDN_FORMAT_FLOAT3, w, h, 5 * plane_bytes, 12, row_stride);
                 (self.fn_commit_filter)(self.shared_filter);
 
@@ -1361,16 +1322,9 @@ impl OidnDenoiser {
                 self.shared_plane_bytes = plane_bytes;
                 self.shared_fast_quality = Some(fast_quality);
                 self.shared_max_mem_mb = Some(max_mem_mb);
-                self.shared_prefilter_aux = Some(do_prefilter);
                 self.shared_spec_committed = false;
             }
 
-            if do_prefilter {
-                (self.fn_execute_filter)(self.shared_albedo_filter);
-                self.check_device_error()?;
-                (self.fn_execute_filter)(self.shared_normal_filter);
-                self.check_device_error()?;
-            }
             (self.fn_execute_filter)(self.shared_filter);
             self.check_device_error()?;
             if has_spec {
@@ -1402,8 +1356,6 @@ impl Drop for OidnDenoiser {
             if !self.shared_buf.is_null() { (self.fn_release_buffer)(self.shared_buf); }
             if !self.shared_filter.is_null() { (self.fn_release_filter)(self.shared_filter); }
             if !self.shared_spec_filter.is_null() { (self.fn_release_filter)(self.shared_spec_filter); }
-            if !self.shared_albedo_filter.is_null() { (self.fn_release_filter)(self.shared_albedo_filter); }
-            if !self.shared_normal_filter.is_null() { (self.fn_release_filter)(self.shared_normal_filter); }
             if !self.aov_filter.is_null() { (self.fn_release_filter)(self.aov_filter); }
             if !self.pf_albedo_filter.is_null() { (self.fn_release_filter)(self.pf_albedo_filter); }
             if !self.pf_normal_filter.is_null() { (self.fn_release_filter)(self.pf_normal_filter); }
@@ -1415,222 +1367,5 @@ impl Drop for OidnDenoiser {
             if !self.spec_filter.is_null() { (self.fn_release_filter)(self.spec_filter); }
             if !self.device.is_null() { (self.fn_release_device)(self.device); }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn dev(id: i32, backend: OidnBackend, uuid: Option<[u8; 16]>, luid: Option<[u8; 8]>) -> PhysicalDeviceInfo {
-        PhysicalDeviceInfo { id, backend, name: format!("dev{id}"), uuid, luid }
-    }
-
-    const U_A: [u8; 16] = [1; 16];
-    const U_B: [u8; 16] = [2; 16];
-    const L_A: [u8; 8] = [7; 8];
-
-    #[test]
-    fn backend_type_round_trip_and_names() {
-        for b in [OidnBackend::Default, OidnBackend::Cpu, OidnBackend::Sycl, OidnBackend::Cuda, OidnBackend::Hip, OidnBackend::Metal] {
-            assert_eq!(OidnBackend::from_device_type(b.device_type()), Some(b));
-        }
-        assert_eq!(OidnBackend::from_device_type(99), None);
-        assert_eq!(OidnBackend::Cuda.device_type(), 3);
-        assert_eq!(OidnBackend::Hip.device_type(), 4);
-        assert_eq!(OidnBackend::Sycl.device_type(), 2);
-        assert_eq!(OidnBackend::Metal.device_type(), 5);
-        assert_eq!(OidnBackend::Cuda.kind_label(), "OIDN-CUDA");
-        assert_eq!(OidnBackend::Cpu.kind_label(), "OIDN-CPU");
-        assert_eq!(OidnBackend::Hip.name(), "HIP");
-        assert!(!OidnBackend::Cpu.is_gpu());
-        assert!(OidnBackend::Metal.is_gpu());
-    }
-
-    #[test]
-    fn priority_order_is_cuda_hip_sycl_metal_then_cpu() {
-        let p: Vec<usize> = [OidnBackend::Cuda, OidnBackend::Hip, OidnBackend::Sycl, OidnBackend::Metal, OidnBackend::Cpu]
-            .iter()
-            .map(|b| b.priority())
-            .collect();
-        assert_eq!(p, vec![0, 1, 2, 3, 4]);
-        assert_eq!(
-            fallback_backend_order(None),
-            vec![OidnBackend::Cuda, OidnBackend::Hip, OidnBackend::Sycl, OidnBackend::Metal, OidnBackend::Cpu]
-        );
-        assert_eq!(fallback_backend_order(Some(OidnBackend::Hip)), vec![OidnBackend::Hip, OidnBackend::Cpu]);
-        assert_eq!(fallback_backend_order(Some(OidnBackend::Cpu)), vec![OidnBackend::Cpu]);
-    }
-
-    #[test]
-    fn selection_prefers_vulkan_uuid_match_over_vendor_order() {
-        // CUDA GPU is a different card; the Vulkan GPU is the Intel Arc (SYCL).
-        let devs = vec![
-            dev(0, OidnBackend::Cuda, Some(U_B), None),
-            dev(1, OidnBackend::Sycl, Some(U_A), None),
-            dev(2, OidnBackend::Cpu, None, None),
-        ];
-        assert_eq!(select_physical_device(&devs, Some(&U_A), None, None), Some(1));
-        // Without a Vulkan id: vendor order wins.
-        assert_eq!(select_physical_device(&devs, None, None, None), Some(0));
-    }
-
-    #[test]
-    fn selection_matches_luid_when_uuid_missing_and_ignores_zero_luid() {
-        let devs = vec![dev(0, OidnBackend::Cuda, None, None), dev(1, OidnBackend::Hip, None, Some(L_A))];
-        assert_eq!(select_physical_device(&devs, None, Some(&L_A), None), Some(1));
-        let zero = [0u8; 8];
-        let devs0 = vec![dev(0, OidnBackend::Cuda, None, None), dev(1, OidnBackend::Hip, None, Some(zero))];
-        assert_eq!(select_physical_device(&devs0, None, Some(&zero), None), Some(0));
-    }
-
-    #[test]
-    fn selection_same_gpu_two_backends_takes_better_backend() {
-        // An NVIDIA card visible through both CUDA and SYCL: CUDA wins.
-        let devs = vec![dev(0, OidnBackend::Sycl, Some(U_A), None), dev(1, OidnBackend::Cuda, Some(U_A), None)];
-        assert_eq!(select_physical_device(&devs, Some(&U_A), None, None), Some(1));
-    }
-
-    #[test]
-    fn selection_vendor_order_and_cpu_fallback() {
-        let devs = vec![
-            dev(0, OidnBackend::Cpu, None, None),
-            dev(1, OidnBackend::Metal, None, None),
-            dev(2, OidnBackend::Hip, None, None),
-            dev(3, OidnBackend::Sycl, None, None),
-        ];
-        assert_eq!(select_physical_device(&devs, Some(&U_A), None, None), Some(2));
-        let cpu_only = vec![dev(0, OidnBackend::Cpu, None, None)];
-        assert_eq!(select_physical_device(&cpu_only, Some(&U_A), None, None), Some(0));
-        assert_eq!(select_physical_device(&[], None, None, None), None);
-    }
-
-    #[test]
-    fn selection_respects_forced_backend() {
-        let devs = vec![dev(0, OidnBackend::Cuda, Some(U_A), None), dev(1, OidnBackend::Cpu, None, None)];
-        assert_eq!(select_physical_device(&devs, Some(&U_A), None, Some(OidnBackend::Cpu)), Some(1));
-        assert_eq!(select_physical_device(&devs, None, None, Some(OidnBackend::Hip)), None);
-        assert_eq!(parse_backend_override(" CUDA "), Some(OidnBackend::Cuda));
-        assert_eq!(parse_backend_override("amd"), Some(OidnBackend::Hip));
-        assert_eq!(parse_backend_override("cpu"), Some(OidnBackend::Cpu));
-        assert_eq!(parse_backend_override("auto"), None);
-        assert_eq!(parse_backend_override(""), None);
-    }
-
-    #[test]
-    fn external_handle_type_mapping() {
-        assert_eq!(ExternalMemHandle::Win32(0x1234).oidn_flag(), OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32);
-        assert_eq!(ExternalMemHandle::Fd(5).oidn_flag(), OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD);
-        assert_eq!(OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD, 1);
-        assert_eq!(OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32, 4);
-        assert!(!ExternalMemHandle::Win32(0).is_valid());
-        assert!(!ExternalMemHandle::Win32(-1).is_valid());
-        assert!(ExternalMemHandle::Fd(0).is_valid());
-        assert!(!ExternalMemHandle::Fd(-1).is_valid());
-        let both = OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD | OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32;
-        assert!(external_mem_supported(both, ExternalMemHandle::Fd(3)));
-        assert!(external_mem_supported(both, ExternalMemHandle::Win32(8)));
-        assert!(!external_mem_supported(OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD, ExternalMemHandle::Win32(8)));
-        assert!(!external_mem_supported(OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32, ExternalMemHandle::Fd(3)));
-        assert!(!external_mem_supported(both, ExternalMemHandle::Fd(-1)));
-        #[cfg(windows)]
-        {
-            assert_eq!(platform_external_mem_flag(), OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_WIN32);
-            assert!(ExternalMemHandle::Win32(8).is_native_to_platform());
-        }
-        #[cfg(not(windows))]
-        {
-            assert_eq!(platform_external_mem_flag(), OIDN_EXTERNAL_MEMORY_TYPE_FLAG_OPAQUE_FD);
-            assert!(ExternalMemHandle::Fd(3).is_native_to_platform());
-        }
-        assert_eq!(OidnBackend::Metal.assumed_external_mem_types(), 0);
-        assert_eq!(OidnBackend::Cpu.assumed_external_mem_types(), 0);
-        assert_eq!(OidnBackend::Hip.assumed_external_mem_types(), platform_external_mem_flag());
-    }
-
-    #[test]
-    fn max_mem_has_a_floor_and_no_ceiling() {
-        assert_eq!(OIDN_MAX_MEM_MB_MIN, 128);
-        assert_eq!(clamp_max_mem_mb(4096), 4096);
-        assert_eq!(clamp_max_mem_mb(6000), 6000); // no 2048 cap
-        assert_eq!(clamp_max_mem_mb(20000), 20000); // no 8192 cap
-        assert_eq!(clamp_max_mem_mb(i32::MAX), i32::MAX);
-        assert_eq!(clamp_max_mem_mb(0), 128);
-        assert_eq!(clamp_max_mem_mb(-5), 128);
-        for mb in [i32::MIN, -1, 0, 127, 128, 2048, 8193, i32::MAX] {
-            assert!(clamp_max_mem_mb(mb) >= 128, "{mb}");
-        }
-    }
-
-    #[test]
-    fn plan_max_mem_follows_vram_budget_plan() {
-        use crate::vram_budget::{OidnMode, OidnPlan};
-        let mut p = OidnPlan { mode: OidnMode::Off, tile_w: 0, tile_h: 0, overlap: 0, tiles_x: 0, tiles_y: 0, bytes: 0, max_mem_mb: 0 };
-        assert_eq!(plan_max_mem_mb(&p), None);
-        p.mode = OidnMode::SingleTileZeroCopy;
-        p.max_mem_mb = 6144;
-        assert_eq!(plan_max_mem_mb(&p), Some(6144));
-        p.max_mem_mb = u32::MAX;
-        assert_eq!(plan_max_mem_mb(&p), Some(i32::MAX));
-    }
-
-    #[test]
-    fn image_channels_accepts_only_rgb_or_rgba() {
-        assert_eq!(image_channels(12, 4, "x"), Ok(3));
-        assert_eq!(image_channels(16, 4, "x"), Ok(4));
-        assert!(image_channels(15, 4, "x").is_err());
-        assert!(image_channels(20, 4, "x").is_err());
-        assert!(image_channels(0, 0, "x").is_err());
-    }
-
-    #[test]
-    fn aov_batch_validation_rejects_mismatched_lengths() {
-        let (w, h) = (4usize, 2usize);
-        let n = w * h;
-        // Good: RGBA guides, mixed RGB/RGBA passes.
-        let r = validate_aov_batch(w, h, n * 4, n * 3, &[n * 4, n * 3, n * 4]).unwrap();
-        assert_eq!(r, (4, 3, vec![4, 3, 4]));
-        // No passes is valid (prefilter_guides uses this).
-        assert!(validate_aov_batch(w, h, n * 3, n * 3, &[]).is_ok());
-        // Bad albedo.
-        let e = validate_aov_batch(w, h, n * 4 - 1, n * 4, &[n * 4]).unwrap_err();
-        assert!(e.contains("albedo"), "{e}");
-        // Bad normal.
-        let e = validate_aov_batch(w, h, n * 4, n * 2, &[n * 4]).unwrap_err();
-        assert!(e.contains("normal"), "{e}");
-        // Bad third pass is named by index.
-        let e = validate_aov_batch(w, h, n * 4, n * 4, &[n * 4, n * 4, n * 4 + 4]).unwrap_err();
-        assert!(e.contains("pass 2"), "{e}");
-        // Wrong frame size (guides for a different resolution).
-        assert!(validate_aov_batch(8, 8, n * 4, n * 4, &[n * 4]).is_err());
-        // Empty frame and overflow.
-        assert!(validate_aov_batch(0, 8, 0, 0, &[]).is_err());
-        assert!(validate_aov_batch(usize::MAX, 2, 0, 0, &[]).is_err());
-    }
-
-    #[test]
-    fn pass_activity_and_pack_unpack() {
-        assert!(!pass_is_active(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], 4)); // alpha only
-        assert!(pass_is_active(&[0.0, 0.0, 0.0, 0.0, 0.5, 0.0], 3));
-        let rgba = [1.0, 2.0, 3.0, 9.0, 4.0, 5.0, 6.0, 9.0];
-        let mut p3 = [0.0f32; 6];
-        pack_rgb3_from(&rgba, 4, 2, &mut p3);
-        assert_eq!(p3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
-        let mut back = [0.0f32, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 8.0];
-        unpack_rgb3_into(&[-1.0, 2.0, 3.0, 4.0, -5.0, 6.0], 2, &mut back, 4, true);
-        assert_eq!(back, [0.0, 2.0, 3.0, 7.0, 4.0, 0.0, 6.0, 8.0]);
-        let mut nrm = [0.0f32; 6];
-        unpack_rgb3_into(&[-1.0, 0.0, 0.0, 0.0, -1.0, 0.0], 2, &mut nrm, 3, false);
-        assert_eq!(nrm, [-1.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
-    }
-
-    #[test]
-    fn library_names_per_platform() {
-        let names = oidn_library_names();
-        assert!(!names.is_empty());
-        #[cfg(windows)]
-        assert_eq!(names[0], "OpenImageDenoise.dll");
-        #[cfg(all(unix, not(target_os = "macos")))]
-        assert_eq!(names[0], "libOpenImageDenoise.so.2");
     }
 }

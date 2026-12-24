@@ -77,6 +77,7 @@ static const uint NVDB_MAGIC_HI_0 = 0x30424456u; // "VDB0"
 static const uint NVDB_MAGIC_HI_1 = 0x31424456u; // "VDB1"
 static const uint NVDB_GRID_OFF_VERSION = 16u;
 static const uint NVDB_GRID_OFF_FLAGS = 20u;
+static const uint NVDB_GRID_OFF_GRID_SIZE = 32u; // u64: the grid's bytes
 static const uint NVDB_GRID_OFF_MAP = 296u;
 static const uint NVDB_GRID_OFF_GRID_TYPE = 636u;
 static const uint NVDB_GRID_SIZE = 672u;
@@ -87,6 +88,7 @@ static const uint NVDB_MAP_OFF_MATF = 0u;
 static const uint NVDB_MAP_OFF_INVMATF = 36u;
 static const uint NVDB_MAP_OFF_VECF = 72u;
 
+static const uint NVDB_TREE_OFF_LEAF = 0u;  // nodeOffset[0]: the first leaf, the others after it
 static const uint NVDB_TREE_OFF_ROOT = 24u; // nodeOffset[3]
 
 static const uint NVDB_ROOT_OFF_BBOX_MIN = 0u;
@@ -111,6 +113,7 @@ static const uint NVDB_LOWER_OFF_TABLE = 1088u;
 
 static const uint NVDB_LEAF_OFF_MAX = 84u;
 static const uint NVDB_LEAF_OFF_TABLE = 96u;
+static const uint NVDB_LEAF_SIZE = 2144u;
 
 static const uint NVDB_DIM_ROOT_TILE = 4096u;
 static const uint NVDB_DIM_UPPER_TILE = 128u;

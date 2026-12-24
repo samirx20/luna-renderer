@@ -252,7 +252,7 @@ float3 cyclesBumpNormal(float3 N, float3 grad, float strength, float dist) {
     return (lo > 1e-8) ? (o / lo) : N;
 }
 
-RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleSalt = 0u) {
+EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleSalt = 0u) {
     EvalMaterial m = (EvalMaterial)0;
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
     GpuMaterial gm = gMaterials[hit.materialIdx];
@@ -361,6 +361,17 @@ RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint
     bool fusedTap0 = runSvmBump && runSurf && !tryDual && (gm.texIds2.w != 0u);
     gSvmExportReg = fusedTap0 ? (gm.texIds2.w - 1u) : 0xFFFFFFFFu;
     gSvmCoatTangent = float3(0.0, 0.0, 0.0);
+#if SVM_MORE
+    gSvmSpecTint = float4(0.0);
+    gSvmAnisoTurn = float2(0.0);
+    gSvmThinFilm = float2(0.0);
+    gSvmCoatNormal = float4(0.0);
+#endif
+#if SVM_RARE
+    gSvmPortalPos = float4(0.0);
+    gSvmPortalDir = float4(0.0);
+    gSvmPortal = float4(0.0);
+#endif
     uint tapStart = fusedTap0 ? 1u : 0u;
     uint totalSvmPasses = (runSurf ? 1u : 0u) + (runSvmBump ? (3u - tapStart) : 0u);
     if (totalSvmPasses > 0u) {
@@ -417,11 +428,11 @@ RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint
                 // covers there), so image and position-driven heights both give dh per metre
                 if (bumpTap == 1u) {
                     hPass.pos += bT * bEps;
-                    hPass.localPos += bT * bEps;
+                    hPass.localPos += instWorldToObjectDir(gInstances[hit.instanceIdx], bT) * bEps;
                     hPass.uv += bUvT * bEps;
                 } else if (bumpTap == 2u) {
                     hPass.pos += bB * bEps;
-                    hPass.localPos += bB * bEps;
+                    hPass.localPos += instWorldToObjectDir(gInstances[hit.instanceIdx], bB) * bEps;
                     hPass.uv += bUvB * bEps;
                 }
             }
@@ -566,6 +577,15 @@ RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint
     }
 #endif
 
+#if RT_ENABLE_SVM && SVM_MORE
+    if (gSvmSpecTint.w > 0.0) specTint = gSvmSpecTint.rgb;
+    if (gSvmAnisoTurn.y > 0.0) anisoRot = gSvmAnisoTurn.x;
+    if (gSvmCoatNormal.w > 0.0 && coatWeight > 1e-4) {
+        float3 cn = dot(gSvmCoatNormal.xyz, hit.geomNormal) >= 0.0 ? gSvmCoatNormal.xyz : hit.geomNormal;
+        coatN = ensureValidReflection(hit.geomNormal, hit.incoming, cn);
+    }
+#endif
+
     float3 emit = emitColor * emitStrength;
 #if defined(RT_ENABLE_PT_DECALS) && RT_ENABLE_PT_DECALS
     // Projected decals over the base colour (decal_pt.slang; the path tracer only), before lighting, as Cycles mixes
@@ -576,14 +596,8 @@ RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint
         base = float3(1.0, 1.0, 1.0);
         emit = float3(0.0, 0.0, 0.0);
     }
-    // Colours (constants, textures, node graphs) are authored in linear Rec.709; the transport runs in the
-    // working space (common.slang toWorkingSpace: identity unless a final render asked for ACEScg). Reflectances
-    // stay in [0, 1] after the conversion's clamp below; white (1, 1, 1) maps to itself.
-    base = toWorkingSpace(base);
-    emit = toWorkingSpace(emit);
-    coatTint = toWorkingSpace(coatTint);
-    sheenTint = toWorkingSpace(sheenTint);
-    specTint = toWorkingSpace(max(specTint, float3(0.0)));
+    // Colours (constants, textures, node graphs) are linear Rec.709, as the transport is.
+    specTint = max(specTint, float3(0.0));
 
     m.baseColor = clamp(base, float3(0.0), float3(1.0));
     m.roughness = clamp(rough, 0.005, 1.0);
@@ -644,6 +658,9 @@ RT_CALL EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint
     m.isHair = isHair && !furnace;
     m.isThinWalled = (gm.texIds1.z & 0x40u) != 0u;
     m.thinFilmThickness = furnace ? 0.0 : max(gm.subsurfColorRadius.w, 0.0);
+#if RT_ENABLE_SVM && SVM_MORE
+    if (gSvmThinFilm.y > 0.0 && !furnace) m.thinFilmThickness = gSvmThinFilm.x;
+#endif
     uint tfIorRaw = (gm.texIds1.z >> 16u) & 0xFFFFu;
     m.thinFilmIor = (tfIorRaw > 0u) ? (float(tfIorRaw) * 1e-4) : 1.33;
     uint dispScaleRaw = (gm.texIds1.w >> 8u) & 0xFFu;
@@ -1019,9 +1036,9 @@ float dielectricSpecScale(EvalMaterial m) {
 // so every interference term came out red-heavy (a bright metal under a 300-420 nm film: R up to +10 % per bounce
 // against a spectral reference; luminance within 2 %). Cycles' per-channel
 // RGB sensitivity table (iridescence_lookup_sensitivity_channel) integrates each channel's matching function to 1, so
-// a flat spectrum is (1, 1, 1): dividing by xyzToWorking(1, 1, 1) is the same thing (the transform is linear).
+// a flat spectrum is (1, 1, 1): dividing by xyzToRec709(1, 1, 1) is the same thing (the transform is linear).
 float3 thinFilmWhiteNorm() {
-    return 1.0 / xyzToWorking(float3(1.0));
+    return 1.0 / xyzToRec709(float3(1.0));
 }
 
 // Belcour & Barla (SIGGRAPH 2017) / Cycles 4.2 Spectral Airy Thin-Film Iridescence
@@ -1034,10 +1051,10 @@ float3 thinFilmEvalSensitivity(float opdNm, float shift) {
     float3 xyz = val * sqrt(TWO_PI * var) * cos(pos * phase + shift) * exp(-(phase * phase) * var);
     xyz.x += 9.7470e-14 * sqrt(TWO_PI * 4.5282e+09) * cos(2.2399e+06 * phase + shift) * exp(-(phase * phase) * 4.5282e+09);
     xyz /= 1.0685e-7;
-    return xyzToWorking(xyz) * thinFilmWhiteNorm();
+    return xyzToRec709(xyz) * thinFilmWhiteNorm();
 }
 
-// The same Fourier sensitivity split into its cos and sin parts at shift 0 (working RGB): the channel c's term at
+// The same Fourier sensitivity split into its cos and sin parts at shift 0 (linear RGB): the channel c's term at
 // shift phi is rgbC.c cos(phi) - rgbS.c sin(phi) (cos(x + phi) = cos x cos phi - sin x sin phi; the XYZ -> RGB matrix
 // is linear). A conductor's reflection phase differs per channel, so it cannot be one shared shift.
 void thinFilmSensitivityCS(float opdNm, out float3 rgbC, out float3 rgbS) {
@@ -1052,8 +1069,8 @@ void thinFilmSensitivityCS(float opdNm, out float3 rgbC, out float3 rgbS) {
     xc.x += gx * cos(2.2399e+06 * phase);
     xs.x += gx * sin(2.2399e+06 * phase);
     float3 wn = thinFilmWhiteNorm();
-    rgbC = xyzToWorking(xc / 1.0685e-7) * wn;
-    rgbS = xyzToWorking(xs / 1.0685e-7) * wn;
+    rgbC = xyzToRec709(xc / 1.0685e-7) * wn;
+    rgbS = xyzToRec709(xs / 1.0685e-7) * wn;
 }
 
 // Cycles fresnel_conductor_polarized (bsdf_util.h, its F82 branch) at the film -> metal interface, per channel:
@@ -1195,7 +1212,7 @@ float heroCodeToWlNm(uint code) {
     return 425.0 + (float(clamp(code, 1u, 63u) - 1u) * (235.0 / 62.0));
 }
 
-// Wyman-Sloan-Shirley (2013) CIE 1931 -> working-space (linear Rec.709 or ACEScg) spectral sensitivity weight.
+// Wyman-Sloan-Shirley (2013) CIE 1931 -> linear Rec.709 spectral sensitivity weight.
 // Sampled over high-sensitivity visible band [425, 660] nm (zero wasted dim tail rays -> 2.5x lower chromatic noise)
 // and normalized over 63 uniform bins so mean(weight) == float3(1, 1, 1) exactly!
 float3 spectralRgbWeight(float wl) {
@@ -1209,7 +1226,7 @@ float3 spectralRgbWeight(float wl) {
     float v1 = (wl - 437.0) * ((wl < 437.0) ? 0.0845 : 0.0278);
     float v2 = (wl - 459.0) * ((wl < 459.0) ? 0.0385 : 0.0725);
     float z = 1.217 * exp(-0.5 * v1 * v1) + 0.681 * exp(-0.5 * v2 * v2);
-    return max(xyzToWorking(float3(x, y, z)), float3(0.0)) * spectralWeightNorm();
+    return max(xyzToRec709(float3(x, y, z)), float3(0.0)) * SPECTRAL_WEIGHT_NORM;
 }
 
 // Cauchy spectral IOR matching Cycles 4.3+ Principled BSDF (d=587.56nm, F=486.13nm, C=656.27nm)
@@ -1779,7 +1796,7 @@ BsdfEval evalTranslucentV(EvalMaterial m, BsdfViewData v, float3 wi) {
     return res;
 }
 
-RT_CALL BsdfEval evalBsdf(EvalMaterial m, float3 wo, float3 wi) {
+BsdfEval evalBsdf(EvalMaterial m, float3 wo, float3 wi) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return evalHairBsdf(m, wo, wi);
 #endif
@@ -2155,7 +2172,7 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
     return s;
 }
 
-RT_CALL BsdfSample sampleBsdf(EvalMaterial m, float3 wo, bool frontFace, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0), float etaI_override = 0.0, float etaT_override = 0.0) {
+BsdfSample sampleBsdf(EvalMaterial m, float3 wo, bool frontFace, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0), float etaI_override = 0.0, float etaT_override = 0.0) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return sampleHairBsdf(m, wo, rng);
 #endif

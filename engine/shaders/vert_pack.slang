@@ -1,5 +1,5 @@
 // How a drawn vertex is packed (types.rs GpuVertex), for the kernels that write them where they lie: rig_pack.slang,
-// grab.slang. The tangent is hydra/mesh.cpp's own (TriangleTangents, SetTangent), gathered over a vertex's triangles.
+// grab.slang, moved.slang, shutter.slang. The tangent is hydra/mesh.cpp's own (TriangleTangents, SetTangent), gathered over a vertex's triangles.
 #pragma once
 
 static const uint VERT_WORDS = 8u;   // types.rs GpuVertex: pos x3, normalOct, uv x2, tangentOctSign, colour
@@ -21,6 +21,13 @@ uint octEncode(float3 n) {
         y = (1.0 - abs(ox)) * (oy >= 0.0 ? 1.0 : -1.0);
     }
     return snorm16(x) | (snorm16(y) << 16);
+}
+
+// octEncode's way back
+float3 octDecode(uint bits) {
+    float x = max(-1.0, float(int(bits << 16) >> 16) / 32767.0), y = max(-1.0, float(int(bits) >> 16) / 32767.0);
+    float z = 1.0 - abs(x) - abs(y), t = max(-z, 0.0);
+    return normalize(float3(x + (x >= 0.0 ? -t : t), y + (y >= 0.0 ? -t : t), z));
 }
 
 float3 anyPerpendicular(float3 n) {

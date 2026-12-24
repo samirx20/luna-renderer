@@ -8,6 +8,7 @@
 #include <pxr/imaging/hd/tokens.h>
 #include <pxr/base/vt/types.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <sstream>
@@ -239,7 +240,9 @@ bool HdRostrumRTDelegate::_WriteRows(HdCommandArgs const &args)
     VtUIntArray const &spans = runs->UncheckedGet<VtUIntArray>();
     VtVec3fArray const &P = pts->UncheckedGet<VtVec3fArray>();
     VtVec3fArray const &N = nrm->UncheckedGet<VtVec3fArray>();
-    if (spans.empty() || spans.size() % 2 || P.size() != N.size()) return false;
+    VtValue const *uvs = get("uvs");  // (where they change)
+    VtVec2fArray const U = uvs && uvs->IsHolding<VtVec2fArray>() ? uvs->UncheckedGet<VtVec2fArray>() : VtVec2fArray();
+    if (spans.empty() || spans.size() % 2 || P.size() != N.size() || (uvs && U.size() != P.size())) return false;
 
     std::lock_guard<std::mutex> g(_scene.lock);
     auto mit = _scene.meshes.find(id);
@@ -255,14 +258,14 @@ bool HdRostrumRTDelegate::_WriteRows(HdCommandArgs const &args)
     if (!current) {
         live.version = m.geomVersion;
         live.pending = true;
-        m.keep = true;  // (the stage is set whole now: from the Sync that brings on, its arrays stay for the strokes)
+        m.keep = true;  // (the stage is set whole now: from the Sync that brings on, its points stay for the strokes)
         return false;
     }
     if (!RtWriteMeshRows(m, size_t(rows->UncheckedGet<uint64_t>()), spans.cdata(), spans.size() / 2, P.cdata(),
-                         N.cdata(), P.size())) {
+                         N.cdata(), P.size(), uvs ? U.cdata() : nullptr)) {
         live.version = m.geomVersion;
         live.pending = true;
-        m.keep = true;  // (the stage is set whole now: from the Sync that brings on, its arrays stay for the strokes)
+        m.keep = true;  // (the stage is set whole now: from the Sync that brings on, its points stay for the strokes)
         return false;
     }
     live.version = m.geomVersion;
@@ -296,6 +299,22 @@ bool HdRostrumRTDelegate::_Ride(HdCommandArgs const &args)
     r.version = ++version;
     std::lock_guard<std::mutex> g(_scene.lock);
     _scene.rides[path] = std::move(r);
+    return true;
+}
+
+bool HdRostrumRTDelegate::_Solid(HdCommandArgs const &args)
+{
+    auto const paths = args.find("meshes"), colours = args.find("colours");
+    if (paths == args.end() || colours == args.end() || !paths->second.IsHolding<SdfPathVector>() ||
+        !colours->second.IsHolding<VtVec3fArray>())
+        return false;
+    SdfPathVector const &p = paths->second.UncheckedGet<SdfPathVector>();
+    VtVec3fArray const &c = colours->second.UncheckedGet<VtVec3fArray>();
+    if (p.size() != c.size()) return false;
+    std::lock_guard<std::mutex> g(_scene.lock);
+    _scene.solid.clear();
+    for (size_t i = 0; i < p.size(); ++i) _scene.solid.emplace(p[i], c.cdata()[i]);
+    ++_scene.solidVersion;
     return true;
 }
 
@@ -384,6 +403,39 @@ bool HdRostrumRTDelegate::_Grab(HdCommandArgs const &args)
     return true;
 }
 
+bool HdRostrumRTDelegate::_Slide(HdCommandArgs const &args)
+{
+    SdfPath path;
+    RtSlide s;
+    VtTokenArray names;
+    uint64_t corners = 0;
+    auto take = [&](char const *key, auto *out) {
+        using T = std::decay_t<decltype(*out)>;
+        auto it = args.find(key);
+        if (it == args.end() || !it->second.template IsHolding<T>()) return false;
+        *out = it->second.template UncheckedGet<T>();
+        return true;
+    };
+    if (!take("path", &path) || path.IsEmpty()) return false;
+    std::lock_guard<std::mutex> g(_scene.lock);
+    if (!take("far", &s.along)) {
+        _scene.slides.erase(path);
+        return true;
+    }
+    if (!take("key", &s.key) || !take("corners", &corners) || !take("names", &names) || !take("rows", &s.rows) || !take("values", &s.values) ||
+        names.empty() || s.rows.empty() || s.values.size() != names.size() * s.rows.size() * 2)
+        return false;
+    s.corners = size_t(corners);
+    s.names.assign(names.begin(), names.end());
+    static std::atomic<uint32_t> version{0};
+    s.version = ++version;
+    if (auto const at = _scene.slides.find(path); at != _scene.slides.end() && at->second.refused && at->second.key == s.key) return false;
+    auto const mesh = _scene.meshes.find(path);
+    if (mesh == _scene.meshes.end() || mesh->second.IsCurves() || mesh->second.clay) return false;
+    _scene.slides[path] = std::move(s);
+    return true;
+}
+
 bool HdRostrumRTDelegate::_RigRefused(HdCommandArgs const &args)
 {
     auto const it = args.find("path");
@@ -398,7 +450,9 @@ bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs co
     if (command == TfToken("rostrum:rt:rig")) return _Rig(args);
     if (command == TfToken("rostrum:rt:rig_refused")) return _RigRefused(args);
     if (command == TfToken("rostrum:rt:ride")) return _Ride(args);
+    if (command == TfToken("rostrum:rt:solid")) return _Solid(args);
     if (command == TfToken("rostrum:rt:grab")) return _Grab(args);
+    if (command == TfToken("rostrum:rt:slide")) return _Slide(args);
     if (command == TfToken("rostrum:rt:rhi_take")) {
         auto const it = args.find("serial");
         if (!_livePass || it == args.end() || !it->second.IsHolding<int64_t>()) return false;
@@ -414,6 +468,17 @@ bool HdRostrumRTDelegate::InvokeCommand(TfToken const &command, HdCommandArgs co
     if (command == TfToken("rostrum:rt:say_memory")) {
         auto const it = args.find("at");
         return _livePass && it != args.end() && it->second.IsHolding<std::string>() && _livePass->SayMemory(it->second.UncheckedGet<std::string>());
+    }
+    if (command == TfToken("rostrum:rt:cages_most")) {
+        auto const it = args.find("bytes");
+        if (it == args.end() || !it->second.IsHolding<int64_t>()) return false;
+        SetCagesMost(size_t(std::max<int64_t>(it->second.UncheckedGet<int64_t>(), 0)));
+        return true;
+    }
+    if (command == TfToken("rostrum:rt:stream_ram_most")) {
+        auto const it = args.find("bytes");
+        return _livePass && it != args.end() && it->second.IsHolding<int64_t>() &&
+               _livePass->StreamRamMost(uint64_t(std::max<int64_t>(it->second.UncheckedGet<int64_t>(), 0)));
     }
     if (command == TfToken("rostrum:rt:write_rows")) return _WriteRows(args);
     if (command != TfToken("rostrum:rt:pick")) return false;

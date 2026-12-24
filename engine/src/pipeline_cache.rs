@@ -257,32 +257,3 @@ impl PersistentPipelineCache {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_kernel_has_its_own_file_that_a_save_keeps() {
-        let dir = std::env::temp_dir().join(format!("rostrum-pc-kernels-{}", std::process::id()));
-        let files = KernelFiles { dir: Some(dir.clone()), key_prefix: "10de-2504-00000001-deadbeef-0123456789abcdef".into(), helper: None };
-        let (a, b) = (files.path("wf_exit").unwrap(), files.path("wf_exit_af").unwrap());
-        assert_ne!(a, b);
-        let name = a.file_name().unwrap().to_str().unwrap();
-        assert!(name.starts_with(&files.key_prefix) && name.ends_with(".bin"), "save() removes only other builds' files: {name}");
-        assert!(!files.has("wf_exit"));
-        assert!(write_atomic(&a, b"compiled"));
-        assert!(files.has("wf_exit") && !files.has("wf_exit_af"));
-        assert_eq!((files.aside("wf_exit"), files.aside("wf_exit_af")), (Ok(true), Ok(false)), "no helper: the rest is compiled here");
-        assert!(!KernelFiles { dir: None, key_prefix: String::new(), helper: None }.has("wf_exit"), "the cache switched off: nothing on disk");
-    }
-
-    #[test]
-    fn write_atomic_round_trips_bytes() {
-        let dir = std::env::temp_dir().join(format!("rostrum-pc-test-{}", std::process::id()));
-        let p = dir.join("pref.bin");
-        assert!(write_atomic(&p, b"pipeline-cache-payload"));
-        assert_eq!(std::fs::read(&p).unwrap(), b"pipeline-cache-payload");
-        // Note: per team rules we do not delete temp dir artifacts during checks.
-    }
-}

@@ -69,6 +69,7 @@ static const uint FLAG_CAVITY = 2u;        // screen-space curvature: ridges lig
 static const uint FLAG_WIRE_OVERLAY = 4u;  // solid and material: edges drawn over the shading
 static const uint FLAG_HAS_MASK = 8u;      // gMaskShade holds per-vertex clay mask shade (1 = none)
 static const uint FLAG_TEXTURED = 16u;     // solid: base colour texture
+static const uint INST_FLAG_SOLID_COLOR = 16u; // renderer.rs INSTANCE_FLAG_SOLID_COLOR, beside common.slang's
 static const uint FLAG_SINGLE_COLOR = 32u; // solid: one clay colour instead of the materials' base colours
 // (64 = raster.rs FLAG_REFLECT: no shader reads it)
 static const uint FLAG_FLAT = 256u;        // solid: every surface its own colour, unshaded (Blender's Solid > Lighting > Flat)
@@ -88,7 +89,7 @@ static const uint ENV_MEAN_BAND = 6u;
 
 // GpuInstance.normalRow1.w bit flags (renderer.rs INSTANCE_FLAG_*; the path tracer ignores the w components)
 
-// raster.rs GpuRasterDecal (std430): a deferred depth decal, as Storm's view_post kDecal.
+// raster.rs GpuRasterDecal (std430): a deferred depth decal.
 struct GpuRasterDecal {
     float4 toBox0;      // world -> the unit box (-0.5..0.5, projecting along its -Z), rows
     float4 toBox1;
@@ -499,8 +500,11 @@ FsOut fsRaster(VsOut i) {
     } else {
         // the material's colour times the vertex displayColor (white unless the mesh authors one per vertex), as
         // Storm's solid view showed per-vertex displayColor
-        base = mat.baseColorAlpha.rgb * i.vcolor.rgb;
-        if ((flags & FLAG_TEXTURED) != 0u && mat.texIds0.x != TEX_NONE) {
+        // (Solid › Colour: one the view gives the mesh is instead of it; without a material, the mesh's own, as Rendered)
+        bool given = (uint(inst.normalRow1.w + 0.5) & INST_FLAG_SOLID_COLOR) != 0u;
+        bool own = given || inst.materialIndex == 0u;
+        base = (own ? inst.displayColor.rgb : mat.baseColorAlpha.rgb) * i.vcolor.rgb;
+        if (!own && (flags & FLAG_TEXTURED) != 0u && mat.texIds0.x != TEX_NONE) {
             float2 buv;
             uint btex = matSlotTex(mat.texIds0.x, mat.udimTables.w, i.uv, buv);
             // the derivatives of the continuous UV: a tile's local UV jumps at its seam, which would pick a far mip there
@@ -697,20 +701,25 @@ FsOut fsMaterial(VsOut i, bool isFront : SV_IsFrontFace) {
 
     // Direct: every analytic light, shadowed by its shadow map where it has one (raster_shadow.slang: PCSS, the light's
     // size sets the softness, as in Luna Path). An area light (rect, strip, disk, sphere, a sun with an angle) is
-    // sampled where Luna Path samples it: 4 points in a 2 x 2 grid of its own sampler's square, the grid shifted per
-    // pixel and per frame (the live view's and a still's mean turn them into the light's whole). One fixed point (its
+    // sampled where Luna Path samples it: 4 points of its own sampler's square, one in each quarter, moved per pixel and
+    // per frame (the live view's and a still's mean turn them into the light's whole). Each quarter's point mirrors its
+    // neighbour's, so what rises evenly across the light comes out right in every pixel of every frame; and the step a
+    // frame is taken within the quarter: over the whole square 0.7549 was half a quarter again and again (0.255, 0.010,
+    // 0.265 ...), so a still's 8 frames saw a narrow light at two places and kept the noise, a hatch 2 pixels wide on
+    // whatever a rect light grazed (2026-12-24). One fixed point (its
     // centre) drew the edge where a one-sided strip stops lighting a wall as a curve, where Path's is straight (round
     // 28, the rim light past the box). A delta light takes its one sample.
     uint nl = min(gRU.counts.x, 256u);
-    float2 lightJit = frac(float2(ign(i.pos.xy), ign(i.pos.xy + float2(23.0, 47.0)))
-                           + float(gRU.line.y) * float2(0.75487767, 0.56984029));
+    float2 lightJit = 0.5 * frac(float2(ign(i.pos.xy), ign(i.pos.xy + float2(23.0, 47.0)))
+                                 + float(gRU.line.y) * float2(0.75487767, 0.56984029));
     for (uint li = 0u; li < nl; ++li) {
         if (asuint(gLights[li].posType.w) == LIGHT_EMISSIVE_MESH) continue;
         float3 sum = float3(0.0);
         float taken = 4.0;
         float vis = -1.0;
         for (uint k = 0u; k < 4u; ++k) {
-            float2 u = frac(lightJit + float2(float(k & 1u), float(k >> 1u)) * 0.5);
+            float2 u = min(float2((k & 1u) != 0u ? 1.0 - lightJit.x : lightJit.x, (k & 2u) != 0u ? 1.0 - lightJit.y : lightJit.y),
+                           float2(0.999999));
             LightSample ls;
             if (!sampleAnalyticLight(li, hit.pos, u, ls)) continue;
             if (ls.isDelta) taken = 1.0;
@@ -1005,7 +1014,7 @@ DeferredOut vsDecal(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID
     return o;
 }
 
-// Storm's deferred decal (view_post_glsl.h kDecal), against Luna's depth: the pixel's point taken into the decal's
+// A deferred decal, against Luna's depth: the pixel's point taken into the decal's
 // box; inside, its picture laid over the lit colour as lit as the surface reads, faded by the surface's angle to the
 // decal's facing ((cos - cosA) k, clamped), times opacity and the picture's alpha. Targets: only those objects.
 // Surfaces only, as Cycles lays decals (decal_stage.cpp layer_all): never hair / curves, so a decal's own guide cage
@@ -1108,12 +1117,14 @@ float4 fsVolume(DeferredOut i) : SV_Target0 {
     float densScale = max(v.bboxMinDens.w, 0.0);
     float3 ambient = (gCam.domeColorIntensity.w > 0.0) ? envDiffuse(float3(0.0, 1.0, 0.0)) : float3(0.8);
     float3 scatter = v.colorAniso.rgb * ambient;
-    float3 emit = v.emitColorStr.rgb * max(v.emitColorStr.w, 0.0);
+    // a blackbody (a negative strength): sigma T^4 in one colour, the whole fire's (volume_grids.h Loaded::hue)
+    bool fire = v.emitColorStr.w < 0.0;
+    float3 emit = v.emitColorStr.rgb * (fire ? -v.emitColorStr.w * 1.8049358e-2 : v.emitColorStr.w);
     float T = 1.0;
     float3 L = float3(0.0);
     for (uint s = 0u; s < STEPS && T > 0.01; ++s) {
         float3 p = ro + rd * (t0 + (float(s) + jitter) * dt);
-        float2 g = sampleVolumeGrid(v, p);
+        float2 g = fire ? sampleVolumeFire(v, p, true) : sampleVolumeGrid(v, p);
         float sigma = g.x * densScale;
         if (sigma <= 0.0 && g.y <= 0.0) continue;
         float a = 1.0 - exp(-sigma * dt);

@@ -3,14 +3,14 @@
 // What the skin does comes in gTurn (a turn and a place for each skin point the roots stand between), from the host or
 // from a kernel that works it out here; the strands at rest are kept in gRest (csStrandRest). csStrandRide writes every
 // control point into gCvSegments, in place, once, its radius left alone; csStrandBoxes makes the boxes the strands' BLAS
-// is built from, posed or not. strand_ride.rs `strand_turn` / `posed` say the same on the processor, and core
+// is built from, posed or not; csStrandTubes lays the tubes a glowing coat's light is picked from. strand_ride.rs `strand_turn` / `posed` say the same on the processor, and core
 // groom_ride.cpp `lay` before both: the turns of the three points blended, made square again, about the root's place.
 
 struct RidePush {
     uint base;      // the mesh's first row in gCvSegments (curves.slang cvLoad)
     uint segCount;  // its segments: its control points' rows follow theirs
     uint first;     // this dispatch's first segment, or point (a groom past 65535 groups takes several)
-    uint count;     // csStrandRest: its control points, bit 31: they are put back
+    uint count;     // csStrandRest: its control points, bit 31: they are put back; csStrandTubes: the tubes' first vertex
 };
 [[vk::push_constant]] ConstantBuffer<RidePush> gPush;
 
@@ -20,6 +20,7 @@ struct RidePush {
 [[vk::binding(3, 0)]] StructuredBuffer<float> gPlaceRest;    // each skin point at rest, xyz
 [[vk::binding(4, 0)]] StructuredBuffer<float> gTurn;         // each skin point now: a row of its turn and a coordinate of its place, x3
 [[vk::binding(5, 0)]] RWStructuredBuffer<float> gBoxes;      // VkAabbPositionsKHR a segment
+[[vk::binding(6, 0)]] RWStructuredBuffer<float> gCorner;     // gVertices, 8 words a vertex: its place is the first three
 
 static const uint STRAND_WORDS = 6u;
 static const uint BASIS_BEZIER = 0u;   // curves.slang CV_BASIS_*
@@ -82,6 +83,44 @@ void csStrandRest(uint3 tid : SV_DispatchThreadID) {
         gRest[i * 3u] = p.x;
         gRest[i * 3u + 1u] = p.y;
         gRest[i * 3u + 2u] = p.z;
+    }
+}
+
+// curves.rs `tubes`, of the strands as they lie now: where each segment's six corners are. Nothing else of a vertex is
+// written: its uv and colour are the strand's own, and a glowing coat is traced as strands, so nobody reads its normal.
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void csStrandTubes(uint3 tid : SV_DispatchThreadID) {
+    uint i = gPush.first + tid.x;
+    if (i >= gPush.segCount) return;
+    uint4 seg = gRow[gPush.base + i];
+    uint basis = seg.y & 3u;
+    uint last = basis == BASIS_LINEAR ? 1u : 3u;
+    float4 q[4];
+    for (uint k = 0u; k < 4u; ++k) q[k] = asfloat(gRow[gPush.base + seg.x + min(k, last)]);
+    // the segment's two ends (its first and last Bezier point)
+    float4 a = q[0], b = q[last];
+    if (basis == BASIS_BSPLINE) {
+        a = (q[0] + 4.0 * q[1] + q[2]) / 6.0;
+        b = (q[1] + 4.0 * q[2] + q[3]) / 6.0;
+    } else if (basis == BASIS_CATMULL_ROM) {
+        a = q[1];
+        b = q[2];
+    }
+    float3 dir = unitOr(b.xyz - a.xyz, float3(0.0, 1.0, 0.0));
+    float3 x = normalize(cross(dir, abs(dir.y) < 0.95 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 y = normalize(cross(dir, x));
+    for (uint c = 0u; c < 3u; ++c) {
+        float at = float(c) * 6.283185307179586 / 3.0;
+        float3 out3 = x * cos(at) + y * sin(at);
+        float3 p0 = a.xyz + out3 * a.w, p1 = b.xyz + out3 * b.w;
+        uint o = (gPush.count + i * 6u + c * 2u) * 8u;
+        gCorner[o] = p0.x;
+        gCorner[o + 1u] = p0.y;
+        gCorner[o + 2u] = p0.z;
+        gCorner[o + 8u] = p1.x;
+        gCorner[o + 9u] = p1.y;
+        gCorner[o + 10u] = p1.z;
     }
 }
 

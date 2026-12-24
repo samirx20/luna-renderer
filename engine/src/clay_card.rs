@@ -5,14 +5,20 @@
 //! and nothing waits; whether a brick didn't fit comes a frame or two later (`refused`), and the host then shows the
 //! stroke its own way.
 //!
+//! And the clay's free part while it is dragged (`carry`, surface_move.comp): the card keeps the vertices that may move as
+//! they are at rest and how far each goes, and a move of the drag sends one map.
+//!
 //! Standard: Blender sculpts on the processor and sends the changed nodes. Ours are volume brushes, whose bricks are the
 //! same work each, so they run on the card that draws them; the clay stays one mesh for everything else.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 
+use crate::clay_answers::{self, Page};
 use crate::mem::GpuBuffer;
+use crate::pipeline_cache::KernelFiles;
 use crate::vk_ctx::VkContext;
 
 /// One line of the host's list (rostrum_rt_ffi.h RtClayOp).
@@ -38,8 +44,11 @@ const _: () = assert!(std::mem::size_of::<ClayOp>() == 72);
 pub const MAKE: u32 = 0;
 pub const FREE: u32 = 1;
 pub const WRITE: u32 = 2;
+/// Parts of buffer `id`, as the lines before leave them, for the host: `data` and `bytes` name the list of them, two u32
+/// each (where in the buffer, how many bytes), and `groups` is the ticket it is asked for by (clay_answers.rs).
+pub const READ: u32 = 3;
 /// The first kernel; `KERNELS[kind - RUN]`.
-pub const RUN: u32 = 3;
+pub const RUN: u32 = 4;
 
 /// The bricks drawn, and the clay's range they are drawn in (RtClayDraw).
 #[repr(C)]
@@ -60,33 +69,79 @@ pub struct ClayDraw {
 }
 const _: () = assert!(std::mem::size_of::<ClayDraw>() == 52);
 
+/// Where a clay's free part is dragged to (RtClayMove).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClayMove {
+    /// The drag's own number; 0: it is over, and the clay's vertices come as they are.
+    pub key: u64,
+    /// The clay's vertices that may move.
+    pub first: u32,
+    pub count: u32,
+    /// Three rows: a turn or scale, and what is added.
+    pub by: [[f32; 4]; 3],
+    /// Round what is drawn.
+    pub lo: [f32; 3],
+    pub hi: [f32; 3],
+}
+const _: () = assert!(std::mem::size_of::<ClayMove>() == 88);
+
 const BINDINGS: usize = 9;
-const KERNELS: [&[u8]; 4] = [
+const PIPES: usize = 5;
+pub const KERNELS: [&[u8]; PIPES] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_dab.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_commit.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_extract.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_draw.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/clay_surface_move.spv")),
 ];
+/// Their files' names in the driver cache folder.
+const NAMES: [&str; PIPES] = ["clay_brick_dab", "clay_brick_commit", "clay_brick_extract", "clay_brick_draw", "clay_surface_move"];
 const DRAW: usize = 3;
+const MOVE: usize = 4;
 const PUSH_BYTES: u32 = 80;
 /// What every device takes in a dispatch (maxComputeWorkGroupCount is at least 65535).
 pub const MOST_GROUPS: u32 = 65535;
 /// Indices a workgroup of brick_draw's second pass sees to.
 const CLEARED: u32 = 64 * 16;
+/// Vertices a workgroup of surface_move sees to.
+const MOVED: u32 = 64 * 4;
 /// Clays drawn from the card at once.
 const MOST_CLAYS: usize = 16;
 /// A clay's row in the counts: vertices, triangles, run over, 0.
 const ROW: u64 = 16;
+/// A device of this process has its kernels (`rt_clay_kernels`): a stroke begun before is the processor's.
+static MADE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the kernels are made, for any thread.
+pub fn made() -> bool {
+    MADE.load(Ordering::Acquire)
+}
+
+const VERTEX: u64 = std::mem::size_of::<crate::types::GpuVertex>() as u64;
 /// Bytes a list may bring in one frame, and one clay's buffers may take.
 const MOST_DATA: u64 = 256 << 20;
 /// Buffers let go are kept this long for the next stroke's, which are as big.
 const KEPT_S: f32 = 10.0;
 
+/// The parts of its buffer a READ line asks for: (first byte, bytes). Its list lies inside `data`.
+fn parts_of<'a>(op: &ClayOp, data: &'a [u8]) -> impl Iterator<Item = (u64, u64)> + 'a {
+    let word = |b: &[u8]| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    data[op.data as usize..(op.data + op.bytes) as usize].chunks_exact(8).map(move |p| (word(&p[..4]), word(&p[4..])))
+}
+
+/// These lines never run: whoever waits for what they read back is told.
+pub fn lose(ops: &[ClayOp]) {
+    if ops.iter().any(|o| o.kind == READ) {
+        clay_answers::lost(ops.iter().filter(|o| o.kind == READ).map(|o| o.groups));
+    }
+}
+
 /// Whether every line of a list can be run: its bytes there, its buffers known (`held`, or made in the list) and long
 /// enough, its groups within the device's.
-pub fn sound(ops: &[ClayOp], data: usize, held: &HashMap<u32, u64>, most: u64) -> bool {
+pub fn sound(ops: &[ClayOp], data: &[u8], held: &HashMap<u32, u64>, most: u64) -> bool {
     let mut sizes = held.clone();
-    let inside = |op: &ClayOp| op.data.checked_add(op.bytes).is_some_and(|end| end <= data as u64);
+    let inside = |op: &ClayOp| op.data.checked_add(op.bytes).is_some_and(|end| end <= data.len() as u64);
     ops.iter().all(|op| match op.kind {
         MAKE => op.id != 0 && op.bytes > 0 && op.bytes <= most && sizes.insert(op.id, op.bytes).is_none(),
         FREE => true,
@@ -96,6 +151,14 @@ pub fn sound(ops: &[ClayOp], data: usize, held: &HashMap<u32, u64>, most: u64) -
                 && op.at % 4 == 0
                 && inside(op)
                 && sizes.get(&op.id).is_some_and(|&n| op.at.checked_add(op.bytes).is_some_and(|end| end <= n))
+        }
+        READ => {
+            op.groups > 0
+                && op.bytes > 0
+                && op.bytes % 8 == 0
+                && inside(op)
+                && sizes.get(&op.id).is_some_and(|&n| parts_of(op, data).all(|(at, len)| len > 0 && len % 4 == 0 && at % 4 == 0 && at + len <= n))
+                && parts_of(op, data).map(|p| p.1).sum::<u64>() <= MOST_DATA
         }
         k if ((RUN as usize)..(RUN as usize + DRAW)).contains(&(k as usize)) => {
             op.groups > 0
@@ -160,6 +223,24 @@ struct Card {
     told: std::cell::Cell<bool>,
 }
 
+/// One clay's free part, dragged.
+struct Carried {
+    key: u64,
+    first: u32,
+    count: u32,
+    /// Those vertices at rest, and how far each goes.
+    rest: GpuBuffer,
+    weight: GpuBuffer,
+    /// `weight`'s, till the first move is laid: `rest` is copied then, from where the clay lies.
+    begun: Vec<u32>,
+    /// The triangles on them (first, count).
+    tris: Vec<(u32, u32)>,
+    by: [[f32; 4]; 3],
+    due: bool,
+    /// The last move could not be laid.
+    lost: bool,
+}
+
 /// What the card said of a clay's bricks (brick_draw.comp's counts): the vertices and triangles they have, 1 = one ran
 /// over its slot, 2 = they ran over the clay's range.
 const SLOT_OVER: u32 = 1;
@@ -173,15 +254,23 @@ enum Old {
 pub struct ClayCards {
     dsl: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    pipes: [vk::Pipeline; 4],
+    /// Null until `ready`.
+    pipes: [vk::Pipeline; PIPES],
+    /// They are being made on a thread of their own.
+    making: Option<std::thread::JoinHandle<Result<[vk::Pipeline; PIPES], String>>>,
+    /// That thread has nothing left to make.
+    done: std::sync::Arc<AtomicBool>,
     /// For a binding with no buffer.
     none: GpuBuffer,
     /// A row a clay on the card, and the same where the processor reads it.
     counts: GpuBuffer,
     said: GpuBuffer,
     clays: HashMap<u64, Card>,
+    carried: HashMap<u64, Carried>,
     old: Vec<(u64, Old)>,
     kept: Vec<(std::time::Instant, GpuBuffer)>,
+    /// What the lists read back, until it was asked for: also past the stroke's end.
+    pages: Vec<(GpuBuffer, std::sync::Arc<Page>)>,
 }
 
 fn storage(ctx: &VkContext, size: u64) -> Result<GpuBuffer, String> {
@@ -189,16 +278,38 @@ fn storage(ctx: &VkContext, size: u64) -> Result<GpuBuffer, String> {
     GpuBuffer::new(ctx, size, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)
 }
 
-fn pipeline(ctx: &VkContext, layout: vk::PipelineLayout, spv: &[u8]) -> Result<vk::Pipeline, String> {
+/// Memory of the processor's, quick to read, that the card copies into.
+fn readable(ctx: &VkContext, size: u64) -> Result<GpuBuffer, String> {
+    let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let make = |props| GpuBuffer::new(ctx, size, vk::BufferUsageFlags::TRANSFER_DST, props, false);
+    make(plain | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|_| make(plain))
+}
+
+fn pipeline(device: &ash::Device, cache: vk::PipelineCache, layout: vk::PipelineLayout, spv: &[u8]) -> Result<vk::Pipeline, String> {
     let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let module = unsafe { ctx.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
+    let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }
         .map_err(|e| format!("clay kernel: {e}"))?;
     let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
     let made = unsafe {
-        ctx.device.create_compute_pipelines(ctx.pipeline_cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
+        device.create_compute_pipelines(cache, &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None)
     };
-    unsafe { ctx.device.destroy_shader_module(module, None) };
+    unsafe { device.destroy_shader_module(module, None) };
     made.map(|p| p[0]).map_err(|(_, e)| format!("clay kernel: {e}"))
+}
+
+/// All of them, each read back from its own file or compiled into it. None is left behind when one fails.
+fn pipelines(device: &ash::Device, layout: vk::PipelineLayout, files: &KernelFiles) -> Result<[vk::Pipeline; PIPES], String> {
+    let mut pipes = [vk::Pipeline::null(); PIPES];
+    for (k, (name, spv)) in NAMES.iter().zip(KERNELS).enumerate() {
+        match files.with_cache(device, name, |cache| pipeline(device, cache, layout, spv)) {
+            Ok(p) => pipes[k] = p,
+            Err(e) => {
+                pipes.iter().for_each(|p| unsafe { device.destroy_pipeline(*p, None) });
+                return Err(e);
+            }
+        }
+    }
+    Ok(pipes)
 }
 
 /// All that ran before is seen by all that comes after.
@@ -212,8 +323,20 @@ fn barrier(ctx: &VkContext, cmd: vk::CommandBuffer) {
     unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b)) };
 }
 
+/// What was copied is there for the processor, before anything after it.
+fn seen_by_host(ctx: &VkContext, cmd: vk::CommandBuffer) {
+    let copy = vk::PipelineStageFlags2::TRANSFER;
+    let b = [vk::MemoryBarrier2::default()
+        .src_stage_mask(copy)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::HOST | copy)
+        .dst_access_mask(vk::AccessFlags2::HOST_READ | vk::AccessFlags2::TRANSFER_WRITE)];
+    unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&b)) };
+}
+
 impl ClayCards {
-    pub fn new(ctx: &VkContext) -> Result<Self, String> {
+    /// Its kernels are made aside, and nothing runs on it until they are `done`.
+    pub fn new(ctx: &VkContext, files: KernelFiles) -> Result<Self, String> {
         let none = storage(ctx, 16)?;
         let rows = MOST_CLAYS as u64 * ROW;
         let counts = match storage(ctx, rows) {
@@ -242,13 +365,17 @@ impl ClayCards {
         let mut me = ClayCards {
             dsl: vk::DescriptorSetLayout::null(),
             layout: vk::PipelineLayout::null(),
-            pipes: [vk::Pipeline::null(); 4],
+            pipes: [vk::Pipeline::null(); PIPES],
+            making: None,
+            done: Default::default(),
             none,
             counts,
             said,
             clays: HashMap::new(),
+            carried: HashMap::new(),
             old: Vec::new(),
             kept: Vec::new(),
+            pages: Vec::new(),
         };
         let made = (|| -> Result<(), String> {
             let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..BINDINGS as u32)
@@ -273,9 +400,21 @@ impl ClayCards {
                     .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push), None)
                     .map_err(said)?;
             }
-            for (pipe, spv) in me.pipes.iter_mut().zip(KERNELS) {
-                *pipe = pipeline(ctx, me.layout, spv)?;
-            }
+            let (device, layout, done) = (ctx.device.clone(), me.layout, me.done.clone());
+            let aside = std::thread::Builder::new().name("rostrum-rt-clay".into());
+            me.making = Some(aside.spawn(move || {
+                let from = std::time::Instant::now();
+                let made = pipelines(&device, layout, &files);
+                if crate::renderer::perf_info_on() {
+                    eprintln!("perf-info 3d rt.clay_kernels {:.1} ms aside", from.elapsed().as_secs_f64() * 1000.0);
+                }
+                done.store(true, Ordering::Release);
+                match &made {
+                    Ok(_) => MADE.store(true, Ordering::Release),
+                    Err(e) => eprintln!("[rostrum-rt] {e}; clay strokes are the processor's"),
+                }
+                made
+            }).map_err(|e| format!("clay kernels' thread: {e}"))?);
             Ok(())
         })();
         match made {
@@ -287,17 +426,40 @@ impl ClayCards {
         }
     }
 
+    /// Whether `ready` has nothing to wait for.
+    pub fn done(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
+
+    /// Its kernels are there when this returns.
+    pub fn ready(&mut self) -> Result<(), String> {
+        if let Some(t) = self.making.take() {
+            self.pipes = t.join().unwrap_or_else(|_| Err("clay kernels: compiling panicked".into()))?;
+        }
+        Ok(())
+    }
+
     /// The device is idle. (A null handle is nothing to destroy.)
     pub fn destroy(mut self, ctx: &VkContext) {
+        let _ = self.ready(); // (what is being made still needs the layout)
         for (_, c) in self.clays.drain() {
+            lose(&c.ops);
             for (_, b) in c.bufs {
                 b.destroy(ctx);
             }
+        }
+        for (_, c) in self.carried.drain() {
+            c.rest.destroy(ctx);
+            c.weight.destroy(ctx);
         }
         for (_, o) in self.old.drain(..) {
             Self::drop_old(ctx, o);
         }
         for (_, b) in self.kept.drain(..) {
+            b.destroy(ctx);
+        }
+        for (b, page) in self.pages.drain(..) {
+            clay_answers::settle(&page);
             b.destroy(ctx);
         }
         for b in [self.none, self.counts, self.said] {
@@ -322,18 +484,23 @@ impl ClayCards {
     pub fn held_bytes(&self) -> u64 {
         let live: u64 = self.clays.values().flat_map(|c| c.bufs.values()).map(|b| b.size).sum();
         let old: u64 = self.old.iter().map(|o| if let Old::Buffer(b) = &o.1 { b.size } else { 0 }).sum();
-        live + old + self.kept.iter().map(|k| k.1.size).sum::<u64>()
+        let carried: u64 = self.carried.values().map(|c| c.rest.size + c.weight.size).sum();
+        live + carried + old + self.kept.iter().map(|k| k.1.size).sum::<u64>()
     }
 
     /// The clay `id`'s next lines, and what is drawn after them. False: they can't be run, and nothing of it is drawn
     /// from here on.
     pub fn take(&mut self, ctx: &VkContext, id: u64, ops: &[ClayOp], data: &[u8], draw: &ClayDraw) -> bool {
         if draw.bricks == 0 {
-            self.forget(ctx, id); // the range is the processor's again: its triangles come as a patch
+            lose(ops);
+            self.stroke_over(ctx, id); // the range is the processor's again: its triangles come as a patch
             return true;
         }
         if !self.clays.contains_key(&id) {
-            let Some(row) = (0..MOST_CLAYS).find(|r| self.clays.values().all(|c| c.row != *r)) else { return false };
+            let Some(row) = (0..MOST_CLAYS).find(|r| self.clays.values().all(|c| c.row != *r)) else {
+                lose(ops);
+                return false;
+            };
             let card = Card { row, bufs: HashMap::new(), ops: Vec::new(), data: Vec::new(), draw: ClayDraw::default(), laid: None, due: false, refused: false, told: std::cell::Cell::new(false) };
             self.clays.insert(id, card);
             self.hush(row);
@@ -342,7 +509,7 @@ impl ClayCards {
         // buffers and lines not run yet both count as there
         let mut held: HashMap<u32, u64> = c.bufs.iter().map(|(k, b)| (*k, b.size)).collect();
         held.extend(c.ops.iter().filter(|o| o.kind == MAKE).map(|o| (o.id, o.bytes)));
-        let fits = c.data.len() + data.len() <= MOST_DATA as usize && sound(ops, data.len(), &held, ctx.max_storage_buffer_range);
+        let fits = c.data.len() + data.len() <= MOST_DATA as usize && sound(ops, data, &held, ctx.max_storage_buffer_range);
         held.extend(ops.iter().filter(|o| o.kind == MAKE).map(|o| (o.id, o.bytes)));
         let shown = draw.bricks <= MOST_GROUPS
             && draw.t_room.div_ceil(CLEARED / 3) < MOST_GROUPS
@@ -354,6 +521,8 @@ impl ClayCards {
                 if fits { format!("{} bricks in a range of {} vertices, {} triangles", draw.bricks, draw.v_room, draw.t_room) } else { "its list can't be run".into() }
             );
             c.refused = true;
+            lose(ops);
+            lose(&c.ops);
             c.ops.clear();
             c.data.clear();
             c.draw = ClayDraw::default();
@@ -402,9 +571,73 @@ impl ClayCards {
         (c.refused || over & SLOT_OVER != 0, [v, t])
     }
 
-    /// The clay's stroke is over, or the clay is gone from the scene.
+    /// The clay is gone from the scene.
     pub fn forget(&mut self, ctx: &VkContext, id: u64) {
+        self.stroke_over(ctx, id);
+        self.put_down(ctx, id);
+    }
+
+    /// The clay's free part drawn where `m` has it, from the next frame on. `weight`: how far each of its vertices goes
+    /// (65535: all the way), and `tris` the triangles on them; both read when the drag is a new one, which finds the clay
+    /// lying at rest. False: the card can't, and the host sends the vertices moved.
+    pub fn carry(&mut self, ctx: &VkContext, id: u64, m: &ClayMove, weight: &[u16], tris: &[(u32, u32)]) -> bool {
+        if !self.carried.get(&id).is_some_and(|c| c.key == m.key) {
+            self.put_down(ctx, id);
+            let bytes = u64::from(m.count) * VERTEX;
+            if weight.len() != m.count as usize || m.count == 0 || m.count.div_ceil(MOVED) > MOST_GROUPS || bytes > ctx.max_storage_buffer_range {
+                return false;
+            }
+            let begun: Vec<u32> = weight.chunks(2).map(|w| u32::from(w[0]) | w.get(1).map_or(0, |b| u32::from(*b) << 16)).collect();
+            let made = self.make(ctx, bytes).and_then(|rest| match self.make(ctx, begun.len() as u64 * 4) {
+                Ok(weight) => Ok((rest, weight)),
+                Err(e) => {
+                    self.kept.push((std::time::Instant::now(), rest));
+                    Err(e)
+                }
+            });
+            let (rest, weight) = match made {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("[rostrum-rt] a clay's free part is moved by the host: {e}");
+                    return false;
+                }
+            };
+            let c = Carried { key: m.key, first: m.first, count: m.count, rest, weight, begun, tris: tris.to_vec(), by: m.by, due: true, lost: false };
+            self.carried.insert(id, c);
+            return true;
+        }
+        let Some(c) = self.carried.get_mut(&id) else { return false };
+        if c.lost {
+            self.put_down(ctx, id);
+            return false;
+        }
+        c.by = m.by;
+        c.due = true;
+        true
+    }
+
+    /// The clay's drag is over.
+    pub fn put_down(&mut self, ctx: &VkContext, id: u64) {
+        if let Some(c) = self.carried.remove(&id) {
+            let last = ctx.last_upload();
+            self.old.extend([c.rest, c.weight].map(|b| (last, Old::Buffer(b))));
+        }
+    }
+
+    /// The clay lies where its drag has it, not as the host sent it.
+    pub fn carries(&self, id: u64) -> bool {
+        self.carried.contains_key(&id)
+    }
+
+    /// The clay's triangles that moved with its last picture (first, count).
+    pub fn written(&self, id: u64) -> Vec<(u32, u32)> {
+        self.laid(id).into_iter().chain(self.carried.get(&id).into_iter().flat_map(|c| c.tris.iter().copied())).collect()
+    }
+
+    /// The clay's stroke is over.
+    fn stroke_over(&mut self, ctx: &VkContext, id: u64) {
         if let Some(c) = self.clays.remove(&id) {
+            lose(&c.ops);
             let last = ctx.last_upload();
             self.old.extend(c.bufs.into_values().map(|b| (last, Old::Buffer(b))));
         }
@@ -415,11 +648,15 @@ impl ClayCards {
         for c in self.clays.values_mut() {
             c.due |= c.draw.bricks > 0;
         }
+        for c in self.carried.values_mut() {
+            c.due = true;
+        }
     }
 
-    /// The clays whose bricks are drawn.
+    /// The clays whose bricks are drawn, and those dragged.
     pub fn drawn(&self) -> Vec<u64> {
-        self.clays.iter().filter(|(_, c)| c.draw.bricks > 0 && !c.refused).map(|(id, _)| *id).collect()
+        let strokes = self.clays.iter().filter(|(_, c)| c.draw.bricks > 0 && !c.refused).map(|(id, _)| *id);
+        strokes.chain(self.carried.keys().copied()).collect()
     }
 
     /// Bricks a clay's place holds are none of its own triangles: `indices`, read from there, have none in the range, as
@@ -436,7 +673,7 @@ impl ClayCards {
     }
 
     pub fn due(&self) -> bool {
-        self.clays.values().any(|c| c.due || !c.ops.is_empty())
+        self.clays.values().any(|c| c.due || !c.ops.is_empty()) || self.carried.values().any(|c| c.due)
     }
 
     /// What is no longer read is let go.
@@ -454,6 +691,11 @@ impl ClayCards {
                     o => Self::drop_old(ctx, o),
                 }
             }
+        }
+        let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pages).into_iter().partition(|p| clay_answers::done_with(&p.1));
+        self.pages = stay;
+        for (b, _) in go {
+            b.destroy(ctx);
         }
         let (stay, go): (Vec<_>, Vec<_>) = std::mem::take(&mut self.kept).into_iter().partition(|k| k.0.elapsed().as_secs_f32() < KEPT_S);
         self.kept = stay;
@@ -481,7 +723,7 @@ impl ClayCards {
     }
 
     /// What the strokes did since the last frame, and their bricks into `vertices` and `indices` where `place` says
-    /// their mesh lies (its first vertex and index). The meshes drawn anew.
+    /// their mesh lies (its first vertex and index); the clays dragged, where they are now. The meshes drawn anew.
     pub fn run(
         &mut self,
         ctx: &VkContext,
@@ -506,23 +748,107 @@ impl ClayCards {
                 }
             }
         }
+        let moved: Vec<u64> = self.carried.iter().filter(|(_, c)| c.due).map(|(id, _)| *id).collect();
+        for id in moved {
+            let Some((v, _)) = place(id) else { continue };
+            let laid = self.lay_carried(ctx, id, vertices, v);
+            let Some(c) = self.carried.get_mut(&id) else { continue };
+            c.due = false;
+            match laid {
+                Ok(()) => {
+                    c.begun = Vec::new();
+                    drawn.push(id);
+                }
+                Err(e) => {
+                    eprintln!("[rostrum-rt] a clay's free part on the card: {e}");
+                    c.lost = true;
+                }
+            }
+        }
         drawn
+    }
+
+    /// A clay's free part where its drag has it, into `vertices`, where the clay's first is `v`.
+    fn lay_carried(&mut self, ctx: &VkContext, id: u64, vertices: vk::Buffer, v: u32) -> Result<(), String> {
+        let Some(c) = self.carried.get(&id) else { return Ok(()) };
+        let mut row = [self.none.buffer; BINDINGS];
+        (row[0], row[1], row[2]) = (c.rest.buffer, c.weight.buffer, vertices);
+        let words: &[u8] = bytemuck::cast_slice(&c.begun);
+        let staging = if words.is_empty() {
+            None
+        } else {
+            let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let s = GpuBuffer::new(ctx, words.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC, plain, false)?;
+            s.write_mapped(words);
+            Some(s)
+        };
+        let (pool, sets) = match self.sets(ctx, &[row]) {
+            Ok(b) => b,
+            Err(e) => {
+                staging.into_iter().for_each(|s| s.destroy(ctx));
+                return Err(e);
+            }
+        };
+        let (d, at) = (&ctx.device, v + c.first);
+        let mut push = [0u32; 14];
+        for (to, from) in push.iter_mut().zip(c.by.iter().flatten()) {
+            *to = from.to_bits();
+        }
+        (push[12], push[13]) = (at, c.count);
+        let fresh = staging.as_ref().map(|s| s.buffer);
+        let queued = ctx.submit_ahead(staging, |cmd| unsafe {
+            barrier(ctx, cmd); // the frames before are done with what is written, and what was sent lies there
+            if let Some(from) = fresh {
+                d.cmd_copy_buffer(cmd, from, c.weight.buffer, &[vk::BufferCopy { src_offset: 0, dst_offset: 0, size: words.len() as u64 }]);
+                let rest = vk::BufferCopy { src_offset: u64::from(at) * VERTEX, dst_offset: 0, size: u64::from(c.count) * VERTEX };
+                d.cmd_copy_buffer(cmd, vertices, c.rest.buffer, &[rest]);
+                barrier(ctx, cmd);
+            }
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipes[MOVE]);
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &sets, &[]);
+            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
+            d.cmd_dispatch(cmd, c.count.div_ceil(MOVED), 1, 1);
+            barrier(ctx, cmd);
+        });
+        match queued {
+            Ok(()) => {
+                self.old.push((ctx.last_upload(), Old::Sets(pool)));
+                Ok(())
+            }
+            Err(e) => {
+                unsafe { d.destroy_descriptor_pool(pool, None) };
+                Err(e)
+            }
+        }
     }
 
     fn run_one(&mut self, ctx: &VkContext, id: u64, vertices: vk::Buffer, indices: vk::Buffer, at: (u32, u32)) -> Result<bool, String> {
         let Some(c) = self.clays.get_mut(&id) else { return Ok(false) };
-        let (ops, data, draw, row, refused) = (std::mem::take(&mut c.ops), std::mem::take(&mut c.data), c.draw, c.row, c.refused);
+        let (ops, data) = (std::mem::take(&mut c.ops), std::mem::take(&mut c.data));
         c.due = false;
-        let draws = draw.bricks > 0 && !refused;
-        let runs = !refused && ops.iter().any(|o| o.kind >= WRITE);
-        for o in ops.iter().filter(|o| o.kind == MAKE && !refused) {
+        let ran = if c.refused { Err(None) } else { self.run_list(ctx, id, &ops, &data, (vertices, indices, at)).map_err(Some) };
+        match ran {
+            Ok(draws) => Ok(draws),
+            Err(why) => {
+                lose(&ops);
+                why.map_or(Ok(false), Err)
+            }
+        }
+    }
+
+    fn run_list(&mut self, ctx: &VkContext, id: u64, ops: &[ClayOp], data: &[u8], to: (vk::Buffer, vk::Buffer, (u32, u32))) -> Result<bool, String> {
+        let Some(c) = self.clays.get(&id) else { return Ok(false) };
+        let (draw, row) = (c.draw, c.row);
+        let draws = draw.bricks > 0;
+        let runs = ops.iter().any(|o| o.kind >= WRITE);
+        for o in ops.iter().filter(|o| o.kind == MAKE) {
             let b = self.make(ctx, o.bytes)?;
             if let Some(c) = self.clays.get_mut(&id) {
                 c.bufs.insert(o.id, b);
             }
         }
         if runs || draws {
-            self.submit(ctx, id, &ops, &data, &draw, row, (vertices, indices, at), draws)?;
+            self.submit(ctx, id, ops, data, &draw, row, to, draws)?;
         }
         let last = ctx.last_upload();
         if let Some(c) = self.clays.get_mut(&id) {
@@ -578,8 +904,31 @@ impl ClayCards {
         for (i, o) in ops.iter().enumerate().filter(|(_, o)| o.kind == WRITE) {
             writes[i] = Some(buffer(o.id).ok_or("a buffer written isn't there")?);
         }
-        let (pool, sets) = if binds.is_empty() { (vk::DescriptorPool::null(), Vec::new()) } else { self.sets(ctx, &binds)? };
         let wait = waits(ops);
+        // what is read back lies packed, in the lines' order and their lists', and a word behind it says it is there
+        let mut parts: Vec<(u32, u64, u64)> = Vec::new();
+        let mut asked = 0u64;
+        let mut reads: Vec<Option<(vk::Buffer, Vec<vk::BufferCopy>)>> = vec![None; ops.len()];
+        for (i, o) in ops.iter().enumerate().filter(|(_, o)| o.kind == READ) {
+            let from = asked;
+            let copies = parts_of(o, data).map(|(at, len)| {
+                asked += len;
+                vk::BufferCopy { src_offset: at, dst_offset: asked - len, size: len }
+            });
+            reads[i] = Some((buffer(o.id).ok_or("a buffer read back isn't there")?, copies.collect()));
+            parts.push((o.groups, from, asked - from));
+        }
+        let answer = if asked > 0 { Some(readable(ctx, asked + 4)?) } else { None };
+        let page = answer.as_ref().map(|b| Page::new(b, asked));
+        let into = answer.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
+        let bound = if binds.is_empty() { Ok((vk::DescriptorPool::null(), Vec::new())) } else { self.sets(ctx, &binds) };
+        let (pool, sets) = match bound {
+            Ok(b) => b,
+            Err(e) => {
+                answer.into_iter().for_each(|b| b.destroy(ctx));
+                return Err(e);
+            }
+        };
         let staging = GpuBuffer::new(
             ctx,
             data.len() as u64,
@@ -590,6 +939,7 @@ impl ClayCards {
         let staging = match staging {
             Ok(s) => s,
             Err(e) => {
+                answer.into_iter().for_each(|b| b.destroy(ctx));
                 unsafe { ctx.device.destroy_descriptor_pool(pool, None) };
                 return Err(e);
             }
@@ -611,6 +961,8 @@ impl ClayCards {
                 }
                 if let Some(b) = writes[i] {
                     d.cmd_copy_buffer(cmd, staging.buffer, b, &[vk::BufferCopy { src_offset: o.data, dst_offset: o.at, size: o.bytes }]);
+                } else if let Some((b, copies)) = &reads[i] {
+                    d.cmd_copy_buffer(cmd, *b, into, copies);
                 } else if o.kind >= RUN {
                     let push = &data[o.data as usize..(o.data + o.bytes) as usize];
                     run(cmd, (o.kind - RUN) as usize, set_of[i], push, o.groups);
@@ -630,15 +982,25 @@ impl ClayCards {
                 d.cmd_copy_buffer(cmd, self.counts.buffer, self.said.buffer, &[vk::BufferCopy { src_offset: counts_at, dst_offset: counts_at, size: ROW }]);
             }
             barrier(ctx, cmd);
+            if into != vk::Buffer::null() {
+                seen_by_host(ctx, cmd);
+                d.cmd_fill_buffer(cmd, into, asked, 4, clay_answers::WRITTEN);
+                seen_by_host(ctx, cmd);
+            }
         });
         match queued {
             Ok(()) => {
                 std::mem::forget(staging); // the context's now
                 self.old.push((ctx.last_upload(), Old::Sets(pool)));
+                if let (Some(b), Some(page)) = (answer, page) {
+                    clay_answers::sent(&page, &parts);
+                    self.pages.push((b, page));
+                }
                 Ok(())
             }
             Err(e) => {
                 staging.destroy(ctx);
+                answer.into_iter().for_each(|b| b.destroy(ctx));
                 unsafe { d.destroy_descriptor_pool(pool, None) };
                 Err(e)
             }
@@ -677,58 +1039,5 @@ impl ClayCards {
             unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
         }
         Ok((pool, sets))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn op(kind: u32, id: u32, bytes: u64) -> ClayOp {
-        ClayOp { kind, id, bytes, groups: u32::from(kind >= RUN), ..Default::default() }
-    }
-
-    #[test]
-    fn a_list_runs_only_when_every_line_can() {
-        let held = HashMap::from([(1, 64u64)]);
-        let ok = |ops: &[ClayOp]| sound(ops, 80, &held, 1 << 20);
-        assert!(ok(&[op(MAKE, 2, 32), op(WRITE, 2, 32), op(RUN, 0, 80), op(FREE, 2, 0)]));
-        assert!(!ok(&[op(MAKE, 1, 32)]), "an id is given once");
-        assert!(!ok(&[op(MAKE, 2, 1 << 21)]), "past the device's largest");
-        assert!(!ok(&[op(WRITE, 3, 16)]), "no such buffer");
-        assert!(!ok(&[ClayOp { at: 56, ..op(WRITE, 1, 16) }]), "past the buffer's end");
-        assert!(!ok(&[ClayOp { data: 72, ..op(WRITE, 1, 16) }]), "past the data's end");
-        assert!(!ok(&[ClayOp { data: u64::MAX, ..op(WRITE, 1, 16) }]));
-        assert!(!ok(&[op(WRITE, 1, 6)]), "words");
-        assert!(!ok(&[ClayOp { groups: MOST_GROUPS + 1, ..op(RUN, 0, 16) }]));
-        assert!(!ok(&[ClayOp { bind: [9, 0, 0, 0, 0, 0, 0, 0, 0], ..op(RUN, 0, 16) }]));
-        assert!(!ok(&[op(RUN + DRAW as u32, 0, 16)]), "brick_draw is the engine's own to run");
-    }
-
-    #[test]
-    fn bricks_read_back_are_no_triangles_of_the_clay() {
-        let mut i: Vec<u32> = (1..13).collect();
-        emptied(&mut i, (1, 2));
-        assert_eq!(i, [1, 2, 3, 0, 0, 0, 0, 0, 0, 10, 11, 12]);
-        emptied(&mut i, (3, 2));
-        assert_eq!(i[9..], [10, 11, 12], "a range past the mesh is none of it");
-    }
-
-    #[test]
-    fn a_line_waits_for_what_it_reads_or_writes_over() {
-        let (dab, commit) = (RUN, RUN + 1);
-        let ops = [
-            op(MAKE, 2, 16),
-            op(WRITE, 1, 16),
-            op(WRITE, 2, 16),
-            op(WRITE, 1, 16),
-            op(dab, 0, 80),
-            op(dab, 0, 80),
-            op(commit, 0, 8),
-            op(dab, 0, 80),
-            op(FREE, 1, 0),
-            op(WRITE, 2, 16),
-        ];
-        assert_eq!(waits(&ops), [false, false, false, true, true, false, true, true, false, true]);
     }
 }

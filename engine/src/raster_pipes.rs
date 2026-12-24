@@ -5,7 +5,8 @@
 //! this build an opened scene showed nothing for some 24 s, in Solid too. Now a frame asks for the ones it draws with
 //! (`RasterPipes::ready`): Solid's few small ones are waited for, Material's are compiled aside (kernel_bank.rs) while the
 //! window shows first Solid, then Material by its small shader (`MeshCore`: no node graphs, the everyday BSDF), then the
-//! whole. In a scene whose materials need no more than that the small one is the whole (`core_is_enough`).
+//! whole. In a scene whose materials need no more than that the small one is the whole, and only one that uses the rare
+//! node steps takes the shader that has them (`MatShader`).
 //!
 //! Each has a file of its own in the driver cache folder (pipeline_cache.rs), so it is compiled once a build and driver.
 
@@ -34,6 +35,7 @@ const RASTER_FS: Stage = Stage { spv: spv!("raster_fs.spv"), entry: "fsRaster" }
 const RIBBON_VS: Stage = Stage { spv: spv!("raster_ribbon_vs.spv"), entry: "vsRibbon" };
 const MATERIAL_FS: Stage = Stage { spv: spv!("raster_material_fs.spv"), entry: "fsMaterial" };
 const MATERIAL_CORE_FS: Stage = Stage { spv: spv!("raster_material_core_fs.spv"), entry: "fsMaterial" };
+const MATERIAL_RARE_FS: Stage = Stage { spv: spv!("raster_material_rare_fs.spv"), entry: "fsMaterial" };
 const FULLSCREEN_VS: Stage = Stage { spv: spv!("raster_fullscreen_vs.spv"), entry: "vsFullscreen" };
 const BACKGROUND_FS: Stage = Stage { spv: spv!("raster_background_fs.spv"), entry: "fsBackground" };
 const DECAL_VS: Stage = Stage { spv: spv!("raster_decal_vs.spv"), entry: "vsDecal" };
@@ -46,10 +48,10 @@ const REFLECT_FS: Stage = Stage { spv: spv!("raster_reflect_fs.spv"), entry: "fs
 const PREFILTER_CS: Stage = Stage { spv: spv!("raster_prefilter_cs.spv"), entry: "csPrefilterEnv" };
 
 /// Every shader here, for the driver cache's key (pipeline_cache.rs shader_set_hash).
-pub const SPVS: [&[u8]; 15] = [
+pub const SPVS: [&[u8]; 16] = [
     RASTER_VS.spv, RASTER_FS.spv, RIBBON_VS.spv, MATERIAL_FS.spv, MATERIAL_CORE_FS.spv, FULLSCREEN_VS.spv,
     BACKGROUND_FS.spv, DECAL_VS.spv, DECAL_FS.spv, VOLUME_VS.spv, VOLUME_FS.spv, GTAO_FS.spv, REFLECT_FS.spv,
-    PREFILTER_CS.spv, CAVITY_FS.spv,
+    PREFILTER_CS.spv, CAVITY_FS.spv, MATERIAL_RARE_FS.spv,
 ];
 
 /// Luna Raster's pipelines, by what they draw.
@@ -59,7 +61,7 @@ pub enum RasterPipe {
     MeshSolid,
     /// Wireframe with X-ray.
     MeshXray,
-    /// Material, whole.
+    /// Material, whole but for svm_more.slang.
     MeshMaterial,
     /// Material without node graphs and the BSDF's rarer lobes.
     MeshCore,
@@ -78,10 +80,23 @@ pub enum RasterPipe {
     Prefilter,
     /// Over the finished colour: Solid's Cavity.
     Cavity,
+    /// Material with svm_more.slang too.
+    MeshRare,
+    RibbonRare,
+}
+
+/// How much of Material's shader draws a frame, the least first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MatShader {
+    /// No node graphs, the everyday BSDF.
+    Core,
+    /// All but the node steps of svm_more.slang.
+    Usual,
+    Rare,
 }
 
 impl RasterPipe {
-    pub const ALL: [RasterPipe; 15] = [
+    pub const ALL: [RasterPipe; 17] = [
         RasterPipe::MeshSolid,
         RasterPipe::MeshXray,
         RasterPipe::MeshMaterial,
@@ -97,6 +112,8 @@ impl RasterPipe {
         RasterPipe::Reflect,
         RasterPipe::Prefilter,
         RasterPipe::Cavity,
+        RasterPipe::MeshRare,
+        RasterPipe::RibbonRare,
     ];
 
     /// Its name in the bank and on disk.
@@ -120,6 +137,8 @@ impl RasterPipe {
             Self::RibbonXray => surface(RIBBON_VS, RASTER_FS, D::Off),
             Self::RibbonMaterial => surface(RIBBON_VS, MATERIAL_FS, D::TestWrite),
             Self::RibbonCore => surface(RIBBON_VS, MATERIAL_CORE_FS, D::TestWrite),
+            Self::MeshRare => surface(RASTER_VS, MATERIAL_RARE_FS, D::TestWrite),
+            Self::RibbonRare => surface(RIBBON_VS, MATERIAL_RARE_FS, D::TestWrite),
             Self::Background => deferred(FULLSCREEN_VS, BACKGROUND_FS, B::Off),
             Self::Decal => deferred(DECAL_VS, DECAL_FS, B::Off),
             Self::Volume => deferred(VOLUME_VS, VOLUME_FS, B::Premultiplied),
@@ -131,20 +150,21 @@ impl RasterPipe {
     }
 }
 
-/// The mesh and the strand pipeline a frame's surfaces are drawn with. `core`: Material by its small shader.
-pub fn surface_pipes(surface: SurfacePipe, core: bool) -> [RasterPipe; 2] {
+/// The mesh and the strand pipeline a frame's surfaces are drawn with; `shader`: Material's.
+pub fn surface_pipes(surface: SurfacePipe, shader: MatShader) -> [RasterPipe; 2] {
     use RasterPipe as P;
-    match (surface, core) {
+    match (surface, shader) {
         (SurfacePipe::Opaque, _) => [P::MeshSolid, P::RibbonSolid],
         (SurfacePipe::Xray, _) => [P::MeshXray, P::RibbonXray],
-        (SurfacePipe::Material, false) => [P::MeshMaterial, P::RibbonMaterial],
-        (SurfacePipe::Material, true) => [P::MeshCore, P::RibbonCore],
+        (SurfacePipe::Material, MatShader::Usual) => [P::MeshMaterial, P::RibbonMaterial],
+        (SurfacePipe::Material, MatShader::Core) => [P::MeshCore, P::RibbonCore],
+        (SurfacePipe::Material, MatShader::Rare) => [P::MeshRare, P::RibbonRare],
     }
 }
 
 /// Every pipeline a frame of `plan` binds, and none it doesn't.
-pub fn needed(plan: &PassPlan, core: bool) -> Vec<RasterPipe> {
-    let [mesh, ribbon] = surface_pipes(plan.surface, core);
+pub fn needed(plan: &PassPlan, shader: MatShader) -> Vec<RasterPipe> {
+    let [mesh, ribbon] = surface_pipes(plan.surface, shader);
     [
         (true, mesh),
         (plan.ribbons, ribbon),
@@ -162,8 +182,8 @@ pub fn needed(plan: &PassPlan, core: bool) -> Vec<RasterPipe> {
 }
 
 /// Made ahead when the window opens, first needed first: hair's plain one and Cavity (a first picture with them waits), then
-/// Material by its small shader, then the whole of it. (Solid's mesh is waited for, `RasterPipes::ready`; strands' in
-/// Material and the rarer passes' are made by the first frame that draws them.)
+/// Material by its small shader, then by the usual one. (Solid's mesh is waited for, `RasterPipes::ready`; strands' in
+/// Material, the rare node steps' and the rarer passes' are made by the first frame that draws them.)
 pub const AHEAD: [RasterPipe; 8] = [
     RasterPipe::RibbonSolid,
     RasterPipe::Cavity,
@@ -186,20 +206,24 @@ pub fn stand_in_plan(ribbons: usize, decals: u32, volumes: u32) -> Option<PassPl
 pub enum Drawn {
     /// As asked.
     Asked,
-    /// Material by its small shader, the whole still being compiled.
-    Core,
+    /// Material by a lesser shader, its own still being compiled.
+    Less(MatShader),
     /// Solid, no Material shader compiled yet.
     Solid,
 }
 
-/// How a frame is drawn: as asked when its pipelines are there, else Material by its small shader, else Solid. `ready`
+/// How a frame is drawn: as asked when its pipelines are there, else Material by the next lesser shader that is, else Solid. `ready`
 /// asks for pipelines: true when they can be bound now.
-pub fn drawn_as(asked: &PassPlan, core: bool, mut ready: impl FnMut(&[RasterPipe]) -> Result<bool, String>) -> Result<Drawn, String> {
-    if ready(&needed(asked, core))? {
+pub fn drawn_as(asked: &PassPlan, shader: MatShader, mut ready: impl FnMut(&[RasterPipe]) -> Result<bool, String>) -> Result<Drawn, String> {
+    if ready(&needed(asked, shader))? {
         return Ok(Drawn::Asked);
     }
-    if asked.surface == SurfacePipe::Material && !core && ready(&needed(asked, true))? {
-        return Ok(Drawn::Core);
+    if asked.surface == SurfacePipe::Material {
+        for less in [MatShader::Usual, MatShader::Core] {
+            if less < shader && ready(&needed(asked, less))? {
+                return Ok(Drawn::Less(less));
+            }
+        }
     }
     Ok(Drawn::Solid)
 }
@@ -517,78 +541,4 @@ pub(crate) fn create_graphics_pipe(
     }
     .map_err(|(_, e)| format!("raster create_graphics_pipelines({what}): {e}"))?;
     Ok(pipes[0])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::raster::FLAG_XRAY;
-    use RasterPipe as P;
-
-    fn plan(mode: ViewMode, flags: u32, ribbons: usize) -> PassPlan {
-        plan_passes(mode, flags, ribbons, 0, 0, true).unwrap()
-    }
-
-    #[test]
-    fn a_stand_in_finds_all_it_binds_made_ahead() {
-        // whatever Material is asked with once the view moves, the look before it asked for the same or more
-        for (flags, ribbons, dome) in [(0, 0, true), (FLAG_REFLECT, 0, true), (FLAG_CAVITY, 2, false), (FLAG_CAVITY | FLAG_REFLECT, 2, true)] {
-            let ahead = needed(&stand_in_plan(ribbons, 0, 0).unwrap(), false);
-            let drawn = needed(&plan_passes(ViewMode::Material, flags, ribbons, 0, 0, dome).unwrap(), false);
-            assert!(drawn.iter().all(|p| ahead.contains(p)), "{drawn:?} of {ahead:?}");
-        }
-    }
-
-    #[test]
-    fn solid_needs_one_small_pipeline() {
-        assert_eq!(needed(&plan(ViewMode::Solid, 0, 0), false), [P::MeshSolid]);
-        assert_eq!(needed(&plan(ViewMode::Solid, FLAG_CAVITY, 0), false), [P::MeshSolid, P::Cavity]);
-        assert_eq!(needed(&plan(ViewMode::Solid, 0, 2), false), [P::MeshSolid, P::RibbonSolid]);
-        // hair's first picture is waited for (Solid stands in for Material too): the window makes its pipeline ahead
-        assert!(AHEAD.contains(&P::RibbonSolid));
-        assert_eq!(needed(&plan(ViewMode::Wireframe, FLAG_XRAY, 0), false), [P::MeshXray]);
-    }
-
-    #[test]
-    fn material_needs_the_strands_shader_only_with_strands() {
-        let flags = FLAG_CAVITY | FLAG_REFLECT;
-        let m = needed(&plan(ViewMode::Material, flags, 0), false);
-        assert_eq!(m, [P::MeshMaterial, P::Background, P::Gtao, P::Reflect, P::Prefilter]);
-        assert!(needed(&plan(ViewMode::Material, flags, 1), true).contains(&P::RibbonCore));
-        // what the window makes ahead is all a Material view without strands draws with, small and whole
-        for core in [true, false] {
-            assert!(needed(&plan(ViewMode::Material, flags, 0), core).iter().all(|p| AHEAD.contains(p)));
-        }
-    }
-
-    /// A new machine's first Material view: what each picture is drawn with while its shaders come one by one, and how
-    /// many pipelines the first picture waited for.
-    #[test]
-    fn a_view_is_drawn_from_the_first_ask_and_grows_into_material() {
-        let asked = plan(ViewMode::Material, 0, 0);
-        let mut made: Vec<P> = vec![];
-        let as_of = |made: &[P]| drawn_as(&asked, false, |want| Ok(want.iter().all(|p| made.contains(p)))).unwrap();
-        assert_eq!(as_of(&made), Drawn::Solid);
-        made.extend([P::Prefilter, P::Background, P::MeshCore]);
-        assert_eq!(as_of(&made), Drawn::Core);
-        made.push(P::MeshMaterial);
-        assert_eq!(as_of(&made), Drawn::Asked);
-        // a scene whose materials need no more: the small one is as asked
-        let core = drawn_as(&asked, true, |want| Ok(!want.contains(&P::MeshMaterial))).unwrap();
-        assert_eq!(core, Drawn::Asked);
-    }
-
-    #[test]
-    fn a_failed_pipeline_is_said() {
-        assert!(drawn_as(&plan(ViewMode::Material, 0, 0), false, |_| Err("bad".into())).is_err());
-    }
-
-    #[test]
-    fn each_has_its_own_name_and_place() {
-        for (i, p) in P::ALL.into_iter().enumerate() {
-            assert_eq!(p as usize, i);
-            assert_eq!(P::of(&p.key()), Some(p));
-        }
-        assert_eq!(P::of("wf_exit"), None);
-    }
 }

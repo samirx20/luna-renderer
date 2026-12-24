@@ -18,7 +18,7 @@
 //! point moves to the same place: watertight.
 //!
 //! Fallback: every entry point returns 0 when the GPU path cannot run (no engine, pipelines missing,
-//! `ROSTRUM_RT_SUBDIV_GPU=0`, out of memory, a check failing); hydra then dices on the CPU (`DiceAdaptive`) and
+//! out of memory, a check failing); hydra then dices on the CPU (`DiceAdaptive`) and
 //! displaces on the CPU, as before.
 
 use ash::vk;
@@ -1208,14 +1208,10 @@ fn guard<T>(name: &str, fallback: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
-fn disabled_by_env() -> bool {
-    matches!(std::env::var("ROSTRUM_RT_SUBDIV_GPU").as_deref(), Ok("0") | Ok("false") | Ok("off"))
-}
-
 /// The renderer's dicer (`RtRenderer::subdiv_gpu`), made on first use; None when it cannot run (the caller falls back
 /// to the CPU). Takes the renderer's fields apart so the caller keeps `ctx` beside the dicer.
 fn dicer<'a>(ctx: &VkContext, slot: &'a mut Option<SubdivGpu>, failed: &mut bool) -> Option<&'a mut SubdivGpu> {
-    if disabled_by_env() || ctx.is_lost() {
+    if ctx.is_lost() {
         return None;
     }
     if slot.is_none() && !*failed {

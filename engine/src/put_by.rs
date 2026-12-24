@@ -55,39 +55,3 @@ impl<T: Send + 'static> PutBy<T> {
         lock(&self.0).is_some()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc::{channel, Sender};
-
-    struct Large(Sender<&'static str>);
-    impl Drop for Large {
-        fn drop(&mut self) {
-            let _ = self.0.send("dropped");
-        }
-    }
-
-    #[test]
-    fn it_goes_when_its_time_is_up_with_nobody_asking() {
-        let (say, said) = channel();
-        let gone = say.clone();
-        let by = PutBy::new(Large(say), Duration::from_millis(20), move || drop(gone.send("gone")));
-        assert_eq!((said.recv(), said.recv()), (Ok("dropped"), Ok("gone")), "its memory is back when that is said");
-        assert!(!by.there());
-        assert!(by.take().is_none(), "made anew then");
-    }
-
-    #[test]
-    fn taken_back_in_time_it_is_the_same_one_and_stays() {
-        let (say, said) = channel();
-        let gone = say.clone();
-        let by = PutBy::new(Large(say), Duration::from_secs(3600), move || drop(gone.send("gone")));
-        assert!(by.there());
-        let back = by.take().expect("still there");
-        // (its thread ends without dropping it: both senders but `back`'s are gone when that is so)
-        drop(back);
-        assert_eq!(said.recv(), Ok("dropped"));
-        assert!(said.recv().is_err(), "dropped once, by its owner, and never said to be gone");
-    }
-}

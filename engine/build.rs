@@ -40,7 +40,6 @@ fn job(shader_dir: &Path, file: &str, entry: &str, stage: &str, out_name: &str, 
     }
     args.extend(["-capability", "spvShaderNonUniformEXT", "-capability", "spvGroupNonUniformBallot"].map(String::from));
     args.extend(["-entry", entry, "-stage", stage, "-fvk-use-entrypoint-name", "-matrix-layout-column-major", "-O3"].map(String::from));
-    args.extend(keep_calls().map(String::from));
     args.extend(defines.iter().map(|d| format!("-D{d}")));
     Job { src, include: shader_dir.to_path_buf(), args, out_name: out_name.to_string() }
 }
@@ -139,12 +138,6 @@ fn key_of(compiler: Option<u64>, j: &Job) -> Option<String> {
     Some(format!("{:016x}", h.finish()))
 }
 
-/// `ROSTRUM_RT_KEEP_CALLS=1`: common.slang's RT_CALL functions stay functions (a build to measure compile times with).
-fn keep_calls() -> Option<&'static str> {
-    println!("cargo:rerun-if-env-changed=ROSTRUM_RT_KEEP_CALLS");
-    env::var("ROSTRUM_RT_KEEP_CALLS").is_ok_and(|v| v == "1").then_some("-DRT_KEEP_CALLS=1")
-}
-
 /// A clay's sculpt kernels, the core's own files (core/shaders/sculpt, GLSL): one source for both.
 fn clay_jobs(manifest: &Path) -> Vec<Job> {
     let dir = manifest.join("../../core/shaders/sculpt");
@@ -157,7 +150,7 @@ fn clay_jobs(manifest: &Path) -> Vec<Job> {
         let args = ["-lang", "glsl", "-target", "spirv", "-profile", "spirv_1_3", "-stage", "compute", "-entry", "main"].map(String::from).to_vec();
         Job { src, include: dir.clone(), args, out_name: format!("clay_{name}.spv") }
     };
-    ["brick_dab", "brick_commit", "brick_extract", "brick_draw"].map(one).into_iter().collect()
+    ["brick_dab", "brick_commit", "brick_extract", "brick_draw", "surface_move"].map(one).into_iter().collect()
 }
 
 /// The shade kernels built a second time as SER raygen kernels (ser.rs SER_SHADE_SPV lists the same).
@@ -186,7 +179,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
-    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang", "raster_shadow.slang"] {
+    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "svm_more.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang", "raster_shadow.slang"] {
         let p = shader_dir.join(shared);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
@@ -202,11 +195,13 @@ fn main() {
         "GUIDE_BIND_SAMPLES=47",
         "GUIDE_BIND_SAMPLE_COUNT=48",
     ];
-    let shaders: [(&str, &str, &str, &[&str]); 109] = [
+    let shaders: [(&str, &str, &str, &[&str]); 113] = [
         // the first Rendered pictures of a new machine, while its driver compiles the rest (first_light.rs)
         ("first_light.slang", "csFirstLight", "first_light.spv", &[]),
         ("first_light.slang", "csFirstLight", "first_light_strands.spv", &["FL_STRANDS=1"]),
-        ("gbuffer.slang", "csGBuffer", "gbuffer.spv", &["RT_ENABLE_EXT_BSDF=0"]),
+        ("gbuffer.slang", "csGBuffer", "gbuffer.spv", &["RT_ENABLE_EXT_BSDF=0", "SVM_RARE=0"]),
+        // for a scene that uses one of svm_more.slang's large steps (svm_uses.rs)
+        ("gbuffer.slang", "csGBuffer", "gbuffer_rare.spv", &["RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiInitial", "restir_di_initial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiTemporal", "restir_di_temporal.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
         ("restir_di.slang", "csRestirDiSpatial", "restir_di_spatial.spv", &["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=0"]),
@@ -514,6 +509,10 @@ fn main() {
         ("strand_ride.slang", "csStrandRide", "strand_ride.spv", &[]),
         ("strand_ride.slang", "csStrandBoxes", "strand_boxes.spv", &[]),
         ("strand_ride.slang", "csStrandRest", "strand_rest.spv", &[]),
+        ("strand_ride.slang", "csStrandTubes", "strand_tubes.spv", &[]),
+        // the texture baker's rays (ray_batch.rs, its own set)
+        ("ray_batch.slang", "csTraceClosest", "trace_closest.spv", &[]),
+        ("ray_batch.slang", "csTraceAny", "trace_any.spv", &[]),
     ];
 
     let mut jobs = clay_jobs(&manifest);
@@ -521,7 +520,11 @@ fn main() {
         if shader_dir.join(file).exists() {
             jobs.push(job(&shader_dir, file, entry, "compute", out_name, defines, true));
             // LUNA-NEXT rank 9: the same kernel for a GPU without hardware ray tracing, `soft_<name>.spv`: RayQuery is
-            // soft_rt.slang's walk of the CWBVH buffer at binding 0 (renderer.rs picks these when the device has no RT)
+            // soft_rt.slang's walk of the CWBVH buffer at binding 0 (renderer.rs picks these when the device has no RT).
+            // The baker's rays have none: without ray tracing its caller traces on the processor
+            if file == "ray_batch.slang" {
+                continue;
+            }
             let mut d: Vec<&str> = defines.to_vec();
             d.push("LUNA_SOFT_RT=1");
             jobs.push(job(&shader_dir, file, entry, "compute", &format!("soft_{out_name}"), &d, false));
@@ -544,7 +547,6 @@ fn main() {
         ("vsRaster", "vertex", "raster_vs.spv"),
         ("fsRaster", "fragment", "raster_fs.spv"),
         ("vsRibbon", "vertex", "raster_ribbon_vs.spv"),
-        ("fsMaterial", "fragment", "raster_material_fs.spv"),
         ("vsFullscreen", "vertex", "raster_fullscreen_vs.spv"),
         ("fsBackground", "fragment", "raster_background_fs.spv"),
         ("vsDecal", "vertex", "raster_decal_vs.spv"),
@@ -562,8 +564,11 @@ fn main() {
     ] {
         jobs.push(job(&shader_dir, "raster.slang", entry, stage, out_name, &[], false));
     }
-    // Material's small shader (raster_pipes.rs MeshCore): the core shade kernels' switches, no node graphs. It is all a scene
+    // Material's everyday shader; its small one (raster_pipes.rs MeshCore): the core shade kernels' switches, no node graphs. It is all a scene
     // of plain materials needs, and what a new machine shows while the whole one compiles.
+    jobs.push(job(&shader_dir, "raster.slang", "fsMaterial", "fragment", "raster_material_fs.spv", &["SVM_MORE=0"], false));
+    // and with the node steps most scenes never use (svm_more.slang), for one that does (svm_uses.rs)
+    jobs.push(job(&shader_dir, "raster.slang", "fsMaterial", "fragment", "raster_material_rare_fs.spv", &[], false));
     let core = ["RT_ENABLE_SVM=0", "RT_ENABLE_BUMP=1", "RT_ENABLE_EXT_BSDF=0", "RT_BSDF_CORE=1", "RT_ENABLE_HAIR=0"];
     jobs.push(job(&shader_dir, "raster.slang", "fsMaterial", "fragment", "raster_material_core_fs.spv", &core, false));
     // Skinned meshes bent on Luna's card (deform_gpu.rs): the core's own kernels in the layout they keep for Luna, then the
@@ -589,6 +594,12 @@ fn main() {
         ("csGrabTangents", "grab_tangents.spv"),
     ] {
         jobs.push(job(&shader_dir, "grab.slang", entry, "compute", out_name, &[], false));
+    }
+    // what a mesh wears going with a drag (slide.rs)
+    jobs.push(job(&shader_dir, "slide.slang", "csSlide", "compute", "slide.spv", &[], false));
+    // points the host moves, into the mesh where it lies (moved.rs)
+    for (entry, out_name) in [("csMoved", "moved.spv"), ("csMovedShares", "moved_shares.spv"), ("csMovedTangents", "moved_tangents.spv")] {
+        jobs.push(job(&shader_dir, "moved.slang", entry, "compute", out_name, &[], false));
     }
     // a deforming mesh at a time of the shutter (shutter.rs)
     jobs.push(job(&shader_dir, "shutter.slang", "csShutter", "compute", "shutter.spv", &[], false));

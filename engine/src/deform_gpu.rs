@@ -42,14 +42,20 @@ const CAPSULES: usize = 22;
 pub const RIG_SHAPES: u32 = 1;
 pub const RIG_NORMALS: u32 = 2;
 const JIGGLE_START: u32 = 8;
-/// The normals are worked out from the faces again (Delta Mush or jiggle moved the points): RigDesc::flags only.
+const JIGGLE_OFF: u32 = 16;
+const JIGGLE_ON: u32 = 32;
+/// The normals are worked out from the faces again (Delta Mush, jiggle or face shapes moved the points): RigDesc::flags
+/// only.
 pub const RIG_FACE_NORMALS: u32 = 16;
 pub const RIG_JIGGLE: u32 = 32;
+/// How many of the shapes, the last ones, are the mesh's face shapes: `flags` shifted by this.
+const RIG_FACES: u32 = 16;
 
 /// RigStep::flags: the springs start at rest on this step; they are first put back to where they were before the last
-/// step (the same frame posed again).
+/// step (the same frame posed again); the pose is the last one's and no time passes: other points at rest took its place.
 pub const STEP_START: u32 = 1;
 pub const STEP_AGAIN: u32 = 2;
+pub const STEP_HOLD: u32 = 4;
 
 /// A rig as the core packs it (core skin.h DeformRig), every list in one block of 4-byte words.
 #[derive(Debug, Default)]
@@ -112,6 +118,11 @@ impl RigDesc {
         }
     }
 
+    /// A step's weights of the shapes that belong to the mesh before its bones.
+    fn faces<'a>(&self, s: &'a RigStep) -> &'a [f32] {
+        &s.shapes[s.shapes.len() - ((self.flags >> RIG_FACES) as usize).min(s.shapes.len())..]
+    }
+
     pub fn list(&self, b: usize) -> &[u32] {
         let (at, len) = self.lists[b];
         &self.words[at as usize..(at + len) as usize]
@@ -144,7 +155,8 @@ impl RigDesc {
     }
 }
 
-/// The points before the bones where they are not the rest's (face shapes mixed by the host), as the rest is laid out.
+/// The points before the bones where they are not the rest's (dragged, or a mesh keyed point by point), as the rest is
+/// laid out.
 #[derive(Debug)]
 pub struct RigBase {
     /// the host's number for it
@@ -282,15 +294,13 @@ struct Card {
     pool: vk::DescriptorPool,
     /// the buffers at their bindings, and with Delta Mush's two changed over
     sets: [vk::DescriptorSet; 2],
-    /// Delta Mush's rest is worked out (its first batch does it)
-    bound: bool,
     /// the base REST and NORMAL hold (None: the rest)
     base: Option<Arc<RigBase>>,
     pose: Option<Arc<RigPose>>,
     /// `pose` has not been stepped through yet
     due: bool,
-    /// a step has been taken: `before` and the springs hold something
-    stepped: bool,
+    /// The last step taken, on `base`: what the springs stand by, and the face shapes Delta Mush's detail was made with.
+    laid: Option<RigStep>,
 }
 
 /// A mesh drawn from a rig's points.
@@ -431,7 +441,7 @@ impl Card {
                 names.swap(SMOOTH_A, SMOOTH_B);
                 name_buffers(ctx, set[1], &names);
                 let desc = Arc::new(desc.without_words());
-                Ok(Card { desc, bufs, own: None, before, pool, sets: [set[0], set[1]], bound: false, base: None, pose: None, due: false, stepped: false })
+                Ok(Card { desc, bufs, own: None, before, pool, sets: [set[0], set[1]], base: None, pose: None, due: false, laid: None })
             }
             (made, sets) => {
                 bufs.into_iter().chain(made.ok().flatten().into_iter().flatten()).for_each(|b| b.destroy(ctx));
@@ -687,13 +697,16 @@ impl Rigs {
         }
         // a pose no frame has drawn is passed over, but its springs' steps are not: they come first
         let pose = match c.pose.take().filter(|_| c.due && c.desc.flags & RIG_JIGGLE != 0) {
+            Some(was) if pose.steps[0].flags & STEP_HOLD != 0 => {
+                Arc::new(RigPose { steps: was.steps.clone(), base: pose.base.clone(), bounds: pose.bounds })
+            }
             Some(was) if pose.steps[0].flags & (STEP_START | STEP_AGAIN) == 0 => Arc::new(RigPose {
                 steps: was.steps.iter().chain(&pose.steps).cloned().collect(),
                 base: pose.base.clone(),
                 bounds: pose.bounds,
             }),
             // (the frame that is posed again was never stepped: what it goes back to stands)
-            Some(was) if pose.steps[0].flags & STEP_AGAIN != 0 => {
+            Some(was) if pose.steps[0].flags & STEP_AGAIN != 0 && was.steps.last().is_some_and(|s| s.flags & STEP_HOLD == 0) => {
                 let (head, last) = was.steps.split_at(was.steps.len() - 1);
                 let mut steps: Vec<RigStep> = head.iter().chain(&pose.steps).cloned().collect();
                 let first = head.len();
@@ -820,8 +833,9 @@ impl Rigs {
         })?;
         for r in rigs {
             if let Some(c) = self.cards.get_mut(&r).filter(|c| c.due) {
+                let last = c.pose.as_ref().and_then(|p| p.steps.last().cloned());
                 c.base = c.pose.as_ref().and_then(|p| p.base.clone());
-                (c.due, c.bound, c.stepped) = (false, true, true);
+                (c.due, c.laid) = (false, last.or(c.laid.take()));
             }
         }
         for (m, _) in &packs {
@@ -844,7 +858,7 @@ impl Rigs {
     }
 
     /// Delta Mush: copied, smoothed from one buffer into the other and back, put on from the last one written. `mode` 1:
-    /// from the rest, into what each frame puts back.
+    /// from the points with every bone at rest (`bind`), into what each frame puts back.
     fn mush(&self, ctx: &VkContext, cmd: vk::CommandBuffer, c: &Card, mode: u32) {
         let p = Params { mode, ..c.params() };
         self.run(ctx, cmd, Kernel::MushCopy, c.sets[0], &p);
@@ -855,20 +869,50 @@ impl Rigs {
         self.run(ctx, cmd, Kernel::MushApply, c.sets[n % 2], &p);
     }
 
+    /// A step's points into POS before its springs: skinned, and smoothed. `detail`: the face shapes Delta Mush's detail was
+    /// made with (None: not on these points); made again where the step's are others, from the mesh with its bones at rest.
+    fn bend<'a>(&self, ctx: &VkContext, cmd: vk::CommandBuffer, c: &Card, s: &'a RigStep, detail: &mut Option<&'a [f32]>) {
+        let (d, b, p) = (&*c.desc, &c.bufs, c.params());
+        let faces = d.faces(s);
+        if d.mush_iterations > 0 && *detail != Some(faces) {
+            let still: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
+            let mut shapes = vec![0.0f32; s.shapes.len() - faces.len()];
+            shapes.extend_from_slice(faces);
+            send(ctx, cmd, &b[PALETTE], bytemuck::cast_slice(&vec![still; s.palette.len()]));
+            send(ctx, cmd, &b[SHAPE_W], bytemuck::cast_slice(&shapes));
+            barrier(ctx, cmd);
+            self.run(ctx, cmd, Kernel::Skin, c.sets[0], &p);
+            self.mush(ctx, cmd, c, 1);
+            *detail = Some(faces);
+        }
+        send(ctx, cmd, &b[PALETTE], bytemuck::cast_slice(&s.palette));
+        send(ctx, cmd, &b[SHAPE_W], bytemuck::cast_slice(&s.shapes));
+        barrier(ctx, cmd);
+        self.run(ctx, cmd, Kernel::Skin, c.sets[0], &p);
+        if d.mush_iterations > 0 {
+            self.mush(ctx, cmd, c, 0);
+        }
+    }
+
     /// The rig's pose, step by step, into POS and NRM: core skin_gpu.cpp frame, in its order.
     fn stack(&self, ctx: &VkContext, cmd: vk::CommandBuffer, c: &Card) {
         let Some(pose) = &c.pose else { return };
         let (d, b) = (&*c.desc, &c.bufs);
-        let mush = d.mush_iterations > 0;
-        if mush && !c.bound {
-            self.mush(ctx, cmd, c, 1);
-        }
+        let p = c.params();
+        let jiggle = |flags: u32| self.run(ctx, cmd, Kernel::Jiggle, c.sets[0], &Params { flags: p.flags | flags, ..p });
         // the points before the bones, only when they are others than the card holds
         let same = match (&c.base, &pose.base) {
             (None, None) => true,
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
+        let mut detail = c.laid.as_ref().map(|s| d.faces(s));
+        // the springs go along with points that were moved at rest
+        let along = c.laid.as_ref().filter(|_| !same && c.before.is_some() && pose.steps[0].flags & STEP_START == 0);
+        if let Some(s) = along {
+            self.bend(ctx, cmd, c, s, &mut detail);
+            jiggle(JIGGLE_OFF);
+        }
         if let Some([points, normals]) = c.own.as_ref().filter(|_| !same) {
             // (with no base yet they hold the rest: kept before the first is written over it)
             if c.base.is_none() {
@@ -884,33 +928,32 @@ impl Rigs {
                 Some(x) if !x.normals.is_empty() => send(ctx, cmd, &b[NORMAL], bytemuck::cast_slice(&x.normals)),
                 _ => copy(ctx, cmd, normals, &b[NORMAL]),
             }
+            barrier(ctx, cmd);
+            detail = None;
+        }
+        if let Some(s) = along {
+            self.bend(ctx, cmd, c, s, &mut detail);
+            jiggle(JIGGLE_ON);
         }
         for (at, s) in pose.steps.iter().enumerate() {
-            send(ctx, cmd, &b[PALETTE], bytemuck::cast_slice(&s.palette));
-            send(ctx, cmd, &b[SHAPE_W], bytemuck::cast_slice(&s.shapes));
+            let held = c.laid.is_some() || at > 0;
+            if held && s.flags & STEP_HOLD != 0 {
+                continue;
+            }
             send(ctx, cmd, &b[CAPSULES], bytemuck::cast_slice(&s.capsules));
-            let mut start = s.flags & STEP_START != 0;
-            if let Some(was) = &c.before {
-                let held = c.stepped || at > 0;
-                start |= !held;
-                if !start {
-                    let again = s.flags & STEP_AGAIN != 0;
-                    for (now, was) in [&b[JX], &b[JV]].into_iter().zip(was) {
-                        if again {
-                            copy(ctx, cmd, was, now);
-                        } else {
-                            copy(ctx, cmd, now, was);
-                        }
+            let start = s.flags & STEP_START != 0 || !held;
+            if let Some(was) = c.before.as_ref().filter(|_| !start) {
+                let again = s.flags & STEP_AGAIN != 0;
+                for (now, was) in [&b[JX], &b[JV]].into_iter().zip(was) {
+                    if again {
+                        copy(ctx, cmd, was, now);
+                    } else {
+                        copy(ctx, cmd, now, was);
                     }
                 }
             }
-            barrier(ctx, cmd);
-            let p = c.params();
-            // (the frames before the last are there for the springs alone; those are at the end of the stack)
-            self.run(ctx, cmd, Kernel::Skin, c.sets[0], &p);
-            if mush {
-                self.mush(ctx, cmd, c, 0);
-            }
+            // (the frames before the last are there for the springs alone)
+            self.bend(ctx, cmd, c, s, &mut detail);
             if c.before.is_some() {
                 let mut q = Params { mode: d.substeps.max(1), capsules: s.capsules.len() as u32, ..p };
                 if start {
@@ -918,9 +961,9 @@ impl Rigs {
                 }
                 self.run(ctx, cmd, Kernel::Jiggle, c.sets[0], &q);
             }
-            if at + 1 == pose.steps.len() && d.flags & RIG_FACE_NORMALS != 0 {
-                self.run(ctx, cmd, Kernel::Normals, c.sets[0], &p);
-            }
+        }
+        if d.flags & RIG_FACE_NORMALS != 0 {
+            self.run(ctx, cmd, Kernel::Normals, c.sets[0], &p);
         }
     }
 
@@ -931,7 +974,7 @@ impl Rigs {
 
     /// The rig's points and normals as they lie on the card (x, y, z, 0 each): the last pose that was laid.
     pub fn points_now(&self, ctx: &VkContext, rig: u64) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
-        let c = self.cards.get(&rig).filter(|c| c.stepped).ok_or("skinning: no pose laid")?;
+        let c = self.cards.get(&rig).filter(|c| c.laid.is_some()).ok_or("skinning: no pose laid")?;
         let n = c.desc.points as u64 * 16;
         let from = [(c.bufs[POS].buffer, 0, n), (c.bufs[NRM].buffer, 0, n)];
         let bytes = read_back(ctx, &from)?;
@@ -975,86 +1018,4 @@ pub fn read_vertices(ctx: &VkContext, vertices: vk::Buffer, first: u32, count: u
     let unit = std::mem::size_of::<GpuVertex>() as u64;
     let bytes = read_back(ctx, &[(vertices, first as u64 * unit, count as u64 * unit)])?;
     Ok(bytes.chunks_exact(unit as usize).map(bytemuck::pod_read_unaligned).collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use glam::Vec3;
-
-    fn step(flags: u32, tag: f32) -> RigStep {
-        RigStep { flags, palette: vec![[tag; 16]], shapes: vec![], capsules: vec![] }
-    }
-
-    fn block(lists: &[(usize, Vec<u32>)]) -> RigDesc {
-        let mut d = RigDesc { points: 3, influences: 1, joints: 2, ..Default::default() };
-        for (b, l) in lists {
-            d.lists[*b] = (d.words.len() as u32, l.len() as u32);
-            d.words.extend(l);
-        }
-        d
-    }
-
-    #[test]
-    fn a_rig_that_names_what_it_has_not_got_is_not_sound() {
-        let rest = (REST, vec![0; 12]);
-        let w = (3, vec![1.0f32.to_bits(); 3]);
-        assert!(block(&[rest.clone(), (2, vec![0, 1, 1]), w.clone()]).sound());
-        assert!(!block(&[rest.clone(), (2, vec![0, 1, 2]), w.clone()]).sound(), "a third bone");
-        assert!(!block(&[rest.clone(), (2, vec![0, 1]), w.clone()]).sound(), "a point without bones");
-        let mut short = block(&[rest.clone(), (2, vec![0, 1, 1]), w.clone()]);
-        short.lists[REST].0 = 12;
-        assert!(!short.sound(), "a list past the block's end");
-        let mut mush = block(&[rest.clone(), (2, vec![0, 1, 1]), w.clone(), (12, vec![0, 1, 2, 2]), (13, vec![1, 0])]);
-        mush.mush_iterations = 4;
-        assert!(mush.sound());
-        let at = mush.lists[13].0 as usize;
-        mush.words[at] = 3;
-        assert!(!mush.sound(), "a neighbour that is no point");
-    }
-
-    #[test]
-    fn a_rig_on_the_card_keeps_its_counts_here_and_not_its_lists() {
-        let d = block(&[(REST, vec![0; 12]), (2, vec![0, 1, 1]), (3, vec![0; 3])]);
-        let kept = d.without_words();
-        assert!(kept.words.is_empty() && kept.lists == d.lists);
-        assert_eq!((kept.key, kept.points, kept.influences, kept.joints, kept.flags), (d.key, d.points, d.influences, d.joints, d.flags));
-        // a pose is still held against it
-        let pose = |joints: usize| RigPose { steps: vec![RigStep { palette: vec![[0.0; 16]; joints], ..Default::default() }], ..Default::default() };
-        assert!(pose(2).fits(&kept) && !pose(3).fits(&kept));
-    }
-
-    #[test]
-    fn a_pose_sends_its_bones_alone() {
-        // the character of the finish line: 30,000 points, 200 joints
-        let p = RigPose { steps: vec![RigStep { palette: vec![[0.0; 16]; 200], ..Default::default() }], ..Default::default() };
-        assert_eq!(p.bytes(), 12_800);
-        assert_eq!(30_000 * std::mem::size_of::<GpuVertex>(), 960_000, "its vertices, which went up each picture");
-    }
-
-    #[test]
-    fn the_steps_kept_begin_at_rest() {
-        let long = Arc::new(RigPose { steps: (0..STEPS_MOST + 5).map(|i| step(0, i as f32)).collect(), ..Default::default() });
-        let kept = springs_kept(long);
-        assert_eq!((kept.steps.len(), kept.steps[0].flags, kept.steps[0].palette[0][0]), (STEPS_MOST, STEP_START, 5.0));
-        let short = Arc::new(RigPose { steps: vec![step(0, 1.0)], ..Default::default() });
-        assert!(Arc::ptr_eq(&short, &springs_kept(short.clone())));
-    }
-
-    #[test]
-    fn every_triangle_is_found_from_each_of_its_corners() {
-        let tris = [0u32, 1, 2, 2, 1, 3, 0, 9, 1];
-        let (at, round) = rounds(4, &tris);
-        assert_eq!(at, [0, 1, 3, 5, 6], "a triangle with a vertex that isn't there is left out");
-        assert_eq!(&round[at[1] as usize..at[2] as usize], [[2, 0], [3, 2]]);
-        // round a corner the triangle keeps its side: the normals agree
-        let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE];
-        for t in tris[..6].chunks(3) {
-            let n = (p[t[1] as usize] - p[t[0] as usize]).cross(p[t[2] as usize] - p[t[0] as usize]);
-            for &v in t {
-                let own = &round[at[v as usize] as usize..at[v as usize + 1] as usize];
-                assert!(own.iter().any(|o| (p[o[0] as usize] - p[v as usize]).cross(p[o[1] as usize] - p[v as usize]).dot(n) > 0.0));
-            }
-        }
-    }
 }

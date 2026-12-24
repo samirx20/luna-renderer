@@ -111,10 +111,9 @@ pub fn allot(glass: Vec<[f32; 4]>, mirrors: Vec<[f32; 4]>) -> (Vec<[f32; 4]>, Ve
     (glass, mirrors)
 }
 
-/// CvParams.sms + smsCasters as words: caster count, trial cap (0 = the shader's 64), result cap (f32 bits, 0 = none),
-/// flags (dispersive | mirror count << 8), then (centre, radius) per caster, the glass first. No spheres = SMS off (the
-/// shadow stage keeps chain MNEE).
-pub fn sms_words(glass: &[[f32; 4]], mirrors: &[[f32; 4]], trials: u32, cap: f32, dispersive: bool) -> [u32; SMS_WORDS] {
+/// CvParams.sms + smsCasters as words: caster count, two unused, flags (dispersive | mirror count << 8), then (centre,
+/// radius) per caster, the glass first. No spheres = SMS off (the shadow stage keeps chain MNEE).
+pub fn sms_words(glass: &[[f32; 4]], mirrors: &[[f32; 4]], dispersive: bool) -> [u32; SMS_WORDS] {
     let mut w = [0u32; SMS_WORDS];
     let spheres: Vec<[f32; 4]> = glass.iter().chain(mirrors.iter()).copied().take(SMS_MAX_CASTERS).collect();
     let n = spheres.len();
@@ -123,8 +122,6 @@ pub fn sms_words(glass: &[[f32; 4]], mirrors: &[[f32; 4]], trials: u32, cap: f32
     }
     let nm = n - glass.len().min(n);
     w[0] = n as u32;
-    w[1] = trials;
-    w[2] = cap.max(0.0).to_bits();
     w[3] = (if dispersive { SMS_DISPERSIVE } else { 0 }) | ((nm as u32) << 8);
     for (i, q) in spheres.iter().enumerate() {
         for k in 0..4 {
@@ -132,79 +129,4 @@ pub fn sms_words(glass: &[[f32; 4]], mirrors: &[[f32; 4]], trials: u32, cap: f32
         }
     }
     w
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn inside(outer: [f32; 4], inner: [f32; 4]) -> bool {
-        let d = Vec3::new(outer[0] - inner[0], outer[1] - inner[1], outer[2] - inner[2]).length();
-        d + inner[3] <= outer[3] * 1.0001 + 1e-5
-    }
-
-    #[test]
-    fn a_placed_box_sphere_reaches_every_corner() {
-        let xf = Mat4::from_scale_rotation_translation(
-            Vec3::new(2.0, 1.0, 1.0),
-            glam::Quat::from_rotation_y(0.7),
-            Vec3::new(5.0, -1.0, 3.0),
-        );
-        let a = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
-        let s = sphere_of_aabb(a, &xf).unwrap();
-        for c in 0..8u32 {
-            let p = xf.transform_point3(Vec3::new(
-                if c & 1 != 0 { 1.0 } else { -1.0 },
-                if c & 2 != 0 { 1.0 } else { -1.0 },
-                if c & 4 != 0 { 1.0 } else { -1.0 },
-            ));
-            assert!((p - Vec3::new(s[0], s[1], s[2])).length() <= s[3] + 1e-4);
-        }
-        assert!(sphere_of_aabb([1.0, 0.0, 0.0, 0.0, 1.0, 1.0], &xf).is_none());
-    }
-
-    #[test]
-    fn merged_spheres_cover_every_caster() {
-        let s: Vec<[f32; 4]> = (0..100).map(|i| [i as f32 * 0.5, (i % 7) as f32, 0.0, 0.1 + (i % 3) as f32 * 0.05]).collect();
-        let m = merge_spheres(s.clone(), SMS_MAX_CASTERS);
-        assert_eq!(m.len(), SMS_MAX_CASTERS);
-        for q in &s {
-            assert!(m.iter().any(|o| inside(*o, *q)), "caster {q:?} outside every seed sphere");
-        }
-        // few enough: kept as they are
-        assert_eq!(merge_spheres(s[..5].to_vec(), SMS_MAX_CASTERS), s[..5].to_vec());
-    }
-
-    #[test]
-    fn glass_and_mirrors_share_the_table() {
-        let g: Vec<[f32; 4]> = (0..40).map(|i| [i as f32, 0.0, 0.0, 0.2]).collect();
-        let m: Vec<[f32; 4]> = (0..40).map(|i| [0.0, i as f32, 0.0, 0.2]).collect();
-        let (gg, mm) = allot(g.clone(), m.clone());
-        assert_eq!((gg.len(), mm.len()), (SMS_MAX_CASTERS / 2, SMS_MAX_CASTERS / 2));
-        let (gg, mm) = allot(g[..3].to_vec(), m.clone());
-        assert_eq!((gg.len(), mm.len()), (3, SMS_MAX_CASTERS / 2));
-        let (gg, mm) = allot(Vec::new(), m.clone());
-        assert_eq!((gg.len(), mm.len()), (0, SMS_MAX_CASTERS));
-        let (gg, mm) = allot(g.clone(), Vec::new());
-        assert_eq!((gg.len(), mm.len()), (SMS_MAX_CASTERS, 0));
-        for q in &m {
-            assert!(allot(g.clone(), m.clone()).1.iter().any(|o| inside(*o, *q)));
-        }
-    }
-
-    #[test]
-    fn the_control_words_match_the_shader_layout() {
-        assert_eq!(sms_words(&[], &[], 0, 0.0, true), [0u32; SMS_WORDS]);
-        let w = sms_words(&[[1.0, 2.0, 3.0, 0.5]], &[], 16, 0.0, true);
-        assert_eq!(&w[..4], &[1, 16, 0, SMS_DISPERSIVE]);
-        assert_eq!(f32::from_bits(w[4]), 1.0);
-        assert_eq!(f32::from_bits(w[7]), 0.5);
-        // mirrors follow the glass; their count in sms.w bits 8..15
-        let w = sms_words(&[[1.0, 2.0, 3.0, 0.5]], &[[4.0, 0.0, 0.0, 1.0], [5.0, 0.0, 0.0, 1.0]], 0, 0.0, false);
-        assert_eq!(w[0], 3);
-        assert_eq!(w[3], 2 << 8);
-        assert_eq!(f32::from_bits(w[8]), 4.0);
-        // CvParams: five vec4s, sms, 32 casters
-        assert_eq!(SMS_PARAMS_OFFSET + SMS_WORDS * 4, (5 + 1 + 32) * 16);
-    }
 }

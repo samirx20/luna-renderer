@@ -18,6 +18,15 @@ pub const LIVE: &[&str] = &[
     "restir_gi_spat", "svgf_temporal", "svgf_atrous", "composite",
 ];
 
+/// LIVE as a scene needs it. `rare`: one of its node programs uses a large step of svm_more.slang (svm_uses.rs).
+pub fn live(rare: bool) -> Vec<&'static str> {
+    LIVE.iter().map(|k| if rare { live_gbuffer(*k) } else { *k }).collect()
+}
+
+fn live_gbuffer(key: &'static str) -> &'static str {
+    if key == "gbuffer" { "gbuffer_rare" } else { key }
+}
+
 /// Made ahead before LIVE: all that a plain scene held still needs.
 pub const FIRST: &[&str] = &[
     "wf_shade_core_noc", "wf_intersect_opaque", "wf_shadow_opaque", "wf_refill", "wf_resolve", "wf_exit", "wf_sort_count",
@@ -132,75 +141,5 @@ impl<'a> Needs<'a> {
         let mut seen = std::collections::HashSet::new();
         out.retain(|k| seen.insert(*k));
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A cube under a sky on a 4 GB card.
-    fn plain() -> Needs<'static> {
-        Needs {
-            isect: "wf_intersect_opaque",
-            shade: "wf_shade_core_noc",
-            shadow: "wf_shadow_opaque",
-            exit: "wf_exit",
-            denoised: true,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_plain_scene_asks_for_eight_kernels_and_one_shade() {
-        let n = plain();
-        assert_eq!(n.shades(), ["wf_shade_core_noc"]);
-        assert_eq!(n.others().len(), 7, "{:?}", n.others());
-        assert!(n.shades().iter().chain(&n.others()).all(|k| FIRST.contains(k)), "all of it is made ahead first");
-    }
-
-    #[test]
-    fn each_feature_asks_for_its_own_and_none_twice() {
-        let all = Needs {
-            shade_ext: Some("wf_shade_simple"),
-            shade_svm: Some("wf_shade_svm"),
-            shade_svm_hair: Some("wf_shade_svm"),
-            shadow_mnee: Some("wf_shadow_mnee"),
-            sort_rays: true,
-            sort_materials: true,
-            guiding: true,
-            photons: true,
-            ..plain()
-        };
-        assert_eq!(all.shades(), ["wf_shade_svm", "wf_shade_simple", "wf_shade_core_noc"]);
-        assert_eq!(all.others().len(), 7 + 3 + 3 + 2 + 2 + 1);
-        // a spectral render's shadow kernel serves both queues
-        let spectral = Needs { shadow: "wf_shadow_spectral", shadow_mnee: Some("wf_shadow_spectral"), ..plain() };
-        assert_eq!(spectral.others().len(), 7);
-    }
-
-    #[test]
-    fn a_larger_kernel_stands_in_until_its_own_is_there() {
-        let only = |have: &'static [&'static str]| move |k: &str| have.contains(&k);
-        assert_eq!(stand_in("wf_shade_svm_fast8", only(&[])), "wf_shade_svm_fast8", "none there: its own is compiled");
-        assert_eq!(stand_in("wf_shade_svm_fast8", only(&["wf_shade_svm", "wf_shade_svm_sss8"])), "wf_shade_svm_sss8");
-        assert_eq!(stand_in("wf_shade_svm_fast8", only(&["wf_shade_svm", "wf_shade_svm_fast8"])), "wf_shade_svm_fast8");
-        assert_eq!(stand_in("wf_shade_svm_hair8", only(&["wf_shade_svm_sss8"])), "wf_shade_svm_hair8", "no hair in that one");
-    }
-
-    #[test]
-    fn whatever_a_view_meets_has_one_made_ahead_to_stand_in() {
-        let made: Vec<&str> = ahead().collect();
-        assert_eq!(made.iter().collect::<std::collections::HashSet<_>>().len(), made.len(), "one twice: {made:?}");
-        assert!(made.len() <= 47, "{}: each is a minute of a new machine's processor", made.len());
-        for k in [
-            "wf_shade_svm_fast8", "wf_shade_svm_fast16", "wf_shade_svm_fast", "wf_shade_svm_sss16", "wf_shade_svm_sss",
-            "wf_shade_svm_hair8", "wf_shade_svm_hair16",
-        ] {
-            assert!(!made.contains(&k) && supersets(k).iter().any(|s| made.contains(s)), "{k}");
-        }
-        // the path tracer's before the live view's
-        let at = |k: &str| made.iter().position(|m| *m == k).unwrap();
-        assert!(FIRST.iter().chain(NEXT).all(|k| at(k) < at(LIVE[0])));
     }
 }

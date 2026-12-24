@@ -22,6 +22,7 @@
 #include <new>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -239,6 +240,11 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
                               RtSubdivStats *stats = nullptr, std::vector<uint32_t> *outGeoOfVertex = nullptr,
                               uint32_t *outGeoCount = nullptr);
 
+// The refined cages kept for a mesh's next points (mesh.cpp GpuCageTemplate): the most RAM they may take, the oldest let
+// go down to it now, and what they hold.
+void SetCagesMost(size_t bytes);
+size_t CagesHeld();
+
 // Dices mesh `m` for a WORLD-space camera, through the cache in m.subdivDiced (re-dices only when its key changes).
 // The camera is taken into the mesh's object space through the instance nearest the eye (all instances share one
 // BLAS, so the nearest one sets the density; with several instances the frustum test is off). Returns true when
@@ -248,18 +254,16 @@ bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &ca
 // it fails. `arrays`: they are wanted here too; gone (RtSubdivDiced::gone), the same is diced again, its version kept.
 bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam, bool arrays = false);
 
-// A live sculpt step's rows into a mesh's host vertices in place (core hydra.cpp Hydra::write_rows -> delegate.cpp
-// `rostrum:rt:write_rows`; Blender's partial GPU update of the sculpted rows, standing in for a full re-sync).
+// A live sculpt step's rows into a mesh (core hydra.cpp Hydra::write_rows -> delegate.cpp `rostrum:rt:write_rows`).
 // `spans` = runs × [first point, count]; `points` / `normals` hold the runs' rows back to back (object space; normals
-// normalised here). Every welded vertex of a row takes the row's position and normal (its UVs, colour, mask stay;
-// its tangent stays until the next full Sync), a Catmull-Clark cage's point too; then a new geomVersion, so
-// renderPass uploads the mesh on its next picture without Hydra syncing the prim; the welded vertices written are
-// listed in m.rowsDirty, so renderPass patches only them (rt_update_mesh_verts: partial GPU vertex upload + BLAS
-// refit) rather than re-packing the mesh and rebuilding the scene. Caller holds RtScene::lock.
-// False, nothing written: the mesh has no row table (curves), its point count is not `rows`, its normals weren't
-// authored, or a span or the arrays don't fit.
+// normalised here), `uvs` too where they change. Every welded vertex of a row takes the row's (its colour, mask stay;
+// its tangent stays until the points are taken whole). They are listed in m.moves and a new geomVersion follows, so
+// renderPass sends them on its next picture without Hydra syncing the prim (rt_move_mesh_verts), and the engine writes them
+// where the mesh lies; arrays still held here take them too. Caller holds RtScene::lock.
+// False, nothing written: the mesh has no row table (curves; one let go before it was ever edited), its point count is not
+// `rows`, its normals weren't authored, a span or the arrays don't fit, or no picture took the last steps' rows.
 bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t spanCount, GfVec3f const *points,
-                     GfVec3f const *normals, size_t rowCount);
+                     GfVec3f const *normals, size_t rowCount, GfVec2f const *uvs = nullptr);
 
 // Corners of different points that the weld joined, because they lay together and shared a normal, take vertices of their
 // own: a mesh the engine bends opens there as its points do. A new geomVersion when any did (the mesh is sent again).
@@ -267,8 +271,16 @@ bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t s
 void RtUnweldPoints(RtMeshData &m);
 
 // The arrays of a mesh the engine has now are let go (RtMeshData::gone); `keepPoints`: but for `vertexPoint`, which a rig
-// bends it by. Caller holds RtScene::lock.
-void RtLetGoTriangles(RtMeshData &m, bool keepPoints);
+// bends it by and an edit writes its points by. Caller holds RtScene::lock.
+// `to`: the vertices and triangles go there, where they lie, instead of being freed.
+struct RtGivenMesh;
+void RtLetGoTriangles(RtMeshData &m, bool keepPoints, RtGivenMesh *to = nullptr);
+
+// The arrays of a mesh given to the engine (rt_set_mesh `given`).
+struct RtGivenMesh {
+    std::vector<RtGpuVertex> vertices;
+    std::vector<uint32_t> indices;
+};
 
 struct RtMeshData {
     // Welded, indexed vertices (mesh.cpp): one per distinct (position, normal, uv, uv1, tangent, colour),
@@ -286,11 +298,11 @@ struct RtMeshData {
     // The number of what was sent (mesh.cpp GeomNumber): synced again the same, it keeps its geomVersion, and an engine that
     // has it is sent nothing.
     uint64_t goneNumber = 0;
-    // It is sculpted, or its points move: its arrays stay, the next step is written into them
+    // It is edited, or its points move: `vertexPoint` and `joined` stay when the arrays go, for the next step's points
     bool keep = false;
     // Its control cage (subdivCage) went too: a render that dices for its camera has the prim synced again before it starts
     bool goneCage = false;
-    // The engine drags its points (RtScene::grabs), or did: its arrays stay, the let-go is written into them (MovePoints)
+    // The engine drags its points (RtScene::grabs), or did: the let-go's points are taken (MovePoints), a rig or not
     bool dragged = false;
     // The stage's points moved while the engine bent it (something had its pose written there to read it): not taken, a rig
     // starts from its own. Once no rig bends it the prim is synced again (HdRostrumRTRenderPass::_Sync)
@@ -311,17 +323,24 @@ struct RtMeshData {
     // entry of `indices`, kept only where the weld joined corners of different points (else empty).
     bool normalByPoint = false;
     std::vector<uint32_t> indexPoint;
+    // ... and of a mesh whose arrays went: the pairs of different points that share a vertex (another's, the vertex's own)
+    std::vector<std::pair<uint32_t, uint32_t>> joined;
     size_t pointCount = 0;
     bool normalsAuthored = false;
     bool normalsFlipped = false;
     std::vector<uint32_t> rowStart, rowVerts;
-    // The welded vertices RtWriteMeshRows changed since geomVersion `rowsBase` (0 = no list: none written since the
-    // last full Sync), in write order with repeats; `rowsAll` = more than `vertices.size()` entries, so every vertex
-    // counts as changed. renderPass patches the entries past what it uploaded (rt_update_mesh_verts) instead of
-    // sending the mesh whole. Kept across a DirtyExtent-only Sync (reuseGeom), dropped by a full one.
-    std::vector<uint32_t> rowsDirty;
-    uint32_t rowsBase = 0;
-    bool rowsAll = false;
+    // Points moved since geomVersion `base` (0: none), oldest first: what an engine that holds that version is sent to hold
+    // this one (rt_move_mesh_verts). Gone once a picture has sent them; an engine with another version has the mesh whole.
+    struct Moves {
+        struct Step {
+            std::vector<uint32_t> at;     // the welded vertices, each once; empty: every one, in order
+            std::vector<uint32_t> words;  // x, y, z, RtGpuVertex::normalOct, and with `uvs` u, v, a vertex
+            bool uvs = false;
+        };
+        uint32_t base = 0;
+        std::vector<Step> steps;
+        void Clear() { base = 0, std::vector<Step>().swap(steps); }
+    } moves;
     // The secondary UVs (`st1` / `uv1` / `UVMap.001`), parallel to `vertices` where any are authored (hasUv1), else empty:
     // renderPass sends them (rt_set_mesh_uv1).
     bool hasUv1 = false;
@@ -367,6 +386,7 @@ struct RtMeshData {
     std::vector<GfVec3f> vertexVelocities;
     std::vector<GfVec3f> vertexAccelerations;
     SdfPath material;
+    SdfPath origin;  // the prim on the stage (HdPrimOriginSchema): a prototype's or a part's is not its key here
     GfVec3f displayColor{0.6f, 0.6f, 0.6f};
     bool visible = true;
     // T-21: Hydra's render tag is `guide` (USD purpose guide: a decal's projection cage, a sim's bounds, a handle).
@@ -401,6 +421,8 @@ struct RtMeshData {
     // on the card, packed: a groom of a million strands is half a gigabyte of them. `strands` says what they were;
     // an engine that hasn't got them has the prim synced again (HdRostrumRTRenderPass::_Sync).
     mutable std::shared_ptr<RtCurveSegments const> curveSegments;
+    // The same strands in the engine's own rows (rt_pack_curves), where they were made while the project opened; gone with them
+    mutable std::shared_ptr<void const> packedStrands;
     RtStrands strands;
     // The geomVersion since which only the strands' points changed (0: none since the last full Sync): an engine that
     // holds that version, or a later one, is sent `curveSegments` alone.
@@ -519,6 +541,17 @@ struct RtMaterialData {
     float displacementProcScale = 4.0f;
     float displacementProcDetail = 4.0f;
     float displacementProcRoughness = 0.5f;
+    // Blender's Vector Displacement: `displacementTex`'s R G B, or `displacementVector` where no picture is wired, less
+    // Midlevel and times Scale, is the point's own move
+    enum class Move : uint8_t { AlongNormal, Tangent, Object, World } displacementMove = Move::AlongNormal;
+    GfVec3f displacementVector{0.0f, 0.0f, 0.0f};
+    bool displacementSrgb = false;  // its picture's 8 and 16 bit values are sRGB
+    // A true displacement (not a bump), with something to move by
+    bool Displaces() const
+    {
+        if (displacementMethod < 2 || std::abs(displacementScale) <= 1e-6f) return false;
+        return !displacementTex.empty() || displacementProcKind != 0 || displacementMove != Move::AlongNormal;
+    }
 
     // Wave 8 (ATELIER #7): the material's volume terminal (cycles_principled_volume / cycles_volume_scatter /
     // cycles_volume_absorption, Cycles' defaults). renderPass turns the world bounds of every visible mesh using it
@@ -601,14 +634,34 @@ struct RtGrab {
     bool refused = false;      // the engine can't: the core moves the points
 };
 
+// The secondary UV sets Rostrum reads, in order (USD `st1`, glTF-style `uv1`, Blender's second UV map).
+inline constexpr char const *kSecondaryUvNames[] = {"st1", "uv1", "UVMap.001", "st_1"};
+
+// What a mesh wears a corner going with a drag's amount, slid by the engine itself (core worn_slide.h, `rostrum:rt:slide`).
+struct RtSlide {
+    uint64_t key = 0;
+    size_t corners = 0;        // the prim's points
+    std::vector<TfToken> names;
+    VtUIntArray rows;          // the corners that go
+    VtVec4fArray values;       // for each name, each row's value at the press and what a unit of the amount adds
+    float along = 0;           // the drag's amount
+    uint32_t version = 0;
+    bool refused = false;      // the engine can't: the core writes them on the stage
+};
+
 struct RtScene {
     std::mutex lock;
+    std::map<SdfPath, RtSlide> slides;
     std::map<SdfPath, RtGrab> grabs;
     std::map<SdfPath, RtRide> rides;
     std::map<SdfPath, RtRig> rigs;
     std::map<SdfPath, RtMeshData> meshes;
     std::map<SdfPath, RtMaterialData> materials;
     std::map<SdfPath, RtLightData> lights;
+    // Solid's colours by the prim's path on the stage (rostrum:rt:solid, core requests.cpp view_colour): drawn instead of
+    // displayColor while they are here. No part of a mesh: they come and go without one being synced.
+    std::unordered_map<SdfPath, GfVec3f, SdfPath::Hash> solid;
+    uint32_t solidVersion = 0;
     uint32_t materialsVersion = 1;
     uint32_t lightsVersion = 1;
     // the stage's metersPerUnit (renderer setting rostrum:rt:meters_per_unit, core hydra.cpp sync_rt_media): a

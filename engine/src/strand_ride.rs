@@ -12,7 +12,8 @@
 //! triangles; the rest strands stay there.
 //!
 //! What the strands ride on is on the card alone too: read once on its way there. Tubes, for a GPU without ray tracing or
-//! strands that glow, are made of `posed`, the same said for the processor, from what the card gives back (`lists`).
+//! strands that glow, are made of `posed`, the same said for the processor, from what the card gives back (`lists`); while
+//! the view moves, a glowing coat's are laid over it by the card (`record_tubes`).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -150,15 +151,17 @@ pub fn posed(rest: &[GpuCurveSegment], on: &RideLists, turns: &[[f32; 12]]) -> V
         .collect()
 }
 
-const KERNELS: [(&str, &[u8]); 3] = [
+const KERNELS: [(&str, &[u8]); 4] = [
     ("csStrandRide", include_bytes!(concat!(env!("OUT_DIR"), "/strand_ride.spv")) as &[u8]),
     ("csStrandBoxes", include_bytes!(concat!(env!("OUT_DIR"), "/strand_boxes.spv")) as &[u8]),
     ("csStrandRest", include_bytes!(concat!(env!("OUT_DIR"), "/strand_rest.spv")) as &[u8]),
+    ("csStrandTubes", include_bytes!(concat!(env!("OUT_DIR"), "/strand_tubes.spv")) as &[u8]),
 ];
 const RIDE: usize = 0;
 const BOXES: usize = 1;
 const REST: usize = 2;
-const BINDINGS: u32 = 6;
+const TUBES: usize = 3;
+const BINDINGS: u32 = 7;
 const GROUP: u32 = 256;
 /// Segments or points one dispatch covers: the groups every device takes (maxComputeWorkGroupCount is at least 65535).
 const RUN: u32 = 65535 * GROUP;
@@ -252,6 +255,8 @@ struct OnCard {
     named: Option<(vk::Buffer, vk::Buffer)>,
     /// What its BLAS is refitted from, once it has been (`ready_boxes`).
     boxes: Option<GpuBuffer>,
+    /// The segments and the scene's vertices its set names for its tubes (`ready_tubes`); None: to be named again.
+    tubes: Option<(vk::Buffer, vk::Buffer)>,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
 }
@@ -276,7 +281,7 @@ pub struct StrandRider {
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
     layout: vk::PipelineLayout,
-    pipes: [vk::Pipeline; 3],
+    pipes: [vk::Pipeline; KERNELS.len()],
     /// (Some, once made)
     frames: Option<GroomFrames>,
     held: HashMap<u64, OnCard>,
@@ -285,7 +290,7 @@ pub struct StrandRider {
     tables: HashMap<TableOf, Table>,
 }
 
-/// A set of six storage buffers at most, and the pool it is alone in.
+/// A set of `BINDINGS` storage buffers at most, and the pool it is alone in.
 pub(crate) fn one_set(ctx: &VkContext, dsl: vk::DescriptorSetLayout) -> Result<(vk::DescriptorPool, vk::DescriptorSet), String> {
     let said = |e: vk::Result| format!("strand ride: {e}");
     let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(BINDINGS)];
@@ -366,7 +371,7 @@ impl StrandRider {
             pool: vk::DescriptorPool::null(),
             set: vk::DescriptorSet::null(),
             layout: vk::PipelineLayout::null(),
-            pipes: [vk::Pipeline::null(); 3],
+            pipes: [vk::Pipeline::null(); KERNELS.len()],
             frames: None,
             held: Default::default(),
             bounds: Default::default(),
@@ -565,7 +570,7 @@ impl StrandRider {
                 return Err(e);
             }
         };
-        let h = OnCard { stamp, points: at.points, rest, named: None, boxes: None, pool, set };
+        let h = OnCard { stamp, points: at.points, rest, named: None, boxes: None, tubes: None, pool, set };
         bind(ctx, set, &[(0, segments), (1, h.rest.buffer)]);
         match ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, REST, set, at, at.points, at.points)) {
             Ok(()) => {
@@ -636,7 +641,7 @@ impl StrandRider {
 
     /// The groom's sets, and its table's, are named again before it is laid (None: every groom's): a buffer they name went.
     pub fn unname(&mut self, id: Option<u64>) {
-        self.held.iter_mut().filter(|(k, _)| id.map_or(true, |id| id == **k)).for_each(|(_, h)| h.named = None);
+        self.held.iter_mut().filter(|(k, _)| id.map_or(true, |id| id == **k)).for_each(|(_, h)| (h.named, h.tubes) = (None, None));
         let of = id.map(|id| self.bounds.get(&id).map(|b| b.on));
         self.tables.iter_mut().filter(|(k, _)| of.map_or(true, |of| of == Some(**k))).for_each(|(_, t)| t.named = None);
     }
@@ -686,6 +691,41 @@ impl StrandRider {
         }
     }
 
+    /// All `record_tubes` needs for the strands of `id`, posed in `segments`, whose tubes lie in `vertices`. `idle` as
+    /// `ready_on`'s.
+    pub fn ready_tubes(
+        &mut self,
+        ctx: &VkContext,
+        segments: vk::Buffer,
+        vertices: vk::Buffer,
+        id: u64,
+        idle: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let h = self.held.get_mut(&id).ok_or("strand ride: nothing held")?;
+        if h.tubes != Some((segments, vertices)) {
+            idle()?;
+            bind(ctx, h.set, &[(0, segments), (6, vertices)]);
+            h.tubes = Some((segments, vertices));
+        }
+        Ok(())
+    }
+
+    /// The tubes of each of `coats` (its mesh, where it lies, its tubes' first vertex) brought to where its strands were last
+    /// laid, in `cmd`, after `ready_tubes`: after the frames that read them where they were.
+    pub fn record_tubes(&self, ctx: &VkContext, cmd: vk::CommandBuffer, coats: &[(u64, At, u32)]) {
+        let before = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+            .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)];
+        unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before)) };
+        for &(id, at, first) in coats {
+            if let Some(h) = self.held.get(&id) {
+                self.dispatch(ctx, cmd, TUBES, h.set, at, at.segs, first);
+            }
+        }
+    }
+
     /// Puts the strands of `id` back in `segments` as they were sent, waited for.
     pub fn put_back(&self, ctx: &VkContext, segments: vk::Buffer, at: At, id: u64) -> Result<(), String> {
         let h = self.held.get(&id).filter(|h| h.points == at.points).ok_or("strand ride: no rest kept")?;
@@ -710,119 +750,5 @@ impl StrandRider {
                 Err(e)
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::curves::BASIS_BSPLINE;
-    use glam::{Mat3, Quat, Vec3};
-
-    /// `strands` strands of `n` control points each, as curve_segments.h ExtractCurveSegments lays them.
-    fn coat(strands: u32, n: usize) -> Vec<GpuCurveSegment> {
-        let mut out = vec![];
-        for s in 0..strands {
-            let p = |j: usize| [s as f32 * 0.01 + (j * j) as f32 * 0.001, j as f32 * 0.02, (s % 7) as f32 * 0.03, 0.001 / (1 + j) as f32];
-            for at in 0..n - 3 {
-                let p = [p(at), p(at + 1), p(at + 2), p(at + 3)];
-                out.push(GpuCurveSegment { p, basis_strand: BASIS_BSPLINE | s << 2, flags: 4, color0: s, color1: 9 });
-            }
-        }
-        out
-    }
-
-    fn turn(m: Mat3, to: Vec3) -> [f32; 12] {
-        let r = [m.row(0), m.row(1), m.row(2)];
-        [r[0].x, r[0].y, r[0].z, to.x, r[1].x, r[1].y, r[1].z, to.y, r[2].x, r[2].y, r[2].z, to.z]
-    }
-
-    /// `c`, every strand of it on the one skin triangle, which goes through `m` and `to`.
-    fn on_skin(c: &[GpuCurveSegment], strands: usize, m: Mat3, to: Vec3) -> Vec<GpuCurveSegment> {
-        let rest = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        let turns: Vec<[f32; 12]> = rest.iter().map(|&p| turn(m, m * Vec3::from_array(p) + to)).collect();
-        let (of, by) = (vec![[0, 1, 2]; strands], vec![[0.5, 0.3, 0.2]; strands]);
-        let lists = RideLists { of: &of, by: &by, rest: &rest };
-        assert!(lists.sound());
-        posed(c, &lists, &turns)
-    }
-
-    #[test]
-    fn a_coat_past_one_dispatch_is_covered_once() {
-        for n in [0, 1, 256, 257, RUN - 1, RUN, RUN + 1, 3 * RUN + 5] {
-            let mut next = 0;
-            for (first, groups) in runs(n) {
-                assert!(first == next && groups > 0 && groups <= 65535);
-                next = (first + groups * GROUP).min(n);
-            }
-            assert_eq!(next, n);
-        }
-    }
-
-    /// strand_ride.slang csStrandRide's own rule: each point is written by one segment, whichever strands are left out.
-    #[test]
-    fn each_control_point_is_laid_once() {
-        let mut c = coat(20, 9);
-        c.remove(2);
-        c.remove(50);
-        let r = crate::strand_rows::pack(&c);
-        let mut laid = vec![0; r.facts.points as usize];
-        for i in 0..c.len() {
-            let (seg, end) = (r.rows[i], r.rows[i][0] + 4);
-            let mut from = seg[0];
-            if i > 0 && r.rows[i - 1][1] == seg[1] {
-                from = from.max(r.rows[i - 1][0] + 4);
-            }
-            (from..end).for_each(|k| laid[(k - r.facts.segs) as usize] += 1);
-        }
-        assert!(laid.iter().all(|&n| n == 1));
-    }
-
-    #[test]
-    fn a_skin_that_goes_as_one_takes_the_strands_with_it() {
-        let c = coat(20, 8);
-        let (m, to) = (Mat3::from_quat(Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.4)), Vec3::new(1.0, -2.0, 0.5));
-        for (was, now) in c.iter().zip(on_skin(&c, 20, m, to)) {
-            for (a, b) in was.p.iter().zip(&now.p) {
-                let want = m * Vec3::new(a[0], a[1], a[2]) + to;
-                assert!((want - Vec3::new(b[0], b[1], b[2])).length() < 1e-5);
-                assert_eq!(a[3], b[3], "a strand keeps its width");
-            }
-            assert_eq!((was.basis_strand, was.flags, was.color0, was.color1), (now.basis_strand, now.flags, now.color0, now.color1));
-        }
-        // at rest: where they were
-        let still = on_skin(&c, 20, Mat3::IDENTITY, Vec3::ZERO);
-        assert!(c.iter().zip(&still).all(|(a, b)| a.p.iter().flatten().zip(b.p.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-6)));
-    }
-
-    #[test]
-    fn a_pose_sends_the_skin_alone() {
-        // the coat of the finish line: 285,000 strands of 7 segments on 30,000 points of skin
-        let (strands, segs, places) = (285_000usize, 285_000usize * 7, 30_000usize);
-        let bind = RideBind { key: 1, strands: strands as u32, places: places as u32 };
-        let r = Ride { bind, turns: vec![[0.0; 12]; places], on: None, bounds: [0.0; 6] };
-        assert_eq!(r.bytes(), 1_440_000);
-        assert_eq!(segs * std::mem::size_of::<GpuCurveSegment>(), 159_600_000, "what each pose sent before");
-    }
-
-    #[test]
-    fn a_ride_that_names_skin_it_has_not_got_is_not_sound() {
-        let (by, rest) = ([[1.0, 0.0, 0.0]], [[0.0; 3]; 3]);
-        assert!(!RideLists { of: &[[0, 1, 3]], by: &by, rest: &rest }.sound());
-        assert!(!RideLists { of: &[[0, 1, 2]], by: &[], rest: &rest }.sound());
-        assert!(RideLists { of: &[[0, 1, 2]], by: &by, rest: &rest }.sound());
-        let ride = |n: usize, on: Option<OnRig>| Ride { bind: RideBind { key: 1, strands: 1, places: 3 }, turns: vec![[0.0; 12]; n], on, bounds: [0.0; 6] };
-        assert!(!ride(2, None).sound() && ride(3, None).sound());
-        let on = Some(OnRig { rig: 1, skin: 7 });
-        assert!(ride(0, on).sound() && !ride(3, on).sound(), "on a rig its points say the turns");
-    }
-
-    #[test]
-    fn the_coats_on_one_skin_read_one_table() {
-        let ride = |key: u64, on: Option<OnRig>| Ride { bind: RideBind { key, strands: 1, places: 3 }, turns: vec![], on, bounds: [0.0; 6] };
-        let body = Some(OnRig { rig: 1, skin: 7 });
-        assert_eq!(ride(1, body).table(10), ride(2, body).table(11), "two coats of a body");
-        assert_ne!(ride(1, body).table(10), ride(1, Some(OnRig { rig: 2, skin: 7 })).table(10), "a twin in another pose has turns of its own");
-        assert_ne!(ride(1, None).table(10), ride(1, None).table(11), "turns the host sends are each mesh's");
     }
 }

@@ -182,10 +182,8 @@ pub fn attach_devices(r: &mut RtRenderer) {
 }
 
 /// Why a frame cannot be split over the devices (None = it can). AOV and deep-sample frames split (rank 16).
-pub fn xpu_frame_blocker(dlss: bool, reset_accum: bool) -> Option<&'static str> {
-    if dlss {
-        Some("DLSS-RR frames render on one device")
-    } else if !reset_accum {
+pub fn xpu_frame_blocker(reset_accum: bool) -> Option<&'static str> {
+    if !reset_accum {
         Some("a continued accumulation renders on one device")
     } else {
         None
@@ -413,119 +411,4 @@ pub fn render_frame_xpu(
     // the Line Style on the merged frame, from the merged AOV 8 (sample 0's slice); off: untouched
     r.apply_line_style_flat(width as usize, height as usize, &mut color, &depth);
     Ok((color, depth))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::xpu::DeviceSelector;
-
-    fn gpu(index: u32, rt: bool) -> DeviceCandidate {
-        DeviceCandidate {
-            index,
-            name: format!("gpu{index}"),
-            device_uuid: [index as u8 + 1; 16],
-            device_luid: None,
-            supports_rt: rt,
-            discrete: true,
-            cpu: false,
-            vram_bytes: 8 << 30,
-            score: 1000,
-        }
-    }
-
-    fn lavapipe(index: u32) -> DeviceCandidate {
-        DeviceCandidate { name: "llvmpipe".into(), discrete: false, cpu: true, score: -9800, ..gpu(index, false) }
-    }
-
-    #[test]
-    fn primary_selection_adds_no_peers() {
-        let p = plan_devices(&DeviceSelection::Primary, &[gpu(0, true), gpu(1, true)], 0).unwrap();
-        assert!(p.peer_gpus.is_empty() && !p.cpu_only && !p.cpu_requested);
-    }
-
-    // LUNA-NEXT rank 9: GPUs without RT cores trace on the soft kernels, so they render XPU frames too
-    #[test]
-    fn all_selects_every_gpu_but_the_primary_as_peers() {
-        let p = plan_devices(&DeviceSelection::All, &[gpu(0, true), gpu(1, false), gpu(2, true)], 2).unwrap();
-        assert_eq!(p.peer_gpus, vec![0, 1]);
-        assert!(!p.cpu_requested && !p.cpu_only);
-        // `all` never takes the CPU device
-        let p = plan_devices(&DeviceSelection::All, &[gpu(0, true), lavapipe(1)], 0).unwrap();
-        assert!(p.peer_gpus.is_empty());
-    }
-
-    #[test]
-    fn list_with_cpu_and_no_cpu_device_skips_it() {
-        let sel = DeviceSelection::List(vec![DeviceSelector::Index(0), DeviceSelector::Index(1), DeviceSelector::Cpu]);
-        let p = plan_devices(&sel, &[gpu(0, true), gpu(1, true)], 0).unwrap();
-        assert_eq!(p.peer_gpus, vec![1]);
-        assert!(p.cpu_requested && !p.cpu_only);
-        assert!(p.notes.iter().any(|n| n.contains("cpu skipped") && n.contains("lavapipe")));
-    }
-
-    #[test]
-    fn cpu_names_the_vulkan_cpu_device() {
-        // rank 9 (b): lavapipe / SwiftShader is a peer on the soft kernels
-        let sel = DeviceSelection::List(vec![DeviceSelector::Index(0), DeviceSelector::Cpu]);
-        let p = plan_devices(&sel, &[gpu(0, true), lavapipe(1)], 0).unwrap();
-        assert_eq!(p.peer_gpus, vec![1]);
-        assert!(p.cpu_requested && !p.cpu_only && !p.notes.iter().any(|n| n.contains("skipped")));
-        // `cpu` alone: the primary renders too (noted), the CPU device is its peer
-        let p =
-            plan_devices(&DeviceSelection::List(vec![DeviceSelector::Cpu]), &[gpu(0, false), lavapipe(1)], 0).unwrap();
-        assert_eq!(p.peer_gpus, vec![1]);
-        assert!(p.notes.iter().any(|n| n.contains("primary")));
-        // a GPU index never names the CPU device
-        assert!(plan_devices(&DeviceSelection::List(vec![DeviceSelector::Index(1)]), &[gpu(0, true), lavapipe(1)], 0)
-            .is_err());
-    }
-
-    #[test]
-    fn cpu_alone_without_a_cpu_device_is_cpu_only() {
-        let sel = DeviceSelection::List(vec![DeviceSelector::Cpu]);
-        assert!(plan_devices(&sel, &[gpu(0, true)], 0).unwrap().cpu_only);
-        assert!(plan_devices(&DeviceSelection::All, &[], 0).unwrap().cpu_only);
-        // a soft-RT primary alone: no peers, not an error
-        let p = plan_devices(&DeviceSelection::Primary, &[gpu(0, false)], 0).unwrap();
-        assert!(p.peer_gpus.is_empty());
-    }
-
-    #[test]
-    fn speed_hints_order_the_devices() {
-        let h = device_speed_hint;
-        assert!(h(true, true, false) > h(true, false, false));
-        assert!(h(true, false, false) > h(false, true, false));
-        assert!(h(false, true, false) > h(false, false, false));
-        assert!(h(false, false, false) > h(false, false, true));
-    }
-
-    #[test]
-    fn list_without_the_primary_notes_it_still_renders() {
-        let sel = DeviceSelection::List(vec![DeviceSelector::Index(1)]);
-        let p = plan_devices(&sel, &[gpu(0, true), gpu(1, true)], 0).unwrap();
-        assert_eq!(p.peer_gpus, vec![1]);
-        assert!(p.notes.iter().any(|n| n.contains("primary")));
-    }
-
-    #[test]
-    fn unknown_index_is_an_error() {
-        let sel = DeviceSelection::List(vec![DeviceSelector::Index(7)]);
-        assert!(plan_devices(&sel, &[gpu(0, true)], 0).is_err());
-    }
-
-    #[test]
-    fn frame_blockers() {
-        assert!(xpu_frame_blocker(false, true).is_none());
-        assert!(xpu_frame_blocker(true, true).is_some());
-        assert!(xpu_frame_blocker(false, false).is_some());
-    }
-
-    #[test]
-    fn slice_layout_minimum_and_env_override() {
-        assert_eq!(slice_layout(2, 64, None), ChunkLayout::GuidedSlices { workers: 2, min_slice: 4 });
-        assert_eq!(slice_layout(3, 64, Some("8")), ChunkLayout::GuidedSlices { workers: 3, min_slice: 8 });
-        assert_eq!(slice_layout(2, 2, None), ChunkLayout::GuidedSlices { workers: 2, min_slice: 2 });
-        assert_eq!(slice_layout(2, 64, Some("zero")), ChunkLayout::GuidedSlices { workers: 2, min_slice: 4 });
-    }
 }

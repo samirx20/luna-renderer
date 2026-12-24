@@ -20,13 +20,6 @@ static const uint SH_NORMALS = 4u;   // gEnds has normals
 [[vk::binding(1, 0)]] RWStructuredBuffer<uint> gOwn;   // its own place and packed normal
 [[vk::binding(2, 0)]] RWStructuredBuffer<uint> gVerts; // Luna's vertex buffer as words, VERT_WORDS a vertex
 
-// vert_pack.slang octEncode's way back
-float3 octDecode(uint bits) {
-    float x = max(-1.0, float(int(bits << 16) >> 16) / 32767.0), y = max(-1.0, float(int(bits) >> 16) / 32767.0);
-    float z = 1.0 - abs(x) - abs(y), t = max(-z, 0.0);
-    return normalize(float3(x + (x >= 0.0 ? -t : t), y + (y >= 0.0 ? -t : t), z));
-}
-
 float3 placeAt(uint e) { return float3(asfloat(gEnds[e]), asfloat(gEnds[e + 1u]), asfloat(gEnds[e + 2u])); }
 
 [shader("compute")]

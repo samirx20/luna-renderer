@@ -224,7 +224,7 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("rt_bench"));
     std::fs::create_dir_all(&out_dir).expect("could not make the output folder");
-    let mut r = RtRenderer::new(false).expect("RtRenderer::new failed");
+    let mut r = RtRenderer::new(false, true).expect("RtRenderer::new failed");
     println!("Rostrum Fast RT GPU: {}", r.ctx.device_name);
     run_white_furnace(&mut r).expect("white furnace failed");
     run_cornell_bench(&mut r, &out_dir).expect("cornell bench failed");

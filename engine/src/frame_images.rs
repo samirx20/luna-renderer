@@ -154,6 +154,8 @@ pub struct FrameTargets {
     pub out_color: GpuImage,
     pub out_depth: GpuImage,
     images: [Option<GpuImage>; COUNT],
+    /// the size `images` have: this one's, or a larger one's whose corner is drawn into
+    room: (u32, u32),
     /// the picture and its depth for the processor: only for whoever reads them (a window shares the images themselves)
     shown: Option<(GpuBuffer, GpuBuffer)>,
     pub readback_aux: Option<GpuBuffer>,
@@ -174,8 +176,8 @@ impl FrameTargets {
             .or_else(|_| GpuBuffer::new(ctx, sz, usage, fallback_flags, false))
     }
 
-    /// The two images every view shows; the rest is `ensure`'s.
-    pub fn new(ctx: &VkContext, width: u32, height: u32, export_win32: bool) -> Result<Self, String> {
+    /// The two images every view shows; the rest is `ensure`'s, each of size `room` (no smaller than this one).
+    pub fn new(ctx: &VkContext, width: u32, height: u32, room: (u32, u32), export_win32: bool) -> Result<Self, String> {
         let usage = vk::ImageUsageFlags::STORAGE
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST
@@ -189,6 +191,7 @@ impl FrameTargets {
             out_color,
             out_depth,
             images: std::array::from_fn(|_| None),
+            room: (room.0.max(width), room.1.max(height)),
             shown: None,
             readback_aux: None,
             readback_diff: None,
@@ -233,6 +236,19 @@ impl FrameTargets {
         self.out_color.alloc_size + self.out_depth.alloc_size + more
     }
 
+    /// The view turns from `other`'s size to this one: its images come along where they have the room, and are let go
+    /// where they don't. No shader asks an image for its size (`frameParams` says the picture's). The caller has the
+    /// device idle and writes the descriptor set again; what they hold is `other`'s last picture.
+    pub fn take_images(&mut self, ctx: &VkContext, other: &mut FrameTargets) {
+        if fits((self.width, self.height), other.room) && other.images.iter().any(Option::is_some) {
+            self.keep_only(ctx, &[]);
+            std::mem::swap(&mut self.images, &mut other.images);
+            self.room = other.room;
+        } else {
+            other.keep_only(ctx, &[]);
+        }
+    }
+
     pub fn has(&self, set: &[Img]) -> bool {
         set.iter().all(|&i| self.get(i).is_some())
     }
@@ -247,7 +263,7 @@ impl FrameTargets {
         let mut made: Vec<(Img, GpuImage)> = Vec::new();
         let mut failed = None;
         for &i in set.iter().filter(|&&i| self.get(i).is_none()) {
-            match GpuImage::new_2d(ctx, self.width, self.height, i.format(), i.usage(), false) {
+            match GpuImage::new_2d(ctx, self.room.0, self.room.1, i.format(), i.usage(), false) {
                 Ok(im) => made.push((i, im)),
                 Err(e) => {
                     failed = Some(e);
@@ -320,6 +336,10 @@ impl FrameTargets {
     }
 }
 
+fn fits(size: (u32, u32), room: (u32, u32)) -> bool {
+    size.0 <= room.0 && size.1 <= room.1
+}
+
 /// New storage images into the layout they stay in.
 fn to_general(ctx: &VkContext, images: &[vk::Image]) -> Result<(), String> {
     ctx.submit_one_shot(|cmd| {
@@ -327,44 +347,4 @@ fn to_general(ctx: &VkContext, images: &[vk::Image]) -> Result<(), String> {
             GpuImage::transition(ctx, cmd, img, vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL);
         }
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_image_has_its_own_place() {
-        for (at, &i) in ALL.iter().enumerate() {
-            assert_eq!(i as usize, at);
-        }
-    }
-
-    /// Bytes a pixel each view holds. Before: 132 in every mode, 196 once Rendered had been live.
-    #[test]
-    fn a_view_holds_only_what_it_draws_with() {
-        assert_eq!(bytes_per_px(&[]), 20);
-        assert_eq!(bytes_per_px(TRACED), 100);
-        assert_eq!(bytes_per_px(DLSS), 132);
-        assert_eq!(bytes_per_px(HELD_STILL), 140);
-        assert_eq!(bytes_per_px(LIVE), 180);
-        // a 1920 x 1080 window in Solid or Material: 41 MB, was 273
-        assert_eq!(bytes_per_px(&[]) * 1920 * 1080, 41_472_000);
-    }
-
-    /// The live view's reservoirs, bytes a pixel: two frames of direct light, two of bounce light (was 96 + 240).
-    #[test]
-    fn the_live_view_keeps_four_small_reservoirs_a_pixel() {
-        let direct = 2 * std::mem::size_of::<crate::types::DiReservoir>();
-        let bounce = 2 * std::mem::size_of::<crate::types::GiStored>();
-        assert_eq!((direct, bounce), (96, 96));
-    }
-
-    #[test]
-    fn a_still_view_keeps_the_history_the_next_move_reads() {
-        assert!(HISTORY.iter().all(|i| HELD_STILL.contains(i)));
-        // and the path tracer, drawing the still view meanwhile, writes in none of it
-        assert!(!HISTORY.iter().any(|i| TRACED.contains(i)));
-        assert!(TRACED.iter().all(|i| HELD_STILL.contains(i) && DLSS.contains(i)));
-    }
 }

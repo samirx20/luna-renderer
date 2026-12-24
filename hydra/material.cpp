@@ -114,6 +114,16 @@ std::string FindTexture(HdMaterialNetwork const &net, SdfPath const &nodePath, c
     return "";
 }
 
+// The picture an image node reads (its own file), or none
+std::string FindFile(HdMaterialNode const &n)
+{
+    for (auto const &[k, v] : n.parameters) {
+        std::string const key = Lower(k.GetString());
+        if (key == "filename" || key == "file") return AssetPath(v);
+    }
+    return "";
+}
+
 struct NodeParams {
     std::map<TfToken, VtValue> const &p;
 
@@ -777,7 +787,25 @@ enum : uint32_t {
     SVM_BUMP_HEIGHT = 27,
     SVM_BEVEL = 28,
     SVM_ATTRIBUTE = 29,
+    // svm_more.slang
+    SVM_SPACE = 30,
+    SVM_RAY = 31,
+    SVM_ROTATE = 32,
+    SVM_CURVES = 33,
+    SVM_MAGIC_TEX = 34,
+    SVM_RADIAL_TILE = 35,
+    SVM_GABOR_TEX = 36,
+    SVM_WIREFRAME = 37,
+    SVM_RAYCAST = 38,
 };
+
+// An operation's number in svm.slang / svm_more.slang, by Cycles' name; `none` for a name it has not.
+uint32_t OpNumber(std::initializer_list<std::pair<char const *, uint32_t>> table, std::string const &op, uint32_t none)
+{
+    for (auto const &[name, number] : table)
+        if (op == name) return number;
+    return none;
+}
 
 struct SvmCompiler {
     // Registers are virtual while compiling (one per value, never reused) and mapped onto the shader's 48 by
@@ -1091,11 +1119,189 @@ struct SvmCompiler {
         TargetNodes().push_back(ins);
     }
 
+    // An Attribute step: any primvar sent with the mesh (or a strand's own data) by its name; `sub` 0 its colour, 1 its
+    // value, 2 its alpha.
+    Reg EmitAttribute(std::string const &name, uint32_t sub)
+    {
+        uint64_t h = 0xcbf29ce484222325ULL;
+        for (unsigned char ch : name) {
+            h ^= uint64_t(ch);
+            h *= 0x0100000001b3ULL;
+        }
+        uint32_t const hashLo = uint32_t(h);
+        uint32_t const hashHi = uint32_t(h >> 32);
+        bool const isFallbackColor = (name == "displayColor" || name == "rostrumColor" || name == "Col" || name == "color");
+        float hashHiF = 0.0f;
+        std::memcpy(&hashHiF, &hashHi, 4);
+        Reg d = AllocReg();
+        Emit(SVM_ATTRIBUTE, d, kNoReg, PackRegs(kNoReg), PackAux(sub, hashLo), GfVec4f(hashHiF, isFallbackColor ? 1.0f : 0.0f, 0.0f, 0.0f),
+             GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
+        return d;
+    }
+
     Reg CompileNodeOutput(HdMaterialNode const &n, std::string const &outSock, bool srgb, int depth)
     {
         std::string id = Lower(n.identifier.GetString());
         std::map<TfToken, VtValue> const settled = SettledParams(net, n);
         NodeParams p{settled};
+
+        // the steps of svm_more.slang; an input no wire feeds goes with the step as its own number
+        if (id == "cycles_vector_transform") {
+            auto const space = [&](char const *name, char const *unset) {
+                std::string const s = Lower(p.String(name, unset));
+                return s == "object" ? 1u : s == "camera" ? 2u : 0u;
+            };
+            std::string const kind = Lower(p.String("transform_type", "vector"));
+            uint32_t const sub = (kind == "point" ? 0u : kind == "normal" ? 2u : 1u) | (space("convert_from", "world") << 2) |
+                                 (space("convert_to", "object") << 4);
+            Reg rV = kNoReg;
+            GfVec3f const v = InputColor(n, {"vector"}, GfVec3f(0), false, rV, depth);
+            Reg d = AllocReg();
+            Emit(SVM_SPACE, d, kNoReg, PackRegs(rV), PackAux(sub), GfVec4f(v[0], v[1], v[2], 0.0f));
+            return d;
+        }
+        if (id.find("texture_coordinate") != std::string::npos && outSock == "camera") {
+            Reg const at = AllocReg(), d = AllocReg();
+            Emit(SVM_TEX_COORD, at, kNoReg, PackRegs(kNoReg), PackAux(4), GfVec4f(0));
+            Emit(SVM_SPACE, d, kNoReg, PackRegs(at), PackAux(2u << 4), GfVec4f(0));   // a point, the world to the camera
+            return d;
+        }
+        if (id == "cycles_camera_info" || id == "cycles_light_path" || id == "cycles_hair_info" || id == "cycles_light_falloff" ||
+            id == "cycles_point_info" ||
+            (id.find("texture_coordinate") != std::string::npos && (outSock == "window" || outSock == "reflection"))) {
+            if (id == "cycles_hair_info") {
+                // the strand's own numbers are its data by name (stage_items.cpp), read as an Attribute reads them
+                char const *data = outSock == "intercept" ? "rostrumAlong" : outSock == "length" ? "rostrumLength"
+                                   : outSock == "thickness" ? "rostrumWidth" : outSock == "random" ? "rostrumRandom" : nullptr;
+                if (data) return EmitAttribute(data, 1u);
+            }
+            uint32_t const sub = OpNumber({{"view_vector", 0}, {"view_z_depth", 1}, {"view_distance", 2}, {"window", 3},
+                {"reflection", 4}, {"is_camera_ray", 8}, {"is_shadow_ray", 9}, {"is_diffuse_ray", 10}, {"is_glossy_ray", 11},
+                {"is_reflection_ray", 12}, {"is_transmission_ray", 13}, {"is_singular_ray", 14}, {"is_volume_scatter_ray", 15},
+                {"ray_length", 16}, {"ray_depth", 17}, {"diffuse_depth", 18}, {"glossy_depth", 19}, {"transparent_depth", 20},
+                {"transmission_depth", 21}, {"is_strand", 32}, {"tangent_normal", 33}, {"quadratic", 40}, {"linear", 41},
+                {"constant", 42}, {"position", 48}, {"radius", 49}, {"random", 50}}, outSock, 9u);   // (none by that name: 0, as a shadow's ray, whose surfaces run no program)
+            Reg rS = kNoReg, rM = kNoReg;
+            float strength = 0.0f, smooth = 0.0f;
+            if (id == "cycles_light_falloff") {
+                strength = InputFloat(n, {"strength"}, 100.0f, rS, depth);
+                smooth = InputFloat(n, {"smooth"}, 0.0f, rM, depth);
+            }
+            Reg d = AllocReg();
+            Emit(SVM_RAY, d, kNoReg, PackRegs(rS, rM), PackAux(sub), GfVec4f(strength, smooth, 0.0f, 0.0f));
+            return d;
+        }
+        if (id == "cycles_vector_rotate") {
+            uint32_t const sub = OpNumber({{"axis", 0}, {"x_axis", 1}, {"y_axis", 2}, {"z_axis", 3}, {"euler_xyz", 4}},
+                                          Lower(p.String("rotate_type", "axis")), 0u);
+            Reg rV = kNoReg, rC = kNoReg, rA = kNoReg, rX = kNoReg;
+            GfVec3f const v = InputColor(n, {"vector"}, GfVec3f(0), false, rV, depth);
+            GfVec3f const c = InputColor(n, {"center"}, GfVec3f(0), false, rC, depth);
+            float const angle = InputFloat(n, {"angle"}, 0.0f, rA, depth);
+            GfVec3f const x = sub == 4u ? InputColor(n, {"rotation"}, GfVec3f(0), false, rX, depth)
+                                        : InputColor(n, {"axis"}, GfVec3f(0, 0, 1), false, rX, depth);
+            uint32_t const off = PushData4(GfVec4f(v[0], v[1], v[2], angle));
+            PushData4(GfVec4f(c[0], c[1], c[2], p.Float("invert", 0.0f)));
+            PushData4(GfVec4f(x[0], x[1], x[2], 0.0f));
+            Reg d = AllocReg();
+            Emit(SVM_ROTATE, d, kNoReg, PackRegs(rV, rC, rA, rX), PackAux(sub, off), GfVec4f(0));
+            return d;
+        }
+        if (id == "cycles_vector_curves" || id == "cycles_rgb_curves") {
+            Reg rV = kNoReg, rF = kNoReg;
+            GfVec3f const v = InputColor(n, {"value"}, GfVec3f(0), srgb, rV, depth);
+            float const fac = InputFloat(n, {"fac"}, 1.0f, rF, depth);
+            VtValue const *table = p.FindCI("curves");
+            VtArray<GfVec3f> const rows =
+                table && table->IsHolding<VtArray<GfVec3f>>() ? table->UncheckedGet<VtArray<GfVec3f>>() : VtArray<GfVec3f>();
+            if (rows.size() >= 2) {
+                uint32_t const off = uint32_t(mat.svmData.size() / 4);
+                for (GfVec3f const &r : rows) PushData4(GfVec4f(r[0], r[1], r[2], 0.0f));
+                Reg d = AllocReg();
+                Emit(SVM_CURVES, d, kNoReg, PackRegs(rV, rF), PackAux(0, off), GfVec4f(v[0], v[1], v[2], fac),
+                     GfVec4f(p.Float("min_x", 0.0f), p.Float("max_x", 1.0f), p.Float("extrapolate", 1.0f), float(rows.size())));
+                return d;
+            }
+            return rV;
+        }
+        if (id == "cycles_magic_texture") {
+            Reg rV = CompileSocket(n, {"vector"}, false, depth), rS = kNoReg, rD = kNoReg;
+            float const scale = InputFloat(n, {"scale"}, 5.0f, rS, depth), dist = InputFloat(n, {"distortion"}, 1.0f, rD, depth);
+            Reg dCol = AllocReg(), dFac = AllocReg();
+            Emit(SVM_MAGIC_TEX, dCol, dFac, PackRegs(rV, rS, rD), 0, GfVec4f(scale, dist, p.Float("depth", 2.0f), 0.0f));
+            return outSock == "fac" ? dFac : dCol;
+        }
+        if (id == "cycles_radial_tiling") {
+            uint32_t const sub = OpNumber({{"segment_coordinates", 0}, {"max_unit_parameter", 1}, {"x_axis_a_angle_bisector", 2},
+                                           {"segment_id", 3}}, outSock, 0u);
+            Reg rV = CompileSocket(n, {"vector"}, false, depth), rN = kNoReg, rR = kNoReg;
+            float const sides = InputFloat(n, {"r_gon_sides"}, 5.0f, rN, depth);
+            float const round = InputFloat(n, {"r_gon_roundness"}, 0.0f, rR, depth);
+            Reg d = AllocReg();
+            Emit(SVM_RADIAL_TILE, d, kNoReg, PackRegs(rV, rN, rR), PackAux(sub),
+                 GfVec4f(sides, round, p.Float("use_normalize", 0.0f), 0.0f));
+            return d;
+        }
+        if (id == "cycles_gabor_texture") {
+            uint32_t const sub = OpNumber({{"value", 0}, {"phase", 1}, {"intensity", 2}}, outSock, 0u) |
+                                 (Lower(p.String("type", "2D")) == "3d" ? 4u : 0u);
+            Reg rV = CompileSocket(n, {"vector"}, false, depth), rS = kNoReg, rF = kNoReg, rA = kNoReg;
+            float const scale = InputFloat(n, {"scale"}, 5.0f, rS, depth), freq = InputFloat(n, {"frequency"}, 2.0f, rF, depth);
+            float const aniso = InputFloat(n, {"anisotropy"}, 1.0f, rA, depth);
+            GfVec3f const way = p.Color("orientation_3d", GfVec3f(1.41421356f, 1.41421356f, 0.0f));
+            Reg d = AllocReg();
+            Emit(SVM_GABOR_TEX, d, kNoReg, PackRegs(rV, rS, rF, rA), PackAux(sub),
+                 GfVec4f(scale, freq, aniso, p.Float("orientation_2d", 0.78539816f)), GfVec4f(way[0], way[1], way[2], 0.0f));
+            return d;
+        }
+        if (id == "cycles_wireframe") {
+            Reg rS = kNoReg;
+            float const size = InputFloat(n, {"size"}, 0.01f, rS, depth);
+            Reg d = AllocReg();
+            Emit(SVM_WIREFRAME, d, kNoReg, PackRegs(rS), PackAux(p.Float("use_pixel_size", 0.0f) > 0.5f ? 1u : 0u),
+                 GfVec4f(size, 0.0f, 0.0f, 0.0f));
+            return d;
+        }
+        if (id == "cycles_raycast") {
+            uint32_t const gives = OpNumber({{"is_hit", 0}, {"is_self_hit", 1}, {"hit_distance", 2}, {"hit_position", 3},
+                                             {"hit_normal", 4}}, outSock, 0u);
+            Reg rP = CompileSocket(n, {"position"}, false, depth), rD = CompileSocket(n, {"direction"}, false, depth), rL = kNoReg;
+            float const length = InputFloat(n, {"length"}, 1.0f, rL, depth);
+            Reg d = AllocReg();
+            Emit(SVM_RAYCAST, d, kNoReg, PackRegs(rP, rD, rL),
+                 PackAux((p.Float("only_local", 0.0f) > 0.5f ? 1u : 0u) | (gives << 1)), GfVec4f(length, 0.0f, 0.0f, 0.0f));
+            return d;
+        }
+        if (id == "cycles_normal") {   // Blender's Normal: its fixed direction, and the wired (or the surface's own) one along it
+            GfVec3f const way = p.Color("direction", GfVec3f(0, 0, 1));
+            Reg d = AllocReg();
+            if (outSock != "dot") {
+                Emit(SVM_CONST4, d, kNoReg, PackRegs(kNoReg), 0, GfVec4f(way[0], way[1], way[2], 1.0f));
+                return d;
+            }
+            Reg rN = CompileSocket(n, {"normal"}, false, depth);
+            if (rN == kNoReg) {
+                rN = AllocReg();
+                Emit(SVM_GEOMETRY, rN, kNoReg, PackRegs(kNoReg), PackAux(1), GfVec4f(0));
+            }
+            Reg const unit = AllocReg(), dVec = AllocReg();
+            Emit(SVM_VECTOR_MATH, unit, kNoReg, PackRegs(rN), PackAux(9), GfVec4f(0));
+            Emit(SVM_VECTOR_MATH, dVec, d, PackRegs(unit), PackAux(5), GfVec4f(0), GfVec4f(way[0], way[1], way[2], 0.0f));
+            return d;
+        }
+        if (id == "cycles_get_vector_component") {
+            Reg rV = kNoReg;
+            GfVec3f const v = InputColor(n, {"vector"}, GfVec3f(0), false, rV, depth);
+            Reg d = AllocReg();
+            Emit(SVM_SEP_COMB, d, kNoReg, PackRegs(rV), PackAux(0, uint32_t(std::clamp(p.Float("index", 0.0f), 0.0f, 2.0f))),
+                 GfVec4f(v[0], v[1], v[2], 1.0f));
+            return d;
+        }
+        if (id == "cycles_volume_info") {   // a volume's own grids: nothing on a surface, as in Cycles
+            Reg d = AllocReg();
+            Emit(SVM_CONST4, d, kNoReg, PackRegs(kNoReg), 0, GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
+            return d;
+        }
 
         // Texture Coordinate / UVMap
         if (id.find("tex_coord") != std::string::npos || id.find("uvmap") != std::string::npos ||
@@ -1105,7 +1311,7 @@ struct SvmCompiler {
             else if (outSock == "generated") sub = 2;
             else if (outSock == "normal") sub = 3;
             else if (outSock == "position" || outSock == "world") sub = 4;
-            else if (outSock == "camera" || outSock == "incoming" || outSock == "reflection") sub = 5;
+            else if (outSock == "incoming") sub = 5;
             else if (outSock == "tangent") sub = 6;
             Reg d = AllocReg();
             Emit(SVM_TEX_COORD, d, kNoReg, PackRegs(kNoReg), PackAux(sub), GfVec4f(0));
@@ -1367,7 +1573,7 @@ struct SvmCompiler {
 
         // Scalar Math
         if (id.find("vector_math") != std::string::npos) {
-            Reg rA = kNoReg, rB = kNoReg, rS = kNoReg;
+            Reg rA = kNoReg, rB = kNoReg, rS = kNoReg, rC = kNoReg;
             GfVec3f a = InputColor(n, {"vector1", "a"}, GfVec3f(0), false, rA, depth);
             GfVec3f b = InputColor(n, {"vector2", "b"}, GfVec3f(0), false, rB, depth);
             float sc = InputFloat(n, {"scale"}, 1.0f, rS, depth);
@@ -1392,22 +1598,29 @@ struct SvmCompiler {
             else if (op == "cosine" || op == "cos") sub = 17;
             else if (op == "tangent" || op == "tan") sub = 18;
             else if (op == "ceil") sub = 19;
-            else if (op == "modulo") sub = 20;
+            else if (op == "floored_modulo") sub = 20;
+            else sub = OpNumber({{"multiply_add", 21}, {"project", 22}, {"refract", 23}, {"faceforward", 24}, {"wrap", 25},
+                                 {"snap", 26}, {"power", 27}, {"sign", 28}, {"round", 29}, {"modulo", 30}}, op, 0u);
+            uint32_t more = 0;   // the third vector, which these read and the first twenty don't
+            if (sub >= 21u) {
+                GfVec3f const c = InputColor(n, {"vector3", "c"}, GfVec3f(0), false, rC, depth);
+                more = PushData4(GfVec4f(c[0], c[1], c[2], 0.0f));
+            }
             Reg dVec = AllocReg(), dVal = AllocReg();
-            Emit(SVM_VECTOR_MATH, dVec, dVal, PackRegs(rA, rB, rS), PackAux(sub), GfVec4f(a[0], a[1], a[2], sc),
+            Emit(SVM_VECTOR_MATH, dVec, dVal, PackRegs(rA, rB, rS, rC), PackAux(sub, more), GfVec4f(a[0], a[1], a[2], sc),
                  GfVec4f(b[0], b[1], b[2], 0.0f));
             return (outSock == "value") ? dVal : dVec;
         }
         if (id.find("math") != std::string::npos || id.find("squeeze") != std::string::npos) {
             Reg r1 = kNoReg, r2 = kNoReg, r3 = kNoReg;
-            float v1 = InputFloat(n, {"value1", "value", "a"}, 0.0f, r1, depth);
-            float v2 = InputFloat(n, {"value2", "b"}, 0.0f, r2, depth);
+            float v1 = InputFloat(n, {"value1", "boolean1", "value", "a"}, 0.0f, r1, depth);
+            float v2 = InputFloat(n, {"value2", "boolean2", "b"}, 0.0f, r2, depth);
             float v3 = InputFloat(n, {"value3", "c"}, 0.0f, r3, depth);
             std::string op = Lower(p.String("math_type", "add"));
             uint32_t sub = 0;
             if (op == "subtract") sub = 1;
             else if (op == "multiply") sub = 2;
-            else if (op == "divide") sub = 3;
+            else if (op == "divide" && id.find("integer") == std::string::npos) sub = 3;
             else if (op == "multiply_add") sub = 4;
             else if (op == "power") sub = 5;
             else if (op == "logarithm") sub = 6;
@@ -1422,12 +1635,25 @@ struct SvmCompiler {
             else if (op == "floor") sub = 15;
             else if (op == "ceil") sub = 16;
             else if (op == "fraction" || op == "fract") sub = 17;
-            else if (op == "modulo" || op == "floored_modulo") sub = 18;
+            else if (op == "floored_modulo") sub = 18;
             else if (op == "sine" || op == "sin") sub = 19;
             else if (op == "cosine" || op == "cos") sub = 20;
             else if (op == "tangent" || op == "tan") sub = 21;
             else if (op == "smooth_min") sub = 22;
             else if (op == "exponent") sub = 23;
+            else if (id.find("integer") != std::string::npos && op == "divide") sub = 48;
+            else sub = OpNumber({{"arcsine", 24}, {"arccosine", 25}, {"arctangent", 26}, {"arctan2", 27}, {"inversesqrt", 28},
+                                 {"inverse_sqrt", 28}, {"trunc", 29}, {"truncate", 29}, {"snap", 30}, {"wrap", 31},
+                                 {"pingpong", 32}, {"compare", 33}, {"smooth_max", 34}, {"radians", 35}, {"toradians", 35},
+                                 {"degrees", 36}, {"todegrees", 36}, {"sinh", 37}, {"cosh", 38}, {"tanh", 39}, {"modulo", 40},
+                                 {"divide_floor", 49}, {"divide_ceil", 50}, {"divide_round", 51}, {"gcd", 52}, {"lcm", 53},
+                                 {"and", 64}, {"or", 65}, {"not", 66}, {"nand", 67}, {"nor", 68}, {"xnor", 69}, {"xor", 70},
+                                 {"imply", 71}, {"nimply", 72}, {"negate", 100}}, op, 0u);
+            if (sub == 100u) {   // -a: a times -1
+                sub = 2;
+                v2 = -1.0f;
+                r2 = kNoReg;
+            }
             float useClamp = p.Float("use_clamp", 0.0f) > 0.5f ? 1.0f : 0.0f;
             Reg d = AllocReg();
             Emit(SVM_MATH, d, kNoReg, PackRegs(r1, r2, r3), PackAux(sub), GfVec4f(v1, v2, v3, useClamp));
@@ -1475,6 +1701,12 @@ struct SvmCompiler {
             }
             Reg rF = kNoReg, rA = kNoReg, rB = kNoReg;
             float fac = InputFloat(n, {"fac", "mix", "factor"}, 0.5f, rF, depth);
+            bool const byAxis = id.find("non_uniform") != std::string::npos;   // each axis by its own share
+            if (byAxis && rF == kNoReg) {
+                GfVec3f const f = p.Color("fac", GfVec3f(0.5f));
+                rF = AllocReg();
+                Emit(SVM_CONST4, rF, kNoReg, PackRegs(kNoReg), 0, GfVec4f(f[0], f[1], f[2], 1.0f));
+            }
             GfVec3f a = InputColor(n, {"a", "bg", "color1", "value1"}, GfVec3f(0.5f), srgb, rA, depth);
             GfVec3f b = InputColor(n, {"b", "fg", "color2", "value2"}, GfVec3f(0.5f), srgb, rB, depth);
             std::string bt = Lower(p.String("blend_type", "mix"));
@@ -1490,6 +1722,7 @@ struct SvmCompiler {
             else if (bt == "subtract") sub = 9;
             else if (bt == "divide") sub = 10;
             else if (bt == "difference") sub = 11;
+            if (byAxis) sub = 12;
             float cl = (p.Float("clamp_result", p.Float("use_clamp", 0.0f)) > 0.5f) ? 1.0f : 0.0f;
             Reg d = AllocReg();
             Emit(SVM_MIX_COLOR, d, kNoReg, PackRegs(rF, rA, rB), PackAux(sub), GfVec4f(a[0], a[1], a[2], b[0]),
@@ -1561,25 +1794,7 @@ struct SvmCompiler {
         // for the legacy colour attribute names.
         if (id.size() >= 9 && id.compare(id.size() - 9, 9, "attribute") == 0) {
             std::string const name = p.String("attribute", p.String("attribute_name", ""));
-            if (!name.empty()) {
-                uint64_t h = 0xcbf29ce484222325ULL;
-                for (unsigned char ch : name) {
-                    h ^= uint64_t(ch);
-                    h *= 0x0100000001b3ULL;
-                }
-                uint32_t const hashLo = uint32_t(h);
-                uint32_t const hashHi = uint32_t(h >> 32);
-                bool const isFallbackColor =
-                    (name == "displayColor" || name == "rostrumColor" || name == "Col" || name == "color");
-                float hashHiF = 0.0f;
-                std::memcpy(&hashHiF, &hashHi, 4);
-                uint32_t const sub = (outSock == "fac") ? 1u : (outSock == "alpha") ? 2u : 0u;
-                Reg d = AllocReg();
-                Emit(SVM_ATTRIBUTE, d, kNoReg, PackRegs(kNoReg), PackAux(sub, hashLo),
-                     GfVec4f(hashHiF, isFallbackColor ? 1.0f : 0.0f, 0.0f, 0.0f),
-                     GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
-                return d;
-            }
+            if (!name.empty()) return EmitAttribute(name, (outSock == "fac") ? 1u : (outSock == "alpha") ? 2u : 0u);
         }
 
         // Object Info / Geometry / Fresnel / LayerWeight / AO / Blackbody / Wavelength / Clamp / Bevel / NormalMap
@@ -1673,27 +1888,31 @@ struct SvmCompiler {
             return d;
         }
 
-        if (id.find("vector_rotate") != std::string::npos) {
-            Reg rVec = CompileSocket(n, {"vector", "in"}, false, depth);
-            float ang = p.Float("angle", 0.0f);
-            if (std::abs(ang) < 1e-6f && !FindRelAny(net, n.path, {"angle"})) return rVec;
-            std::string rt = Lower(p.String("rotate_type", "z_axis"));
-            GfVec3f rot(0.0f);
-            if (rt.find("x") == 0) rot[0] = ang;
-            else if (rt.find("y") == 0) rot[1] = ang;
-            else rot[2] = ang;
-            uint32_t off = PushData4(GfVec4f(0, 0, 0, 0.0f));
-            PushData4(GfVec4f(rot[0], rot[1], rot[2], 0.0f));
-            PushData4(GfVec4f(1, 1, 1, 0.0f));
-            Reg d = AllocReg();
-            Emit(SVM_MAPPING, d, kNoReg, PackRegs(rVec), PackAux(0, off), GfVec4f(0));
-            return d;
-        }
         // Generic pass-through (e.g. clamp/color adjust/etc.)
         for (char const *k : {"vector", "color", "a", "value", "value1", "in1", "input", "in"}) {
             if (Reg r = CompileSocket(n, {k}, srgb, depth); r != kNoReg) return r;
         }
         return kNoReg;
+    }
+
+    // Blender's Ray Portal BSDF (svm.slang SET_BSDF 21 to 23): its place and way where they are set, then its colour with
+    // its share of the surface (the mix's factor, or what is left of it where the portal is the first shader; none: all).
+    struct Share {
+        float value = 1.0f;
+        Reg wired = kNoReg;
+    };
+    void EmitPortal(HdMaterialNode const &n, Share const *share, bool rest, int depth)
+    {
+        for (auto const &[name, slot] : std::initializer_list<std::pair<char const *, uint32_t>>{{"position", 21u}, {"direction", 22u}}) {
+            Reg r = kNoReg;
+            GfVec3f const v = InputColor(n, {name}, GfVec3f(0.0f), false, r, depth);
+            if (r != kNoReg || NodeParams{n.parameters}.FindCI(name))
+                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(slot), GfVec4f(v[0], v[1], v[2], 0.0f));
+        }
+        Reg rC = kNoReg;
+        GfVec3f const c = InputColor(n, {"color"}, GfVec3f(1.0f), true, rC, depth);
+        Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rC, share ? share->wired : kNoReg), PackAux(23), GfVec4f(c[0], c[1], c[2], 0.0f),
+             GfVec4f(share ? share->value : 1.0f, rest ? 1.0f : 0.0f, 0.0f, 0.0f));
     }
 
     void CompileSurfaceTerminal(HdMaterialNode const &n, int depth = 0)
@@ -1712,7 +1931,8 @@ struct SvmCompiler {
                 {"coat_ior", 9, false},           {"coat_tint", 10, true},          {"transmission_weight", 11, false},
                 {"sheen_weight", 12, false},      {"sheen_roughness", 13, false},   {"sheen_tint", 14, true},
                 {"alpha", 15, false},             {"subsurface_weight", 17, false}, {"subsurface_color", 18, true},
-                {"anisotropic", 19, false},
+                {"anisotropic", 19, false},       {"subsurface_radius", 18, false}, {"specular_tint", 24, true},
+                {"anisotropic_rotation", 25, false}, {"thin_film_thickness", 26, false}, {"coat_normal", 27, false},
             };
             auto isAlreadyDirectTex = [&](char const *sock) -> bool {
                 HdMaterialRelationship const *r = FindRel(net, n.path, sock);
@@ -1761,6 +1981,8 @@ struct SvmCompiler {
             };
             for (Slot const &sl : kSlots) {
                 if (isAlreadyDirectTex(sl.sock)) continue;
+                // (a picture there is read without a program: ReadLookDevCycles)
+                if ((sl.slotId == 24u || sl.slotId == 27u) && !FindTexture(net, n.path, sl.sock).empty()) continue;
                 if (Reg r = CompileSocket(n, {sl.sock}, sl.srgb, depth); r != kNoReg) {
                     if (sl.slotId == 0u) mat.baseColorWired = true;
                     Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(sl.slotId), GfVec4f(0));
@@ -1838,6 +2060,19 @@ struct SvmCompiler {
                 mat.translucency = std::clamp(other ? share : 1.0f, 0.0f, 1.0f);
                 return;
             }
+            // A Ray Portal mixed in: the rest is the surface, and the portal takes its share of the rays. (Add Shader: half
+            // each, as the Translucent's.)
+            auto portalOf = [](HdMaterialNode const *t) {
+                return t && Lower(t->identifier.GetString()).find("ray_portal") != std::string::npos;
+            };
+            if (portalOf(n1) || portalOf(n2)) {
+                bool const second = portalOf(n2);
+                HdMaterialNode const *other = second ? n1 : n2;
+                if (other && !portalOf(other)) CompileSurfaceTerminal(*other, depth + 1);
+                Share const share{isAdd ? 0.5f : fac, isAdd ? kNoReg : rFac};
+                EmitPortal(second ? *n2 : *n1, &share, !second && !isAdd, depth);
+                return;
+            }
             if (n1) CompileSurfaceTerminal(*n1, depth + 1);
             if (n2) {
                 std::string id2 = Lower(n2->identifier.GetString());
@@ -1875,6 +2110,10 @@ struct SvmCompiler {
             }
             if (Reg r = CompileSocket(n, {"roughness"}, false, depth); r != kNoReg)
                 Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(1), GfVec4f(0));
+            return;
+        }
+        if (id.find("ray_portal") != std::string::npos) {
+            EmitPortal(n, nullptr, false, depth);
             return;
         }
         if (id.find("translucent_bsdf") != std::string::npos) {
@@ -2065,16 +2304,28 @@ void ReadCyclesDisplacement(HdMaterialNetwork const &dnet, RtMaterialData &m)
     else if (method == "both") m.displacementMethod = 3;
     else m.displacementMethod = 2; // "true" (or default for raw USD displacement terminals)
 
-    m.displacementScale = dp.Float("scale", 0.05f);
-    m.displacementMid = dp.Float("midlevel", 0.5f);
+    using Move = RtMaterialData::Move;
+    if (Lower(disp->identifier.GetString()).find("vector_displacement") != std::string::npos) {
+        std::string const space = Lower(dp.String("space", "tangent"));
+        m.displacementMove = space == "object" ? Move::Object : space == "world" ? Move::World : Move::Tangent;
+    }
+    bool const vector = m.displacementMove != Move::AlongNormal;
+    m.displacementScale = dp.Float("scale", vector ? 1.0f : 0.05f);
+    m.displacementMid = dp.Float("midlevel", vector ? 0.0f : 0.5f);
     if (std::abs(m.displacementScale) < 1e-6f) {
         m.displacementMethod = 0;
         return;
     }
 
     // Resolve height source: image texture first, else procedural height node
-    m.displacementTex = FindTexture(dnet, disp->path, "height");
-    if (m.displacementTex.empty()) {
+    m.displacementTex = FindTexture(dnet, disp->path, vector ? "vector" : "height");
+    if (vector) {
+        m.displacementVector = dp.Color("vector", GfVec3f(0.0f));
+        for (HdMaterialNode const &n : dnet.nodes)
+            if (!m.displacementTex.empty() && FindFile(n) == m.displacementTex)
+                m.displacementSrgb = SvmCompiler::ImageTexSrgb(n, false);
+    }
+    if (!vector && m.displacementTex.empty()) {
         // Walk upstream from "height" through simple math/map_range/ramp wrappers to find procedural generator
         SdfPath cur = disp->path;
         for (int hops = 0; hops < 6; ++hops) {
@@ -2122,7 +2373,30 @@ void ReadCyclesDisplacement(HdMaterialNetwork const &dnet, RtMaterialData &m)
         SvmCompiler comp{dnet, tmp};
         comp.compilingBump = true;
         SvmCompiler::Reg rH = SvmCompiler::kNoReg;
-        float hDef = comp.InputFloat(*disp, {"height"}, m.displacementMid, rH, 0);
+        float hDef = 0.0f;
+        if (vector) {
+            // how far the move goes along the normal: the tangent frame's Y, or the world's or the object's own normal
+            if (SvmCompiler::Reg rV = comp.CompileSocket(*disp, {"vector"}, false); rV != SvmCompiler::kNoReg) {
+                SvmCompiler::Reg rN = SvmCompiler::kNoReg;
+                if (m.displacementMove == Move::World) {
+                    rN = comp.AllocReg();
+                    comp.Emit(SVM_GEOMETRY, rN, SvmCompiler::kNoReg, SvmCompiler::PackRegs(SvmCompiler::kNoReg), SvmCompiler::PackAux(1), GfVec4f(0));
+                } else if (m.displacementMove == Move::Object) {
+                    rN = comp.AllocReg();
+                    comp.Emit(SVM_TEX_COORD, rN, SvmCompiler::kNoReg, SvmCompiler::PackRegs(SvmCompiler::kNoReg), SvmCompiler::PackAux(3), GfVec4f(0));
+                }
+                SvmCompiler::Reg const rVec = comp.AllocReg();
+                rH = comp.AllocReg();
+                comp.Emit(SVM_VECTOR_MATH, rVec, rH, SvmCompiler::PackRegs(rV, rN), SvmCompiler::PackAux(5), GfVec4f(0), GfVec4f(0, 1, 0, 0));
+            }
+        } else {
+            hDef = comp.InputFloat(*disp, {"height"}, m.displacementMid, rH, 0);
+        }
+        if (rH != SvmCompiler::kNoReg && m.displacementScale < 0.0f) {  // (the bump's distance is never below 0)
+            SvmCompiler::Reg const rVec = comp.AllocReg(), rBack = comp.AllocReg();
+            comp.Emit(SVM_VECTOR_MATH, rVec, rBack, SvmCompiler::PackRegs(rH), SvmCompiler::PackAux(5), GfVec4f(0), GfVec4f(-1, 0, 0, 0));
+            rH = rBack;
+        }
         if (rH != SvmCompiler::kNoReg) {
             SvmCompiler::Reg dOut = comp.AllocReg();
             comp.Emit(SVM_BUMP_HEIGHT, dOut, SvmCompiler::kNoReg, SvmCompiler::PackRegs(rH), 0,
@@ -2569,6 +2843,7 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                          idLow.find("add_closure") != std::string::npos ||
                          idLow.find("principled_bsdf") != std::string::npos ||
                          idLow.find("glass_bsdf") != std::string::npos ||
+                         idLow.find("ray_portal") != std::string::npos ||
                          idLow.find("translucent_bsdf") != std::string::npos) &&
                         !hasOutgoing(n.path)) {
                         cyclesTerm = &n;

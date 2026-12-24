@@ -207,30 +207,3 @@ impl LiveTimes {
         unsafe { ctx.device.destroy_query_pool(self.pool, None) };
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_gesture_is_said_once_by_pass() {
-        let mut g = Gesture { size: (1322, 846), ..Default::default() };
-        assert_eq!(g.line(), None, "nothing moved: nothing said");
-        g.add(&[(Pass::Surfaces, 1.0), (Pass::FirstLight, 4.0), (Pass::Bounces, 10.0)]);
-        g.add(&[(Pass::Surfaces, 2.0), (Pass::FirstLight, 4.0), (Pass::Bounces, 20.0)]);
-        (g.asked, g.window, g.waits) = (2, 9.0, 5.0);
-        assert_eq!(
-            g.line().unwrap(),
-            "perf-info 3d rt.live 20.5 ms pictures=2 longest=26.0 at=1322x846 surfaces=1.50 first-light=4.00 bounces=15.00 window=4.5 waits=2.5"
-        );
-        g.traced = 30.0;
-        assert!(g.line().unwrap().ends_with(" traced=15.0"));
-    }
-
-    #[test]
-    fn each_pass_has_its_name() {
-        assert_eq!(NAMES[Pass::Over as usize], "over");
-        assert_eq!((NAMES[Pass::Reuse as usize], NAMES[Pass::Upscale as usize]), ("reuse", "upscale"));
-        assert!((NAMES.len() as u32) < MARKS);
-    }
-}

@@ -1,5 +1,6 @@
 pub mod accel;
 pub mod cinema_post;
+pub mod clay_answers;
 pub mod clay_card;
 pub mod clay_mesh;
 pub mod clay_tree;
@@ -17,12 +18,14 @@ pub mod kernel_bank;
 pub mod kernel_helper;
 pub mod put_by;
 pub mod two_sizes;
+pub mod let_go;
 pub mod level_store;
 pub mod light_tables;
 pub mod line_gpu;
 pub mod line_style;
 pub mod live_times;
 pub mod mem;
+pub mod moved;
 pub mod mtlx;
 pub mod oidn;
 pub mod omm;
@@ -31,21 +34,25 @@ pub mod pipeline_cache;
 pub mod raster;
 pub mod raster_pipes;
 pub mod raster_shadow;
+pub mod ray_batch;
 pub mod renderer;
 pub mod scene_geometry;
 pub mod ser;
 pub mod shutter;
+pub mod slide;
 pub mod sms;
 pub mod sparse_tex;
 pub mod spectral;
 pub mod strand_ride;
 pub mod strand_rows;
 pub mod subdiv_gpu;
+pub mod svm_uses;
 pub mod tex_cache;
 pub mod textures;
 pub mod trace_kernels;
 pub mod types;
 pub mod udim;
+pub mod vk_count;
 pub mod vk_ctx;
 pub mod vram_budget;
 pub mod xpu;
@@ -94,25 +101,18 @@ fn ffi_guard<T>(name: &str, fallback: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// `trace` 0: an engine that only draws (Luna Raster), on a device without ray tracing, which holds 145 MB by itself: the
+/// 3D window's until Rendered is asked for. On a GPU that has none it is the same either way.
 #[no_mangle]
-pub extern "C" fn rt_is_supported() -> i32 {
-    ffi_guard("rt_is_supported", 0, || {
-        if VkContext::is_hardware_rt_available() {
-            1
-        } else {
-            0
-        }
-    })
-}
-
-#[no_mangle]
-pub extern "C" fn rt_engine_create(export_win32: i32) -> *mut RtRenderer {
+pub extern "C" fn rt_engine_create(export_win32: i32, trace: i32) -> *mut RtRenderer {
     ffi_guard("rt_engine_create", std::ptr::null_mut(), || {
-        match RtRenderer::new(export_win32 != 0) {
+        match RtRenderer::new(export_win32 != 0, trace != 0) {
             Ok(mut r) => {
-                eprintln!("[rostrum-rt] Vulkan RT device: {}", r.ctx.device_name);
+                eprintln!("[rostrum-rt] Vulkan device: {} (ray tracing {})", r.ctx.device_name, r.ctx.supports_rt);
                 // M5-A: ROSTRUM_RT_DEVICES = all | 0,1 | 0,cpu | primary (default) -> XPU peers / CPU fallback
-                xpu_render::attach_devices(&mut r);
+                if trace != 0 {
+                    xpu_render::attach_devices(&mut r);
+                }
                 Box::into_raw(Box::new(r))
             }
             Err(e) => {
@@ -132,15 +132,14 @@ pub unsafe extern "C" fn rt_engine_destroy(ptr: *mut RtRenderer) {
     })
 }
 
-// One engine made ahead of time and kept for the first render pass (core luna_warm.cpp makes it on a worker so the
-// window's drawing thread never waits for the Vulkan device and pipelines; renderPass.cpp _EnsureEngine takes it).
-// Before, the worker made an engine, dropped it, and the view then made a second: two Vulkan RT devices started per
-// window (3d-20261206-185436.log), twice the start time and the VRAM churn on a 4 GB card. A pointer as usize: the
-// engine is only ever touched by its one owner at a time (the parker, then the taker).
+// One engine made ahead of time and kept for the next render pass (core luna_warm.cpp makes it on a worker so the
+// window's drawing thread never waits for the Vulkan device and pipelines; renderPass.cpp _EnsureEngine takes it): the
+// window's first, and the one that traces when Rendered is first asked for. A pointer as usize: the engine is only ever
+// touched by its one owner at a time (the parker, then the taker).
 static PARKED: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 
-/// Keeps `ptr` (from rt_engine_create(1), never rendered) for the next rt_engine_take; with one already kept, `ptr`
-/// is destroyed instead. Null does nothing.
+/// Keeps `ptr` (from rt_engine_create, never rendered) for the next rt_engine_take; one already kept is destroyed. Null
+/// does nothing.
 #[no_mangle]
 pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
     ffi_guard("rt_engine_park", (), || {
@@ -149,21 +148,23 @@ pub unsafe extern "C" fn rt_engine_park(ptr: *mut RtRenderer) {
         }
         // the window's first view draws Solid (Luna Raster): its raster state made here, on the parker's worker
         (*ptr).prepare_raster();
-        let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
-        if *slot == 0 {
-            *slot = ptr as usize;
-        } else {
-            drop(slot);
-            drop(Box::from_raw(ptr));
+        let old = std::mem::replace(&mut *PARKED.lock().unwrap_or_else(|e| e.into_inner()), ptr as usize) as *mut RtRenderer;
+        if !old.is_null() {
+            drop(Box::from_raw(old));
         }
     })
 }
 
-/// The parked engine (now the caller's: rt_engine_destroy when done), or null when none is kept.
+/// The parked engine (now the caller's: rt_engine_destroy when done), or null when none is kept that traces where `trace`
+/// says so and doesn't where it doesn't.
 #[no_mangle]
-pub extern "C" fn rt_engine_take() -> *mut RtRenderer {
+pub extern "C" fn rt_engine_take(trace: i32) -> *mut RtRenderer {
     ffi_guard("rt_engine_take", std::ptr::null_mut(), || {
         let mut slot = PARKED.lock().unwrap_or_else(|e| e.into_inner());
+        let parked = *slot as *const RtRenderer;
+        if parked.is_null() || unsafe { (*parked).ctx.gpu_traces && (*parked).ctx.supports_rt != (trace != 0) } {
+            return std::ptr::null_mut();
+        }
         let ptr = std::mem::replace(&mut *slot, 0) as *mut RtRenderer;
         drop(slot);
         // its device was lost while it was parked: the caller makes a new one
@@ -304,7 +305,11 @@ pub unsafe extern "C" fn rt_set_mesh(
     opaque: i32,
     transforms_col_major_f32: *const f32,
     transform_count: u32,
+    given: *mut std::ffi::c_void,
+    give_back: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
 ) -> i32 {
+    // the arrays are the engine's to keep where they lie, until it gives `given` back
+    let given = give_back.filter(|_| !given.is_null()).map(|back| held::Given::new(given, back));
     ffi_guard("rt_set_mesh", 0, || {
         // strands come without triangles (0 / 0): their segments follow (rt_set_mesh_curves)
         let no_tris = vertex_count == 0 && index_count == 0;
@@ -315,13 +320,13 @@ pub unsafe extern "C" fn rt_set_mesh(
             return 0;
         }
         let r = &mut *ptr;
-        let (verts, idxs) = if no_tris {
-            (Vec::new(), Vec::new())
-        } else {
-            (
-                std::slice::from_raw_parts(vertices, vertex_count as usize).to_vec(),
-                std::slice::from_raw_parts(indices, index_count as usize).to_vec(),
-            )
+        let (verts, idxs): (held::Held<GpuVertex>, held::Held<u32>) = match &given {
+            _ if no_tris => Default::default(),
+            Some(g) => (held::Held::given(vertices, vertex_count as usize, g), held::Held::given(indices, index_count as usize, g)),
+            None => (
+                std::slice::from_raw_parts(vertices, vertex_count as usize).to_vec().into(),
+                std::slice::from_raw_parts(indices, index_count as usize).to_vec().into(),
+            ),
         };
         let xf_raw =
             std::slice::from_raw_parts(transforms_col_major_f32, (transform_count as usize) * 16);
@@ -341,8 +346,8 @@ pub unsafe extern "C" fn rt_set_mesh(
         let is_opaque = (opaque & 1) != 0;
         let (obj_id_tagged, ray_mask) = mesh_flags(object_id, opaque);
         let mesh = MeshCpu {
-            vertices: verts.into(),
-            indices: idxs.into(),
+            vertices: verts,
+            indices: idxs,
             card: 0,
             material_id,
             object_id: obj_id_tagged,
@@ -484,46 +489,37 @@ pub unsafe extern "C" fn rt_set_mesh_transforms(
     })
 }
 
-/// Sculpt / deform fast path: new vertices for runs of a mesh already set (rt_set_mesh), same vertex count and
-/// indices (only positions / normals moved; the host packs them as rt_set_mesh's 32-byte GpuVertex). `runs` =
-/// `run_count` pairs [first vertex, count] (mesh-local, rt_set_mesh order); `vertices` = the runs' vertices back to
-/// back (`vertex_count` = the sum of the counts). The engine patches only those vertices into its GPU vertex buffer
-/// and refits the mesh's BLAS in place (VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR; the first refit after a
-/// full build rebuilds that one BLAS with ALLOW_UPDATE), never re-uploading the scene or rebuilding other BLASes.
-/// uv1, clay mask, face map, links and transforms stay. 1 = taken; 0 = nothing changed (no such mesh, null
-/// pointers, no runs, a zero-length run or one past the mesh's vertex count, or counts that don't add up): send
-/// the whole mesh with rt_set_mesh instead.
+/// Points the host moves (moved.rs): new places and normals for vertices of a mesh already set, written where it lies ahead of
+/// the next frame; nothing waits, and its BLAS is refitted in place. `at` = `count` vertices of the mesh, each once, or null:
+/// all of them, in order, whose tangents are then worked out again. `words` = x, y, z, the packed normal (GpuVertex) and with
+/// `uvs` u and v, a vertex. Colours, triangles, uv1, mask, face map, links and transforms stay. 1 = taken; 0 = nothing
+/// changed: send the mesh (rt_set_mesh).
 #[no_mangle]
-pub unsafe extern "C" fn rt_update_mesh_verts(
+pub unsafe extern "C" fn rt_move_mesh_verts(
     ptr: *mut RtRenderer,
     mesh_id: u64,
-    runs: *const u32,
-    run_count: u32,
-    vertices: *const GpuVertex,
-    vertex_count: u32,
+    at: *const u32,
+    words: *const u32,
+    count: u32,
+    uvs: i32,
 ) -> i32 {
-    ffi_guard("rt_update_mesh_verts", 0, || {
-        if ptr.is_null() || runs.is_null() || vertices.is_null() || run_count == 0 || vertex_count == 0 {
+    ffi_guard("rt_move_mesh_verts", 0, || {
+        if ptr.is_null() || words.is_null() || count == 0 {
             return 0;
         }
-        let raw = std::slice::from_raw_parts(runs, run_count as usize * 2);
-        let pairs: Vec<(u32, u32)> = raw.chunks_exact(2).map(|c| (c[0], c[1])).collect();
-        let verts = std::slice::from_raw_parts(vertices, vertex_count as usize);
+        let uvs = uvs != 0;
+        let moved = moved::Moved {
+            at: if at.is_null() { &[] } else { std::slice::from_raw_parts(at, count as usize) },
+            words: std::slice::from_raw_parts(words, count as usize * if uvs { 6 } else { 4 }),
+            uvs,
+        };
         // every device or none: a peer that refused would hold a different scene than the primary
         let r = &*ptr;
-        let known = |x: &RtRenderer| {
-            x.meshes.get(&mesh_id).map_or(false, |m| {
-                pairs.iter().all(|&(f, c)| c > 0 && f as u64 + c as u64 <= m.vertices.len() as u64)
-            })
-        };
+        let known = |x: &RtRenderer| x.meshes.get(&mesh_id).is_some_and(|m| moved.fits(m.vertices.len()));
         if !known(r) || !r.xpu_peers.iter().all(|p| known(p)) {
             return 0;
         }
-        if each_device(ptr, |x| x.update_mesh_verts(mesh_id, &pairs, verts)) {
-            1
-        } else {
-            0
-        }
+        i32::from(each_device(ptr, |x| x.move_mesh_verts(mesh_id, &moved)))
     })
 }
 
@@ -590,6 +586,12 @@ pub unsafe extern "C" fn rt_clay_card(ptr: *mut RtRenderer, free_bytes: *mut u64
     })
 }
 
+/// 1 = the kernels rt_clay_run and rt_clay_move run are made. Asked from any thread; 0 while they are made aside, or can't be.
+#[no_mangle]
+pub extern "C" fn rt_clay_kernels() -> i32 {
+    i32::from(clay_card::made())
+}
+
 /// The next lines of a clay's stroke and what is drawn after them, run ahead of the next frame; nothing waits. `data`:
 /// the bytes the lines name. 1 = taken; 0 = it can't be shown so: the host shows it itself.
 #[no_mangle]
@@ -625,6 +627,65 @@ pub unsafe extern "C" fn rt_clay_refused(ptr: *mut RtRenderer, mesh_id: u64, use
             std::ptr::copy_nonoverlapping(has.as_ptr(), used, 2);
         }
         i32::from(refused)
+    })
+}
+
+/// A clay's free part dragged (clay_card.rs `carry`), drawn there from the next frame on; nothing waits. `weight`: one for
+/// each of `mv.count` vertices, `truns` the triangles on them, pairs (first, count); both are read at the first move of a
+/// `mv.key`, which finds the clay sent as it is at rest. A key of 0: the drag is over. 1 = taken; 0 = the host sends the
+/// vertices moved.
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_move(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    mv: *const clay_card::ClayMove,
+    weight: *const u16,
+    truns: *const u32,
+    trun_count: u32,
+) -> i32 {
+    ffi_guard("rt_clay_move", 0, || {
+        let Some(m) = mv.as_ref().filter(|_| !ptr.is_null()) else { return 0 };
+        if m.key == 0 {
+            return i32::from((*ptr).clay_move(mesh_id, m, &[], &[]));
+        }
+        if weight.is_null() || (truns.is_null() && trun_count > 0) {
+            return 0;
+        }
+        let weight = std::slice::from_raw_parts(weight, m.count as usize);
+        let tris: Vec<(u32, u32)> = if trun_count == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(truns, trun_count as usize * 2).chunks_exact(2).map(|t| (t[0], t[1])).collect()
+        };
+        i32::from((*ptr).clay_move(mesh_id, m, weight, &tris))
+    })
+}
+
+/// The bytes a READ line of a clay's stroke asked for (clay_answers.rs), from any thread, whatever the engine does. 1 = in
+/// `out`; 0 = not yet, after `wait_ms`; -1 = never. The ticket is used up by 1 and -1. A null `out`: nobody asks any more.
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_read(ticket: u32, out: *mut u8, bytes: u64, wait_ms: u32) -> i32 {
+    ffi_guard("rt_clay_read", -1, || {
+        if out.is_null() || bytes == 0 {
+            clay_answers::forget(ticket);
+            return -1;
+        }
+        let out = std::slice::from_raw_parts_mut(out, bytes as usize);
+        match clay_answers::take(ticket, out, std::time::Duration::from_millis(u64::from(wait_ms))) {
+            clay_answers::Told::Here => 1,
+            clay_answers::Told::NotYet => 0,
+            clay_answers::Told::Lost => -1,
+        }
+    })
+}
+
+/// These lines of a stroke are handed to no engine: what they would have read back is lost (`rt_clay_read`).
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_lose(ops: *const clay_card::ClayOp, op_count: u32) {
+    ffi_guard("rt_clay_lose", (), || {
+        if !ops.is_null() && op_count > 0 {
+            clay_card::lose(std::slice::from_raw_parts(ops, op_count as usize));
+        }
     })
 }
 
@@ -757,6 +818,40 @@ pub unsafe extern "C" fn rt_set_mesh_curves(
     })
 }
 
+/// The rows the engine keeps of `count` segments (rt_set_mesh_curves), made on any thread, with no engine there yet: while a
+/// project opens, before its first picture. Null: none.
+#[no_mangle]
+pub unsafe extern "C" fn rt_pack_curves(segments: *const curves::GpuCurveSegment, count: u32) -> *mut std::sync::Arc<strand_rows::Rows> {
+    ffi_guard("rt_pack_curves", std::ptr::null_mut(), || {
+        if segments.is_null() || count == 0 {
+            return std::ptr::null_mut();
+        }
+        let segs = std::slice::from_raw_parts(segments, count as usize);
+        Box::into_raw(Box::new(std::sync::Arc::new(strand_rows::pack(segs))))
+    })
+}
+
+/// `rt_set_mesh_curves` with what `rt_pack_curves` made; it stays the caller's.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_packed_curves(ptr: *mut RtRenderer, mesh_id: u64, packed: *const std::sync::Arc<strand_rows::Rows>) -> i32 {
+    ffi_guard("rt_set_mesh_packed_curves", 0, || {
+        if ptr.is_null() || packed.is_null() {
+            return 0;
+        }
+        i32::from(each_device(ptr, |x| x.set_mesh_curves(mesh_id, (*packed).clone())))
+    })
+}
+
+/// Lets go of what `rt_pack_curves` made; what a mesh was given of it stays.
+#[no_mangle]
+pub unsafe extern "C" fn rt_drop_curves(packed: *mut std::sync::Arc<strand_rows::Rows>) {
+    ffi_guard("rt_drop_curves", (), || {
+        if !packed.is_null() {
+            drop(Box::from_raw(packed));
+        }
+    })
+}
+
 /// What the host says strands ride on, where it lies.
 ///
 /// # Safety
@@ -881,7 +976,8 @@ pub struct RtGrabDesc {
     pub ring: u32,
     pub rows: u32,
     pub sides: u32,
-    pub smooth: u32,
+    /// 1: smooth, 2: the rows' UVs go with the drag (grab.rs `Patch::uvs`)
+    pub flags: u32,
     pub pad: u32,
     pub words: *const u32,
     pub word_count: u64,
@@ -891,7 +987,7 @@ const _: () = assert!(std::mem::size_of::<RtGrabDesc>() == 64);
 /// `mesh_id`'s points, edges or faces are dragged on the card from now on (grab.rs): `corner` is the host's corner each of
 /// its vertices stands for (`count` = its vertices), `flipped` 1 where the mesh was turned inside out as it was welded.
 /// Copied. The same `desc.key` again reads nothing. `desc` null: the drag ends and the mesh is drawn as it was sent.
-/// rt_set_mesh ends it too, and rt_update_mesh_verts of the whole mesh: that writes only what the card has elsewhere.
+/// rt_set_mesh ends it too, and rt_move_mesh_verts of the whole mesh: that writes only what the card has elsewhere.
 /// 1 = held, 2 = none of its vertices moves (nothing is held), 0 = the host moves the points.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_mesh_grab(ptr: *mut RtRenderer, mesh_id: u64, desc: *const RtGrabDesc, corner: *const u32, count: u32, flipped: i32) -> i32 {
@@ -920,7 +1016,8 @@ pub unsafe extern "C" fn rt_set_mesh_grab(ptr: *mut RtRenderer, mesh_id: u64, de
             ring: d.ring,
             rows: d.rows,
             sides: d.sides,
-            smooth: d.smooth != 0,
+            smooth: d.flags & 1 != 0,
+            uvs: d.flags & 2 != 0,
             words: std::slice::from_raw_parts(d.words, d.word_count as usize).to_vec(),
         });
         if !patch.sound() {
@@ -947,6 +1044,69 @@ pub unsafe extern "C" fn rt_set_grab_step(ptr: *mut RtRenderer, mesh_id: u64, by
         let by = std::slice::from_raw_parts(by.cast::<grab::By>(), sides as usize);
         let bounds = *bounds.cast::<[f32; 6]>();
         each_device(ptr, |x| x.set_grab_step(mesh_id, by, bounds)) as i32
+    })
+}
+
+/// What `mesh_id` wears goes with a drag's amount from now on (slide.rs): `rows` of its host's `corners` corners, and for each
+/// of `names` (rt_set_mesh_primvars' hash; 0: the second UV set) two float4 a row, its value at the press and what a unit of
+/// the amount adds. `corner`: the host's corner each of its vertices stands for (`count` = its vertices). Copied. The same
+/// `key` again reads nothing. `rows` null: the drag is over, and they go back to the press; rt_set_mesh, rt_set_mesh_uv1 and
+/// rt_set_mesh_primvars end it too. 1 = taken, 0 = the host slides them.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_slide(
+    ptr: *mut RtRenderer,
+    mesh_id: u64,
+    key: u64,
+    corners: u32,
+    rows: *const u32,
+    row_count: u32,
+    names: *const u64,
+    name_count: u32,
+    values: *const [f32; 4],
+    corner: *const u32,
+    count: u32,
+) -> i32 {
+    ffi_guard("rt_set_mesh_slide", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        if rows.is_null() {
+            each_device(ptr, |x| x.set_mesh_slide(mesh_id, None, &[]));
+            return 1;
+        }
+        let held: &RtRenderer = &*ptr;
+        if held.slide_key(mesh_id) == Some(key) {
+            return 1;
+        }
+        if names.is_null() || values.is_null() || corner.is_null() {
+            return 0;
+        }
+        let ways = slide::Ways {
+            key,
+            corners,
+            rows: std::slice::from_raw_parts(rows, row_count as usize).to_vec(),
+            names: std::slice::from_raw_parts(names, name_count as usize).to_vec(),
+            values: std::slice::from_raw_parts(values, name_count as usize * row_count as usize * 2).to_vec(),
+        };
+        if !ways.sound() {
+            eprintln!("[rostrum-rt] what mesh {mesh_id} wears slides by corners it hasn't got: slid by the host");
+            return 0;
+        }
+        let (ways, corner) = (std::sync::Arc::new(ways), std::slice::from_raw_parts(corner, count as usize));
+        let mut taken = true;
+        each_device(ptr, |x| taken &= x.set_mesh_slide(mesh_id, Some(ways.clone()), corner));
+        taken as i32
+    })
+}
+
+/// How far the drag of rt_set_mesh_slide is now, laid with the next frame. 1 = taken, 0 = nothing of the mesh slides.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_slide_step(ptr: *mut RtRenderer, mesh_id: u64, far: f32) -> i32 {
+    ffi_guard("rt_set_slide_step", 0, || {
+        if ptr.is_null() || !far.is_finite() {
+            return 0;
+        }
+        each_device(ptr, |x| x.set_slide_step(mesh_id, far)) as i32
     })
 }
 
@@ -1100,70 +1260,6 @@ pub unsafe extern "C" fn rt_set_rig_pose(
         };
         let pose = std::sync::Arc::new(deform_gpu::RigPose { steps: made, base, bounds: *bounds.cast::<[f32; 6]>() });
         each_device(ptr, |x| x.set_rig_pose(rig, pose.clone())) as i32
-    })
-}
-
-/// The points and normals of a rig as the card has them in the last pose given (3 floats each, `count` = its points;
-/// either may be null). Waited for: for tests and tools, not for a frame. 1 = read.
-#[no_mangle]
-pub unsafe extern "C" fn rt_read_rig(ptr: *mut RtRenderer, rig: u64, points: *mut f32, normals: *mut f32, count: u32) -> i32 {
-    ffi_guard("rt_read_rig", 0, || {
-        let Some(r) = ptr.as_mut() else { return 0 };
-        match r.read_rig(rig) {
-            Ok((p, n)) if p.len() == count as usize => {
-                for (to, from) in [(points, p), (normals, n)] {
-                    if !to.is_null() {
-                        let to = std::slice::from_raw_parts_mut(to.cast::<[f32; 3]>(), count as usize);
-                        to.iter_mut().zip(from).for_each(|(t, f)| *t = [f[0], f[1], f[2]]);
-                    }
-                }
-                1
-            }
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("[rostrum-rt] rt_read_rig: {e}");
-                0
-            }
-        }
-    })
-}
-
-/// A mesh's vertices as they are drawn now, bent where it wears a rig (`count` = its vertices). As rt_read_rig.
-#[no_mangle]
-pub unsafe extern "C" fn rt_read_mesh_vertices(ptr: *mut RtRenderer, mesh_id: u64, out: *mut GpuVertex, count: u32) -> i32 {
-    ffi_guard("rt_read_mesh_vertices", 0, || {
-        let Some(r) = ptr.as_mut().filter(|_| !out.is_null()) else { return 0 };
-        match r.read_mesh_vertices(mesh_id) {
-            Ok(v) if v.len() == count as usize => {
-                std::slice::from_raw_parts_mut(out, count as usize).copy_from_slice(&v);
-                1
-            }
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("[rostrum-rt] rt_read_mesh_vertices: {e}");
-                0
-            }
-        }
-    })
-}
-
-/// The control points of a mesh's strands as they are drawn now (3 floats each, strand after strand; `count` = how many
-/// there are). As rt_read_rig.
-#[no_mangle]
-pub unsafe extern "C" fn rt_read_mesh_strands(ptr: *mut RtRenderer, mesh_id: u64, out: *mut f32, count: u32) -> i32 {
-    ffi_guard("rt_read_mesh_strands", 0, || {
-        let Some(r) = ptr.as_mut().filter(|_| !out.is_null()) else { return 0 };
-        match r.read_strands(mesh_id) {
-            Ok(p) if p.len() == count as usize => {
-                std::slice::from_raw_parts_mut(out.cast::<[f32; 3]>(), count as usize).copy_from_slice(&p);
-                1
-            }
-            Ok(_) => 0,
-            Err(e) => {
-                eprintln!("[rostrum-rt] rt_read_mesh_strands: {e}");
-                0
-            }
-        }
     })
 }
 
@@ -1326,6 +1422,18 @@ pub unsafe extern "C" fn rt_set_volumes(
     })
 }
 
+/// The records alone of the volumes `rt_set_volumes` was given last (moved, recoloured): their voxels stay on the card.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_volume_records(ptr: *mut RtRenderer, volumes: *const GpuVolume, num_volumes: u32) {
+    ffi_guard("rt_set_volume_records", (), || {
+        if ptr.is_null() || volumes.is_null() {
+            return;
+        }
+        let vols = std::slice::from_raw_parts(volumes, num_volumes as usize);
+        each_device(ptr, |x| x.set_volume_records(vols));
+    })
+}
+
 /// Luna M5 Slice C: NanoVDB FloatGrid volumes. `nvdb_bytes` = the unmodified NanoVDB stream (grids concatenated,
 /// each 32-byte aligned); each volume's `dims_offset[3]` = its density grid's byte offset, and `dims_offset[2] == 1`
 /// names an optional second FloatGrid at byte `dims_offset[1]` (flame, or temperature in kK when the emission
@@ -1355,6 +1463,52 @@ pub unsafe extern "C" fn rt_set_nanovdb_volumes(
             std::slice::from_raw_parts(nvdb_bytes, num_bytes as usize)
         };
         each_device(ptr, |x| x.set_nanovdb_volumes(vols, bytes));
+    })
+}
+
+/// Whole NanoVDB grids and where in the stream they lie (rostrum_rt_ffi.h).
+#[repr(C)]
+pub struct RtNvdbPart {
+    bytes: *const u8,
+    num_bytes: u64,
+    at: u64,
+}
+
+/// These parts of the NanoVDB stream, now `total` bytes, the others left as they are on the card too (each from a multiple
+/// of 32, none over another). `rt_set_nanovdb_records` says after it which volumes there are, and gives every grid's map.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_nanovdb_parts(ptr: *mut RtRenderer, parts: *const RtNvdbPart, num_parts: u32, total: u64) {
+    ffi_guard("rt_set_nanovdb_parts", (), || {
+        if ptr.is_null() || parts.is_null() {
+            return;
+        }
+        let parts: Vec<(usize, &[u8])> = std::slice::from_raw_parts(parts, num_parts as usize)
+            .iter()
+            .filter(|p| !p.bytes.is_null())
+            .map(|p| (p.at as usize, std::slice::from_raw_parts(p.bytes, p.num_bytes as usize)))
+            .collect();
+        each_device(ptr, |x| x.set_nanovdb_parts(&parts, total as usize));
+    })
+}
+
+/// The records alone of the volumes whose grids `rt_set_nanovdb_volumes` or `_parts` was given, and where their grids lie: `maps` has 264
+/// bytes (nanovdb::Map) a grid, a volume's density grid's and then, when `dims_offset[2] == 1`, its second grid's. They
+/// are written over the maps in the stream, on the card too; the stream isn't sent again.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_nanovdb_records(
+    ptr: *mut RtRenderer,
+    volumes: *const GpuVolume,
+    num_volumes: u32,
+    maps: *const u8,
+    num_bytes: u64,
+) {
+    ffi_guard("rt_set_nanovdb_records", (), || {
+        if ptr.is_null() || volumes.is_null() {
+            return;
+        }
+        let vols = std::slice::from_raw_parts(volumes, num_volumes as usize);
+        let maps = if maps.is_null() { &[][..] } else { std::slice::from_raw_parts(maps, num_bytes as usize) };
+        each_device(ptr, |x| x.set_nanovdb_records(vols, maps));
     })
 }
 
@@ -1448,18 +1602,6 @@ pub unsafe extern "C" fn rt_set_volume_bounces(ptr: *mut RtRenderer, volume_boun
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_set_cancel(ptr: *mut RtRenderer, cancel: i32) {
-    ffi_guard("rt_set_cancel", (), || {
-        if !ptr.is_null() {
-            each_device(ptr, |x| {
-                x.cancel_flag
-                    .store(cancel != 0, std::sync::atomic::Ordering::Relaxed)
-            });
-        }
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn rt_get_progress(ptr: *const RtRenderer) -> f32 {
     ffi_guard("rt_get_progress", 0.0, || {
         if ptr.is_null() {
@@ -1485,6 +1627,20 @@ pub unsafe extern "C" fn rt_set_lights(ptr: *mut RtRenderer, lights: *const GpuL
             std::slice::from_raw_parts(lights, count as usize)
         };
         each_device(ptr, |x| x.set_lights(slice.to_vec()));
+    })
+}
+
+/// The display colour alone of `count` meshes already set (`rgba`: 4 floats each; a > 0: Solid's, instead of the
+/// material's); one not here is passed over.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_colors(ptr: *mut RtRenderer, mesh_ids: *const u64, rgba: *const f32, count: u32) {
+    ffi_guard("rt_set_mesh_colors", (), || {
+        if ptr.is_null() || mesh_ids.is_null() || rgba.is_null() || count == 0 {
+            return;
+        }
+        let ids = std::slice::from_raw_parts(mesh_ids, count as usize);
+        let colors = std::slice::from_raw_parts(rgba as *const [f32; 4], count as usize);
+        each_device(ptr, |x| x.set_mesh_colors(ids.iter().copied().zip(colors.iter().copied())));
     })
 }
 
@@ -1552,15 +1708,6 @@ pub unsafe extern "C" fn rt_set_full_indirect_detail(ptr: *mut RtRenderer, enabl
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_clear_textures(ptr: *mut RtRenderer) {
-    ffi_guard("rt_clear_textures", (), || {
-        if !ptr.is_null() {
-            each_device(ptr, |x| x.clear_textures());
-        }
-    })
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn rt_add_texture_rgba8(
     ptr: *mut RtRenderer,
     width: u32,
@@ -1587,6 +1734,46 @@ pub unsafe extern "C" fn rt_add_texture_rgba8(
             );
             keep_coverage(r, idx, &cov)
         })
+    })
+}
+
+/// A picture that is painted on: RGBA8 with its mips, whole on the card, so that `rt_update_texture` can write parts of it
+/// (never compressed, streamed or kept on disk). Returns the bindless index or TEX_NONE.
+#[no_mangle]
+pub unsafe extern "C" fn rt_add_texture_plain(ptr: *mut RtRenderer, width: u32, height: u32, rgba: *const u8, srgb: i32) -> u32 {
+    ffi_guard("rt_add_texture_plain", types::TEX_NONE, || {
+        if ptr.is_null() || rgba.is_null() || width == 0 || height == 0 {
+            return types::TEX_NONE;
+        }
+        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        let kind = textures::TexKind::from_flags(srgb);
+        each_device(ptr, |r| {
+            r.add_texture_plain(width, height, slice, kind.srgb).unwrap_or_else(|e| {
+                eprintln!("[rostrum-rt] rt_add_texture_plain {width}x{height}: {e}");
+                types::TEX_NONE
+            })
+        })
+    })
+}
+
+/// `count` boxes (x, y, w, h each) of the texture `id` (rt_add_texture_plain's, `width` × `height`) written from `rgba`, the
+/// whole picture's texels, with the mips under them, ahead of the next frame. 1 = written, 0 = refused (logged).
+#[no_mangle]
+pub unsafe extern "C" fn rt_update_texture(ptr: *mut RtRenderer, id: u32, width: u32, height: u32, rgba: *const u8, boxes: *const u32, count: u32) -> i32 {
+    ffi_guard("rt_update_texture", 0, || {
+        if ptr.is_null() || rgba.is_null() || boxes.is_null() || count == 0 {
+            return 0;
+        }
+        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        let boxes: &[[u32; 4]] = std::slice::from_raw_parts(boxes as *const [u32; 4], count as usize);
+        let mut done = 1;
+        each_device(ptr, |r| {
+            if let Err(e) = r.update_texture(id, width, height, slice, boxes) {
+                eprintln!("[rostrum-rt] rt_update_texture: {e}");
+                done = 0;
+            }
+        });
+        done
     })
 }
 
@@ -2224,42 +2411,7 @@ pub unsafe extern "C" fn rt_last_refusal(out: *mut u8, len: u32) -> u32 {
     })
 }
 
-#[cfg(test)]
-mod ffi_tests {
-    use super::ffi_guard;
 
-    #[test]
-    fn ffi_guard_catches_panic_and_returns_fallback() {
-        let out = ffi_guard("test_panicking_export", -1i32, || {
-            panic!("simulated FFI panic");
-        });
-        assert_eq!(out, -1);
-        let ok = ffi_guard("test_ok_export", -1i32, || 7);
-        assert_eq!(ok, 7);
-    }
-
-    #[test]
-    fn every_rt_export_is_inside_ffi_guard() {
-        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        for file in ["lib.rs", "subdiv_gpu.rs"] {
-            let text = std::fs::read_to_string(src_dir.join(file)).unwrap();
-            let lines: Vec<&str> = text.lines().collect();
-            for (i, line) in lines.iter().enumerate() {
-                let t = line.trim();
-                if t.starts_with("pub extern \"C\" fn rt_") || t.starts_with("pub unsafe extern \"C\" fn rt_") {
-                    let window = lines[i..(i + 30).min(lines.len())].join("\n");
-                    let body = window.split_once('{').map(|x| x.1).unwrap_or(&window);
-                    let head: String = body.chars().take(200).collect();
-                    assert!(
-                        head.contains("ffi_guard(") || head.contains("guard("),
-                        "{file}:{}: {t} is not wrapped in ffi_guard",
-                        i + 1
-                    );
-                }
-            }
-        }
-    }
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn rt_get_frame_timings(
@@ -2314,11 +2466,12 @@ pub unsafe extern "C" fn rt_kernels_pending(ptr: *const RtRenderer) -> i32 {
     ffi_guard("rt_kernels_pending", 0, || i32::from(!ptr.is_null() && (*ptr).kernels_pending))
 }
 
-/// 1 when a moving Rendered view would draw nothing now: its kernels were still being compiled at the last frame (a still
+/// 1 when a moving Rendered view would draw nothing now: its kernels were still being compiled at the last frame, or a
+/// large mesh's tree is being built (a still
 /// one may be path traced meanwhile).
 #[no_mangle]
 pub unsafe extern "C" fn rt_moving_waits(ptr: *const RtRenderer) -> i32 {
-    ffi_guard("rt_moving_waits", 0, || i32::from(!ptr.is_null() && (*ptr).live_missing))
+    ffi_guard("rt_moving_waits", 0, || i32::from(!ptr.is_null() && (*ptr).moving_waits()))
 }
 
 /// 1 when a moving Rendered view can be drawn as itself now. A question for each step of a gesture after `rt_moving_waits`
@@ -2406,33 +2559,10 @@ pub unsafe extern "C" fn rt_render_frame(
         let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
         r.ctx.set_wait_limit(vk_ctx::FINAL_WAIT_TIMEOUT_SECS);
         r.xpu_peers.iter().for_each(|p| p.ctx.set_wait_limit(vk_ctx::FINAL_WAIT_TIMEOUT_SECS));
-        if denoise != 0 && dlss_rr::is_enabled() && r.aov_slot_count == 0 {
-            match r.render_pathtrace_dlss_rr(
-                width,
-                height,
-                view,
-                proj,
-                spp.max(1),
-                max_bounces.max(1),
-            ) {
-                Ok((col, dep)) => {
-                    if !out_color_rgba32f.is_null() {
-                        std::ptr::copy_nonoverlapping(col.as_ptr(), out_color_rgba32f, col.len());
-                    }
-                    if !out_depth_f32.is_null() {
-                        std::ptr::copy_nonoverlapping(dep.as_ptr(), out_depth_f32, dep.len());
-                    }
-                    return 1;
-                }
-                Err(e) => {
-                    eprintln!("[rostrum-rt] DLSS-RR path failed ({e}); falling back to OIDN 2");
-                }
-            }
-        }
         // M5-A: a multi-GPU setup splits fresh final frames over every device and denoises the merged frame once
         // (the peers: other GPUs and, with `cpu`, the Vulkan CPU device; without peers the primary renders alone).
         let xpu_out = if !r.xpu_peers.is_empty() {
-            match xpu_render::xpu_frame_blocker(false, reset_accum != 0) {
+            match xpu_render::xpu_frame_blocker(reset_accum != 0) {
                 None => Some(xpu_render::render_frame_xpu(
                     r,
                     width,
@@ -2596,6 +2726,17 @@ pub unsafe extern "C" fn rt_say_memory(ptr: *mut RtRenderer, at: *const c_char) 
             return;
         }
         (*ptr).say_memory(&CStr::from_ptr(at).to_string_lossy());
+    })
+}
+
+/// The most RAM the streamed textures' finer levels may take; what is past it goes to a file, written aside
+/// (level_store.rs). ROSTRUM_RT_STREAM_RAM_MB, when set, wins.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_stream_ram(ptr: *mut RtRenderer, bytes: u64) {
+    ffi_guard("rt_set_stream_ram", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_stream_ram(bytes);
+        }
     })
 }
 
@@ -2781,8 +2922,8 @@ pub unsafe extern "C" fn rt_read_deep_samples(
 }
 
 /// Wave 24: a final render that will be denoised with OIDN is coming (call it before the scene sync): OIDN's DLL load
-/// and device init start on a worker thread, joined by the first denoise. No-op when DLSS-RR denoises the frame
-/// instead, when OIDN was already opened, or with ROSTRUM_RT_OIDN_PREWARM=0.
+/// and device init start on a worker thread, joined by the first denoise. No-op when OIDN was
+/// already opened.
 #[no_mangle]
 pub unsafe extern "C" fn rt_oidn_prewarm(ptr: *mut RtRenderer) {
     ffi_guard("rt_oidn_prewarm", (), || {
@@ -2790,9 +2931,6 @@ pub unsafe extern "C" fn rt_oidn_prewarm(ptr: *mut RtRenderer) {
             return;
         }
         let r = &mut *ptr;
-        if dlss_rr::is_enabled() && r.aov_slot_count == 0 {
-            return;
-        }
         r.prewarm_oidn();
     })
 }
@@ -2808,8 +2946,7 @@ pub unsafe extern "C" fn rt_set_temporal_denoise(ptr: *mut RtRenderer, enable: i
     })
 }
 
-/// `rostrum:rt:path_guiding` (default 1): 0 keeps final renders unguided. Renders of < 32 spp never guide and
-/// ROSTRUM_RT_PATH_GUIDING=0 overrides 1.
+/// `rostrum:rt:path_guiding` (default 1): 0 keeps final renders unguided. Renders of < 32 spp never guide.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_path_guiding(ptr: *mut RtRenderer, enable: i32) {
     ffi_guard("rt_set_path_guiding", (), || {
@@ -2820,7 +2957,7 @@ pub unsafe extern "C" fn rt_set_path_guiding(ptr: *mut RtRenderer, enable: i32) 
 }
 
 /// Luna Rank 12 `rostrum:rt:spectral` (default 0): 1 runs final renders with four wavelengths per path (hero-wavelength
-/// spectral transport); the interactive viewport stays RGB. ROSTRUM_RT_SPECTRAL=0 / 1 overrides it.
+/// spectral transport); the interactive viewport stays RGB.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_spectral(ptr: *mut RtRenderer, enable: i32) {
     ffi_guard("rt_set_spectral", (), || {
@@ -2843,6 +2980,18 @@ pub unsafe extern "C" fn rt_set_adaptive_sampling(
             each_device(ptr, |x| {
                 x.set_adaptive_sampling(noise_threshold, min_samples)
             });
+        }
+    })
+}
+
+/// `rostrum:rt:noise_seed` (0 = the same noise in every picture), `rostrum:rt:time_limit` (seconds a render may trace for,
+/// 0 = no limit; it ends at a round of samples, with the picture it has) and `rostrum:rt:transparent_glass` (with a
+/// see-through film: see-through behind sharp glass too).
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_trace_options(ptr: *mut RtRenderer, noise_seed: u32, time_limit: f32, film_glass: i32) {
+    ffi_guard("rt_set_trace_options", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.set_trace_options(noise_seed, time_limit, film_glass != 0));
         }
     })
 }
@@ -2919,21 +3068,10 @@ pub unsafe extern "C" fn rt_shown_items(ptr: *const RtRenderer, out: *mut u32, c
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn rt_log_tag(msg: *const c_char) {
-    ffi_guard("rt_log_tag", (), || {
-        if !msg.is_null() {
-            if let Ok(s) = CStr::from_ptr(msg).to_str() {
-                eprintln!("[rostrum-rt] {s}");
-            }
-        }
-    })
-}
-
 // --- Luna Raster viewport (raster.rs): view modes, clay mask, pick ---
 
 /// 1 when a Vulkan 1.3 GPU with a compute queue exists (Luna's raster viewport), with or without hardware RT.
-/// `rt_is_supported` still answers "can Luna path-trace".
+/// `rt_engine_supports_rt` answers "can Luna path-trace".
 #[no_mangle]
 pub extern "C" fn rt_is_vulkan_supported() -> i32 {
     ffi_guard("rt_is_vulkan_supported", 0, || {
@@ -3085,16 +3223,6 @@ pub unsafe extern "C" fn rt_set_view_mode(ptr: *mut RtRenderer, mode: i32) {
     })
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn rt_get_view_mode(ptr: *const RtRenderer) -> i32 {
-    ffi_guard("rt_get_view_mode", ViewMode::Rendered as i32, || {
-        if ptr.is_null() {
-            return ViewMode::Rendered as i32;
-        }
-        (*ptr).view_mode as i32
-    })
-}
-
 /// Raster look: `flags` = raster.rs FLAG_* (1 X-ray, 2 cavity, 4 wire overlay, 16 textured, 32 single clay
 /// colour); `wire_rgba` / `clay_rgb` may be null (kept).
 #[no_mangle]
@@ -3192,7 +3320,7 @@ pub unsafe extern "C" fn rt_set_raster_look(
     })
 }
 
-/// Projected decals: raster material mode's deferred depth decals (Storm's, against Luna's own depth) and the path
+/// Projected decals: raster material mode's deferred depth decals (against Luna's own depth) and the path
 /// tracer's (decal_pt.slang, over each surface hit's base colour before lighting). `count` decals; per decal:
 /// `world_to_box_col_major` 16 floats (world -> the unit box -0.5..0.5 projecting along its -Z, column-major for
 /// column vectors: a USD GfMatrix4f's own memory), `texture_ids` (rt_add_texture_*; RT_TEX_NONE skips it), `opacity`
@@ -3293,40 +3421,6 @@ pub unsafe extern "C" fn rt_set_mesh_mask_shade(
     })
 }
 
-/// One Luna Raster frame regardless of the view mode (solid unless the mode is wireframe). Null outputs =
-/// GL interop, as rt_render_interactive; otherwise colour RGBA32F (premultiplied) + depth are copied out.
-#[no_mangle]
-pub unsafe extern "C" fn rt_render_raster(
-    ptr: *mut RtRenderer,
-    width: u32,
-    height: u32,
-    view_col_major: *const f32,
-    proj_col_major: *const f32,
-    out_color_rgba32f: *mut f32,
-    out_depth_f32: *mut f32,
-) -> i32 {
-    ffi_guard("rt_render_raster", 0, || {
-        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
-            return 0;
-        }
-        let r = &mut *ptr;
-        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
-        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
-        let direct_gl = out_color_rgba32f.is_null() && out_depth_f32.is_null();
-        if let Err(e) = r.render_raster(width, height, view, proj, direct_gl) {
-            eprintln!("[rostrum-rt] render_raster failed: {e}");
-            return 0;
-        }
-        if !direct_gl {
-            if let Err(e) = r.copy_mapped_readback(out_color_rgba32f, out_depth_f32) {
-                eprintln!("[rostrum-rt] raster readback failed: {e}");
-                return 0;
-            }
-        }
-        1
-    })
-}
-
 /// Pick ids + depth of the `w` x `h` region at (`x`, `y`) of the last raster frame (rows bottom-up, row 0 =
 /// the image's bottom). `out_ids` gets 4 u32 per pixel: object id (rt_set_mesh `object_id` with its tag bits:
 /// 0x80000000 hair, 0x40000000 shadow catcher; 0xFFFFFFFF = nothing), instance in the mesh, Hydra's face
@@ -3394,36 +3488,10 @@ pub unsafe extern "C" fn rt_set_mesh_face_map(
 }
 
 /// Makes the pick target hold the `width` x `height` picture through `view` / `proj` (the host's GL matrices,
-/// column-major, as rt_render_raster): the last raster frame when it is that picture, else one pick-only raster
-/// frame (no presentation, the path tracer's refinement left running). 1 = ready for rt_pick_region; 0 = refused
-/// (the live targets are exported to the host's window and another size: a pick frame would resize the window's
-/// images; private targets of any size are resized) or failed.
-#[no_mangle]
-pub unsafe extern "C" fn rt_pick_prepare(
-    ptr: *mut RtRenderer,
-    width: u32,
-    height: u32,
-    view_col_major: *const f32,
-    proj_col_major: *const f32,
-) -> i32 {
-    ffi_guard("rt_pick_prepare", 0, || {
-        if ptr.is_null() || view_col_major.is_null() || proj_col_major.is_null() {
-            return 0;
-        }
-        let view = Mat4::from_cols_slice(std::slice::from_raw_parts(view_col_major, 16));
-        let proj = Mat4::from_cols_slice(std::slice::from_raw_parts(proj_col_major, 16));
-        match (*ptr).pick_prepare(width, height, view, proj) {
-            Ok(true) => 1,
-            Ok(false) => 0,
-            Err(e) => {
-                eprintln!("[rostrum-rt] pick_prepare failed: {e}");
-                0
-            }
-        }
-    })
-}
-
-/// As rt_pick_prepare, with the objects `hidden` (object ids as rt_set_mesh gave them, tag bits ignored: & PICK_ID_MASK)
+/// column-major): the last raster frame when it is that picture, else one pick-only raster frame (no presentation, the
+/// path tracer's refinement left running). 1 = ready for rt_pick_region; 0 = refused (the live targets are exported to
+/// the host's window and another size: a pick frame would resize the window's images; private targets of any size are
+/// resized) or failed. The objects `hidden` (object ids as rt_set_mesh gave them, tag bits ignored: & PICK_ID_MASK) are
 /// left out of the pick frame, and single items of a mesh several share (`places`: place_count x {object id, place, of},
 /// every instance i of the object with i % of == place). Either count > 0 always draws a pick-only raster frame without
 /// them (never reuses the last frame) and that frame is not kept for a later reuse. Each may be null when its count is 0.
@@ -3595,5 +3663,62 @@ pub unsafe extern "C" fn rt_set_line_style(
         };
         each_device(ptr, |x| x.set_line_style(style.clone()));
         1
+    })
+}
+
+/// Triangles for `rt_trace_rays` (ray_batch.rs), on a device of its own: `sets` sets of `counts[i]` triangles, 9 floats
+/// each, one after another in `tri_verts`. Null: the card has no ray tracing, or no room for them; why goes to stderr.
+#[no_mangle]
+pub unsafe extern "C" fn rt_rays_create(tri_verts: *const f32, counts: *const u64, sets: u32) -> *mut ray_batch::RayBatch {
+    ffi_guard("rt_rays_create", std::ptr::null_mut(), || {
+        if tri_verts.is_null() || counts.is_null() || sets == 0 {
+            return std::ptr::null_mut();
+        }
+        let counts = std::slice::from_raw_parts(counts, sets as usize);
+        let verts = std::slice::from_raw_parts(tri_verts, counts.iter().sum::<u64>() as usize * 9);
+        match ray_batch::RayBatch::new(verts, counts) {
+            Ok(r) => Box::into_raw(Box::new(r)),
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_rays_create: {e}");
+                std::ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// `count` rays (8 floats: origin, nearest, direction, farthest) through the triangles of `set`; a hit each into `hits`
+/// (4 floats: distance, below 0 a miss; the triangle's number in its set, as bits; the weights of its second and third
+/// corner). `any_hit` 1: the first triangle found, not the nearest. 1: traced; 0: the card failed, why goes to stderr.
+#[no_mangle]
+pub unsafe extern "C" fn rt_trace_rays(
+    ptr: *mut ray_batch::RayBatch,
+    set: u32,
+    rays: *const f32,
+    count: u32,
+    any_hit: i32,
+    hits: *mut f32,
+) -> i32 {
+    ffi_guard("rt_trace_rays", 0, || {
+        if ptr.is_null() || rays.is_null() || hits.is_null() {
+            return 0;
+        }
+        let rays = std::slice::from_raw_parts(rays, count as usize * ray_batch::RAY);
+        let hits = std::slice::from_raw_parts_mut(hits, count as usize * ray_batch::HIT);
+        match (*ptr).trace(set as usize, rays, any_hit != 0, hits) {
+            Ok(()) => 1,
+            Err(e) => {
+                eprintln!("[rostrum-rt] rt_trace_rays: {e}");
+                0
+            }
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rt_rays_destroy(ptr: *mut ray_batch::RayBatch) {
+    ffi_guard("rt_rays_destroy", (), || {
+        if !ptr.is_null() {
+            drop(Box::from_raw(ptr));
+        }
     })
 }

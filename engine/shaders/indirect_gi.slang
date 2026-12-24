@@ -288,6 +288,7 @@ float3 giSuffixRadiance(HitSurface h2, EvalMaterial m2, float3 wo2, float3 direc
             tail = cached;
             break;
         }
+        pathIsDiffuse(n + 1u);
         EvalMaterial mn = evaluateMaterial(hn, false);
         vPos[n] = hn.pos;
         vNorm[n] = mn.normal;
@@ -424,6 +425,7 @@ bool giReplayRadiance(uint seed, float3 v, float3 n, out float3 L) {
     uint prng;
     L = float3(0.0);
     if (!giReplayX2(seed, v, n, h2, wi, prng)) return false;
+    pathIsDiffuse(1u);
     EvalMaterial m2 = evaluateMaterial(h2, false);
     float3 direct2 = evalSecondaryDirect(h2, m2, -wi, prng);
     L = clamp(giSuffixRadiance(h2, m2, -wi, direct2, giCamDist(v), 0u, prng, false), float3(0.0), float3(200.0));
@@ -489,6 +491,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
         bool reconnect = false;
 
         if (traceClosest(rayOrig, wi, 1e-4, 1e20, h2)) {
+            pathIsDiffuse(1u);
             EvalMaterial m2 = evaluateMaterial(h2, false);
             float3 direct2 = evalSecondaryDirect(h2, m2, -wi, prng);
 
@@ -563,6 +566,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
                     specIndirect += th * evalDome(rd);
                     break;
                 }
+                pathIsGlossy(gb + 1u, bs.isTransmission || bs.isDiffuseTrans);
                 EvalMaterial mg = evaluateMaterial(hg, false);
                 if (mg.transmission > 0.05 && gb < 5u) {
                     ro = hg.pos;
@@ -645,6 +649,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
                     }
                     break;
                 }
+                pathIsGlossy(sb + 1u, false);
                 EvalMaterial ms = evaluateMaterial(hs, false);
                 if (sb < 2u && (ms.metallic > 0.5 || ms.transmission > 0.5)) {
                     ro = offsetRay(hs.pos, hs.geomNormal);

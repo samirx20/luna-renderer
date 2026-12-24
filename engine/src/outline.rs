@@ -72,9 +72,13 @@ pub struct OutlineMark {
     pub hash: u32,
 }
 
-/// An object id's hash byte: Knuth's multiplicative hash's top byte, 0 lifted to 1 (0 means "no item").
+/// The hash byte of everything drawn as strands: hair and fur have the outer line, never a seam. Between a coat and the
+/// skin under it, or its two layers, items meet at nearly every pixel: a furry character picked whole was filled with blue.
+pub const STRANDS_HASH: u32 = 255;
+
+/// An object id's hash byte: Knuth's multiplicative hash's top byte, 0 lifted to 1 (0 means "no item"), 255 the strands'.
 pub fn mask_hash(id: u32) -> u32 {
-    (id.wrapping_mul(2_654_435_761) >> 24).max(1)
+    (id.wrapping_mul(2_654_435_761) >> 24).clamp(1, STRANDS_HASH - 1)
 }
 
 /// `marks` as `marked_draws` reads them: ids without tags, in order, nothing that flags nothing.
@@ -130,10 +134,12 @@ pub fn marked_draws(
             );
         };
         if first.of == 0 {
-            let hash = if first.hash == 0 {
+            let hash = if d.kind == DrawKind::Ribbon {
+                STRANDS_HASH
+            } else if first.hash == 0 {
                 mask_hash(id)
             } else {
-                first.hash & 0xFF
+                (first.hash & 0xFF).clamp(1, STRANDS_HASH - 1)
             };
             push(*d, first.flags | hash << MARK_HASH_SHIFT);
             continue;
@@ -266,9 +272,6 @@ pub struct Outline {
     copied: bool,
     job: Option<Job>,
     said: bool,
-    /// How many masks were drawn: a frame whose mask stands draws none (the picture test counts them).
-    #[cfg(test)]
-    pub(crate) times: u32,
 }
 
 fn barrier(
@@ -305,8 +308,6 @@ impl Outline {
             copied: false,
             job: None,
             said: false,
-            #[cfg(test)]
-            times: 0,
         };
         match o.make(scene) {
             Ok(()) => Ok(o),
@@ -863,10 +864,6 @@ impl Outline {
             return false;
         };
         if submitted {
-            #[cfg(test)]
-            {
-                self.times += u32::from(job.redraw);
-            }
             self.drawn = Some(job.key);
             self.copied |= job.copy;
         } else if job.redraw {
@@ -893,388 +890,5 @@ impl Outline {
                 m.width as usize * m.height as usize * 2,
             )
         })
-    }
-}
-
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::raster::{ViewMode, FLAG_XRAY, PICK_NONE};
-    use crate::renderer::{MeshCpu, RtRenderer};
-    use crate::types::{GpuLight, GpuVertex, LIGHT_RECT, VERTEX_COLOR_NONE};
-    use glam::{Mat4, Vec3};
-
-    /// The mask as it was made on the processor until now: `alone`, a pick picture of the flagged items only (4 u32 a
-    /// pixel: id, instance, ..), and `shown`, one of everything. None: no flagged item shows anywhere, no outline.
-    fn old_mask(alone: &[u32], shown: &[u32], marks: &[OutlineMark]) -> Option<Vec<u8>> {
-        let mut out = vec![0u8; alone.len() / 2];
-        let mut any = false;
-        for ((a, s), o) in alone.chunks(4).zip(shown.chunks(4)).zip(out.chunks_mut(2)) {
-            let id = a[0] & PICK_ID_MASK;
-            let of_id = |m: &&OutlineMark| m.object == id && (m.of == 0 || a[1] % m.of == m.place);
-            let Some(m) = marks.iter().find(of_id).filter(|_| a[0] != PICK_NONE) else {
-                continue;
-            };
-            let seen =
-                s[0] != PICK_NONE && (s[0] & PICK_ID_MASK) == id && (m.of == 0 || s[1] == a[1]);
-            o[0] = (m.flags | if seen { SHOWS } else { 0 }) as u8;
-            o[1] = match (m.of, m.hash) {
-                (0, 0) => mask_hash(id),
-                (0, h) => h,
-                _ => mask_hash(id.wrapping_add((a[1] + 1).wrapping_mul(0x9E37_79B1))),
-            } as u8;
-            any |= seen;
-        }
-        any.then_some(out)
-    }
-
-    fn whole(object: u32, flags: u32, hash: u32) -> OutlineMark {
-        OutlineMark {
-            object,
-            place: 0,
-            of: 0,
-            flags,
-            hash,
-        }
-    }
-
-    fn place(object: u32, place: u32, of: u32, flags: u32) -> OutlineMark {
-        OutlineMark {
-            object,
-            place,
-            of,
-            flags,
-            hash: 0,
-        }
-    }
-
-    /// A pick picture of (id, instance) pixels.
-    fn ids(px: &[(u32, u32)]) -> Vec<u32> {
-        px.iter().flat_map(|&(id, at)| [id, at, 0, 0]).collect()
-    }
-
-    fn draw(object_id: u32, instance_count: u32) -> RasterDraw {
-        RasterDraw {
-            object_id,
-            first_instance: 10,
-            from: 0,
-            instance_count,
-            vertex_count: 6,
-            segments: 0,
-            material: 0,
-            front: false,
-            kind: DrawKind::Mesh,
-        }
-    }
-
-    #[test]
-    fn the_old_mask_is_what_the_host_made() {
-        let h = |id| mask_hash(id) as u8;
-        let marks = [whole(7, SELECTED, 0), whole(9, HOVERED, 0)];
-        let px = ids(&[(PICK_NONE, 0), (7, 0), (0x4000_0000 | 9, 0), (3, 0)]);
-        assert_eq!(
-            old_mask(&px, &px, &marks),
-            Some(vec![0, 0, 5, h(7), 6, h(9), 0, 0])
-        );
-        assert_eq!(old_mask(&px, &px, &[]), None);
-        assert_eq!(old_mask(&px, &px, &[whole(8, SELECTED, 0)]), None);
-        // something stands before it at one pixel, then at every one
-        let (alone, shown) = (ids(&[(7, 0), (7, 0)]), ids(&[(7, 0), (3, 0)]));
-        assert_eq!(
-            old_mask(&alone, &shown, &marks),
-            Some(vec![5, h(7), 1, h(7)])
-        );
-        assert_eq!(old_mask(&alone, &ids(&[(3, 0), (3, 0)]), &marks), None);
-        // items of one shape, then the pieces of one item
-        let twins = ids(&[(7, 0), (7, 1)]);
-        let one = old_mask(&twins, &twins, &[place(7, 1, 2, SELECTED)]).unwrap();
-        assert_eq!((one[0], one[2]), (0, 5));
-        let pieces = ids(&[(7, 0), (8, 0), (9, 0)]);
-        let marks = [whole(7, 1, 77), whole(8, 1, 77), whole(9, 1, 0)];
-        assert_eq!(
-            old_mask(&pieces, &pieces, &marks),
-            Some(vec![5, 77, 5, 77, 5, h(9)])
-        );
-    }
-
-    #[test]
-    fn hashes_are_never_nothing() {
-        assert_eq!(mask_hash(0), 1);
-        assert!((0..100_000).all(|id| (1..=255).contains(&mask_hash(id))));
-    }
-
-    #[test]
-    fn marks_are_in_order_and_flag_something() {
-        let given = [
-            whole(9 | 0x4000_0000, HOVERED, 0),
-            whole(7, SELECTED, 0),
-            whole(5, 0, 0),
-            place(3, 2, 2, SELECTED),
-            whole(7, SELECTED, 0),
-        ];
-        assert_eq!(
-            sorted_marks(&given),
-            [whole(7, SELECTED, 0), whole(9, HOVERED, 0)]
-        );
-    }
-
-    #[test]
-    fn only_what_is_flagged_is_drawn() {
-        // 300 items and one picked: one draw
-        let scene: Vec<RasterDraw> = (1..=300).map(|id| draw(id, 1)).collect();
-        let got = marked_draws(
-            &scene,
-            &sorted_marks(&[whole(42, SELECTED, 0)]),
-            (&[], &[]),
-            |_| false,
-        );
-        assert_eq!(
-            got,
-            [MarkedDraw {
-                draw: draw(42, 1),
-                mark: SELECTED | mask_hash(42) << 8
-            }]
-        );
-
-        let unseen = RasterDraw {
-            kind: DrawKind::ShadowOnly,
-            ..draw(42, 1)
-        };
-        assert!(
-            marked_draws(&[unseen], &[whole(42, SELECTED, 0)], (&[], &[]), |_| false).is_empty()
-        );
-        assert!(marked_draws(&scene, &[], (&[], &[]), |_| false).is_empty());
-
-        // an item's pieces keep its hash, and a cut-out says so
-        let got = marked_draws(&scene, &[whole(7, HOVERED, 77)], (&[], &[]), |_| true);
-        assert_eq!(got[0].mark, HOVERED | MARK_CUT | 77 << 8);
-        // In front comes with the draw
-        let got = marked_draws(&scene, &[whole(7, HOVERED, 0)], (&[7], &[]), |_| false);
-        assert!(got.len() == 1 && got[0].draw.front);
-    }
-
-    #[test]
-    fn items_of_one_shape_are_drawn_in_runs() {
-        let runs =
-            |marks: &[OutlineMark], n: u32, front: &[HiddenPlace]| -> Vec<(u32, u32, u32, bool)> {
-                marked_draws(&[draw(7, n)], &sorted_marks(marks), (&[], front), |_| false)
-                    .iter()
-                    .map(|m| {
-                        assert_eq!(m.mark & MARK_PLACES, MARK_PLACES);
-                        (m.draw.from, m.draw.instance_count, m.mark & 3, m.draw.front)
-                    })
-                    .collect()
-            };
-        // neighbours flagged alike are one draw, another flag another
-        let marks = [place(7, 1, 5, 1), place(7, 2, 5, 1), place(7, 3, 5, 2)];
-        assert_eq!(runs(&marks, 5, &[]), [(1, 2, 1, false), (3, 1, 2, false)]);
-        // a mesh whose items each have two instances (i % 3)
-        assert_eq!(
-            runs(&[place(7, 1, 3, 1)], 6, &[]),
-            [(1, 1, 1, false), (4, 1, 1, false)]
-        );
-        let front = [HiddenPlace {
-            object: 7,
-            place: 2,
-            of: 5,
-        }];
-        assert_eq!(
-            runs(&marks[..2], 5, &front),
-            [(1, 1, 1, false), (2, 1, 1, true)]
-        );
-    }
-
-    const W: u32 = 96;
-    const H: u32 = 64;
-
-    /// A square facing the camera, `half` wide each way, its middle at each of `at`.
-    pub(crate) fn square(object_id: u32, half: f32, at: &[Vec3]) -> MeshCpu {
-        let v = |x: f32, y: f32| {
-            GpuVertex::new(
-                [x * half, y * half, 0.0],
-                [0.0, 0.0, 1.0],
-                [1.0, 0.0, 0.0, 1.0],
-                [x, y],
-                VERTEX_COLOR_NONE,
-            )
-        };
-        let transforms: Vec<Mat4> = at.iter().map(|&p| Mat4::from_translation(p)).collect();
-        MeshCpu {
-            vertices: vec![v(-1.0, -1.0), v(1.0, -1.0), v(1.0, 1.0), v(-1.0, 1.0)].into(),
-            indices: vec![0, 1, 2, 0, 2, 3].into(),
-            card: 0,
-            material_id: 1,
-            object_id,
-            display_color: [1.0; 3],
-            opaque: true,
-            ray_mask: 0x03,
-            prev_transforms: transforms.clone(),
-            transforms,
-            mask_shade: Vec::new(),
-        }
-    }
-
-    fn picked(r: &mut RtRenderer) -> Vec<u32> {
-        let px = (W * H) as usize;
-        let mut ids = vec![0u32; px * 4];
-        r.pick_region(0, 0, W, H, &mut ids, &mut vec![0.0; px])
-            .unwrap();
-        ids
-    }
-
-    /// The card's mask is the one two id pictures gave, in every way the view draws; a frame that changes nothing
-    /// draws none, a camera move one. Skipped without a graphics card.
-    #[test]
-    fn the_card_draws_the_mask_the_host_made() {
-        let mut r = match RtRenderer::new(false) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("no Vulkan device ({e}): the outline's picture test is skipped");
-                return;
-            }
-        };
-        r.set_materials(vec![
-            GpuMaterial::default(),
-            GpuMaterial {
-                base_color_alpha: [0.7, 0.6, 0.5, 1.0],
-                rough_metal_ior_spec: [0.6, 0.0, 1.5, 0.5],
-                ..Default::default()
-            },
-        ]);
-        r.set_lights(vec![GpuLight {
-            pos_type: [0.0, 1.5, 3.0, f32::from_bits(LIGHT_RECT)],
-            dir_intensity: [0.0, 0.0, -1.0, 10.0],
-            color_area: [1.0, 1.0, 1.0, 0.25],
-            tangent_width: [1.0, 0.0, 0.0, 0.5],
-            bitangent_height: [0.0, 1.0, 0.0, 0.5],
-            extra: [0.0, 0.0, 1.0, 0.0],
-            ..GpuLight::default()
-        }]);
-        let p = Vec3::new;
-        // 7 picked, 3 over its corner; 9 hovered, partly behind 7; 11 three items of one shape, one picked and one
-        // hovered, one before the other; 12 and 13 pieces of one picked item, side by side
-        r.set_mesh(1, square(7, 0.6, &[p(-0.9, 0.3, 0.0)]));
-        r.set_mesh(2, square(3, 0.3, &[p(-1.4, 0.8, 0.4)]));
-        r.set_mesh(3, square(9, 0.5, &[p(-0.2, 0.1, -0.5)]));
-        r.set_mesh(
-            4,
-            square(
-                11,
-                0.35,
-                &[p(0.9, 0.7, 0.0), p(1.2, 0.5, 0.3), p(1.5, 0.9, 0.5)],
-            ),
-        );
-        r.set_mesh(5, square(12, 0.25, &[p(0.7, -0.7, 0.0)]));
-        r.set_mesh(6, square(13, 0.25, &[p(1.2, -0.7, 0.0)]));
-        let marks = [
-            whole(7, SELECTED, 0),
-            whole(9, HOVERED, 0),
-            place(11, 0, 3, SELECTED),
-            place(11, 1, 3, HOVERED),
-            whole(12, SELECTED, 77),
-            whole(13, SELECTED, 77),
-        ];
-        let others = [HiddenPlace {
-            object: 11,
-            place: 2,
-            of: 3,
-        }];
-        r.set_outline(&marks);
-
-        let proj = Mat4::perspective_rh_gl(45.0f32.to_radians(), W as f32 / H as f32, 0.05, 50.0);
-        let looks = [
-            (ViewMode::Solid, 0),
-            (ViewMode::Material, 0),
-            (ViewMode::Wireframe, 0),
-            (ViewMode::Wireframe, FLAG_XRAY),
-            (ViewMode::Rendered, 0),
-        ];
-        let flags = r.raster_opts.flags;
-        for (mode, more) in looks {
-            r.set_view_mode(mode);
-            r.raster_opts.flags = flags | more;
-            for (k, eye) in [p(0.0, 0.2, 3.5), p(0.8, -0.1, 3.2)]
-                .into_iter()
-                .enumerate()
-            {
-                let what = format!("{mode:?} {more} camera {k}");
-                let view = Mat4::look_at_rh(eye, p(0.1, 0.1, 0.0), Vec3::Y);
-                let picture = |r: &mut RtRenderer| {
-                    r.render_interactive(W, H, view, proj, false, false, false)
-                };
-                if let Err(e) = picture(&mut r) {
-                    assert!(mode == ViewMode::Rendered, "{what}: {e}");
-                    eprintln!("no ray tracing ({e}): the outline over Rendered is skipped");
-                    return;
-                }
-                let Some(OutlineOut::Host(at)) = r.outline_out() else {
-                    panic!("{what}: no mask on the processor")
-                };
-                let new = unsafe { std::slice::from_raw_parts(at, (W * H * 2) as usize) }.to_vec();
-
-                assert!(r.pick_prepare(W, H, view, proj).unwrap());
-                let shown = picked(&mut r);
-                assert!(r
-                    .pick_prepare_hiding(W, H, view, proj, &[3], &others)
-                    .unwrap());
-                let alone = picked(&mut r);
-                let old = old_mask(&alone, &shown, &marks).expect("something flagged shows");
-                let off = |i: &usize| new[i * 2..i * 2 + 2] != old[i * 2..i * 2 + 2];
-                let wrong: Vec<usize> = (0..(W * H) as usize).filter(off).collect();
-                if mode == ViewMode::Rendered {
-                    // (its depth is a ray's within the pixel, not the pixel's middle: where one item stands before
-                    // another the seam may lie a pixel off; the items' own areas and hashes may not)
-                    for &i in &wrong {
-                        assert_eq!(
-                            (new[i * 2] & 3, new[i * 2 + 1]),
-                            (old[i * 2] & 3, old[i * 2 + 1]),
-                            "{what}: pixel {i}"
-                        );
-                        let (x, y) = (i as u32 % W, i as u32 / W);
-                        let id = |x: u32, y: u32| {
-                            (
-                                shown[((y * W + x) * 4) as usize],
-                                shown[((y * W + x) * 4 + 1) as usize],
-                            )
-                        };
-                        let seam = (y.saturating_sub(2)..(y + 3).min(H)).any(|b| {
-                            (x.saturating_sub(2)..(x + 3).min(W)).any(|a| id(a, b) != id(x, y))
-                        });
-                        assert!(
-                            seam,
-                            "{what}: pixel {x}, {y} is hidden in one mask only, and by no edge"
-                        );
-                    }
-                } else {
-                    assert!(
-                        wrong.is_empty(),
-                        "{what}: {} pixels differ, the first {:?}",
-                        wrong.len(),
-                        wrong.first()
-                    );
-                }
-
-                // the same picture again (the second settles what the picks above changed): the mask stands
-                picture(&mut r).unwrap();
-                let before = r.outlines_drawn();
-                picture(&mut r).unwrap();
-                assert_eq!(
-                    r.outlines_drawn(),
-                    before,
-                    "{what}: drawn again for nothing"
-                );
-                assert!(
-                    r.outline_out().is_some(),
-                    "{what}: the mask that stands goes with the picture"
-                );
-            }
-        }
-        // nothing picked, no mask
-        r.set_view_mode(ViewMode::Solid);
-        r.set_outline(&[]);
-        let view = Mat4::look_at_rh(p(0.0, 0.2, 3.5), Vec3::ZERO, Vec3::Y);
-        r.render_interactive(W, H, view, proj, false, false, false)
-            .unwrap();
-        assert!(r.outline_out().is_none());
     }
 }

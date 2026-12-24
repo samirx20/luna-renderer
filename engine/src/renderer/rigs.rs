@@ -8,6 +8,7 @@ use super::{perf_info_on, RtRenderer, Stream};
 use crate::deform_gpu::{read_vertices, RigDesc, RigPose, Rigs};
 use crate::grab::{By, Drawn, Grabs, Patch};
 use crate::scene_geometry::lies;
+use crate::slide::{Place, Slides, Ways, SECOND_UVS};
 use crate::strand_ride::At;
 use crate::types::GpuVertex;
 
@@ -92,13 +93,18 @@ impl RtRenderer {
         }
     }
 
-    fn wears(&self, mesh: u64) -> bool {
+    pub(super) fn wears(&self, mesh: u64) -> bool {
         self.rigs.as_ref().is_some_and(|r| r.wears(mesh))
     }
 
     /// A rig or a drag moves its vertices where they lie: they are not what a copy of it here says.
     pub(super) fn moved_on_card(&self, mesh: u64) -> bool {
-        self.wears(mesh) || self.grabs.as_ref().is_some_and(|g| g.holds(mesh))
+        self.wears(mesh) || self.dragged(mesh) || self.clay_cards.as_ref().is_some_and(|c| c.carries(mesh))
+    }
+
+    /// The engine drags its points.
+    pub(super) fn dragged(&self, mesh: u64) -> bool {
+        self.grabs.as_ref().is_some_and(|g| g.holds(mesh))
     }
 
     /// Its rig came off. A mesh whose copy is here is drawn from it, as it was sent; one the card alone has stays as it was
@@ -114,7 +120,12 @@ impl RtRenderer {
     /// A mesh about to be replaced or taken out wears no rig (the host puts it on the new one).
     /// Nor does a drag move it. True: it wore one or was dragged, so where it lies it is another shape than the host sent.
     pub(super) fn undress(&mut self, mesh: u64) -> bool {
-        let dragged = self.grabs.as_mut().is_some_and(|g| g.let_go(mesh));
+        self.glow_of.remove(&mesh);
+        if let Some(s) = self.slides.as_mut() {
+            s.forget(mesh);
+        }
+        let carried = self.clay_cards.as_mut().filter(|c| c.carries(mesh)).map(|c| c.put_down(&self.ctx, mesh)).is_some();
+        let dragged = self.grabs.as_mut().is_some_and(|g| g.let_go(mesh)) || carried;
         match self.rigs.as_mut().map(|r| r.take_off(&self.ctx, mesh)) {
             Some(Ok(wore)) => wore || dragged,
             Some(Err(e)) => {
@@ -267,6 +278,130 @@ impl RtRenderer {
 
     pub(super) fn rigs_due(&self) -> bool {
         self.rigs.as_ref().is_some_and(|r| !r.due().is_empty()) || self.grabs.as_ref().is_some_and(|g| !g.due().is_empty())
+            || self.slides.as_ref().is_some_and(|s| !s.due().is_empty())
+            || self.verts_moved
+    }
+
+    /// The host's number of what of `mesh` slides (None: nothing).
+    pub fn slide_key(&self, mesh: u64) -> Option<u64> {
+        self.slides.as_ref().and_then(|s| s.key(mesh))
+    }
+
+    /// What `mesh` wears goes with a drag by `ways` from now on (slide.rs); `corner`: the host's corner each of its vertices
+    /// stands for. None: the drag is over, and it goes back to where the host sent it. False: the host slides it.
+    pub fn set_mesh_slide(&mut self, mesh: u64, ways: Option<Arc<Ways>>, corner: &[u32]) -> bool {
+        let Some(ways) = ways else {
+            if self.slides.as_mut().is_some_and(|s| s.end(mesh)) {
+                self.slide_told();
+            }
+            return true;
+        };
+        if self.meshes.get(&mesh).map(|m| m.vertices.len()) != Some(corner.len()) {
+            return false;
+        }
+        let goes = ways.goes(corner);
+        let second = ways.names.contains(&SECOND_UVS) && self.uv1_sets.contains_key(&mesh);
+        let others = ways.names.iter().any(|&n| self.primvar_of(mesh, n).is_some());
+        if goes.is_empty() || !(second || others) {
+            if let Some(s) = self.slides.as_mut() {
+                s.forget(mesh);
+            }
+            return true;
+        }
+        // (the rigs' command buffers are the slide's too)
+        if self.rigs().is_none() {
+            return false;
+        }
+        if self.slides.is_none() {
+            match Slides::new(&self.ctx) {
+                Ok(s) => self.slides = Some(s),
+                Err(e) => {
+                    eprintln!("[rostrum-rt] {e}; the host slides them");
+                    return false;
+                }
+            }
+        }
+        if self.slides.as_ref().is_some_and(|s| s.untidy()) {
+            let _ = self.ctx.wait_in_flight();
+            self.rigs_settle();
+        }
+        // its values have a place of their own from now on: others may share the one they lie in
+        if let Err(e) = self.values_alone(mesh, second, others) {
+            eprintln!("[rostrum-rt] {e}; the host slides them");
+            return false;
+        }
+        match self.slides.as_mut().map(|s| s.set(&self.ctx, mesh, ways, &goes)) {
+            Some(Err(e)) => {
+                eprintln!("[rostrum-rt] {e}; the host slides them");
+                false
+            }
+            made => made.is_some(),
+        }
+    }
+
+    fn values_alone(&mut self, mesh: u64, second: bool, others: bool) -> Result<(), String> {
+        if second {
+            if self.uv1_sets.get(&mesh).is_some_and(|u| u.away()) {
+                let all = self.uv1_on_card(mesh, &self.geometry.rooms)?;
+                if let Some(u) = self.uv1_sets.get_mut(&mesh) {
+                    u.come_back(all);
+                }
+            }
+            self.stamps.uv1_moves(mesh);
+            self.scene_dirty = true;
+        }
+        if others {
+            let Some((stamp, len, away)) = self.mesh_primvars.get(&mesh).map(|p| (p.stamp, p.data.len(), p.data.away())) else { return Ok(()) };
+            let back = if away {
+                let at = self.attr_room.off(stamp).ok_or("a mesh's primvars lie nowhere")?;
+                Some(self.attr_data_buf.as_ref().ok_or("primvars without their buffer")?.read(&self.ctx, at as u64 * 16, len)?)
+            } else {
+                None
+            };
+            let own = self.stamps.fresh();
+            if let Some(p) = self.mesh_primvars.get_mut(&mesh) {
+                if let Some(all) = back {
+                    p.data.come_back(all);
+                }
+                p.stamp = own;
+            }
+            self.attr_bufs_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// The mesh's own value called `name`, one a vertex: its first row among the mesh's.
+    fn primvar_of(&self, mesh: u64, name: u64) -> Option<u32> {
+        let count = self.meshes.get(&mesh)?.vertices.len();
+        let d = self.mesh_primvars.get(&mesh)?.descs.iter().find(|d| d.hash_lo as u64 | (d.hash_hi as u64) << 32 == name)?;
+        (d.domain == crate::types::PRIMVAR_VERTEX && d.data_count as usize == count).then_some(d.data_offset)
+    }
+
+    fn slide_place(&self, mesh: u64, name: u64) -> Option<Place> {
+        if name == SECOND_UVS {
+            let u = self.uv1_sets.get(&mesh)?;
+            let room = &self.geometry.rooms[Stream::Uv1 as usize];
+            let first = room.off(mesh).filter(|_| room.holds(mesh, self.stamps.of(mesh).uv1, u.len()))?;
+            return Some(Place { uv1: true, first });
+        }
+        let offset = self.primvar_of(mesh, name)?;
+        Some(Place { uv1: false, first: self.attr_room.off(self.mesh_primvars.get(&mesh)?.stamp)? + offset })
+    }
+
+    fn slide_told(&mut self) {
+        self.still_frames = 0;
+        if !self.lock_accum {
+            self.accum_index = 0;
+        }
+    }
+
+    /// How far the drag is that what `mesh` wears goes with, laid with the next frame. False: nothing of it slides.
+    pub fn set_slide_step(&mut self, mesh: u64, far: f32) -> bool {
+        let goes = self.slides.as_mut().is_some_and(|s| s.step(mesh, far));
+        if goes {
+            self.slide_told();
+        }
+        goes
     }
 
     /// The host's number of the drag `mesh` is in (None: none).
@@ -362,23 +497,43 @@ impl RtRenderer {
         if let Some(g) = self.grabs.as_mut() {
             g.tidy(&self.ctx);
         }
+        if let Some(s) = self.slides.as_mut() {
+            s.tidy(&self.ctx);
+        }
     }
 
     /// Lays the poses and the drags that are due into the vertex buffer, and the hair into gCvSegments, in one command
     /// buffer: queued ahead of the frame, waited for by nobody. After any upload of the scene, before anything draws or builds
     /// from it.
     pub(super) fn lay_rigs(&mut self) -> Result<(), String> {
+        if let Some(m) = self.movers.as_mut() {
+            m.tidy(&self.ctx);
+        }
+        self.verts_moved = false;
         if self.rigs.is_none() {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
         let coats = self.coats_due();
+        let sliding = self.slides.as_ref().map_or_else(HashSet::new, |s| s.due());
+        if self.attr_bufs_dirty && !sliding.is_empty() {
+            self.rebuild_attr_buffers()?;
+        }
         // (none: hair alone is drawn, on a mesh that is hidden)
         let vertices = self.vertex_buf.as_ref().map(|b| b.buffer);
+        // (one that lies nowhere yet is laid once it does: `Slides::buffer_changed`)
+        let slid: Vec<(u64, Vec<Option<Place>>)> = sliding
+            .into_iter()
+            .filter(|_| vertices.is_some())
+            .filter_map(|m| {
+                let ways = self.slides.as_ref()?.ways(m)?;
+                Some((m, ways.names.iter().map(|&n| self.slide_place(m, n)).collect()))
+            })
+            .collect();
         let Some(rigs) = self.rigs.as_mut() else { return Ok(()) };
         let due = if vertices.is_some() { rigs.due() } else { HashSet::new() };
         let pulled = self.grabs.as_ref().filter(|_| vertices.is_some()).map_or_else(HashSet::new, |g| g.due());
-        if due.is_empty() && coats.is_empty() && pulled.is_empty() {
+        if due.is_empty() && coats.is_empty() && pulled.is_empty() && slid.is_empty() {
             return Ok(());
         }
         let drags: Vec<(u64, u32)> = self.scene_ranges.iter().filter(|r| pulled.contains(&r.mesh_id)).map(|r| (r.mesh_id, r.v_off)).collect();
@@ -386,12 +541,21 @@ impl RtRenderer {
             rigs.wait(&self.ctx)?;
             g.name(&self.ctx, &drags, v);
         }
+        if let (Some(s), Some(v)) = (self.slides.as_mut().filter(|s| s.unnamed(&slid)), vertices) {
+            rigs.wait(&self.ctx)?;
+            let or = |b: &Option<crate::mem::GpuBuffer>| b.as_ref().map_or(v, |b| b.buffer);
+            s.name(&self.ctx, &slid, or(&self.attr_data_buf), or(&self.uv1_buf));
+        }
         let meshes: Vec<(u64, u32)> = self.scene_ranges.iter().filter(|r| due.contains(&r.mesh_id)).map(|r| (r.mesh_id, r.v_off)).collect();
         let under: HashSet<u64> = coats.iter().map(|c| c.2).collect();
-        let (ctx, rider, grabs) = (&self.ctx, self.strand_rider.as_ref(), self.grabs.as_ref());
-        let mut laid = rigs.lay(ctx, vertices.unwrap_or_default(), &meshes, &under, !drags.is_empty(), |cmd| {
+        let (ctx, rider, grabs, slides) = (&self.ctx, self.strand_rider.as_ref(), self.grabs.as_ref(), self.slides.as_ref());
+        let anyway = !drags.is_empty() || !slid.is_empty();
+        let mut laid = rigs.lay(ctx, vertices.unwrap_or_default(), &meshes, &under, anyway, |cmd| {
             if let Some(g) = grabs {
                 g.record(ctx, cmd, &drags);
+            }
+            if let Some(s) = slides {
+                s.record(ctx, cmd, &slid);
             }
             if let Some(rider) = rider {
                 let laid: Vec<(u64, At)> = coats.iter().map(|&(id, at, _)| (id, at)).collect();
@@ -400,6 +564,10 @@ impl RtRenderer {
         })?;
         if let Some(g) = self.grabs.as_mut() {
             g.done(&drags);
+        }
+        if let Some(s) = self.slides.as_mut().filter(|_| !slid.is_empty()) {
+            s.done(&slid);
+            self.hash_cache_dirty = true;
         }
         laid.extend(drags.iter().map(|d| d.0));
         for (id, ..) in &coats {
@@ -438,7 +606,7 @@ impl RtRenderer {
     /// Where the processor reads a mesh's vertices for the path tracer (a card without ray tracing builds its boxes
     /// here), they are read back in their pose. (The light tree asks for a glowing mesh's itself: `triangles_drawn`.)
     fn bring_rigs_back(&mut self, laid: &[u64]) -> Result<(), String> {
-        let Some(vertices) = self.vertex_buf.as_ref().map(|b| b.buffer).filter(|_| !self.ctx.supports_rt) else { return Ok(()) };
+        let Some(vertices) = self.vertex_buf.as_ref().map(|b| b.buffer).filter(|_| !self.ctx.gpu_traces) else { return Ok(()) };
         for ri in 0..self.scene_ranges.len() {
             let r = self.scene_ranges[ri];
             if !laid.contains(&r.mesh_id) {
@@ -475,35 +643,8 @@ impl RtRenderer {
         Some(out)
     }
 
-    /// The points and normals of a rig in the pose it was last laid in, as the card has them.
-    pub fn read_rig(&mut self, rig: u64) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
-        self.rebuild_raster_geometry()?;
-        self.rigs.as_ref().ok_or("skinning: no rigs")?.points_now(&self.ctx, rig)
-    }
-
-    /// The vertices of a mesh as they are drawn.
-    pub fn read_mesh_vertices(&mut self, mesh: u64) -> Result<Vec<crate::types::GpuVertex>, String> {
-        self.rebuild_raster_geometry()?;
-        let r = self.scene_ranges.iter().find(|r| r.mesh_id == mesh).ok_or("no such mesh is drawn")?;
-        let vertices = self.vertex_buf.as_ref().ok_or("no vertices")?.buffer;
-        read_vertices(&self.ctx, vertices, r.v_off, r.v_cnt)
-    }
-
-    /// The control points of a mesh's strands as they are drawn, strand after strand.
-    pub fn read_strands(&mut self, mesh: u64) -> Result<Vec<[f32; 3]>, String> {
-        self.rebuild_raster_geometry()?;
-        let facts = self.mesh_curves.get(&mesh).ok_or("no strands")?.facts;
-        let (first, _, true) = self.geometry.strand_rows(mesh).ok_or("strands that lie nowhere")? else {
-            return Err("strands that lie in pieces".into());
-        };
-        let from = (first + facts.segs) as u64 * Stream::Segments.unit();
-        let rows: Vec<[f32; 4]> = self.curve_buf.as_ref().ok_or("no strands' buffer")?.read(&self.ctx, from, facts.points as usize)?;
-        Ok(rows.into_iter().map(|r| [r[0], r[1], r[2]]).collect())
-    }
-
     /// The vertex buffer brought to the scene and its poses, nothing else.
     pub(super) fn rebuild_raster_geometry(&mut self) -> Result<(), String> {
-        self.flush_vert_patches()?;
         self.flush_clay_patches();
         if self.scene_dirty {
             self.upload_scene_geometry()?;

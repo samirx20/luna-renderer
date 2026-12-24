@@ -1,7 +1,7 @@
 // Points, edges and faces of a mesh dragged (engine grab.rs): the picked points and their weights lie here from the press
 // on, a move sends one matrix a side, and the vertices round them are written where they lie in Luna's vertex buffer.
 // Four passes, each over the touched part of the mesh alone: the points, their faces' normals, then the drawn vertices'
-// places and normals, then their tangents (which read their neighbours' places).
+// places, normals and UVs, then their tangents (which read their neighbours' places).
 //
 // A corner's normal is core poly.cpp corners()': its own face's, and on a smooth mesh the sum of the faces round its
 // point that lie within 30 degrees of it. grab.rs `Patch::laid` says the same on the processor.
@@ -21,11 +21,14 @@ struct GrabPush {
     uint vert;         // a drawn vertex, its point, its own face
     uint roundAt;      // each drawn vertex's first triangle (vertices + 1)
     uint round;        // a triangle's next and last corner, as drawn vertices
+    uint uv;           // GRAB_UVS: a drawn vertex's UV at the press and what a unit of the drag adds to it (4 floats)
+    uint far;          // GRAB_UVS: the side whose move's x says how far the drag is
 };
 [[vk::push_constant]] ConstantBuffer<GrabPush> gPush;
 
 static const uint GRAB_SMOOTH = 1u;
 static const uint GRAB_FLIPPED = 2u;   // the mesh was turned inside out as it was welded (RtMeshData::normalsFlipped)
+static const uint GRAB_UVS = 4u;
 static const float COS_30 = 0.8660254;
 
 [[vk::binding(0, 0)]] StructuredBuffer<float4> gPress;     // each point at the press
@@ -101,6 +104,12 @@ void csGrabPlaces(uint3 tid : SV_DispatchThreadID) {
     gVerts[at + 1u] = asuint(P.y);
     gVerts[at + 2u] = asuint(P.z);
     gVerts[at + 3u] = octEncode(cornerNormal(gList[r + 1u], gList[r + 2u]));
+    if ((gPush.flags & GRAB_UVS) != 0u) {
+        uint u = gPush.uv + tid.x * 4u;
+        float by = gSide[gPush.far * 4u].w;
+        gVerts[at + 4u] = asuint(asfloat(gList[u]) + asfloat(gList[u + 2u]) * by);
+        gVerts[at + 5u] = asuint(asfloat(gList[u + 1u]) + asfloat(gList[u + 3u]) * by);
+    }
 }
 
 float3 placeOf(uint v) {

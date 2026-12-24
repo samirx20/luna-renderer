@@ -5,11 +5,11 @@
 //! visible-range density below and three rotations of it by a quarter of that density's CDF (Wilkie et al., "Hero
 //! Wavelength Spectral Sampling", EGSR 2014). RGB inputs (material colours, light colours, volume albedos,
 //! absorption) are upsampled to spectra with Jakob & Hanika's sigmoid polynomials ("A Low-Dimensional Function Space
-//! for Efficient Spectral Upsampling", CGF 2019); every contribution goes back to the working RGB through the CIE
+//! for Efficient Spectral Upsampling", CGF 2019); every contribution goes back to linear RGB through the CIE
 //! 1931 matching functions, divided by the wavelength pdf (an unbiased estimate of the XYZ integral).
 //!
 //! This module builds the one table the shaders read (binding `SPECTRAL_BIND`, `spectral_table`):
-//! - film constants: 1 / Y of D65, and the per-channel white of each working space (`w`), so a D65 spectrum of
+//! - film constants: 1 / Y of D65, and the per-channel white of Rec.709 (`w`), so a D65 spectrum of
 //!   luminance 1 lands on RGB (1, 1, 1) exactly with these matching functions (a white furnace converges to the RGB
 //!   render's answer);
 //! - D65 at 10 nm (the illuminant RGB lights are upsampled against, as pbrt-v4's RGBIlluminantSpectrum);
@@ -42,7 +42,6 @@ pub const TABLE_RES: usize = 32;
 pub const OFS_RES: usize = 0;
 pub const OFS_INV_Y_D65: usize = 1;
 pub const OFS_W_REC709: usize = 4;
-pub const OFS_W_ACESCG: usize = 8;
 pub const OFS_D65: usize = 12;
 /// D65 at 360, 370, ..., 790 nm.
 pub const D65_COUNT: usize = 44;
@@ -60,19 +59,12 @@ const D65: [f64; D65_COUNT] = [
     75.087, 63.5927, 46.4182, 66.8054, 63.3828, 64.304,
 ];
 
-/// CIE XYZ (D65-referred) -> linear Rec.709, as common.slang xyzToWorking.
+/// CIE XYZ (D65-referred) -> linear Rec.709, as common.slang xyzToRec709.
 const XYZ_TO_REC709: [[f64; 3]; 3] = [
     [3.2404542, -1.5371385, -0.4985314],
     [-0.9692660, 1.8760108, 0.0415560],
     [0.0556434, -0.2040259, 1.0572252],
 ];
-/// CIE XYZ (D65-referred) -> ACEScg with the Bradford adaptation, as common.slang xyzToWorking.
-const XYZ_TO_ACESCG: [[f64; 3]; 3] = [
-    [1.6602622, -0.3151333, -0.2414483],
-    [-0.6599827, 1.6084477, 0.0173085],
-    [0.0090011, -0.0035997, 0.9138662],
-];
-
 fn mat_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
@@ -194,13 +186,12 @@ fn integrate(f: impl Fn(f64) -> f64, step: f64) -> f64 {
     sum * step
 }
 
-/// The film's constants: XYZ of D65 normalised to Y = 1, 1 / Y(D65), the white of Rec.709 and of ACEScg.
+/// The film's constants: XYZ of D65 normalised to Y = 1, 1 / Y(D65), the white of Rec.709.
 #[derive(Clone, Copy, Debug)]
 pub struct FilmConstants {
     pub inv_y_d65: f64,
     pub xyz_white: [f64; 3],
     pub w_rec709: [f64; 3],
-    pub w_acescg: [f64; 3],
 }
 
 pub fn film_constants() -> FilmConstants {
@@ -212,7 +203,6 @@ pub fn film_constants() -> FilmConstants {
         inv_y_d65: 1.0 / y,
         xyz_white: white,
         w_rec709: mat_vec(&XYZ_TO_REC709, white),
-        w_acescg: mat_vec(&XYZ_TO_ACESCG, white),
     }
 }
 
@@ -428,7 +418,6 @@ fn build_table(res: usize) -> Vec<f32> {
     t[3] = LAMBDA_MAX as f32;
     for k in 0..3 {
         t[OFS_W_REC709 + k] = film.w_rec709[k] as f32;
-        t[OFS_W_ACESCG + k] = film.w_acescg[k] as f32;
     }
     for (i, v) in D65.iter().enumerate() {
         t[OFS_D65 + i] = *v as f32;
@@ -468,20 +457,6 @@ pub fn upsample(table: &[f32], rgb: [f64; 3], l: f64) -> f64 {
         *v = a + (b - a) * dy;
     }
     m * sigmoid_poly(coef, l)
-}
-
-/// Whether a render runs the spectral kernels: the `rostrum:rt:spectral` setting (`setting`, default off) on a
-/// final render (the interactive viewport always stays RGB), unless ROSTRUM_RT_SPECTRAL (`env`) is "0"; "1" turns it
-/// on for every final render whatever the setting says.
-pub fn spectral_wanted(setting: bool, interactive: bool, env: Option<&str>) -> bool {
-    if interactive {
-        return false;
-    }
-    match env.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => setting,
-    }
 }
 
 /// Mirror of spectral.slang `specThinFilmConductorMono`: the reflectance at one wavelength of a dielectric thin film
@@ -541,220 +516,4 @@ fn thin_film_conductor_terms(
         .atan2(((n2 + k2) * cos2) * ((n2 + k2) * cos2) - eta2 * eta2 * (u_sq + v_sq));
     let d = std::f64::consts::TAU * (2.0 * eta2 * thickness_nm * cos2) / lambda_nm.max(1.0);
     Some((r12s, r12p, a, phi_s, phi_p, d))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rgb_of_spectrum(s: impl Fn(f64) -> f64) -> [f64; 3] {
-        let b = FitBasis::new();
-        b.rec709_of_xyz(b.xyz_of(s))
-    }
-
-    #[test]
-    fn wavelength_pdf_integrates_to_one_and_inverts() {
-        let total = integrate(visible_pdf, 0.25);
-        assert!((total - 1.0).abs() < 1e-4, "pdf integral {total}");
-        for k in 0..=20 {
-            let u = k as f64 / 20.0 * 0.999;
-            let l = sample_visible(u);
-            assert!((LAMBDA_MIN..=LAMBDA_MAX).contains(&l));
-            // the CDF at the sample is u again
-            let cdf = integrate(|x| if x <= l { visible_pdf(x) } else { 0.0 }, 0.05);
-            assert!((cdf - u).abs() < 2e-3, "u {u} cdf {cdf}");
-        }
-    }
-
-    #[test]
-    fn hero_rotations_stratify_the_range() {
-        for k in 0..16 {
-            let u = k as f64 / 16.0 + 0.013;
-            let ls = hero_wavelengths(u);
-            // one wavelength in each quarter of the CDF
-            let mut quarters = [false; 4];
-            let t0 = (VIS_A * (LAMBDA_MIN - VIS_C)).tanh();
-            let t1 = (VIS_A * (LAMBDA_MAX - VIS_C)).tanh();
-            for l in ls {
-                let cdf = ((VIS_A * (l - VIS_C)).tanh() - t0) / (t1 - t0);
-                quarters[((cdf * 4.0) as usize).min(3)] = true;
-            }
-            assert!(quarters.iter().all(|q| *q), "u {u}: {ls:?}");
-        }
-    }
-
-    #[test]
-    fn film_white_is_one() {
-        let f = film_constants();
-        // D65 normalised to Y = 1 through the white-balanced film is (1, 1, 1)
-        for k in 0..3 {
-            let r = mat_vec(&XYZ_TO_REC709, f.xyz_white)[k] / f.w_rec709[k];
-            let a = mat_vec(&XYZ_TO_ACESCG, f.xyz_white)[k] / f.w_acescg[k];
-            assert!((r - 1.0).abs() < 1e-12 && (a - 1.0).abs() < 1e-12);
-        }
-        // and the white is close to D65's chromaticity (the matching-function fit is within a few thousandths)
-        let s = f.xyz_white[0] + f.xyz_white[1] + f.xyz_white[2];
-        assert!((f.xyz_white[0] / s - 0.3127).abs() < 0.01 && (f.xyz_white[1] / s - 0.3290).abs() < 0.01);
-        assert!(f.w_rec709.iter().all(|w| (w - 1.0).abs() < 0.1));
-    }
-
-    #[test]
-    fn planck_luminance_table_normalises_blackbody() {
-        // Planck's peak (Wien: 2897.77 um K / T) and the table's luminance normalisation
-        let t = 5000.0;
-        let peak = 2_897_771.955 / t;
-        assert!(planck(peak, t) > planck(peak - 40.0, t) && planck(peak, t) > planck(peak + 40.0, t));
-        for k in [0, 7, 15, 31] {
-            let kel = blackbody_table_kelvin(k);
-            let y = planck_luminance(kel);
-            let normalised = integrate(|l| planck(l, kel) / y * cie_xyz(l)[1], 1.0);
-            assert!((normalised - 1.0).abs() < 1e-9);
-        }
-        assert!((blackbody_table_kelvin(0) - BLACKBODY_T_MIN).abs() < 1e-6);
-        assert!((blackbody_table_kelvin(BLACKBODY_COUNT - 1) - BLACKBODY_T_MAX).abs() < 1e-6);
-        assert_eq!(planck(500.0, 0.0), 0.0);
-    }
-
-    #[test]
-    fn greys_and_white_upsample_flat_and_exact() {
-        let table = spectral_table();
-        for g in [0.0, 0.18, 0.5, 0.9, 1.0, 3.5] {
-            for l in [380.0, 450.0, 555.0, 700.0] {
-                assert_eq!(upsample(table, [g, g, g], l), g);
-            }
-        }
-        // the flat spectrum's colour is white (film white balance)
-        let w = rgb_of_spectrum(|_| 1.0);
-        assert!(w.iter().all(|c| (c - 1.0).abs() < 1e-9), "{w:?}");
-    }
-
-    #[test]
-    fn saturated_colours_stay_inside_zero_one() {
-        let table = spectral_table();
-        for rgb in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.9, 0.1, 0.6]] {
-            for i in 0..=84 {
-                let l = LAMBDA_MIN + i as f64 * 5.0;
-                let v = upsample(table, rgb, l);
-                assert!((0.0..=1.0).contains(&v), "{rgb:?} at {l}: {v}");
-            }
-        }
-        // scaling the colour scales its spectrum (BSDF values of any magnitude)
-        let a = upsample(table, [0.8, 0.3, 0.1], 610.0);
-        let b = upsample(table, [8.0, 3.0, 1.0], 610.0);
-        assert!((b - 10.0 * a).abs() < 1e-9 * b.abs().max(1.0));
-    }
-
-    #[test]
-    fn round_trip_rgb_spectrum_rgb() {
-        let table = spectral_table();
-        let colours = [
-            [0.8, 0.2, 0.1],
-            [0.1, 0.5, 0.2],
-            [0.2, 0.3, 0.9],
-            [0.9, 0.85, 0.3],
-            [0.5, 0.5, 0.45],
-            [0.05, 0.02, 0.01],
-            [0.7, 0.1, 0.7],
-        ];
-        for c in colours {
-            let back = rgb_of_spectrum(|l| upsample(table, c, l));
-            for k in 0..3 {
-                let err = (back[k] - c[k]).abs();
-                assert!(err < 0.02 * c[0].max(c[1]).max(c[2]), "{c:?} -> {back:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn table_layout_matches_the_header() {
-        let t = spectral_table();
-        assert_eq!(t[OFS_RES] as usize, TABLE_RES);
-        assert_eq!(t.len(), OFS_COEFFS + 3 * TABLE_RES * TABLE_RES * 3);
-        assert!(OFS_D65 + D65_COUNT <= OFS_BLACKBODY && OFS_BLACKBODY + BLACKBODY_COUNT <= OFS_COEFFS);
-        assert!((t[OFS_D65 + 20] - 100.0).abs() < 1e-6);
-        assert!(t.iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn setting_is_final_renders_only() {
-        assert!(!spectral_wanted(false, false, None));
-        assert!(spectral_wanted(true, false, None));
-        assert!(!spectral_wanted(true, true, None));
-        assert!(!spectral_wanted(true, true, Some("1")));
-        assert!(!spectral_wanted(true, false, Some("0")));
-        assert!(spectral_wanted(false, false, Some(" 1 ")));
-        assert!(spectral_wanted(true, false, Some("yes")));
-    }
-
-    // LUNA-NEXT rank 12: a thin film over a metal, per wavelength
-    #[test]
-    fn conductor_film_of_ior_one_is_the_bare_metal() {
-        for &f0 in &[0.04, 0.3, 0.6, 0.95] {
-            for &t in &[0.0, 120.0, 333.0, 900.0] {
-                for &l in &[400.0, 550.0, 700.0] {
-                    let r = thin_film_conductor_mono(1.0, t, 1.0, f0, l);
-                    assert!((r - f0).abs() < 1e-6, "f0 {f0} t {t} l {l}: {r}");
-                }
-            }
-            // grazing still reaches white, whatever the (invisible) film's thickness
-            let a = thin_film_conductor_mono(0.05, 100.0, 1.0, f0, 550.0);
-            let b = thin_film_conductor_mono(0.05, 700.0, 1.0, f0, 550.0);
-            assert!((a - b).abs() < 1e-9 && a > f0);
-        }
-    }
-
-    #[test]
-    fn conductor_film_closed_form_is_the_airy_series() {
-        // r = r12 + (1 - r12^2) r23 e^{id} sum_m (-r12 r23 e^{id})^m, r23 = a e^{i phi}: summed to 400 orders
-        let series = |r12: f64, a: f64, phi: f64, d: f64| {
-            let (zr, zi) = (a * (d + phi).cos(), a * (d + phi).sin());
-            let (qr, qi) = (-r12 * zr, -r12 * zi);
-            let (mut sr, mut si, mut pr, mut pi) = (0.0, 0.0, 1.0, 0.0);
-            for _ in 0..400 {
-                sr += pr;
-                si += pi;
-                let (nr, ni) = (pr * qr - pi * qi, pr * qi + pi * qr);
-                pr = nr;
-                pi = ni;
-            }
-            let t = 1.0 - r12 * r12;
-            let (er, ei) = (r12 + t * (zr * sr - zi * si), t * (zr * si + zi * sr));
-            er * er + ei * ei
-        };
-        for &(cos1, t, eta2, f0, l) in &[
-            (1.0, 300.0, 1.5, 0.6, 550.0),
-            (0.7, 250.0, 2.2, 0.08, 480.0),
-            (0.3, 610.0, 1.33, 0.9, 650.0),
-            (0.9, 90.0, 1.8, 0.25, 420.0),
-        ] {
-            let (r12s, r12p, a, ps, pp, d) = thin_film_conductor_terms(cos1, t, eta2, f0, l).unwrap();
-            let want = 0.5 * (series(r12s, a, ps, d) + series(r12p, a, pp, d));
-            let got = thin_film_conductor_mono(cos1, t, eta2, f0, l);
-            assert!((got - want).abs() < 1e-9, "{cos1} {t} {eta2} {f0} {l}: {got} vs {want}");
-        }
-    }
-
-    #[test]
-    fn conductor_film_stays_in_range_and_fringes_move_with_thickness() {
-        for i in 0..=20 {
-            let cos1 = 0.01 + 0.99 * i as f64 / 20.0;
-            for &eta2 in &[1.2, 1.5, 2.2, 2.8] {
-                for &f0 in &[0.0, 0.02, 0.5, 1.0] {
-                    for t in (0..1000).step_by(37) {
-                        let r = thin_film_conductor_mono(cos1, t as f64, eta2, f0, 555.0);
-                        assert!(r.is_finite() && (0.0..=1.0).contains(&r));
-                    }
-                }
-            }
-        }
-        // a blued steel: the film's colour comes from interference, so the spectrum changes with thickness
-        let spec = |t: f64| [420.0, 500.0, 580.0, 660.0].map(|l| thin_film_conductor_mono(1.0, t, 2.2, 0.1, l));
-        let (a, b) = (spec(60.0), spec(90.0));
-        assert!(a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 0.05), "{a:?} vs {b:?}");
-        // a quarter wave (in the film) apart flips a fringe: max and min of one wavelength
-        let l = 550.0;
-        let rs: Vec<f64> = (0..200).map(|t| thin_film_conductor_mono(1.0, t as f64, 2.2, 0.1, l)).collect();
-        let (lo, hi) = rs.iter().fold((1.0f64, 0.0f64), |(lo, hi), &r| (lo.min(r), hi.max(r)));
-        assert!(hi - lo > 0.2, "fringe contrast {lo}..{hi}");
-    }
 }

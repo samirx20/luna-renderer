@@ -11,7 +11,7 @@
 // dispatch order) is the integration step; nothing else in the engine references this file yet.
 //
 // ---------------------------------------------------------------------------------------------------------------
-// Units and conventions (all world space, metres, linear ACEScg radiometry as in the rest of Luna)
+// Units and conventions (all world space, metres, linear Rec.709 radiometry as in the rest of Luna)
 //   - Light records: common.slang GpuLight / lights.slang conventions. rect/disk/sphere/spot radiance =
 //     colour * (normalizeFlag ? intensity / area : intensity); distant: irradiance = colour * intensity.
 //     Triangle and emissive-mesh lights are not photon emitters and not MNEE targets here (returns nothing).
@@ -135,6 +135,7 @@ static const uint CV_FLAG_DISPERSION = 8u;      // photons carry one hero wavele
 static const uint CV_FLAG_SMS = 16u;
 
 static const uint CV_SMS_MAX_CASTERS = 32u;     // CvParams.smsCasters entries
+static const uint CV_SMS_MAX_TRIALS = 64u;      // fresh seeds until a solution comes back, at most
 static const uint CV_SMS_DISPERSIVE = 1u;       // CvParams.sms.w: some caustic glass disperses (a hero wavelength)
 
 // Counters (gCvCounters): [0] photons stored, [1] photons dropped (over budget), [2] photons emitted, [3] reserved,
@@ -167,7 +168,7 @@ struct CvParams {
                                 // w = maxGatherVisits (default 512)
     // LUNA-NEXT rank 8, specular manifold sampling (A2 below; renderer.rs write_sms_casters):
     uint4 sms;                  // x = caster spheres in smsCasters (0 = SMS off: the shadow stage runs chain MNEE),
-                                // y = Bernoulli trial cap (0 = 64), z = asfloat result cap (0 = none),
+                                // yz unused,
                                 // w = flags (CV_SMS_DISPERSIVE) | mirror spheres << 8 (stored after the glass ones)
     float4 smsCasters[32];      // world bounding spheres (centre, radius) covering every caustic-glass instance, then
                                 // every smooth mirror instance
@@ -254,11 +255,11 @@ bool cvMaterialDisperses(GpuMaterial mat) {
     return float((mat.texIds1.w >> 8u) & 0xFFu) * (1.0 / 255.0) > 0.005;
 }
 
-// Conductor / coated mirror reflectance: working-space base colour, F82 edge tint (specTint), and clearcoat.
+// Conductor / coated mirror reflectance: linear Rec.709 base colour, F82 edge tint (specTint), and clearcoat.
 float3 cvMirrorReflectance(GpuMaterial mat, float cosI) {
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
     float3 base = furnace ? float3(1.0) : glassSurfaceTint(mat);
-    float3 specTint = furnace ? float3(1.0) : saturate(toWorkingSpace(max(mat.specTintSssG.rgb, float3(0.0))));
+    float3 specTint = furnace ? float3(1.0) : saturate(max(mat.specTintSssG.rgb, float3(0.0)));
     float metallic = saturate(mat.roughMetalIorSpec.y);
     float specLevel = max(mat.roughMetalIorSpec.w, 0.0);
     float ior = max(mat.roughMetalIorSpec.z, 1.01);
@@ -269,7 +270,7 @@ float3 cvMirrorReflectance(GpuMaterial mat, float cosI) {
     float coatWeight = clamp(mat.coatParams.x, 0.0, 1.0);
     if (coatWeight <= 1e-4) return baseF;
     float coatIor = max(mat.coatParams.z, 1.01);
-    float3 coatTint = furnace ? float3(1.0) : clamp(toWorkingSpace(mat.coatTintSubsurf.rgb), float3(0.0), float3(1.0));
+    float3 coatTint = furnace ? float3(1.0) : clamp(mat.coatTintSubsurf.rgb, float3(0.0), float3(1.0));
     float Fc = coatWeight * mneeFresnelDielectric(cosI, 1.0, coatIor);
     float neta = 1.0 / coatIor;
     float cosP = sqrt(max(1.0 - neta * neta * max(1.0 - cosI * cosI, 0.0), 1e-4));
@@ -938,7 +939,7 @@ float3 evalMneeCausticChain(float3 x0, float3 dOrig, float tMax, float glassRng,
 //   3. A valid solution x_k found with probability p_k is weighed f(x_k) (cvChainWeigh without MNEE's clamps) times an
 //      unbiased estimate of 1 / p_k: the number K of fresh seeds (steps 1-2) until x_k comes back (geometric, E[K] =
 //      1 / p_k). E[f(x_k) K] summed over what the seed can find = the sum over every solution.
-// Bias: only K's cap (CvParams.sms.y, default 64) when a solution's p_k < 1 / cap; the optional result cap sms.z.
+// Bias: only K's cap (CV_SMS_MAX_TRIALS) when a solution's p_k < 1 / cap.
 // Mirrors: for the point-like lights (the photon map's: wavefront.slang WF_SM_PHOTON_LIGHT) seeds also aim at the
 // mirror spheres and reflect off smooth shadow-casting mirrors, so curved-mirror caustics (a ring's cardioid, light off
 // a bent sheet) are solved exactly instead of density-estimated, and the photon map skips those chains (CV_FLAG_SMS).
@@ -1109,7 +1110,6 @@ float3 evalSmsCaustic(float3 x0, float3 dL, float tMax, float glassRng, bool all
     if (nc == 0u) return float3(0.0);
     float coneSum = 0.0;
     for (uint j = 0u; j < nc; ++j) coneSum += cvSmsConeWeight(x0, gCvParams.smsCasters[j]);
-    uint maxTrials = (gCvParams.sms.y > 0u) ? gCvParams.sms.y : 64u;
     bool isDistant = (tMax > 1e10);
     float3 xL = isDistant ? (x0 + dL * 1e6) : (x0 + dL * tMax);
     uint rng = pcgHash(asuint(glassRng) ^ 0x5BD1E995u);
@@ -1135,15 +1135,12 @@ float3 evalSmsCaustic(float3 x0, float3 dL, float tMax, float glassRng, bool all
     // K = fresh seeds until this solution comes back (the one that does counts): E[K] = 1 / p_k
     uint K = 1u;
     [loop]
-    while (K < maxTrials) {
+    while (K < CV_SMS_MAX_TRIALS) {
         CvChain c2;
         if (cvSmsTrial(x0, xL, isDistant, dL, wlNm, nc, coneSum, allowMirror, rng, c2) && cvSmsSameSolution(sol, c2, x0)) break;
         K += 1u;
     }
     float3 w = res.weight * float(K);
-    float cap = asfloat(gCvParams.sms.z);
-    float mx = max(w.r, max(w.g, w.b));
-    if (cap > 0.0 && mx > cap) w *= cap / mx;
     w = select(isfinite(w) & (w > 0.0), w, float3(0.0));
     res.weight = w;
     res.valid = any(w > 0.0);

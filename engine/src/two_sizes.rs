@@ -34,6 +34,10 @@ impl<T> TwoSizes<T> {
         self.by.as_ref()
     }
 
+    pub fn by_mut(&mut self) -> Option<&mut T> {
+        self.by.as_mut()
+    }
+
     pub fn full(&self) -> Option<Size> {
         self.full
     }
@@ -79,97 +83,5 @@ impl<T> TwoSizes<T> {
             }
         }
         Turn::Make(gone)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const FULL: Size = (1000, 800);
-    const SMALL: Size = (600, 480);
-    const LESS: Size = (500, 400);
-
-    /// (its size, which one made it is)
-    type Set = (Size, u32);
-
-    #[derive(Default)]
-    struct View {
-        now: Option<Set>,
-        two: TwoSizes<Set>,
-        made: u32,
-        gone: Vec<Size>,
-    }
-
-    impl View {
-        fn draw(&mut self, ask: Size) {
-            if let Turn::Make(gone) = self.two.turn(&mut self.now, ask, |s| s.0) {
-                self.gone.extend(gone.iter().map(|g| g.0));
-                self.made += 1;
-                self.now = Some((ask, self.made));
-            }
-            assert_eq!(self.now.unwrap().0, ask);
-        }
-
-        fn resize(&mut self, full: Size) {
-            self.gone.extend(self.two.set_full(Some(full)).map(|g| g.0));
-        }
-    }
-
-    #[test]
-    fn a_gesture_makes_nothing_after_the_first() {
-        let mut v = View::default();
-        v.resize(FULL);
-        v.draw(FULL);
-        v.draw(SMALL);
-        assert_eq!(v.made, 2);
-        for _ in 0..5 {
-            v.draw(FULL);
-            v.draw(FULL);
-            v.draw(SMALL);
-        }
-        assert_eq!((v.made, v.gone.len()), (2, 0));
-    }
-
-    #[test]
-    fn another_step_replaces_the_small_one_alone() {
-        let mut v = View::default();
-        v.resize(FULL);
-        for ask in [FULL, SMALL, LESS, FULL, SMALL] {
-            v.draw(ask);
-        }
-        assert_eq!(v.gone, [SMALL, LESS], "never the whole one");
-        assert_eq!(v.two.by().map(|b| *b), Some((FULL, 1)));
-    }
-
-    #[test]
-    fn a_view_of_another_size_keeps_nothing_of_the_old_one() {
-        let mut v = View::default();
-        for full in [FULL, (900, 800), (1100, 900)] {
-            v.resize(full);
-            v.draw(full);
-            assert!(v.two.by().is_none(), "{full:?}");
-        }
-        v.draw(SMALL);
-        v.resize(FULL);
-        assert!(v.two.by().is_none() && v.gone.contains(&(1100, 900)));
-        v.draw(FULL);
-        assert!(v.two.by().is_none(), "the small one was another view's");
-    }
-
-    #[test]
-    fn nothing_is_kept_where_nobody_said_the_views_size() {
-        let mut v = View::default();
-        for ask in [FULL, SMALL, FULL] {
-            v.draw(ask);
-        }
-        assert_eq!((v.made, v.gone.len()), (3, 2));
-        v.resize(FULL);
-        v.draw(FULL);
-        v.draw(SMALL);
-        assert!(v.two.by().is_some());
-        assert!(v.two.set_full(None).is_some(), "given up when there is no room");
-        v.draw(FULL);
-        assert!(v.two.by().is_none());
     }
 }

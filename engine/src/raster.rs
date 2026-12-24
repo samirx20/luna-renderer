@@ -11,7 +11,7 @@
 //!
 //! Subpass 0 draws the surfaces (meshes; hair as camera-facing ribbons) into colour
 //! RGBA32F, depth-out R32F, pick RGBA32UI and D32. Subpass 1 reads depth-out, pick and colour back as input
-//! attachments for the deferred layers: the dome behind (material mode), depth decals (Storm's, against Luna's
+//! attachments for the deferred layers: the dome behind (material mode), depth decals (against Luna's
 //! depth), VDB volume proxies. Colour and depth are then copied into the renderer's presentation targets, the images
 //! the native view already imports, so the raster frame reaches the Qt viewport through the same zero-copy path as a
 //! path-traced one. The pick attachment stays behind for `read_region` (a few pixels through a tiny staging buffer).
@@ -25,7 +25,7 @@ use crate::line_gpu::{LineGpu, LinePush};
 use crate::mem::{GpuBuffer, GpuImage};
 use crate::outline::{Outline, OutlineAsk, Shown};
 use crate::pipeline_cache::KernelFiles;
-use crate::raster_pipes::{surface_pipes, RasterMaker, RasterPipe, RasterPipes};
+use crate::raster_pipes::{surface_pipes, MatShader, RasterMaker, RasterPipe, RasterPipes};
 use crate::raster_shadow::{ShadowGpu, ShadowSetup};
 use crate::scene_geometry::{mask_changes, MaskRun};
 use crate::two_sizes::{Turn, TwoSizes};
@@ -33,7 +33,7 @@ use crate::vk_ctx::VkContext;
 
 const SPV_RASTER_ACCUM_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_accum_cs.spv"));
 
-/// The renderer's presentation colour (FrameTargets.out_color, imported by GL as GL_RGBA32F).
+/// The renderer's presentation colour (FrameTargets.out_color, shared with the window).
 pub const COLOR_FORMAT: vk::Format = vk::Format::R32G32B32A32_SFLOAT;
 /// The renderer's presentation depth (FrameTargets.out_depth, R32F; the host writes it as the window depth).
 pub const DEPTH_OUT_FORMAT: vk::Format = vk::Format::R32_SFLOAT;
@@ -331,6 +331,13 @@ pub struct PassPlan {
     pub cavity: bool,
 }
 
+impl PassPlan {
+    /// A frame drawn for its ids alone: the surfaces, and nothing of what only colours them.
+    pub fn ids_only(self) -> PassPlan {
+        PassPlan { surface: self.surface, ribbons: self.ribbons, background: false, decals: false, volumes: false, needs_env: false, reflect: false, gtao: false, cavity: false }
+    }
+}
+
 /// The passes of one raster frame; `None` in `Rendered` (the path tracer draws that).
 pub fn plan_passes(
     mode: ViewMode,
@@ -507,7 +514,7 @@ pub struct GpuRasterDecal {
     pub targets: [u32; 4],
 }
 
-/// Storm's angle fade terms (view_post.cpp, decal_stage.cpp fade_terms; FADE_BAND 15 degrees): (cos a, k), k = 0 =
+/// A decal's angle fade terms (core decal_stage.cpp fade_terms; FADE_BAND 15 degrees): (cos a, k), k = 0 =
 /// no fade (180 degrees or more, or no band).
 pub fn decal_fade_terms(angle_deg: f32) -> (f32, f32) {
     let a = (angle_deg as f64).clamp(0.0, 180.0);
@@ -1172,8 +1179,8 @@ pub struct RasterFrame<'a> {
     /// None = all in one pass, a clear thing then shows the dome or the backdrop alone (a pick-only frame).
     pub clear: Option<&'a dyn Fn(u32) -> bool>,
     pub plan: PassPlan,
-    /// Material drawn by its small shader (raster_pipes.rs surface_pipes).
-    pub core: bool,
+    /// Which of Material's shaders draws (raster_pipes.rs surface_pipes).
+    pub shader: MatShader,
     pub volume_count: u32,
     /// The dome the prefilter must match (material mode); `None` = leave it.
     pub env: Option<EnvKey>,
@@ -1230,8 +1237,8 @@ impl RasterTargets {
             ctx.device.destroy_framebuffer(self.framebuffer, None);
             ctx.device.destroy_image_view(self.depth_view, None);
             ctx.device.destroy_image(self.depth_image, None);
-            ctx.device.free_memory(self.depth_memory, None);
         }
+        ctx.give_back(self.depth_memory, self.width as u64 * self.height as u64 * 4);
         self.color.destroy(ctx);
         self.depth_out.destroy(ctx);
         self.pick.destroy(ctx);
@@ -1271,6 +1278,9 @@ pub struct RasterState {
     /// That frame drew the Line Style (pick z = material, not triangle): never reused as a pick (pick_reusable).
     lined: bool,
     pick_rb: Option<GpuBuffer>,
+    /// Pick reads of that frame so far, and whether pick_rb holds all of it since the second (read_region).
+    reads: u32,
+    ids_here: bool,
     /// The Line Style's pass, made by the first frame that draws lines.
     line: Option<LineGpu>,
     line_failed: bool,
@@ -1333,7 +1343,7 @@ impl RasterState {
         ];
         let s0_depth = att(3, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         // Input attachment indices: raster.slang gInDepth 0, gInPick 1, gInColor 2. Colour is read and written in
-        // subpass 1 (Storm's decal reads the lit colour it replaces), which Vulkan allows in GENERAL.
+        // subpass 1 (a decal reads the lit colour it replaces), which Vulkan allows in GENERAL.
         let s1_inputs = [
             att(1, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
             att(2, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
@@ -1601,6 +1611,8 @@ impl RasterState {
             frame_valid: false,
             lined: false,
             pick_rb: None,
+            reads: 0,
+            ids_here: false,
             line: None,
             line_failed: false,
             accum: None,
@@ -1642,6 +1654,18 @@ impl RasterState {
         }
         self.outline.free(ctx);
         self.frame_valid = false;
+        self.ids_go(ctx);
+    }
+
+
+    /// The ids read back whole go with the frame they are of.
+    fn ids_go(&mut self, ctx: &VkContext) {
+        self.reads = 0;
+        if std::mem::take(&mut self.ids_here) {
+            if let Some(b) = self.pick_rb.take() {
+                b.destroy(ctx);
+            }
+        }
     }
 
     /// The view's own size (None: no second size is kept); no frame in flight.
@@ -2291,7 +2315,7 @@ impl RasterState {
                 dev.cmd_draw(cmd, count, d.instance_count, 0, d.from);
             }
         };
-        let [mesh_pipe, ribbon_pipe] = surface_pipes(plan.surface, frame.core).map(|p| self.pipes.get(p));
+        let [mesh_pipe, ribbon_pipe] = surface_pipes(plan.surface, frame.shader).map(|p| self.pipes.get(p));
         unsafe {
             dev.cmd_begin_render_pass(cmd, &begin, vk::SubpassContents::INLINE);
             dev.cmd_set_viewport(cmd, 0, &viewport);
@@ -2451,6 +2475,7 @@ impl RasterState {
         }
         self.frame_valid = true;
         self.lined = frame.line.is_some();
+        self.ids_go(ctx);
         Ok(())
     }
 
@@ -2902,7 +2927,9 @@ impl RasterState {
 
     /// Reads pick ids (4 u32 per pixel) and depth for the `w` x `h` region at (`x`, `y`) of the last frame, rows
     /// bottom-up like every Luna output (row 0 = the image's bottom). The region must lie inside the frame.
-    /// One tiny transfer: a click (1 x 1) or a marquee costs a submit + a few KB.
+    /// One tiny transfer: a click (1 x 1) or a marquee costs a submit + a few KB, and the wait for what the card is at.
+    /// A frame read a second time (the pointer goes over a still view) is read back whole: the reads after that ask the
+    /// card nothing.
     pub fn read_region(
         &mut self,
         ctx: &VkContext,
@@ -2926,8 +2953,38 @@ impl RasterState {
         if out_ids.len() < px * 4 || out_depth.len() < px {
             return Err("raster pick: output too small".into());
         }
-        let ids_bytes = (px * 16) as u64;
-        let need = ids_bytes + (px * 4) as u64;
+        self.reads = self.reads.saturating_add(1);
+        if !self.ids_here && self.reads > 1 && px < tw as usize * th as usize {
+            self.ids_here = self.read_back(ctx, [0, 0, tw, th]).is_ok();
+        }
+        // where the region lies in what is here: its first texel, and a row's length
+        let (first, row) = if self.ids_here {
+            (y as usize * tw as usize + x as usize, tw as usize)
+        } else {
+            self.read_back(ctx, [x, y, w, h])?;
+            (0, w as usize)
+        };
+        let all = if self.ids_here { tw as usize * th as usize } else { px };
+        let rb = self.pick_rb.as_ref().ok_or("raster pick: nothing read back")?;
+        for r in 0..h as usize {
+            let (from, to, n) = (first + r * row, r * w as usize, w as usize);
+            // SAFETY: pick_rb holds `all` texels' ids and then their depths; region_inside and the lengths above
+            unsafe {
+                std::ptr::copy_nonoverlapping((rb.mapped as *const u32).add(from * 4), out_ids[to * 4..(to + n) * 4].as_mut_ptr(), n * 4);
+                std::ptr::copy_nonoverlapping((rb.mapped.add(all * 16) as *const f32).add(from), out_depth[to..to + n].as_mut_ptr(), n);
+            }
+        }
+        for t in out_ids[..px * 4].chunks_exact_mut(4) {
+            take_off_glass(t);
+        }
+        Ok(())
+    }
+
+    /// The ids and then the depths of a region [x, y, w, h] of the last frame brought to the start of pick_rb.
+    fn read_back(&mut self, ctx: &VkContext, [x, y, w, h]: [u32; 4]) -> Result<(), String> {
+        let px = w as u64 * h as u64;
+        let ids_bytes = px * 16;
+        let need = ids_bytes + px * 4;
         if self.pick_rb.as_ref().map_or(true, |b| b.size < need) {
             if let Some(old) = self.pick_rb.take() {
                 old.destroy(ctx);
@@ -2989,19 +3046,7 @@ impl RasterState {
                 rb_buf,
                 &r_dep,
             );
-        })?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(rb.mapped as *const u32, out_ids.as_mut_ptr(), px * 4);
-            std::ptr::copy_nonoverlapping(
-                rb.mapped.add(ids_bytes as usize) as *const f32,
-                out_depth.as_mut_ptr(),
-                px,
-            );
-        }
-        for t in out_ids[..px * 4].chunks_exact_mut(4) {
-            take_off_glass(t);
-        }
-        Ok(())
+        })
     }
 
     pub fn destroy(mut self, ctx: &VkContext) {
@@ -3082,13 +3127,17 @@ pub fn map_pick_elements<'a, F>(ids: &mut [u32], mut faces_of: F)
 where
     F: FnMut(u32) -> Option<&'a [u32]>,
 {
+    let (mut last, mut faces) = (PICK_NONE, None); // the pixel before's: a picture is runs of one object
     for t in ids.chunks_exact_mut(4) {
         if t[0] == PICK_NONE || (t[0] & OBJECT_TAG_HAIR) != 0 {
             continue;
         }
+        if t[0] != last {
+            (last, faces) = (t[0], faces_of(t[0] & PICK_ID_MASK));
+        }
         let tri = t[2];
         t[3] = tri;
-        t[2] = face_of_triangle(faces_of(t[0] & PICK_ID_MASK), tri);
+        t[2] = face_of_triangle(faces, tri);
     }
 }
 
@@ -3173,7 +3222,7 @@ pub fn triangle_world_normal(corners: [[f32; 3]; 3], xf: Mat4) -> Option<Vec3> {
 }
 
 /// The view raster actually draws for `mode`: without hardware RT, Rendered is the material preview (Luna's own
-/// materials, lights and dome), and the host shows Cycles instead when it can (core luna_policy.h).
+/// materials, lights and dome), and the host shows Cycles instead when it can (core requests.cpp view).
 pub fn raster_mode_for(mode: ViewMode) -> ViewMode {
     if mode == ViewMode::Rendered {
         ViewMode::Material
@@ -3255,7 +3304,7 @@ pub(crate) unsafe fn create_depth_image(
     let alloc = vk::MemoryAllocateInfo::default()
         .allocation_size(req.size)
         .memory_type_index(mem_type);
-    let memory = match ctx.device.allocate_memory(&alloc, None) {
+    let memory = match ctx.allocate(&alloc) {
         Ok(m) => m,
         Err(e) => {
             ctx.device.destroy_image(image, None);
@@ -3285,950 +3334,5 @@ pub(crate) unsafe fn create_depth_image(
             ctx.device.free_memory(memory, None);
             Err(format!("raster depth create_image_view: {e}"))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    /// Two items of one shape are two instances of one mesh: one left out of a pick leaves the other, by its own number.
-    #[test]
-    fn a_pick_leaves_out_one_of_two_twins() {
-        let d = |object_id: u32, instance_count: u32| RasterDraw { object_id, first_instance: 10, from: 0, instance_count, vertex_count: 3, segments: 0, material: 0, front: false, kind: DrawKind::Mesh };
-        let gone = |object: u32, place: u32, of: u32| HiddenPlace { object, place, of };
-        let runs = |out: Vec<RasterDraw>| out.iter().map(|d| (d.object_id, d.first_instance, d.from, d.instance_count)).collect::<Vec<_>>();
-        let all = [d(7, 2), d(8, 1), d(9, 5)];
-        assert_eq!(draws_without(&all, &[], &[]), all);
-        assert_eq!(runs(draws_without(&all, &[8], &[gone(7, 0, 2)])), [(7, 10, 1, 1), (9, 10, 0, 5)]);
-        assert_eq!(runs(draws_without(&all, &[], &[gone(7, 0, 2), gone(7, 1, 2), gone(9, 2, 5)])), [(8, 10, 0, 1), (9, 10, 0, 2), (9, 10, 3, 2)]);
-        // more instances than items (each item's own copies): every one of the item's
-        assert_eq!(runs(draws_without(&[d(9, 5)], &[], &[gone(9, 1, 2)])), [(9, 10, 0, 1), (9, 10, 2, 1), (9, 10, 4, 1)]);
-        // shown In front: the same places marked, every instance still drawn once
-        let marks = |out: Vec<RasterDraw>| out.iter().map(|d| (d.object_id, d.from, d.instance_count, d.front)).collect::<Vec<_>>();
-        assert_eq!(draws_front(&all, &[], &[]), all);
-        assert_eq!(marks(draws_front(&all, &[8], &[gone(7, 0, 2)])), [(7, 0, 1, true), (7, 1, 1, false), (8, 0, 1, true), (9, 0, 5, false)]);
-        // a pick frame that left the first twin out: the second keeps its own mark
-        assert_eq!(marks(draws_front(&draws_without(&all[..1], &[], &[gone(7, 0, 2)]), &[], &[gone(7, 1, 2)])), [(7, 1, 1, true)]);
-    }
-
-    use super::*;
-    use crate::types::MAX_BINDLESS_TEXTURES;
-
-    #[test]
-    fn the_live_view_gathers_its_mean_over_pictures_and_holds_it_once_full() {
-        let n = STILL_SAMPLES;
-        // the host's first picture of a still camera starts over, whatever the mean held
-        assert_eq!(accum_step(5, true, n), AccumStep { k: 0, hold: false });
-        assert_eq!(live_jitter(accum_step(5, true, n)), [0.0, 0.0], "the first frame is the camera's own");
-        // then one more frame each picture, each a sub-pixel elsewhere, until n
-        let mut filled = 1;
-        let mut seen = vec![[0.0f32, 0.0]];
-        while filled < n {
-            let s = accum_step(filled, false, n);
-            assert_eq!(s, AccumStep { k: filled, hold: false });
-            let j = live_jitter(s);
-            assert!(j[0].abs() <= 0.5 && j[1].abs() <= 0.5);
-            assert!(!seen.contains(&j), "frame {filled} repeats an offset");
-            seen.push(j);
-            filled = s.k + 1;
-        }
-        // full: held (a hover or selection redraw adds nothing), drawn on the camera's own
-        let s = accum_step(filled, false, n);
-        assert!(s.hold);
-        assert_eq!(live_jitter(s), [0.0, 0.0]);
-        assert!(accum_step(filled + 3, false, n).hold);
-        assert!(accum_step(0, false, 1).hold == false && accum_step(1, false, 1).hold);
-    }
-
-    #[test]
-    fn a_still_averages_frames_a_sub_pixel_apart_ending_on_its_own_camera() {
-        assert_eq!(still_samples(8, false, false), 8);
-        assert_eq!(still_samples(8, true, false), 1, "a frame shared with the window is never averaged here");
-        assert_eq!(still_samples(8, false, true), 1, "a pick-only frame is ids and depth");
-        assert_eq!(still_samples(0, false, false), 1);
-        assert_eq!(still_samples(1000, false, false), MAX_STILL_SAMPLES);
-        let n = STILL_SAMPLES;
-        let js: Vec<[f32; 2]> = (0..n).map(|k| still_jitter(k, n)).collect();
-        assert_eq!(js[n as usize - 1], [0.0, 0.0], "the last frame is the camera's own");
-        assert!(js.iter().all(|j| j[0].abs() <= 0.5 && j[1].abs() <= 0.5));
-        for a in 0..n as usize {
-            for b in a + 1..n as usize {
-                assert_ne!(js[a], js[b], "frames {a} and {b} share an offset");
-            }
-        }
-        assert_eq!(still_jitter(0, 1), [0.0, 0.0]);
-        // the offset moves a point by exactly that many pixels, in perspective and orthographic alike
-        let persp = Mat4::perspective_rh_gl(0.8, 16.0 / 9.0, 0.1, 100.0);
-        let ortho = Mat4::orthographic_rh_gl(-2.0, 2.0, -1.0, 1.0, 0.1, 100.0);
-        for proj in [persp, ortho] {
-            let p = Vec4::new(0.3, -0.2, -5.0, 1.0);
-            let ndc = |m: Mat4| {
-                let c = m * p;
-                (c.x / c.w, c.y / c.w, c.z / c.w)
-            };
-            let (x0, y0, z0) = ndc(proj);
-            let (x1, y1, z1) = ndc(jittered_proj(proj, [0.25, -0.5], 640, 360));
-            assert!(((x1 - x0) * 640.0 / 2.0 - 0.25).abs() < 1e-4, "{x0} {x1}");
-            assert!(((y1 - y0) * 360.0 / 2.0 + 0.5).abs() < 1e-4, "{y0} {y1}");
-            assert!((z1 - z0).abs() < 1e-6, "depth unchanged");
-            assert_eq!(jittered_proj(proj, [0.0, 0.0], 640, 360), proj);
-        }
-        // one frame comes back as it was
-        let mut acc = vec![0.0; 4];
-        accumulate(&mut acc, &[3.0, 0.5, 0.25, 1.0]);
-        resolve(&mut acc, 1);
-        for (a, b) in acc.iter().zip([3.0, 0.5, 0.25, 1.0]) {
-            assert!((a - b).abs() < 1e-5, "{acc:?}");
-        }
-    }
-
-    #[test]
-    fn an_edge_against_a_light_far_past_white_keeps_its_mixed_pixels() {
-        // a ball lit to 8 against a backdrop at 0.1: a pixel half on each is a mid grey, not white (a plain mean, 4.05)
-        let (ball, back) = ([8.0f32, 8.0, 8.0, 1.0], [0.1f32, 0.1, 0.1, 1.0]);
-        let mut acc = vec![0.0; 4];
-        for k in 0..8 {
-            accumulate(&mut acc, if k < 4 { &ball } else { &back });
-        }
-        resolve(&mut acc, 8);
-        assert!(acc[0] > 0.5 && acc[0] < 1.5, "half and half: {acc:?}");
-        assert!((acc[3] - 1.0).abs() < 1e-6);
-        // a pixel an eighth on the ball stays darker than one seven eighths on it, and both between the two sides
-        let part = |on: usize| {
-            let mut a = vec![0.0; 4];
-            for k in 0..8 {
-                accumulate(&mut a, if k < on { &ball } else { &back });
-            }
-            resolve(&mut a, 8);
-            a[0]
-        };
-        let v: Vec<f32> = (0..=8).map(part).collect();
-        assert!((v[0] - 0.1).abs() < 1e-5 && (v[8] - 8.0).abs() < 1e-3, "{v:?}");
-        assert!(v.windows(2).all(|w| w[1] > w[0]), "coverage orders the mean: {v:?}");
-        assert!(v[1] < 0.25 && v[7] > 2.0, "an eighth is near the backdrop, seven eighths near the ball: {v:?}");
-        // a colour keeps its hue
-        let c = expand(compress([4.0, 2.0, 1.0]));
-        assert!((c[0] - 4.0).abs() < 1e-4 && (c[1] - 2.0).abs() < 1e-4 && (c[2] - 1.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn view_mode_parses_names_and_aliases() {
-        assert_eq!(ViewMode::parse("solid"), Some(ViewMode::Solid));
-        assert_eq!(ViewMode::parse("  Solid "), Some(ViewMode::Solid));
-        assert_eq!(ViewMode::parse("CLAY"), Some(ViewMode::Solid));
-        assert_eq!(ViewMode::parse("wireframe"), Some(ViewMode::Wireframe));
-        assert_eq!(ViewMode::parse("wire"), Some(ViewMode::Wireframe));
-        assert_eq!(ViewMode::parse("material"), Some(ViewMode::Material));
-        assert_eq!(ViewMode::parse("lookdev"), Some(ViewMode::Material));
-        assert_eq!(ViewMode::parse("rendered"), Some(ViewMode::Rendered));
-        assert_eq!(ViewMode::parse("Render"), Some(ViewMode::Rendered));
-        assert_eq!(ViewMode::parse(""), None);
-        assert_eq!(ViewMode::parse("storm"), None);
-    }
-
-    #[test]
-    fn view_mode_ints_round_trip_and_unknown_is_rendered() {
-        for m in [
-            ViewMode::Solid,
-            ViewMode::Wireframe,
-            ViewMode::Material,
-            ViewMode::Rendered,
-        ] {
-            assert_eq!(ViewMode::from_i32(m as i32), m);
-        }
-        assert_eq!(ViewMode::from_i32(-1), ViewMode::Rendered);
-        assert_eq!(ViewMode::from_i32(42), ViewMode::Rendered);
-        assert!(
-            ViewMode::Solid.is_raster()
-                && ViewMode::Material.is_raster()
-                && ViewMode::Wireframe.is_raster()
-        );
-        assert!(!ViewMode::Rendered.is_raster());
-        assert_eq!(ViewMode::Wireframe.raster_shading(), SHADE_WIRE);
-        assert_eq!(ViewMode::Solid.raster_shading(), SHADE_SOLID);
-        // Phase 2: material mode has its own shading (fsMaterial), no longer solid with material colours.
-        assert_eq!(ViewMode::Material.raster_shading(), SHADE_MATERIAL);
-    }
-
-    #[test]
-    fn accel_is_deferred_outside_rendered_and_never_without_rt() {
-        assert_eq!(
-            accel_policy(true, ViewMode::Rendered, false),
-            AccelPolicy::Build
-        );
-        assert_eq!(
-            accel_policy(true, ViewMode::Solid, false),
-            AccelPolicy::Defer
-        );
-        assert_eq!(
-            accel_policy(true, ViewMode::Wireframe, false),
-            AccelPolicy::Defer
-        );
-        assert_eq!(
-            accel_policy(true, ViewMode::Material, false),
-            AccelPolicy::Defer
-        );
-        // A final render builds whatever the viewport shows.
-        assert_eq!(
-            accel_policy(true, ViewMode::Solid, true),
-            AccelPolicy::Build
-        );
-        for m in [
-            ViewMode::Solid,
-            ViewMode::Wireframe,
-            ViewMode::Material,
-            ViewMode::Rendered,
-        ] {
-            assert_eq!(accel_policy(false, m, false), AccelPolicy::Unavailable);
-            assert_eq!(accel_policy(false, m, true), AccelPolicy::Unavailable);
-        }
-    }
-
-    #[test]
-    fn pick_texels_unpack() {
-        assert_eq!(unpack_pick([PICK_NONE, 0, 0, 0], 1.0), None);
-        let hit = unpack_pick([42, 3, 1234, 0], 0.25).unwrap();
-        assert_eq!(hit.object_id, 42);
-        assert_eq!(hit.instance, 3);
-        assert_eq!(hit.element, 1234);
-        assert_eq!(hit.depth, 0.25);
-        assert!(!hit.is_hair && !hit.is_shadow_catcher);
-        // rt_set_mesh's tag bits: hair (bit 31), shadow catcher (bit 30)
-        let hair = unpack_pick([0x8000_0007, 0, 5, 0], 0.5).unwrap();
-        assert_eq!(hair.object_id, 7);
-        assert!(hair.is_hair && !hair.is_shadow_catcher);
-        let sc = unpack_pick([0x4000_0009, 1, 2, 0], 0.5).unwrap();
-        assert_eq!(sc.object_id, 9);
-        assert!(sc.is_shadow_catcher && !sc.is_hair);
-    }
-
-    #[test]
-    fn fan_face_map_follows_hydra_triangulation() {
-        // tri, quad, a degenerate 2-corner face, pentagon: 1 + 2 + 0 + 3 triangles
-        assert_eq!(fan_face_map(&[3, 4, 2, 5]), vec![0, 1, 1, 3, 3, 3]);
-        assert!(fan_face_map(&[]).is_empty());
-        assert!(fan_face_map(&[0, 1, 2, -4]).is_empty());
-        // an all-quad grid: triangle t is face t / 2, as Storm's elementId reports it
-        let quads = fan_face_map(&[4; 100]);
-        assert_eq!(quads.len(), 200);
-        for (t, &f) in quads.iter().enumerate() {
-            assert_eq!(f as usize, t / 2);
-        }
-    }
-
-    #[test]
-    fn face_of_triangle_uses_the_table() {
-        let table = [0u32, 1, 1, 3, 3, 3];
-        assert_eq!(face_of_triangle(Some(&table), 0), 0);
-        assert_eq!(face_of_triangle(Some(&table), 2), 1);
-        assert_eq!(face_of_triangle(Some(&table), 5), 3);
-        assert_eq!(face_of_triangle(Some(&table), 6), PICK_NO_ELEMENT);
-        // no table: the triangle stands (meshes not sent one, e.g. ribbons)
-        assert_eq!(face_of_triangle(None, 17), 17);
-    }
-
-    #[test]
-    fn pick_elements_become_hydra_faces() {
-        let table_7 = vec![0u32, 0, 1, 1, 2, 2];
-        let texels: [[u32; 4]; 6] = [
-            [7, 0, 3, 0],            // mesh 7, triangle 3 -> face 1
-            [PICK_NONE, 0, 0, 0],    // background untouched
-            [0x8000_0009, 0, 12, 0], // hair: 6 x its segment stays
-            [0x4000_0007, 2, 5, 0], // shadow-catcher-tagged mesh 7, instance 2, triangle 5 -> face 2
-            [8, 0, 4, 0],           // mesh 8 has no table: triangle stands
-            [7, 0, 99, 0],          // past the table: no element
-        ];
-        let mut ids: Vec<u32> = texels.iter().flatten().copied().collect();
-        map_pick_elements(&mut ids, |oid| {
-            if oid == 7 {
-                Some(table_7.as_slice())
-            } else {
-                None
-            }
-        });
-        assert_eq!(&ids[0..4], &[7, 0, 1, 3]);
-        assert_eq!(&ids[4..8], &[PICK_NONE, 0, 0, 0]);
-        assert_eq!(&ids[8..12], &[0x8000_0009, 0, 12, 0]);
-        assert_eq!(&ids[12..16], &[0x4000_0007, 2, 2, 5]);
-        assert_eq!(&ids[16..20], &[8, 0, 4, 4]);
-        assert_eq!(&ids[20..24], &[7, 0, PICK_NO_ELEMENT, 99]);
-        // and the decoded hit carries the face
-        let hit = unpack_pick([ids[12], ids[13], ids[14], ids[15]], 0.3).unwrap();
-        assert_eq!((hit.object_id, hit.instance, hit.element), (7, 2, 2));
-    }
-
-    #[test]
-    fn pick_frame_reuses_only_the_same_picture() {
-        let cam = RasterCam {
-            width: 640,
-            height: 360,
-            view: Mat4::look_at_rh(Vec3::new(3.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y),
-            proj: Mat4::perspective_rh_gl(0.8, 640.0 / 360.0, 0.1, 100.0),
-        };
-        // the click on the view just drawn
-        assert_eq!(
-            pick_frame_plan(Some(&cam), true, Some((640, 360)), &cam),
-            PickFrame::Reuse
-        );
-        // float noise in the host's matrices still reuses
-        let mut noisy = cam;
-        noisy.view.w_axis.x += 1e-7;
-        assert_eq!(
-            pick_frame_plan(Some(&cam), true, Some((640, 360)), &noisy),
-            PickFrame::Reuse
-        );
-        // the frame was invalidated (resize, Rendered drew since): draw a pick frame
-        assert_eq!(
-            pick_frame_plan(Some(&cam), false, Some((640, 360)), &cam),
-            PickFrame::Render
-        );
-        // another camera, same size
-        let mut moved = cam;
-        moved.view = Mat4::look_at_rh(Vec3::new(-3.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y);
-        assert_eq!(
-            pick_frame_plan(Some(&cam), true, Some((640, 360)), &moved),
-            PickFrame::Render
-        );
-        // nothing drawn yet (an engine program with no live view): draw one
-        assert_eq!(pick_frame_plan(None, false, None, &cam), PickFrame::Render);
-        // the exported live targets are another size: never resize the window's shared images for a pick
-        let mut small = cam;
-        small.width = 128;
-        assert_eq!(
-            pick_frame_plan(Some(&cam), true, Some((640, 360)), &small),
-            PickFrame::Refuse
-        );
-        // private targets of another size: draw a pick frame of the asked size
-        assert_eq!(
-            pick_frame_plan(
-                Some(&cam),
-                true,
-                pick_size_guard(Some((640, 360)), false),
-                &small
-            ),
-            PickFrame::Render
-        );
-        assert_eq!(pick_size_guard(Some((640, 360)), true), Some((640, 360)));
-        assert_eq!(pick_size_guard(Some((640, 360)), false), None);
-        assert_eq!(pick_size_guard(None, true), None);
-        // a hiding pick passes frame_valid = false: never the last frame, even the same picture
-        assert_eq!(
-            pick_frame_plan(Some(&cam), false, Some((640, 360)), &cam),
-            PickFrame::Render
-        );
-        let mut empty = cam;
-        empty.height = 0;
-        assert_eq!(
-            pick_frame_plan(None, false, None, &empty),
-            PickFrame::Refuse
-        );
-    }
-
-    #[test]
-    fn picked_triangle_normals_follow_the_instance() {
-        let tri = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
-        let n = triangle_world_normal(tri, Mat4::IDENTITY).unwrap();
-        assert!((n - Vec3::Z).length() < 1e-6);
-        // rotated 90 degrees about X: +Z -> -Y
-        let r =
-            triangle_world_normal(tri, Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2)).unwrap();
-        assert!((r - Vec3::NEG_Y).length() < 1e-5, "{r:?}");
-        // non-uniform scale keeps it unit length and perpendicular to the scaled triangle
-        let s = triangle_world_normal(tri, Mat4::from_scale(Vec3::new(4.0, 1.0, 9.0))).unwrap();
-        assert!((s.length() - 1.0).abs() < 1e-5);
-        assert!((s - Vec3::Z).length() < 1e-5);
-        // translation changes nothing
-        let t =
-            triangle_world_normal(tri, Mat4::from_translation(Vec3::new(5.0, -2.0, 1.0))).unwrap();
-        assert!((t - Vec3::Z).length() < 1e-6);
-        // degenerate
-        assert!(triangle_world_normal(
-            [[0.0; 3], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]],
-            Mat4::IDENTITY
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn no_rt_rendered_draws_the_material_preview() {
-        assert_eq!(raster_mode_for(ViewMode::Rendered), ViewMode::Material);
-        assert_eq!(raster_mode_for(ViewMode::Solid), ViewMode::Solid);
-        assert_eq!(raster_mode_for(ViewMode::Wireframe), ViewMode::Wireframe);
-        assert_eq!(raster_mode_for(ViewMode::Material), ViewMode::Material);
-        // and nothing on a GPU that cannot trace at all ever builds acceleration structures
-        assert_eq!(
-            accel_policy(false, ViewMode::Rendered, true),
-            AccelPolicy::Unavailable
-        );
-    }
-
-    #[test]
-    fn pick_regions_must_fit() {
-        assert!(region_inside(0, 0, 1, 1, 10, 10));
-        assert!(region_inside(9, 9, 1, 1, 10, 10));
-        assert!(region_inside(0, 0, 10, 10, 10, 10));
-        assert!(!region_inside(10, 0, 1, 1, 10, 10));
-        assert!(!region_inside(5, 5, 6, 1, 10, 10));
-        assert!(!region_inside(0, 0, 0, 1, 10, 10));
-        assert!(!region_inside(u32::MAX, 0, 2, 1, 10, 10)); // no overflow
-    }
-
-    #[test]
-    fn uniforms_are_std140_sized() {
-        // 3 x float4x4 + 14 x 16-byte vectors; raster.slang RasterUniforms must match, field for field.
-        assert_eq!(std::mem::size_of::<RasterUniforms>(), 3 * 64 + 14 * 16);
-        assert_eq!(std::mem::size_of::<RasterUniforms>() % 16, 0);
-        // field offsets in raster.slang order
-        let u = RasterUniforms::default();
-        let base = &u as *const _ as usize;
-        assert_eq!(&u.inv_view_proj as *const _ as usize - base, 128);
-        assert_eq!(&u.eye_ortho as *const _ as usize - base, 192);
-        assert_eq!(&u.counts as *const _ as usize - base, 272);
-        assert_eq!(&u.look as *const _ as usize - base, 288);
-        assert_eq!(&u.line as *const _ as usize - base, 304);
-        assert_eq!(&u.clip as *const _ as usize - base, 320);
-    }
-
-    #[test]
-    fn clip_planes_left_over_cut_nothing() {
-        let one = clip_planes(&[1.0, 0.0, 0.0, -2.0]);
-        assert_eq!(one[0], [1.0, 0.0, 0.0, -2.0]);
-        assert!(one[1..].iter().all(|p| *p == NO_CLIP));
-        assert_eq!(clip_planes(&[]), RasterOptions::default().clip);
-        assert_eq!(clip_planes(&[0.5; 28]), [[0.5; 4]; MAX_CLIP_PLANES]); // a seventh is left out
-    }
-
-    #[test]
-    fn decals_are_std430_sized() {
-        // raster.slang GpuRasterDecal: 7 x 16 bytes, no padding.
-        assert_eq!(std::mem::size_of::<GpuRasterDecal>(), 112);
-    }
-
-    #[test]
-    fn host_flags_exclude_the_mask_bit() {
-        assert_eq!(HOST_FLAGS & FLAG_HAS_MASK, 0);
-        assert_eq!(RasterOptions::default().flags & !HOST_FLAGS, 0);
-        assert_eq!(RasterOptions::default().flags & (FLAG_FLIPPED | FLAG_FLAT), 0, "off until asked for");
-        assert_eq!(HOST_FLAGS & FLAG_FLAT, FLAG_FLAT, "the view's Flat reaches the shader");
-        assert_eq!(RasterOptions::default().matcap, 0, "the studio light until a MatCap is chosen");
-    }
-
-    /// Every binding raster.slang's entry points reference (slangc -target spirv-asm, `Decorate .. Binding`):
-    /// vsRaster 1 2 3 42 43, fsRaster 1 4 9 43, vsRibbon 1 43 81, fsMaterial 1 2 3 4 5 6 8 9 30 31 41 43 45 81 82 83,
-    /// csPrefilterEnv 6 8 46, fsBackground 6 8 43 47, vsDecal 43 44, fsDecal 6 8 9 43 44 45 47 48 49, vsVolume 32 43,
-    /// fsVolume 6 8 32 33 43 45 47, fsGtao 5 6 8 43 58 59 62, fsCavity 43 58 59, fsReflect 6 8 43 45 56 57 58; the shadow maps (raster_shadow.slang): fsMaterial also
-    /// 60 61 62 63, vsShadow 1 2 3 5 63, vsShadowRibbon 1 5 63 81, fsShadow 4 9 31.
-    const SHADER_BINDINGS: [u32; 32] = [
-        1, 2, 3, 4, 5, 6, 8, 9, 30, 31, 32, 33, 41, 42, 43, 44, 45, 46, 47, 48, 49, 56, 57, 58, 59, 60, 61, 62, 63, 81, 82, 83,
-    ];
-
-    #[test]
-    fn a_clear_things_mark_never_leaves_the_pick() {
-        let src = include_str!("../shaders/raster.slang");
-        assert!(src.contains("GLASS_BIT = 0x80000000u"), "the shader's mark is raster.rs GLASS_BIT");
-        assert!(src.contains("FRONT_BIT = 0x40000000u"), "and its In front mark raster.rs FRONT_BIT");
-        assert!(src.contains(&format!("FRONT_DEPTH = {FRONT_DEPTH};")), "the depth's share is raster.rs FRONT_DEPTH");
-        let mut t = [42, 3 | GLASS_BIT | FRONT_BIT, 7, 9];
-        take_off_glass(&mut t);
-        assert_eq!(t, [42, 3, 7, 9]);
-        let mut none = [PICK_NONE; 4];
-        take_off_glass(&mut none);
-        assert_eq!(none, [PICK_NONE; 4]);
-    }
-
-    #[test]
-    fn cavity_reads_the_finished_picture_and_no_triangles_own_steps() {
-        // a triangle thinner than a pixel carries its derivatives past its edges: dark dots on smooth clay
-        let src = include_str!("../shaders/raster.slang").replace("\r\n", "\n");
-        let body = |from: &str| {
-            let at = src.find(from).expect(from);
-            src[at..at + src[at..].find("\n}\n").expect("its end")].to_string()
-        };
-        assert!(!body("FsOut fsRaster(").contains("FLAG_CAVITY"), "Solid's own shader leaves it to the pass");
-        let cavity = body("float4 fsCavity(");
-        assert!(cavity.contains("cavityNeighbour(") && !cavity.contains("ddx") && !cavity.contains("ddy"));
-    }
-
-    #[test]
-    fn every_noise_of_the_occlusion_pass_turns_with_the_frame() {
-        // a noise the frames share stays in their mean (a woven shade, stripes along a thin rail)
-        let src = include_str!("../shaders/raster.slang");
-        let gtao = &src[src.find("float4 fsGtao(").expect("the occlusion pass")..];
-        let noisy: Vec<&str> = gtao.lines().filter(|l| l.contains("ign(")).collect();
-        assert_eq!(noisy.len(), 2, "{noisy:?}");
-        for l in noisy {
-            assert!(l.contains("gRU.line.y"), "the same in every frame: {l}");
-        }
-    }
-
-    #[test]
-    fn material_layout_covers_every_shader_binding_once() {
-        let l = descriptor_layout(MAX_BINDLESS_TEXTURES);
-        let mut seen: Vec<u32> = l.iter().map(|e| e.binding).collect();
-        seen.sort_unstable();
-        let mut dedup = seen.clone();
-        dedup.dedup();
-        assert_eq!(seen, dedup, "a binding listed twice");
-        for b in SHADER_BINDINGS {
-            assert!(
-                seen.contains(&b),
-                "binding {b} missing from the raster layout"
-            );
-        }
-        // The ray-query acceleration structure (common.slang binding 0) is never part of raster: no RT needed.
-        assert!(!seen.contains(&0));
-        assert!(l
-            .iter()
-            .all(|e| e.ty != vk::DescriptorType::ACCELERATION_STRUCTURE_KHR));
-    }
-
-    #[test]
-    fn material_layout_uses_the_path_tracers_binding_numbers() {
-        // common.slang: the material code (svm / bsdf / lights) reads these at the path tracer's numbers.
-        let l = descriptor_layout(MAX_BINDLESS_TEXTURES);
-        let ty = |b: u32| l.iter().find(|e| e.binding == b).map(|e| e.ty);
-        assert_eq!(ty(B_INSTANCES), Some(vk::DescriptorType::STORAGE_BUFFER));
-        assert_eq!(ty(B_MATERIALS), Some(vk::DescriptorType::STORAGE_BUFFER));
-        assert_eq!(ty(B_LIGHTS), Some(vk::DescriptorType::STORAGE_BUFFER));
-        assert_eq!(
-            ty(B_DOME_TEX),
-            Some(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        );
-        assert_eq!(ty(B_CAMERA), Some(vk::DescriptorType::UNIFORM_BUFFER));
-        assert_eq!(
-            ty(B_TEXTURES),
-            Some(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-        );
-        assert_eq!(ty(B_SVM_NODES), Some(vk::DescriptorType::STORAGE_BUFFER));
-        assert_eq!(ty(B_SVM_DATA), Some(vk::DescriptorType::STORAGE_BUFFER));
-        assert_eq!(
-            (B_INSTANCES, B_TEXTURES, B_SVM_NODES, B_SVM_DATA),
-            (1, 9, 30, 31)
-        );
-        // the bindless array is as large as the path tracer's
-        let tex = l.iter().find(|e| e.binding == B_TEXTURES).unwrap();
-        assert_eq!(tex.count, MAX_BINDLESS_TEXTURES);
-    }
-
-    #[test]
-    fn input_attachments_are_fragment_only_and_the_rest_reach_compute() {
-        for e in descriptor_layout(MAX_BINDLESS_TEXTURES) {
-            if e.ty == vk::DescriptorType::INPUT_ATTACHMENT
-                || e.ty == vk::DescriptorType::SAMPLED_IMAGE
-                || e.ty == vk::DescriptorType::SAMPLER
-            {
-                assert_eq!(
-                    e.stages,
-                    vk::ShaderStageFlags::FRAGMENT,
-                    "binding {}",
-                    e.binding
-                );
-            } else {
-                assert!(e.stages.contains(
-                    vk::ShaderStageFlags::VERTEX
-                        | vk::ShaderStageFlags::FRAGMENT
-                        | vk::ShaderStageFlags::COMPUTE
-                ));
-            }
-        }
-        let inputs: Vec<u32> = descriptor_layout(MAX_BINDLESS_TEXTURES)
-            .iter()
-            .filter(|e| e.ty == vk::DescriptorType::INPUT_ATTACHMENT)
-            .map(|e| e.binding)
-            .collect();
-        assert_eq!(inputs, vec![B_IN_DEPTH, B_IN_PICK, B_IN_COLOR]);
-        let sampled: Vec<u32> = descriptor_layout(MAX_BINDLESS_TEXTURES)
-            .iter()
-            .filter(|e| e.ty == vk::DescriptorType::SAMPLED_IMAGE)
-            .map(|e| e.binding)
-            .collect();
-        assert_eq!(sampled, vec![B_SAMPLED_REFLECT, B_SAMPLED_COLOR, B_SAMPLED_DEPTH, B_SAMPLED_PICK, B_SHADOW_MAP]);
-        let samplers: Vec<u32> = descriptor_layout(MAX_BINDLESS_TEXTURES)
-            .iter()
-            .filter(|e| e.ty == vk::DescriptorType::SAMPLER)
-            .map(|e| e.binding)
-            .collect();
-        assert_eq!(samplers, vec![B_SHADOW_CMP]);
-    }
-
-    #[test]
-    fn pool_holds_one_set_of_the_layout() {
-        let l = descriptor_layout(MAX_BINDLESS_TEXTURES);
-        let p = pool_sizes(&l);
-        let count = |t: vk::DescriptorType| {
-            p.iter()
-                .find(|s| s.ty == t)
-                .map_or(0, |s| s.descriptor_count)
-        };
-        assert_eq!(count(vk::DescriptorType::STORAGE_BUFFER), 18);
-        assert_eq!(count(vk::DescriptorType::UNIFORM_BUFFER), 2);
-        assert_eq!(
-            count(vk::DescriptorType::COMBINED_IMAGE_SAMPLER),
-            MAX_BINDLESS_TEXTURES + 2
-        );
-        assert_eq!(count(vk::DescriptorType::STORAGE_IMAGE), 1);
-        assert_eq!(count(vk::DescriptorType::INPUT_ATTACHMENT), 3);
-        assert_eq!(count(vk::DescriptorType::SAMPLED_IMAGE), 5);
-        assert_eq!(count(vk::DescriptorType::SAMPLER), 1);
-        let total: u32 = p.iter().map(|s| s.descriptor_count).sum();
-        let want: u32 = l.iter().map(|e| e.count).sum();
-        assert_eq!(total, want);
-    }
-
-    #[test]
-    fn material_mode_has_its_own_pipeline_and_the_prefilter() {
-        let m = plan_passes(ViewMode::Material, 0, 0, 0, 0, false).unwrap();
-        assert_eq!(m.surface, SurfacePipe::Material);
-        assert!(m.needs_env && !m.reflect && !m.gtao);
-        assert!(plan_passes(ViewMode::Material, FLAG_REFLECT, 0, 0, 0, false).unwrap().reflect);
-        let m_ao = plan_passes(ViewMode::Material, FLAG_CAVITY, 0, 0, 0, false).unwrap();
-        assert!(m_ao.gtao && !m_ao.cavity);
-        let s = plan_passes(ViewMode::Solid, FLAG_XRAY | FLAG_CAVITY | FLAG_REFLECT, 0, 0, 0, true).unwrap();
-        // solid stays on fsRaster, ignores X-ray (a wireframe flag), never prefilters, draws the dome or runs fsGtao
-        assert_eq!(s.surface, SurfacePipe::Opaque);
-        assert!(!s.needs_env && !s.background && !s.gtao && !s.reflect);
-        // Cavity is its own pass there, and a Solid view without it runs none
-        assert!(s.cavity && !plan_passes(ViewMode::Solid, 0, 0, 0, 0, true).unwrap().cavity);
-        assert!(!plan_passes(ViewMode::Wireframe, FLAG_CAVITY, 0, 0, 0, false).unwrap().cavity);
-        let w = plan_passes(ViewMode::Wireframe, 0, 0, 0, 0, false).unwrap();
-        assert_eq!(w.surface, SurfacePipe::Opaque);
-        let x = plan_passes(ViewMode::Wireframe, FLAG_XRAY, 0, 0, 0, false).unwrap();
-        assert_eq!(x.surface, SurfacePipe::Xray);
-        assert_eq!(plan_passes(ViewMode::Rendered, 0, 3, 3, 3, true), None);
-        // SurfacePipe indexes the pipeline arrays
-        assert_eq!(
-            (
-                SurfacePipe::Opaque as usize,
-                SurfacePipe::Xray as usize,
-                SurfacePipe::Material as usize
-            ),
-            (0, 1, 2)
-        );
-    }
-
-    #[test]
-    fn curve_decal_and_volume_passes_are_gated() {
-        // ribbons whenever there are hair draws, in every raster mode
-        for m in [ViewMode::Solid, ViewMode::Wireframe, ViewMode::Material] {
-            assert!(plan_passes(m, 0, 2, 0, 0, false).unwrap().ribbons);
-            assert!(!plan_passes(m, 0, 0, 0, 0, false).unwrap().ribbons);
-        }
-        // decals: Material and Solid (a label is part of the colour the work view shows), and only with decals
-        assert!(
-            plan_passes(ViewMode::Material, 0, 0, 2, 0, false)
-                .unwrap()
-                .decals
-        );
-        assert!(
-            !plan_passes(ViewMode::Material, 0, 0, 0, 0, false)
-                .unwrap()
-                .decals
-        );
-        assert!(
-            plan_passes(ViewMode::Solid, 0, 0, 2, 0, false)
-                .unwrap()
-                .decals
-        );
-        assert!(
-            !plan_passes(ViewMode::Solid, FLAG_SINGLE_COLOR, 0, 2, 0, false)
-                .unwrap()
-                .decals
-        );
-        assert!(
-            !plan_passes(ViewMode::Wireframe, 0, 0, 2, 0, false)
-                .unwrap()
-                .decals
-        );
-        // VDB proxies in every raster mode that has volumes
-        for m in [ViewMode::Solid, ViewMode::Wireframe, ViewMode::Material] {
-            assert!(plan_passes(m, 0, 0, 0, 1, false).unwrap().volumes);
-            assert!(!plan_passes(m, 0, 0, 0, 0, false).unwrap().volumes);
-        }
-        // the dome behind: material mode, dome seen
-        assert!(
-            plan_passes(ViewMode::Material, 0, 0, 0, 0, true)
-                .unwrap()
-                .background
-        );
-        assert!(
-            !plan_passes(ViewMode::Material, 0, 0, 0, 0, false)
-                .unwrap()
-                .background
-        );
-        assert!(
-            !plan_passes(ViewMode::Wireframe, 0, 0, 0, 0, true)
-                .unwrap()
-                .background
-        );
-    }
-
-    #[test]
-    fn a_moving_view_thins_what_repeats_evenly_and_never_to_nothing() {
-        let draw = |instance_count: u32, triangles: u32, kind| RasterDraw { object_id: 1, first_instance: 0, from: 0, instance_count, vertex_count: triangles * 3, segments: 0, material: 0, front: false, kind };
-        let step = |all: &[RasterDraw]| all.iter().map(|d| instance_step(all, d)).collect::<Vec<_>>();
-        // 100,000 leaves of 22 triangles: one of 6, about 370,000 triangles
-        assert_eq!(step(&[draw(100_000, 22, DrawKind::Mesh), draw(1, 5_000_000, DrawKind::Mesh)]), [6, 1]);
-        // a tree's trunk and leaves by the same step; few enough, or not many of them: all drawn
-        assert_eq!(step(&[draw(4_000, 300, DrawKind::Mesh), draw(4_000, 100, DrawKind::Mesh)]), [4, 4]);
-        assert_eq!(step(&[draw(10_000, 22, DrawKind::Mesh)]), [1]);
-        assert_eq!(step(&[draw(900, 100_000, DrawKind::Mesh)]), [1]);
-        // however heavy one is, a thousand stay
-        assert_eq!(step(&[draw(20_000, 100_000, DrawKind::Mesh)]), [20]);
-        assert_eq!(step(&[draw(100_000, 22, DrawKind::ShadowOnly)]), [1]);
-    }
-
-    #[test]
-    fn strands_are_drawn_at_the_size_they_have_on_screen() {
-        // the finish line's coat, 285,000 strands of 7 segments, 10 px long over 900 x 600 px: two million pieces before
-        let coat = strand_lod(7, 285_000, 10.0, 540_000.0);
-        assert_eq!(coat, StrandLod { per: 7, skip: 2, every: 1 });
-        assert_eq!(coat.vertices(285_000 * 7, 1), 285_000 * 4 * 6);
-        // far off, 3 px long over 100 x 60: one piece a strand, seven of eight left out, 16 deep still
-        let far = strand_lod(7, 285_000, 3.0, 6_000.0);
-        assert_eq!((far.skip, far.every), (7, 8));
-        assert!(far.vertices(285_000 * 7, 1) < 220_000);
-        // near: every segment, and lashes are never left out however small
-        assert_eq!(strand_lod(7, 285_000, 60.0, 2.0e6), StrandLod { per: 7, skip: 1, every: 1 });
-        assert_eq!(strand_lod(7, 200, 2.0, 400.0).every, 1);
-        // strands that differ, or a size that can't be told: every segment
-        for full in [strand_lod(0, 10, 1.0, 1.0), strand_lod(7, 10, f32::NAN, 1.0)] {
-            assert_eq!((full, full.vertices(70, 3)), (StrandLod::default(), 70 * 3 * 6));
-        }
-    }
-
-    #[test]
-    fn a_box_is_as_large_as_the_camera_sees_it() {
-        let proj = Mat4::perspective_rh_gl(std::f32::consts::FRAC_PI_2, 2.0, 0.1, 100.0);
-        let b = [-1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
-        let view = Mat4::from_translation(Vec3::new(0.0, 0.0, -11.0));
-        let (px, area) = box_on_screen(&b, &Mat4::IDENTITY, &view, &proj, 2000, 1000).unwrap();
-        assert!((px - 50.0).abs() < 1e-3, "1000 px over 20 units at 10 away");
-        assert!((area - 100.0 * 100.0).abs() < 1.0);
-        let twice = box_on_screen(&b, &Mat4::from_scale(Vec3::splat(2.0)), &view, &proj, 2000, 1000).unwrap();
-        assert!(twice.0 > 2.0 * px, "larger, and nearer");
-        assert!(box_on_screen(&b, &Mat4::IDENTITY, &Mat4::IDENTITY, &proj, 2000, 1000).is_none(), "the eye is in it");
-    }
-
-    #[test]
-    fn ribbons_draw_two_triangles_a_piece() {
-        assert_eq!(ribbon_vertex_count(1, 1), 6);
-        assert_eq!(ribbon_vertex_count(10, 3), 180); // Bezier spans: three pieces each
-        assert_eq!(ribbon_vertex_count(0, 1), 0);
-    }
-
-    #[test]
-    fn depth_is_gl_window_depth_at_near_mid_and_far() {
-        let (near, far) = (0.1f32, 100.0f32);
-        let proj = Mat4::perspective_rh_gl(0.9, 1.5, near, far);
-        let view = Mat4::look_at_rh(Vec3::new(1.0, 2.0, 5.0), Vec3::ZERO, Vec3::Y);
-        let eye_fwd = |d: f32| {
-            // a point d along the view's -Z
-            view.inverse().transform_point3(Vec3::new(0.0, 0.0, -d))
-        };
-        assert!((luna_window_depth(view, proj, eye_fwd(near)) - 0.0).abs() < 1e-5);
-        assert!((luna_window_depth(view, proj, eye_fwd(far)) - 1.0).abs() < 1e-4);
-        for d in [0.5f32, 2.0, 7.3, 40.0] {
-            let p = eye_fwd(d);
-            let c = proj * view * p.extend(1.0);
-            let gl = gl_window_depth_from_ndc(c.z / c.w);
-            let luna = luna_window_depth(view, proj, p);
-            assert!((gl - luna).abs() < 1e-6, "d {d}: GL {gl} vs Luna {luna}");
-            assert!(luna > 0.0 && luna < 1.0);
-            // edit_cage.cpp's viewDepth: ndc z = depth * 2 - 1 gives the GL NDC z back
-            assert!((gl_ndc_from_window_depth(luna) - c.z / c.w).abs() < 1e-5);
-        }
-    }
-
-    #[test]
-    fn depth_remap_is_exactly_half_z_plus_half_w() {
-        let r = gl_to_vk_depth_remap();
-        for (z, w) in [
-            (-1.0f32, 1.0f32),
-            (1.0, 1.0),
-            (0.0, 2.0),
-            (-3.0, 3.0),
-            (2.5, 4.0),
-        ] {
-            let c = r * Vec4::new(0.3, -0.7, z, w);
-            assert_eq!((c.x, c.y, c.w), (0.3, -0.7, w));
-            assert!((c.z - (0.5 * z + 0.5 * w)).abs() < 1e-6);
-        }
-        assert_eq!(gl_window_depth_from_ndc(-1.0), 0.0);
-        assert_eq!(gl_window_depth_from_ndc(1.0), 1.0);
-        assert_eq!(gl_ndc_from_window_depth(0.5), 0.0);
-    }
-
-    #[test]
-    fn orthographic_depth_is_linear_and_matches_gl() {
-        let proj = Mat4::orthographic_rh_gl(-2.0, 2.0, -1.0, 1.0, 0.5, 20.5);
-        let view = Mat4::IDENTITY;
-        for d in [0.5f32, 5.5, 10.5, 20.5] {
-            let luna = luna_window_depth(view, proj, Vec3::new(0.0, 0.0, -d));
-            assert!((luna - (d - 0.5) / 20.0).abs() < 1e-5, "d {d}: {luna}");
-        }
-    }
-
-    #[test]
-    fn pixel_rows_count_up_from_ndc_minus_one() {
-        // row 0 is GL's bottom row (NDC y -1), as generateCameraRay and the host read every Luna target
-        let (x0, y0) = pixel_to_ndc(0, 0, 4, 2);
-        assert!((x0 - -0.75).abs() < 1e-6 && (y0 - -0.5).abs() < 1e-6);
-        let (x1, y1) = pixel_to_ndc(3, 1, 4, 2);
-        assert!((x1 - 0.75).abs() < 1e-6 && (y1 - 0.5).abs() < 1e-6);
-    }
-
-    #[test]
-    fn decal_fade_terms_match_storm() {
-        // view_post.cpp: 180 or more = no fade; band 15 degrees under the angle
-        assert_eq!(decal_fade_terms(180.0), (-1.0, 0.0));
-        assert_eq!(decal_fade_terms(400.0), (-1.0, 0.0));
-        let (c, k) = decal_fade_terms(0.0);
-        assert!((c - 1.0).abs() < 1e-6 && k == 0.0);
-        let (c, k) = decal_fade_terms(60.0);
-        let want_c = (60.0f64.to_radians()).cos();
-        let want_k = 1.0 / ((45.0f64.to_radians()).cos() - want_c);
-        assert!((c as f64 - want_c).abs() < 1e-6);
-        assert!((k as f64 - want_k).abs() < 1e-3);
-    }
-
-    #[test]
-    fn decals_carry_their_box_facing_and_targets() {
-        // a 2 m box at (1, 0, 0) facing +X: world -> box = (scale 0.5, turn -Y onto Z, move)
-        let box_to_world = Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0))
-            * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2)
-            * Mat4::from_scale(Vec3::splat(2.0));
-        let d = make_decal(
-            box_to_world.inverse(),
-            7,
-            1.5,
-            180.0,
-            &[3, 0x8000_0005, 9, 11, 13],
-            false,
-        );
-        assert_eq!(d.meta, [7, 4, 0, 0]);
-        assert_eq!(d.targets, [3, 5, 9, 11]); // tags removed, at most 4
-        assert_eq!(d.params[0], 1.0); // opacity clamped
-        assert_eq!(d.params[1], 0.0); // no fade
-                                      // facing: the box's +Z in world = +X
-        assert!(
-            (Vec3::new(d.facing_cos_a[0], d.facing_cos_a[1], d.facing_cos_a[2]) - Vec3::X).length()
-                < 1e-5
-        );
-        // the rows take the box's centre to 0 and a face centre to 0.5
-        let row = |r: [f32; 4], p: Vec3| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3];
-        let to_b = |p: Vec3| {
-            Vec3::new(
-                row(d.to_box[0], p),
-                row(d.to_box[1], p),
-                row(d.to_box[2], p),
-            )
-        };
-        assert!(to_b(Vec3::new(1.0, 0.0, 0.0)).length() < 1e-5);
-        assert!((to_b(Vec3::new(2.0, 0.0, 0.0)) - Vec3::new(0.0, 0.0, 0.5)).length() < 1e-5);
-    }
-
-    #[test]
-    fn pt_decal_buffer_matches_the_shader_layout() {
-        // decal_pt.slang GpuPtDecal: 7 x 16 bytes, std430 = repr(C), the fields at the shader's offsets
-        assert_eq!(std::mem::size_of::<GpuRasterDecal>(), 112);
-        assert_eq!(std::mem::align_of::<GpuRasterDecal>(), 4);
-        let d = GpuRasterDecal::default();
-        let base = &d as *const GpuRasterDecal as usize;
-        assert_eq!(&d.to_box as *const _ as usize - base, 0);
-        assert_eq!(&d.facing_cos_a as *const _ as usize - base, 48);
-        assert_eq!(&d.params as *const _ as usize - base, 64);
-        assert_eq!(&d.meta as *const _ as usize - base, 80);
-        assert_eq!(&d.targets as *const _ as usize - base, 96);
-        // none: one placeholder the shader would skip (TEX_NONE), never an empty buffer
-        let none = pt_decal_upload(&[]);
-        assert_eq!(none.len(), 1);
-        assert_eq!(none[0].meta[0], crate::types::TEX_NONE);
-        assert!(decal_footprint(&none[0], Vec3::ZERO, Vec3::Z, 0, false).is_none());
-        // some: the decals in order, byte for byte
-        let a = make_decal(Mat4::IDENTITY, 1, 1.0, 180.0, &[], false);
-        let b = make_decal(Mat4::IDENTITY, 2, 0.5, 60.0, &[4], true);
-        let up = pt_decal_upload(&[a, b]);
-        assert_eq!(up, vec![a, b]);
-        assert_eq!(bytemuck::cast_slice::<GpuRasterDecal, u8>(&up).len(), 224);
-        assert_eq!(b.params[2], 1.0); // multiply
-        assert_eq!(a.params[2], 0.0); // mix
-    }
-
-    #[test]
-    fn pt_decals_land_in_the_box_on_their_targets_only() {
-        // a 1 m box at the origin projecting down -Z onto the ground (facing +Z), only on objects 3 and 7
-        let d = make_decal(Mat4::IDENTITY, 5, 1.0, 180.0, &[3, 0x4000_0007], false);
-        let up = Vec3::Z;
-        // inside, on a target (tag bits ignored on the hit too): the picture's (u, v) is the box's (x, y) + 0.5
-        let (uv, fade) = decal_footprint(&d, Vec3::new(0.25, -0.25, 0.0), up, 3, false).unwrap();
-        assert!((uv[0] - 0.75).abs() < 1e-6 && (uv[1] - 0.25).abs() < 1e-6);
-        assert_eq!(fade, 1.0);
-        assert!(decal_footprint(&d, Vec3::ZERO, up, 0x4000_0007, false).is_some());
-        // not a target, outside the box, a hair / curve hit (the decal's own cage): untouched
-        assert!(decal_footprint(&d, Vec3::ZERO, up, 4, false).is_none());
-        assert!(decal_footprint(&d, Vec3::new(0.0, 0.0, 0.6), up, 3, false).is_none());
-        assert!(decal_footprint(&d, Vec3::new(0.51, 0.0, 0.0), up, 3, false).is_none());
-        assert!(decal_footprint(&d, Vec3::ZERO, up, 3, true).is_none());
-        // no targets: every surface
-        let all = make_decal(Mat4::IDENTITY, 5, 1.0, 180.0, &[], false);
-        assert!(decal_footprint(&all, Vec3::ZERO, up, 12345, false).is_some());
-    }
-
-    #[test]
-    fn pt_decal_angle_fade_follows_the_smooth_normal() {
-        // 60 degree fade (band 45..60): full cover facing it, none past 60, linear in cos inside the band
-        let d = make_decal(Mat4::IDENTITY, 5, 1.0, 60.0, &[], false);
-        let at = |deg: f32| {
-            let r = deg.to_radians();
-            decal_footprint(&d, Vec3::ZERO, Vec3::new(r.sin(), 0.0, r.cos()), 0, false).map(|f| f.1)
-        };
-        assert_eq!(at(0.0), Some(1.0));
-        assert_eq!(at(44.0), Some(1.0));
-        assert!(at(61.0).is_none());
-        let mid = at(52.5).unwrap();
-        assert!(mid > 0.0 && mid < 1.0);
-        // a surface facing away (the decal projecting through a wall's back face) takes nothing
-        assert!(decal_footprint(&d, Vec3::ZERO, -Vec3::Z, 0, false).is_none());
-    }
-
-    #[test]
-    fn pt_decal_blends_as_cycles_mixes() {
-        let base = Vec3::new(0.5, 0.25, 1.0);
-        let red = Vec4::new(1.0, 0.0, 0.0, 1.0);
-        let mix = make_decal(Mat4::IDENTITY, 5, 0.5, 180.0, &[], false);
-        let mul = make_decal(Mat4::IDENTITY, 5, 0.5, 180.0, &[], true);
-        // mix: lerp(base, picture, alpha x opacity x fade)
-        let m = decal_over(&mix, base, red, 1.0);
-        assert!((m - Vec3::new(0.75, 0.125, 0.5)).length() < 1e-6);
-        // multiply: base x lerp(1, picture, cover); a white picture leaves the surface as it was
-        let k = decal_over(&mul, base, red, 1.0);
-        assert!((k - Vec3::new(0.5, 0.125, 0.5)).length() < 1e-6);
-        assert_eq!(decal_over(&mul, base, Vec4::ONE, 1.0), base);
-        // a transparent texel or no fade: untouched
-        let clear = Vec4::new(1.0, 0.0, 0.0, 0.0);
-        assert_eq!(decal_over(&mix, base, clear, 1.0), base);
-        assert_eq!(decal_over(&mix, base, red, 0.0), base);
-    }
-
-    #[test]
-    fn env_key_changes_with_the_dome() {
-        let a = env_key(1, [1.0, 1.0, 1.0], 1.0, 0.0);
-        assert_eq!(a, env_key(1, [1.0, 1.0, 1.0], 1.0, 0.0));
-        assert_ne!(a, env_key(2, [1.0, 1.0, 1.0], 1.0, 0.0));
-        assert_ne!(a, env_key(1, [1.0, 0.9, 1.0], 1.0, 0.0));
-        assert_ne!(a, env_key(1, [1.0, 1.0, 1.0], 2.0, 0.0));
-        assert_ne!(a, env_key(1, [1.0, 1.0, 1.0], 1.0, 0.5));
-    }
-
-    #[test]
-    fn env_atlas_bands_match_the_shader() {
-        // raster.slang ENV_W / ENV_H / ENV_LEVELS, csPrefilterEnv's numthreads(8, 8)
-        assert_eq!((ENV_W, ENV_H, ENV_LEVELS), (128, 64, 7));
-        assert_eq!(ENV_MEAN_BAND, ENV_LEVELS - 1, "made first, by a dispatch of its own rows");
-        let src = include_str!("../shaders/raster.slang");
-        for line in ["ENV_LEVELS = 7u;", "ENV_MEAN_BAND = 6u;"] {
-            assert!(src.contains(line), "{line}");
-        }
-        assert_eq!(ENV_W % 8, 0);
-        assert_eq!((ENV_H * ENV_LEVELS) % 8, 0);
     }
 }

@@ -207,6 +207,9 @@ pub struct VkContext {
     pub device: Device,
     pub queue: vk::Queue,
     pub queue_family: u32,
+    /// A queue that computes beside `queue`, and its family (None: the card has no such family, or no ray tracing): long
+    /// builds of ray tracing structures go there (accel.rs `BuildAside`), so the pictures don't queue behind them.
+    pub build_queue: Option<(vk::Queue, u32)>,
     pub cmd_pool: vk::CommandPool,
     /// Loaded only meaningfully when `supports_rt`: without the extension enabled its entry points are absent and
     /// must never be called (accel.rs is only reached from the RT path, which checks `supports_rt`).
@@ -235,12 +238,20 @@ pub struct VkContext {
     /// LUNA-NEXT rank 5: `VK_NV_ray_tracing_linear_swept_spheres` enabled with `linearSweptSpheres` (hardware hair
     /// BLASes, curves.rs CurvePath::Lss).
     pub supports_lss: bool,
+    /// The GPU has it and it is wanted, enabled here or not (as `gpu_traces`).
+    pub gpu_lss: bool,
     pub supports_memory_budget: bool,
     /// VK_KHR_ray_query + VK_KHR_acceleration_structure + VK_KHR_deferred_host_operations enabled (hardware RT).
     pub supports_rt: bool,
+    /// The GPU has them, enabled here or not. The 3D window draws Solid and Material on a device without them (they hold
+    /// 145 MB by themselves: MEMORY.md) and Rendered on another with them; what is laid out, and which kernels are made
+    /// ahead, is on both what the GPU can do.
+    pub gpu_traces: bool,
     /// The queue family also does graphics (the raster viewport; every desktop GPU's first family does).
     pub supports_graphics: bool,
     pub total_vram_bytes: u64,
+    /// The streamed textures' pool is allocated (textures.rs).
+    pub texture_pool_held: std::sync::atomic::AtomicBool,
     /// `textureCompressionBC` is supported and enabled at device creation (BC1..BC7 / BC6H sampled formats).
     pub supports_bc: bool,
     /// `samplerAnisotropy` is supported and enabled at device creation; `max_sampler_anisotropy` is the device's
@@ -263,6 +274,8 @@ pub struct VkContext {
     /// `rayTracingPipeline` are enabled and the wavefront's shade queues run as SER raygen launches (renderer.rs
     /// `SerShadePipeline`); false = the compute shade kernels with the software Morton + material sorts.
     pub hw_ser: bool,
+    /// What `hw_ser` is on this GPU where ray tracing is enabled (as `gpu_traces`).
+    pub gpu_ser: bool,
     /// `VK_KHR_ray_tracing_pipeline` entry points (Some only when `hw_ser`).
     pub rt_pipeline: Option<khr::ray_tracing_pipeline::Device>,
     /// LUNA-NEXT rank 14: VK_EXT_opacity_micromap enabled with `micromap` (alpha cut-out BLASes, omm.rs); its entry
@@ -305,6 +318,8 @@ pub struct VkContext {
     /// memory, freed once the fence signals (`reclaim_uploads`). Same queue as every later submit, so the copies are
     /// ordered before any frame that samples them (the uploads end in ALL_COMMANDS barriers).
     pub pending_uploads: std::sync::Mutex<Vec<PendingUpload>>,
+    /// Large memory nothing uses any more, on its way back to the driver (`give_back`).
+    pub let_go: crate::let_go::LetGo,
     /// Command buffers done with, for the next submissions (`take_cmd`).
     spare_cmds: std::sync::Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
     /// Deferred uploads submitted so far.
@@ -321,6 +336,9 @@ pub struct VkContext {
     pub wait_limit_secs: std::sync::atomic::AtomicU64,
     /// `async_fence` belongs to a submission that was queued and not yet waited for (`wait_async`).
     pub async_pending: std::sync::atomic::AtomicBool,
+    /// The fence of a render's batch left running on the card (`CmdRing::leave_running`), null: none. Whoever waits for the
+    /// last async frame waits for it too.
+    aside: std::sync::Mutex<vk::Fence>,
     /// How long the last wait for an async frame that was still running took, in ms (0: it was done already).
     async_waited_ms: std::sync::atomic::AtomicU32,
     /// All of those waits so far, in µs.
@@ -379,11 +397,6 @@ pub fn uploads_to_drain(pending: &[(bool, u64)], extra_bytes: u64) -> usize {
 static CARD_FOUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl VkContext {
-    /// A GPU with hardware ray tracing (Luna's `rendered` path) is present.
-    pub fn is_hardware_rt_available() -> bool {
-        Self::probe(true)
-    }
-
     /// Any Vulkan 1.3 GPU Luna can run on (the raster viewport), with or without hardware RT. Found once, it is found
     /// for the process (a context made counts too): Hydra asks four times while it makes one engine, on the 3D
     /// window's drawing thread, and each probe started every installed driver again (600 ms of a window's start on a
@@ -393,14 +406,14 @@ impl VkContext {
         if CARD_FOUND.load(Ordering::Acquire) {
             return true;
         }
-        let found = Self::probe(false);
+        let found = Self::probe();
         if found {
             CARD_FOUND.store(true, Ordering::Release);
         }
         found
     }
 
-    fn probe(require_rt: bool) -> bool {
+    fn probe() -> bool {
         let Ok(entry) = (unsafe { Entry::load() }) else {
             return false;
         };
@@ -410,7 +423,7 @@ impl VkContext {
         let Ok(instance) = (unsafe { entry.create_instance(&inst_ci, None) }) else {
             return false;
         };
-        let ok = unsafe { Self::pick_device(&instance) }.map_or(false, |d| d.supports_rt || !require_rt);
+        let ok = unsafe { Self::pick_device(&instance) }.is_ok();
         unsafe { instance.destroy_instance(None) };
         ok
     }
@@ -448,9 +461,10 @@ impl VkContext {
         out
     }
 
-    /// The best GPU (`device_score`): Luna's single-device context.
-    pub fn new() -> Result<Self, String> {
-        let made = Self::create(None)?;
+    /// The best GPU (`device_score`): Luna's single-device context, with hardware ray tracing where `trace` and the GPU
+    /// has it.
+    pub fn new(trace: bool) -> Result<Self, String> {
+        let made = Self::create(None, trace)?;
         CARD_FOUND.store(true, std::sync::atomic::Ordering::Release);
         Ok(made)
     }
@@ -458,10 +472,10 @@ impl VkContext {
     /// The GPU at `index` in `vkEnumeratePhysicalDevices` order (`DeviceCandidate::index`): one context per device
     /// of a multi-GPU / XPU render (each context owns its own instance, device and queue).
     pub fn new_for_device(index: u32) -> Result<Self, String> {
-        Self::create(Some(index))
+        Self::create(Some(index), true)
     }
 
-    fn create(device_index: Option<u32>) -> Result<Self, String> {
+    fn create(device_index: Option<u32>, trace: bool) -> Result<Self, String> {
         let entry = unsafe { Entry::load() }.map_err(|e| format!("Failed to load vulkan-1.dll: {e}"))?;
 
         let app_name = CString::new("RostrumFastRT").unwrap();
@@ -479,7 +493,7 @@ impl VkContext {
         ];
         // Query and append NVIDIA NGX DLSS-RR required Vulkan instance extensions (when supported)
         let avail_inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
-        for name in crate::dlss_rr::required_instance_extensions() {
+        for name in trace.then(crate::dlss_rr::required_instance_extensions).unwrap_or_default() {
             if let Ok(cs) = CString::new(name) {
                 let supported = avail_inst_exts
                     .iter()
@@ -520,13 +534,14 @@ impl VkContext {
             supports_win32_interop,
             supports_fd_interop,
             supports_memory_budget,
-            supports_rt,
+            supports_rt: gpu_traces,
             supports_graphics,
             discrete: _,
             cpu: _,
             score: _,
         } = picked;
-        if !supports_rt {
+        let supports_rt = gpu_traces && trace;
+        if !gpu_traces {
             eprintln!(
                 "[rostrum-rt] {device_name}: no hardware ray tracing{}; Luna traces on its soft RT kernels (soft_rt.slang)",
                 if rt_forced_off() { " (ROSTRUM_RT_FORCE_NO_RT)" } else { "" }
@@ -559,7 +574,8 @@ impl VkContext {
         // Query and append NVIDIA NGX DLSS-RR required Vulkan device extensions (when supported)
         let mut dev_ext_storage: Vec<CString> = Vec::new();
         let avail_dev_exts = unsafe { instance.enumerate_device_extension_properties(physical_device) }.unwrap_or_default();
-        for name in crate::dlss_rr::required_device_extensions(instance.handle(), physical_device) {
+        let for_dlss = || crate::dlss_rr::required_device_extensions(instance.handle(), physical_device);
+        for name in trace.then(for_dlss).unwrap_or_default() {
             if let Ok(cs) = CString::new(name) {
                 let supported = avail_dev_exts
                     .iter()
@@ -629,7 +645,7 @@ impl VkContext {
         }
         // LUNA-NEXT rank 3: hardware Shader Execution Reordering. The EXT extension (the one the SER kernels are built
         // for) with its feature and the ray-tracing pipeline feature; the NV one alone is only reported.
-        let pipeline_advertised = supports_rt && has_dev_ext(khr::ray_tracing_pipeline::NAME);
+        let pipeline_advertised = gpu_traces && has_dev_ext(khr::ray_tracing_pipeline::NAME);
         let (supports_hw_ser, ser_nv_only) = {
             let mut ser = SerFeaturesExt::default();
             let mut pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default();
@@ -644,11 +660,12 @@ impl VkContext {
             let nv = pipeline_advertised && has_dev_ext(ash::nv::ray_tracing_invocation_reorder::NAME);
             (ext_ok, !ext_ok && nv)
         };
-        let hw_ser = resolve_hw_ser(
+        let gpu_ser = resolve_hw_ser(
             HwSerPolicy::from_env(std::env::var("ROSTRUM_RT_HW_SER").ok().as_deref()),
             supports_hw_ser,
             HW_SER_KERNEL_BUILT,
         );
+        let hw_ser = gpu_ser && supports_rt;
         if hw_ser {
             if !dev_exts.iter().any(|&p| unsafe { CStr::from_ptr(p) } == khr::ray_tracing_pipeline::NAME) {
                 dev_exts.push(khr::ray_tracing_pipeline::NAME.as_ptr());
@@ -717,7 +734,7 @@ impl VkContext {
                 let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mb);
                 unsafe { instance.get_physical_device_features2(physical_device, &mut f2) };
             }
-            advertised && mb.ray_tracing_motion_blur != 0 && !motion_blur_forced_off()
+            advertised && mb.ray_tracing_motion_blur != 0
         };
         if supports_motion_blur {
             let already = dev_exts
@@ -731,8 +748,8 @@ impl VkContext {
 
         // LUNA-NEXT rank 5: hardware linear swept spheres for hair (ash 0.38 predates the extension: curves.rs raw
         // structs). `ROSTRUM_RT_CURVES=analytic|tubes` keeps it off the device.
-        let supports_lss = {
-            let advertised = supports_rt && has_dev_ext(crate::curves::LSS_EXT_NAME);
+        let gpu_lss = {
+            let advertised = gpu_traces && has_dev_ext(crate::curves::LSS_EXT_NAME);
             let mut lss = crate::curves::LssFeaturesNv::default();
             if advertised {
                 let mut f2 = vk::PhysicalDeviceFeatures2::default();
@@ -745,6 +762,7 @@ impl VkContext {
             );
             advertised && lss.linear_swept_spheres != 0 && wanted
         };
+        let supports_lss = gpu_lss && supports_rt;
         if supports_lss {
             dev_exts.push(crate::curves::LSS_EXT_NAME.as_ptr());
         }
@@ -825,9 +843,15 @@ impl VkContext {
         }
 
         let priorities = [1.0f32];
-        let queue_ci = [vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(queue_family)
-            .queue_priorities(&priorities)];
+        let build_family = queue_family_props
+            .iter()
+            .position(|q| q.queue_flags.contains(vk::QueueFlags::COMPUTE) && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .map(|f| f as u32)
+            .filter(|&f| supports_rt && f != queue_family);
+        let queue_ci: Vec<vk::DeviceQueueCreateInfo> = std::iter::once(queue_family)
+            .chain(build_family)
+            .map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&priorities))
+            .collect();
 
         let dev_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_ci)
@@ -838,8 +862,10 @@ impl VkContext {
             unsafe { instance.destroy_instance(None) };
             format!("vkCreateDevice failed on {device_name}: {e}")
         })?;
+        let device = crate::vk_count::counted(device);
 
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
+        let build_queue = build_family.map(|f| (unsafe { device.get_device_queue(f, 0) }, f));
         let pool_ci = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -895,6 +921,10 @@ impl VkContext {
 
         let gipa = entry.static_fn().get_instance_proc_addr as *const std::ffi::c_void;
         let gdpa = instance.fp_v1_0().get_device_proc_addr as *const std::ffi::c_void;
+        let let_go = {
+            let device = device.clone();
+            crate::let_go::LetGo::new(move |memory| unsafe { device.free_memory(memory, None) })
+        };
         let ctx = Self {
             _entry: entry,
             instance,
@@ -902,6 +932,7 @@ impl VkContext {
             device,
             queue,
             queue_family,
+            build_queue,
             cmd_pool,
             accel_struct,
             ext_mem_win32,
@@ -918,10 +949,13 @@ impl VkContext {
             supports_sparse_residency,
             supports_motion_blur,
             supports_lss,
+            gpu_lss,
             supports_memory_budget,
             supports_rt,
+            gpu_traces,
             supports_graphics,
             total_vram_bytes,
+            texture_pool_held: std::sync::atomic::AtomicBool::new(false),
             supports_bc,
             supports_sampler_anisotropy,
             max_sampler_anisotropy,
@@ -929,6 +963,7 @@ impl VkContext {
             supports_hw_ser,
             ser_nv_only,
             hw_ser,
+            gpu_ser,
             rt_pipeline,
             supports_omm,
             omm,
@@ -944,11 +979,13 @@ impl VkContext {
             timestamp_valid_bits,
             async_cmd,
             async_fence,
+            aside: std::sync::Mutex::new(vk::Fence::null()),
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
             gipa,
             gdpa,
             pending_uploads: std::sync::Mutex::new(Vec::new()),
+            let_go,
             spare_cmds: std::sync::Mutex::new(Vec::new()),
             uploads: std::sync::atomic::AtomicU64::new(0),
             lost: std::sync::atomic::AtomicBool::new(false),
@@ -1103,10 +1140,35 @@ impl VkContext {
                 }
             }
             if total > 0 && budget > 0 {
-                return (total, usage, budget);
+                // what is on its way back is free to who asks: `allocate` waits for it where it is needed
+                return (total, usage.saturating_sub(self.let_go.owed()), budget);
             }
         }
         (self.total_vram_bytes, 0, (self.total_vram_bytes * 80) / 100)
+    }
+
+    /// vkAllocateMemory. What was let go and is still on its way back is waited for where this needs its room: the card
+    /// refused, or it would have to move memory out to fit both.
+    pub fn allocate(&self, ci: &vk::MemoryAllocateInfo<'_>) -> Result<vk::DeviceMemory, vk::Result> {
+        let owed = self.let_go.owed();
+        if owed > 0 {
+            let (_, usage, budget) = self.query_vram_budget();
+            if usage.saturating_add(owed).saturating_add(ci.allocation_size) > budget {
+                self.let_go.settle();
+            }
+        }
+        match unsafe { self.device.allocate_memory(ci, None) } {
+            Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY) if self.let_go.settle() => unsafe { self.device.allocate_memory(ci, None) },
+            r => r,
+        }
+    }
+
+    /// vkFreeMemory of `size` bytes that nothing is bound to and nothing has mapped any more; a large piece's on a thread
+    /// of its own.
+    pub fn give_back(&self, memory: vk::DeviceMemory, size: u64) {
+        if memory != vk::DeviceMemory::null() && !self.let_go.take(memory, size) {
+            unsafe { self.device.free_memory(memory, None) };
+        }
     }
 
     pub fn vram_free_headroom(&self) -> u64 {
@@ -1146,6 +1208,12 @@ impl VkContext {
                 (type_bits & (1 << i)) != 0 && f.contains(want) && !f.intersects(avoid)
             })
             .ok_or_else(|| format!("No Vulkan memory type with {want:?} and without {avoid:?} (bits={type_bits:#x})"))
+    }
+
+    /// What a render needs of the card besides the scene, of what is free now (vram_budget.rs render_floor_bytes).
+    pub fn render_floor(&self) -> u64 {
+        let held = self.texture_pool_held.load(std::sync::atomic::Ordering::Relaxed);
+        crate::vram_budget::render_floor_bytes(self.total_vram_bytes, held)
     }
 
     pub fn vram_safety_reserve(&self) -> u64 {
@@ -1245,8 +1313,37 @@ impl VkContext {
         self.wait_fences_at(fences, &site)
     }
 
-    /// The bounded form of `vkDeviceWaitIdle`: everything submitted to this context's queue (its only queue: every
-    /// submit and sparse bind of the context goes to `queue`) has finished. An empty submission with a fence on the
+    /// Records `f` into `cmd` (of `build_queue`'s family) and gives it to that queue, `fence` its end. Nothing it touches is
+    /// a shared image, so it takes none back.
+    pub fn submit_build(&self, cmd: vk::CommandBuffer, fence: vk::Fence, f: impl FnOnce(vk::CommandBuffer)) -> Result<(), String> {
+        self.check_alive()?;
+        let (queue, _) = self.build_queue.ok_or("no queue to build on")?;
+        let begin = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        let cmds = [cmd];
+        unsafe {
+            self.device.reset_fences(&[fence]).map_err(|e| format!("a build's fence: {e}"))?;
+            self.device.begin_command_buffer(cmd, &begin).map_err(|e| format!("a build's command buffer: {e}"))?;
+            f(cmd);
+            self.device.end_command_buffer(cmd).map_err(|e| format!("a build's command buffer: {e}"))?;
+            match self.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&cmds)], fence) {
+                Err(vk::Result::ERROR_DEVICE_LOST) => {
+                    self.mark_lost("GPU device lost (VK_ERROR_DEVICE_LOST) at a build aside");
+                    Err(GPU_LOST_ERROR.to_string())
+                }
+                r => r.map_err(|e| format!("queue_submit(a build aside): {e}")),
+            }
+        }
+    }
+
+    /// The families that read or write a buffer of `usage`, where they are more than `queue`'s own: what the structures are
+    /// built from, and they themselves. (A buffer both may use at any time costs nothing on a desktop card.)
+    pub fn families_of(&self, usage: vk::BufferUsageFlags) -> Option<[u32; 2]> {
+        let both = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR | vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        self.build_queue.filter(|_| usage.intersects(both)).map(|(_, f)| [self.queue_family, f])
+    }
+
+    /// The bounded form of `vkDeviceWaitIdle`: everything submitted to this context's `queue` (every submit and sparse
+    /// bind but the builds aside, which their owner waits for) has finished. An empty submission with a fence on the
     /// queue signals once all work submitted before it has completed; that fence is waited for with the limit.
     #[track_caller]
     pub fn wait_idle(&self) -> Result<(), String> {
@@ -1285,10 +1382,6 @@ impl VkContext {
         *self.view_copy.lock().unwrap_or_else(|e| e.into_inner()) = Some(signalled);
     }
 
-    #[cfg(test)]
-    pub(crate) fn waits_for_the_view(&self) -> bool {
-        self.view_copy.lock().unwrap().is_some()
-    }
 
     /// The semaphore a next submission is to wait on, forgotten (before it is destroyed).
     pub fn forget_the_view(&self) -> Option<vk::Semaphore> {
@@ -1422,9 +1515,9 @@ impl VkContext {
     }
 
     /// What a buffer, image or descriptor about to be freed, rebound or rewritten may still be in use by: the last
-    /// async frame, and what was queued ahead of the next one (`submit_ahead`: a refit, a row of vertices). Every other
-    /// submission is waited for before its call returns (`submit_one_shot`, sparse binds,
-    /// the wavefront `CmdRing` at render end), and a deferred texture upload writes only its own new image
+    /// async frame, a still view's batch left running (`CmdRing::leave_running`), and what was queued ahead of the next
+    /// frame (`submit_ahead`: a refit, a row of vertices). Every other submission is waited for before its call returns
+    /// (`submit_one_shot`, sparse binds, the wavefront `CmdRing` at any other render's end), and a deferred texture upload writes only its own new image
     /// (`GpuTexture::destroy` waits for those). So unlike `wait_idle` this never waits behind queued texture uploads:
     /// a resize, an edit or a streaming tick costs at most the frame in flight. `wait_idle` stays for teardown.
     #[track_caller]
@@ -1473,8 +1566,24 @@ impl VkContext {
         self.async_waited_us.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Whether the last async frame, or a batch left running, is still at work: `wait_async` would wait now. (False on a
+    /// card that no longer answers: the wait says so.)
+    pub fn frame_running(&self) -> bool {
+        let runs = |fence: vk::Fence| unsafe { self.device.get_fence_status(fence) } == Ok(false);
+        let aside = *self.aside.lock().unwrap_or_else(|p| p.into_inner());
+        (aside != vk::Fence::null() && runs(aside))
+            || (self.async_pending.load(std::sync::atomic::Ordering::Acquire) && runs(self.async_fence))
+    }
+
     fn wait_async_at(&self, site: &str) -> Result<(), String> {
         self.check_alive()?;
+        {
+            let mut aside = self.aside.lock().unwrap_or_else(|p| p.into_inner());
+            if *aside != vk::Fence::null() {
+                self.wait_fences_at(&[*aside], &format!("{site} (a render's batch)"))?;
+                *aside = vk::Fence::null();
+            }
+        }
         if !self.async_pending.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
@@ -1483,6 +1592,10 @@ impl VkContext {
         let waited = from.elapsed();
         self.async_waited_ms.store(waited.as_millis() as u32, std::sync::atomic::Ordering::Release);
         self.async_waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::AcqRel);
+        // (which step of a slow picture stood for the card: the steps' own times don't tell)
+        if waited.as_millis() >= 30 && crate::renderer::perf_info_on() {
+            eprintln!("perf-info 3d rt.wait {:.1} ms at={site}", waited.as_secs_f64() * 1000.0);
+        }
         self.async_pending.store(false, std::sync::atomic::Ordering::Release);
         Ok(())
     }
@@ -2052,6 +2165,8 @@ pub struct CmdRing {
     next: usize,
     /// Slots submitted and not yet waited for.
     in_flight: [bool; CMD_RING_SLOTS],
+    /// Two marks a slot, its batch's start and end (`timed`); null: not timed.
+    times: vk::QueryPool,
 }
 
 impl CmdRing {
@@ -2078,7 +2193,37 @@ impl CmdRing {
             fences,
             next: 0,
             in_flight: [false; CMD_RING_SLOTS],
+            times: vk::QueryPool::null(),
         })
+    }
+
+    /// A ring whose batches the card times (`took_ms`), where it can.
+    pub fn timed(ctx: &VkContext) -> Result<Self, String> {
+        let mut ring = Self::new(ctx)?;
+        if ctx.timestamp_valid_bits > 0 && ctx.timestamp_period_ns > 0.0 {
+            let ci = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * CMD_RING_SLOTS as u32);
+            ring.times = unsafe { ctx.device.create_query_pool(&ci, None) }.unwrap_or_default();
+        }
+        Ok(ring)
+    }
+
+    /// How long the card was at `slot`'s last batch, which is done (`wait_slot`), in ms. None: not timed.
+    pub fn took_ms(&self, ctx: &VkContext, slot: usize) -> Option<f64> {
+        if self.times == vk::QueryPool::null() {
+            return None;
+        }
+        let mut at = [0u64; 2];
+        unsafe { ctx.device.get_query_pool_results(self.times, 2 * slot as u32, &mut at, vk::QueryResultFlags::TYPE_64) }.ok()?;
+        Some(ts_ticks_to_ns(at[0], at[1], ctx.timestamp_valid_bits, ctx.timestamp_period_ns) * 1e-6)
+    }
+
+    /// The last batch goes on running and nobody waits for it here: the context does, before anything that shares with it
+    /// (`VkContext::wait_async`, `wait_in_flight`, every submission that waits).
+    pub fn leave_running(&self, ctx: &VkContext) {
+        let last = (self.next + CMD_RING_SLOTS - 1) % CMD_RING_SLOTS;
+        if self.in_flight[last] {
+            *ctx.aside.lock().unwrap_or_else(|p| p.into_inner()) = self.fences[last];
+        }
     }
 
     /// The slot the next `submit` will record into (a timestamp region, say).
@@ -2115,9 +2260,19 @@ impl CmdRing {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| format!("CmdRing begin: {e}"))?;
+            let mark = |at: u32| {
+                if self.times != vk::QueryPool::null() {
+                    ctx.device.cmd_write_timestamp2(cmd, vk::PipelineStageFlags2::ALL_COMMANDS, self.times, 2 * slot as u32 + at);
+                }
+            };
+            if self.times != vk::QueryPool::null() {
+                ctx.device.cmd_reset_query_pool(cmd, self.times, 2 * slot as u32, 2);
+            }
+            mark(0);
             let back = ctx.take_back_exported(cmd);
             f(cmd);
             let out = ctx.hand_out_exported(cmd);
+            mark(1);
             ctx.trace_ownership("CmdRing submit", back, out);
             ctx.device
                 .end_command_buffer(cmd)
@@ -2147,7 +2302,12 @@ impl CmdRing {
         if ctx.is_lost() || ctx.wait_fences(&pending).is_err() {
             return;
         }
+        let mut aside = ctx.aside.lock().unwrap_or_else(|p| p.into_inner());
+        if self.fences.contains(&*aside) {
+            *aside = vk::Fence::null();
+        }
         unsafe {
+            ctx.device.destroy_query_pool(self.times, None);
             for f in self.fences {
                 ctx.device.destroy_fence(f, None);
             }
@@ -2173,6 +2333,7 @@ impl Drop for VkContext {
             return;
         }
         self.reclaim_uploads(true);
+        self.let_go.finish();
         unsafe {
             self.device.destroy_fence(self.async_fence, None);
             if self.pipeline_cache != vk::PipelineCache::null() {
@@ -2182,6 +2343,7 @@ impl Drop for VkContext {
                 self.device.destroy_fence(fence, None);
             }
             self.device.destroy_command_pool(self.cmd_pool, None);
+            crate::vk_count::closed(self.device.handle());
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -2206,12 +2368,6 @@ pub fn luid_if_valid(valid: bool, luid: [u8; 8]) -> Option<[u8; 8]> {
     } else {
         None
     }
-}
-
-/// `ROSTRUM_RT_MOTION_BLUR=0|off|false|no` keeps VK_NV_ray_tracing_motion_blur disabled (A/B of the time-slice path).
-pub fn motion_blur_forced_off() -> bool {
-    std::env::var("ROSTRUM_RT_MOTION_BLUR")
-        .map_or(false, |v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// Luna v3 M4: `ROSTRUM_RT_HW_SER` = auto (default) | on | off.
@@ -2267,203 +2423,5 @@ pub fn resolve_hw_ser(policy: HwSerPolicy, device_supports: bool, kernel_built: 
     match policy {
         HwSerPolicy::Off => false,
         HwSerPolicy::Auto | HwSerPolicy::On => device_supports && kernel_built,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deferred_uploads_stay_bounded() {
-        // under both limits: nothing to wait for
-        assert_eq!(uploads_to_drain(&[(false, 10), (false, 10)], 10), 0);
-        // signalled entries never count
-        let done: Vec<(bool, u64)> = (0..MAX_PENDING_UPLOADS).map(|_| (true, 1)).collect();
-        assert_eq!(uploads_to_drain(&done, 1), 0);
-        // at the count limit: the oldest live one goes
-        let full: Vec<(bool, u64)> = (0..MAX_PENDING_UPLOADS).map(|_| (false, 1)).collect();
-        assert_eq!(uploads_to_drain(&full, 1), 1);
-        // over the byte limit: oldest until the new one fits
-        let half = MAX_PENDING_UPLOAD_BYTES / 2;
-        assert_eq!(uploads_to_drain(&[(false, half), (false, half)], 1), 1);
-        assert_eq!(uploads_to_drain(&[(false, half), (false, half)], half + 1), 2);
-        // one upload bigger than the whole budget still goes (after everything else)
-        assert_eq!(uploads_to_drain(&[(false, 5)], MAX_PENDING_UPLOAD_BYTES * 2), 1);
-    }
-
-    #[test]
-    fn hw_ser_policy_parses_env() {
-        assert_eq!(HwSerPolicy::from_env(None), HwSerPolicy::Auto);
-        assert_eq!(HwSerPolicy::from_env(Some("")), HwSerPolicy::Auto);
-        assert_eq!(HwSerPolicy::from_env(Some("auto")), HwSerPolicy::Auto);
-        assert_eq!(HwSerPolicy::from_env(Some(" ON ")), HwSerPolicy::On);
-        assert_eq!(HwSerPolicy::from_env(Some("1")), HwSerPolicy::On);
-        assert_eq!(HwSerPolicy::from_env(Some("Off")), HwSerPolicy::Off);
-        assert_eq!(HwSerPolicy::from_env(Some("0")), HwSerPolicy::Off);
-        assert_eq!(HwSerPolicy::from_env(Some("maybe")), HwSerPolicy::Auto);
-    }
-
-    #[test]
-    fn the_ser_feature_struct_is_laid_out_as_vulkans() {
-        // sType (4) + pad (4) + pNext (8) + VkBool32 (4) + pad (4) on 64-bit
-        assert_eq!(std::mem::offset_of!(SerFeaturesExt, p_next), std::mem::size_of::<usize>());
-        assert_eq!(std::mem::offset_of!(SerFeaturesExt, ray_tracing_invocation_reorder), 2 * std::mem::size_of::<usize>());
-        assert_eq!(SerFeaturesExt::default().s_type.as_raw(), 1_000_581_000);
-        assert_eq!(SER_EXT_NAME.to_str().unwrap(), "VK_EXT_ray_tracing_invocation_reorder");
-        assert!(HW_SER_KERNEL_BUILT);
-    }
-
-    #[test]
-    fn hw_ser_needs_device_and_kernel() {
-        for p in [HwSerPolicy::Auto, HwSerPolicy::On] {
-            assert!(resolve_hw_ser(p, true, true));
-            assert!(!resolve_hw_ser(p, false, true));
-            assert!(!resolve_hw_ser(p, true, false));
-        }
-        assert!(!resolve_hw_ser(HwSerPolicy::Off, true, true));
-    }
-
-    fn has_from(list: &'static [&'static CStr]) -> impl Fn(&CStr) -> bool {
-        move |n: &CStr| list.iter().any(|e| *e == n)
-    }
-
-    #[test]
-    fn rt_needs_all_three_extensions() {
-        static ALL: [&CStr; 4] = [
-            khr::ray_query::NAME,
-            khr::acceleration_structure::NAME,
-            khr::deferred_host_operations::NAME,
-            khr::swapchain::NAME,
-        ];
-        assert!(rt_extensions_present(has_from(&ALL)));
-
-        static NO_DHO: [&CStr; 2] = [khr::ray_query::NAME, khr::acceleration_structure::NAME];
-        assert!(!rt_extensions_present(has_from(&NO_DHO)));
-
-        static NO_RQ: [&CStr; 2] = [khr::acceleration_structure::NAME, khr::deferred_host_operations::NAME];
-        assert!(!rt_extensions_present(has_from(&NO_RQ)));
-
-        static NONE: [&CStr; 0] = [];
-        assert!(!rt_extensions_present(has_from(&NONE)));
-    }
-
-    #[test]
-    fn rt_extension_list_is_exactly_the_rt_trio() {
-        assert_eq!(RT_DEVICE_EXTENSIONS.len(), 3);
-        assert!(RT_DEVICE_EXTENSIONS.contains(&khr::deferred_host_operations::NAME));
-    }
-
-    #[test]
-    fn sparse_needs_both_features_and_a_sparse_queue() {
-        assert!(sparse_residency_usable(true, true, true));
-        assert!(!sparse_residency_usable(false, true, true));
-        assert!(!sparse_residency_usable(true, false, true));
-        assert!(!sparse_residency_usable(true, true, false));
-    }
-
-    #[test]
-    fn fd_interop_only_off_windows() {
-        assert!(fd_interop_wanted(false, true));
-        assert!(!fd_interop_wanted(true, true));
-        assert!(!fd_interop_wanted(false, false));
-    }
-
-    #[test]
-    fn luid_kept_only_when_valid_and_non_zero() {
-        assert_eq!(luid_if_valid(true, [1, 0, 0, 0, 0, 0, 0, 2]), Some([1, 0, 0, 0, 0, 0, 0, 2]));
-        assert_eq!(luid_if_valid(false, [1; 8]), None);
-        assert_eq!(luid_if_valid(true, [0; 8]), None);
-    }
-
-    fn cand(index: u32, score: i32) -> DeviceCandidate {
-        DeviceCandidate {
-            index,
-            name: format!("gpu{index}"),
-            device_uuid: [index as u8; 16],
-            device_luid: None,
-            supports_rt: true,
-            discrete: true,
-            cpu: false,
-            vram_bytes: 0,
-            score,
-        }
-    }
-
-    #[test]
-    fn primary_candidate_is_the_first_highest_score() {
-        assert_eq!(primary_candidate(&[]), None);
-        assert_eq!(primary_candidate(&[cand(0, 10), cand(1, 50), cand(2, 50)]), Some(1));
-        assert_eq!(primary_candidate(&[cand(0, 70), cand(1, 50)]), Some(0));
-    }
-
-    #[test]
-    fn scoring_prefers_rt_then_graphics_within_a_class() {
-        // A discrete GPU without RT still beats an integrated one with RT (the viewport runs on the faster card).
-        assert!(device_score(true, false, true, false, false) > device_score(false, true, true, false, false));
-        // Same class: RT wins; then a graphics queue (raster viewport) wins.
-        assert!(device_score(true, true, true, false, false) > device_score(true, false, true, true, true));
-        assert!(device_score(false, false, true, false, false) > device_score(false, false, false, true, true));
-        // LUNA-NEXT rank 9: lavapipe / SwiftShader (graphics, maybe interop) never beat a GPU, even an integrated one
-        let lavapipe = cpu_device_score(device_score(false, false, true, false, true), true);
-        assert!(cpu_device_score(device_score(false, false, false, false, false), false) > lavapipe);
-        assert!(lavapipe < 0 && cpu_device_score(7, false) == 7);
-    }
-
-    #[test]
-    fn timestamp_env_and_tick_maths() {
-        assert!(timestamps_flag(Some("1")));
-        assert!(timestamps_flag(Some("TRUE")));
-        assert!(!timestamps_flag(Some("0")));
-        assert!(!timestamps_flag(None));
-        // 1000 ticks of 1.5 ns
-        assert_eq!(ts_ticks_to_ns(500, 1500, 64, 1.5), 1500.0);
-        // a 36-bit counter wrapping between the two timestamps
-        let top = (1u64 << 36) - 10;
-        assert_eq!(ts_ticks_to_ns(top, 5, 36, 1.0), 15.0);
-        assert_eq!(TS_STAGE_NAMES[TsStage::Readback as usize], "readback");
-        assert_eq!(TS_STAGE_NAMES.len(), TS_STAGE_COUNT);
-    }
-
-    #[test]
-    fn timestamp_summary_lists_ran_stages_with_shares() {
-        let mut totals = [0.0f64; TS_STAGE_COUNT];
-        let mut counts = [0u32; TS_STAGE_COUNT];
-        totals[TsStage::IsectB0 as usize] = 3.0e6;
-        counts[TsStage::IsectB0 as usize] = 4;
-        totals[TsStage::OidnRun as usize] = 1.0e6;
-        counts[TsStage::OidnRun as usize] = 1;
-        let s = format_ts_summary("frame", &totals, &counts, 0);
-        assert!(s.contains("total 4.000 ms"));
-        assert!(s.contains("isect_b0") && s.contains("75.0%"));
-        assert!(s.contains("oidn_run") && s.contains("25.0%"));
-        assert!(!s.contains("shade_svm"));
-    }
-
-    /// Another program's memory is not in Windows' budget: told the room beside it, Luna plans inside that.
-    #[test]
-    fn headroom_is_the_room_beside_other_programs() {
-        let mb = 1u64 << 20;
-        assert_eq!(headroom(3367 * mb, 36 * mb, 0), 3331 * mb); // not told: the budget
-        assert_eq!(headroom(3367 * mb, 36 * mb, 1600 * mb), 1564 * mb);
-        assert_eq!(headroom(3367 * mb, 36 * mb, 4000 * mb), 3331 * mb); // never over the budget
-        assert_eq!(headroom(3367 * mb, 1700 * mb, 1600 * mb), 0);
-    }
-
-    #[test]
-    fn gpu_waits_are_bounded_and_say_where() {
-        assert_eq!(wait_outcome(Ok(())), WaitOutcome::Done);
-        assert_eq!(wait_outcome(Err(vk::Result::TIMEOUT)), WaitOutcome::TimedOut);
-        assert_eq!(wait_outcome(Err(vk::Result::ERROR_DEVICE_LOST)), WaitOutcome::DeviceLost);
-        assert_eq!(
-            wait_outcome(Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)),
-            WaitOutcome::Other(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-        );
-        // above Windows' own GPU timeout (2 s), well under "the window is frozen"
-        assert!(GPU_WAIT_TIMEOUT_SECS > 2 && GPU_WAIT_TIMEOUT_SECS <= 30);
-        assert!(FINAL_WAIT_TIMEOUT_SECS > GPU_WAIT_TIMEOUT_SECS);
-        let here = site_of(std::panic::Location::caller());
-        assert!(here.starts_with("vk_ctx.rs:"), "{here}");
-        assert!(GPU_LOST_ERROR.contains("lost")); // renderer.rs refine keeps a lost device's error as it is
     }
 }

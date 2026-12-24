@@ -47,7 +47,7 @@ public:
     // took is submitted: Luna's next work waits for it on the card (renderPass.cpp RhiCopied).
     // rostrum:rt:write_rows (core hydra.cpp Hydra::write_rows): a live sculpt step's rows into the mesh `path` in
     // place (mesh.cpp RtWriteMeshRows); args "path" (SdfPath), "rows" (uint64: the prim's point count), "runs"
-    // (VtUIntArray [first, count, ...]), "points" / "normals" (VtVec3fArray, the runs' rows back to back). False =
+    // (VtUIntArray [first, count, ...]), "points" / "normals" (VtVec3fArray, the runs' rows back to back), "uvs"? (VtVec2fArray). False =
     // not taken (the caller sets the stage): see _liveRows for when Luna's mesh may be behind the stage.
     // rostrum:rt:ride (core hydra.cpp Hydra::send_rides): the strands `path` laid on their skin by the engine from the next
     // picture on; args "path" (SdfPath), "key" (uint64), "of" (VtUIntArray), "by" / "turns" (VtFloatArray), "rest"
@@ -57,6 +57,10 @@ public:
     // rostrum:rt:rig (core hydra.cpp Hydra::send_rigs): the mesh `path` bent by the engine from the next picture on; args
     // "path" (SdfPath), "key" / "base_key" (uint64), and RtRig's arrays by name (scene.h; "words" a rig_words.h WordsPtr). No "steps": as Hydra has it.
     // rostrum:rt:say_memory (core mem_said.cpp): args "at" (string); the log's lines of what this plug-in and the engine hold.
+    // rostrum:rt:cages_most (the core's memory budget): args "bytes" (int64); the most RAM the refined subdivision cages
+    // kept for the next points may take, the oldest let go down to it now. One let go is refined again when next needed.
+    // rostrum:rt:stream_ram_most (the same budget): args "bytes" (int64); the most RAM the streamed textures' finer
+    // levels may take, those past it written to a file aside. False: no live view, or no such number.
     // rostrum:rt:rig_refused: args "path"; true = the engine can't bend that mesh (found as a picture was drawn).
     // rostrum:rt:grab (core hydra.cpp Hydra::grab): the points of the mesh `path` moved by the engine from the next
     // picture on; args "path" (SdfPath), "by" (VtFloatArray, 12 a side; empty: the drag is over), "key" (uint64), "sizes" /
@@ -86,7 +90,7 @@ public:
     void SetTimings(RtTimings const &t) { _timings = t; }
     void SetProgress(double frac) { _progressDone = frac; }
     // The interactive pass (the viewport's) and whether its engine traces rays: picks go through it, and
-    // GetRenderStats says "rostrum:rt:supportsRt" (core luna_policy.h sends Rendered to Cycles without it) and
+    // GetRenderStats says "rostrum:rt:supportsRt" (core requests.cpp view sends Rendered to Cycles without it) and
     // "rostrum:rt:tracePath" (rt_engine_trace_path: 1 hardware, 2 soft, 0 none; the render's status line says it).
     void SetLivePass(HdRostrumRTRenderPass *pass, bool supportsRt, int tracePath)
     {
@@ -134,9 +138,14 @@ private:
     std::map<SdfPath, LiveRows> _liveRows;
     bool _WriteRows(HdCommandArgs const &args);
     bool _Ride(HdCommandArgs const &args);
+    bool _Solid(HdCommandArgs const &args);
     bool _Rig(HdCommandArgs const &args);
     bool _RigRefused(HdCommandArgs const &args);
     bool _Grab(HdCommandArgs const &args);
+    // rostrum:rt:slide (core hydra.cpp Hydra::slide): what the mesh `path` wears goes with a drag, "far" (float) of its amount;
+    // "key" (uint64_t), "corners" (uint64_t), "names" (VtTokenArray), "rows" (VtUIntArray), "values" (VtVec4fArray): scene.h
+    // RtSlide. Without "far": it is over. False: the core writes them on the stage.
+    bool _Slide(HdCommandArgs const &args);
 };
 
 PXR_NAMESPACE_CLOSE_SCOPE

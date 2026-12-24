@@ -32,7 +32,7 @@ uint ptDecalCount() {
     return uint(max(gCam.clipParams.z, 0.0));
 }
 
-// The base colour (linear Rec.709, before the working-space conversion) with every decal over it, in order.
+// The base colour (linear Rec.709) with every decal over it, in order.
 float3 ptDecalsOver(HitSurface hit, float3 base) {
     uint count = ptDecalCount();
     if (count == 0u || hit.isHair) return base;

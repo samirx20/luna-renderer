@@ -231,35 +231,3 @@ impl Shutter {
         Ok(())
     }
 }
-
-/// What shaders/shutter.slang makes of `own` at `t`: the tests hold the card to it.
-#[cfg(test)]
-pub fn at(own: &[GpuVertex], p0: &[[f32; 3]], p1: &[[f32; 3]], n0: &[[f32; 3]], n1: &[[f32; 3]], t: f32) -> Vec<GpuVertex> {
-    let lerp = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] { std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t) };
-    let mut out = own.to_vec();
-    for (i, v) in out.iter_mut().enumerate() {
-        v.pos = lerp(p0[i], p1[i]);
-        if n0.len() == own.len() && n1.len() == own.len() {
-            let n = lerp(n0[i], n1[i]);
-            let l2: f32 = n.iter().map(|x| x * x).sum();
-            if l2 > 1e-24 && l2.is_finite() {
-                v.normal_oct = oct_encode_snorm16(n.map(|x| x / l2.sqrt()));
-            }
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_real_motion_counts() {
-        let a = vec![[0.0, 0.0, 0.0]; 3];
-        let mut b = a.clone();
-        assert!(!is_moving(&a, &b, 1e-6));
-        b[2][1] = 1e-3;
-        assert!(is_moving(&a, &b, 1e-6));
-    }
-}

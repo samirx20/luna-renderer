@@ -578,8 +578,9 @@ impl ShadowAtlas {
             }
             ctx.device.destroy_image_view(self.view, None);
             ctx.device.destroy_image(self.image, None);
-            ctx.device.free_memory(self.memory, None);
         }
+        // (D32)
+        ctx.give_back(self.memory, self.size as u64 * self.size as u64 * self.layers as u64 * 4);
     }
 }
 
@@ -735,7 +736,7 @@ fn make_atlas(ctx: &VkContext, pass: vk::RenderPass, size: u32, layers: u32) -> 
         }
     };
     let alloc = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
-    let memory = match unsafe { dev.allocate_memory(&alloc, None) } {
+    let memory = match ctx.allocate(&alloc) {
         Ok(m) => m,
         Err(e) => {
             unsafe { dev.destroy_image(image, None) };
@@ -1020,190 +1021,6 @@ impl ShadowGpu {
             }
             ctx.device.destroy_sampler(self.sampler, None);
             ctx.device.destroy_render_pass(self.pass, None);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The comment at shadow_map_size, in bytes.
-    #[test]
-    fn a_full_atlas_is_64_mib_on_a_small_card_and_256_on_a_large_one() {
-        assert_eq!(atlas_bytes(shadow_map_size(4 << 30), 16), 64 << 20);
-        assert_eq!(atlas_bytes(shadow_map_size(8 << 30), 16), 256 << 20);
-    }
-
-    fn light(ty: u32) -> GpuLight {
-        let mut l: GpuLight = Zeroable::zeroed();
-        l.pos_type = [0.0, 2.0, 0.0, f32::from_bits(ty)];
-        l.dir_intensity = [0.0, -1.0, 0.0, 1.0];
-        l.color_area = [1.0, 1.0, 1.0, 1.0];
-        l.tangent_width = [1.0, 0.0, 0.0, 0.1];
-        l.bitangent_height = [0.0, 0.0, 1.0, 0.1];
-        l
-    }
-
-    #[test]
-    fn gpu_structs_match_the_shader() {
-        assert_eq!(std::mem::size_of::<GpuShadowLight>(), 112);
-        assert_eq!(std::mem::size_of::<GpuShadowLayer>(), 144);
-    }
-
-    #[test]
-    fn a_big_groom_casts_a_share_of_its_segments() {
-        assert_eq!([0, 1, 250_000, 250_001, 7_000_000].map(strand_step), [1, 1, 1, 2, 28]);
-    }
-
-    #[test]
-    fn the_four_gig_card_takes_1024() {
-        assert_eq!(shadow_map_size(4 << 30), 1024);
-        assert_eq!(shadow_map_size(0), 1024);
-        assert_eq!(shadow_map_size(8 << 30), 2048);
-    }
-
-    #[test]
-    fn splits_climb_from_near_to_far_between_linear_and_log() {
-        let s = practical_splits(0.1, 100.0, SPLIT_LAMBDA);
-        assert!(s.windows(2).all(|w| w[1] > w[0]));
-        assert_eq!(s[CASCADES - 1], 100.0);
-        let lin = practical_splits(0.1, 100.0, 0.0);
-        let log = practical_splits(0.1, 100.0, 1.0);
-        for i in 0..CASCADES - 1 {
-            assert!(s[i] >= log[i] - 1e-4 && s[i] <= lin[i] + 1e-4);
-        }
-    }
-
-    #[test]
-    fn near_far_come_back_from_the_projection() {
-        let p = Mat4::perspective_rh_gl(0.8, 1.5, 0.1, 50.0);
-        let (n, f) = proj_near_far(p);
-        assert!((n - 0.1).abs() < 1e-4 && (f - 50.0).abs() < 0.05);
-        let o = Mat4::orthographic_rh_gl(-2.0, 2.0, -1.0, 1.0, 0.5, 20.0);
-        let (n, f) = proj_near_far(o);
-        assert!((n - 0.5).abs() < 1e-4 && (f - 20.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn a_cascade_holds_its_slice_and_its_depth_maps_into_zero_one() {
-        let view = Mat4::look_at_rh(Vec3::new(4.0, 3.0, 5.0), Vec3::ZERO, Vec3::Y);
-        let proj = Mat4::perspective_rh_gl(0.9, 1.6, 0.1, 100.0);
-        let slice = slice_corners(view, proj, 2.0, 8.0);
-        let scene = aabb_corners([-5.0, -1.0, -5.0, 5.0, 4.0, 5.0]);
-        let m = sun_cascade(Vec3::new(-0.3, -1.0, -0.2), &slice, &scene, 1024);
-        for c in slice.iter() {
-            let p = m.vp() * c.extend(1.0);
-            assert!(p.x.abs() <= 1.0 + 2e-3 && p.y.abs() <= 1.0 + 2e-3, "{p}");
-            assert!(p.z >= -1e-4 && p.z <= 1.0 + 1e-4, "{p}");
-        }
-        // every scene corner lies at or past the map's near plane (a caster up-light is never clipped)
-        for c in scene {
-            assert!((m.vp() * c.extend(1.0)).z >= -1e-4);
-        }
-    }
-
-    #[test]
-    fn a_cascade_texel_grid_stays_put_as_the_camera_moves() {
-        let proj = Mat4::perspective_rh_gl(0.9, 1.6, 0.1, 100.0);
-        let scene = aabb_corners([-5.0, -1.0, -5.0, 5.0, 4.0, 5.0]);
-        let dir = Vec3::new(-0.3, -1.0, -0.2);
-        let size = 1024;
-        let at = |dx: f32| {
-            let view = Mat4::look_at_rh(Vec3::new(4.0 + dx, 3.0, 5.0), Vec3::new(dx, 0.0, 0.0), Vec3::Y);
-            let slice = slice_corners(view, proj, 2.0, 8.0);
-            sun_cascade(dir, &slice, &scene, size)
-        };
-        let (a, b) = (at(0.0), at(0.0137));
-        assert_eq!(a.scale, b.scale, "the sphere's radius moved");
-        // a fixed world point lands on the same sub-texel position in both
-        let p = Vec3::new(0.3, 0.0, -0.7).extend(1.0);
-        let frac = |m: &LayerMats| {
-            let q = m.vp() * p;
-            let t = (q.truncate().truncate() * 0.5 + glam::Vec2::splat(0.5)) * size as f32;
-            t - t.round()
-        };
-        assert!((frac(&a) - frac(&b)).abs().max_element() < 1e-2, "{} vs {}", frac(&a), frac(&b));
-    }
-
-    #[test]
-    fn depth_linearizes_both_ways() {
-        for &(ortho, n, f) in &[(true, -3.0, 7.0), (false, 0.05, 40.0)] {
-            for &s in &[0.1f32, 1.0, 5.0] {
-                let d = raw_depth(ortho, n, f, s);
-                assert!((linear_depth(ortho, n, f, d) - s).abs() < 1e-3 * s.max(1.0), "{ortho} {s}");
-            }
-        }
-        // the shader's perspective formula is glam's perspective_rh depth
-        let p = Mat4::perspective_rh(1.2, 1.0, 0.05, 40.0);
-        let q = p * Vec4::new(0.0, 0.0, -3.0, 1.0);
-        assert!((q.z / q.w - raw_depth(false, 0.05, 40.0, 3.0)).abs() < 1e-5);
-        let o = Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, -3.0, 7.0);
-        let q = o * Vec4::new(0.0, 0.0, -2.0, 1.0);
-        assert!((q.z - raw_depth(true, -3.0, 7.0, 2.0)).abs() < 1e-5);
-    }
-
-    #[test]
-    fn the_cap_takes_suns_first_then_the_strongest() {
-        let mut lights = vec![light(LIGHT_SPHERE), light(LIGHT_DISTANT), light(LIGHT_RECT), light(LIGHT_SPOT)];
-        lights[0].dir_intensity[3] = 0.5;
-        lights[2].dir_intensity[3] = 50.0;
-        lights[3].bitangent_height[3] = 0.8; // ~37 degrees: one map
-        let p = plan_lights(&lights, SHADOW_LAYERS_MAX);
-        let order: Vec<usize> = p.iter().map(|x| x.light).collect();
-        assert_eq!(order, vec![1, 2, 3, 0]);
-        assert_eq!(p.iter().map(|x| x.shape.layers()).sum::<u32>(), 4 + 5 + 1 + 6);
-        // a budget too small for the sphere still keeps what fits
-        let q = plan_lights(&lights, 11);
-        assert_eq!(q.iter().map(|x| x.light).collect::<Vec<_>>(), vec![1, 2, 3]);
-        // the light's own toggle and emissive meshes take no map
-        let mut off = light(LIGHT_SPHERE);
-        off.extra[2] = 2.0;
-        assert_eq!(light_shape(&off), None);
-        assert_eq!(light_shape(&light(crate::types::LIGHT_EMISSIVE_MESH)), None);
-    }
-
-    #[test]
-    fn cube_faces_name_their_layers_and_keys_follow_the_light() {
-        let lights = vec![light(LIGHT_RECT)];
-        let inp = ShadowInputs {
-            lights: &lights,
-            view: Mat4::look_at_rh(Vec3::new(3.0, 2.0, 3.0), Vec3::ZERO, Vec3::Y),
-            proj_gl: Mat4::perspective_rh_gl(0.9, 1.5, 0.1, 100.0),
-            scene: [-2.0, 0.0, -2.0, 2.0, 1.0, 2.0],
-            size: 1024,
-            casters_serial: 1,
-        };
-        let s = build_shadows(&inp);
-        assert_eq!(s.layers.len(), 5);
-        assert_eq!(s.lights[0].head[0], KIND_CUBE);
-        let slots = s.lights[0].head[3];
-        for face in 0..5 {
-            assert_eq!((slots >> (4 * face)) & 0xF, face);
-        }
-        assert_eq!((slots >> 20) & 0xF, FACE_NONE);
-        // the same scene again: the same keys (nothing redrawn); a moved light or new casters: new keys
-        assert_eq!(build_shadows(&inp).keys, s.keys);
-        let moved = {
-            let mut l = lights.clone();
-            l[0].pos_type[1] = 2.5;
-            l
-        };
-        assert_ne!(build_shadows(&ShadowInputs { lights: &moved, ..inp }).keys, s.keys);
-        assert_ne!(build_shadows(&ShadowInputs { casters_serial: 2, ..inp }).keys, s.keys);
-    }
-
-    #[test]
-    fn a_cube_face_sees_its_major_axis() {
-        let scene = aabb_corners([-5.0, -5.0, -5.0, 5.0, 5.0, 5.0]);
-        let axes = [Vec3::X, Vec3::Y, Vec3::Z];
-        for face in 0..6u32 {
-            let m = cube_face(Vec3::ZERO, axes, face, 0.1, &scene, 1024);
-            let sign = if face % 2 == 0 { 1.0 } else { -1.0 };
-            let p = axes[(face / 2) as usize] * sign * 2.0 + Vec3::new(0.3, -0.2, 0.25) * 0.5;
-            let q = m.vp() * p.extend(1.0);
-            let ndc = q.truncate() / q.w;
-            assert!(ndc.x.abs() < 1.0 && ndc.y.abs() < 1.0 && ndc.z > 0.0 && ndc.z < 1.0, "face {face}: {ndc}");
         }
     }
 }

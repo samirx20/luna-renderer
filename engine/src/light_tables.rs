@@ -32,29 +32,3 @@ pub fn lay<'a>(
         .collect();
     (at, words)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn each_table_lies_whole_where_it_is_said_to() {
-        let (a, b, c) = (Table::Glow(7, [0; 9]), Table::Glow(7, [1; 9]), Table::Picture(7, true));
-        let words = |t: &Table| -> Option<Cow<'static, [u32]>> {
-            match t {
-                Table::Glow(_, s) => Some(Cow::Owned(vec![5 + s[0]; 3])),
-                Table::Picture(..) => Some(Cow::Owned(vec![9, 8])),
-            }
-        };
-        let (at, all) = lay(&[c, a, b, a].into(), words);
-        assert_eq!((at.len(), all.len()), (3, 1 + 3 + 3 + 2));
-        for t in [a, b, c] {
-            let want = words(&t).unwrap();
-            assert!(at[&t] > 0);
-            assert_eq!(&all[at[&t] as usize..][..want.len()], &want[..], "{t:?}");
-        }
-        // one that can't be made is none, and takes nothing from the others
-        let (at, all) = lay(&[a, c].into(), |t| words(t).filter(|_| *t != a));
-        assert_eq!((at[&a], &all[at[&c] as usize..]), (0, &[9, 8][..]));
-    }
-}

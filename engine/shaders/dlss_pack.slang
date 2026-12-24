@@ -2,12 +2,10 @@
 struct DlssPackPush {
     uint width;
     uint height;
-    float mvSign;
-    float colorGain;
-    float respStrength;
-    uint _pad0;
 };
 [[vk::push_constant]] ConstantBuffer<DlssPackPush> gPush;
+
+static const float RESP_STRENGTH = 0.75;
 
 [[vk::binding(0, 0)]] RWTexture2D<float4> gSrcColor;        // gOutColor (RGBA32F)
 [[vk::binding(1, 0)]] RWTexture2D<float4> gSrcDiffAlb;      // gOutAlbedo (RGBA32F)
@@ -31,7 +29,7 @@ void csDlssPack(uint3 tid : SV_DispatchThreadID) {
     uint2 px = tid.xy;
 
     float4 col = gSrcColor[px];
-    float3 c3 = sanitizeHalf3(col.rgb * gPush.colorGain);
+    float3 c3 = sanitizeHalf3(col.rgb);
     float a = isfinite(col.a) ? saturate(col.a) : 1.0;
     gDstColor[px] = float4(c3, a);
 
@@ -39,7 +37,7 @@ void csDlssPack(uint3 tid : SV_DispatchThreadID) {
     gDstDiffAlb[px] = float4(min(alb, float3(1.0)), 1.0);
 
     float4 gm = gSrcGbufMotion[px];
-    float2 mv = select(isfinite(gm.xy), gm.xy * gPush.mvSign, float2(0.0));
+    float2 mv = select(isfinite(gm.xy), gm.xy, float2(0.0));
     mv = clamp(mv, float2(-65000.0), float2(65000.0));
     gDstMotion[px] = mv;
 
@@ -52,10 +50,10 @@ void csDlssPack(uint3 tid : SV_DispatchThreadID) {
     float4 nr = gSrcNormRough[px];
     float nLen = dot(nr.xyz, nr.xyz);
     float resp = 0.0;
-    if (nLen > 1e-4 && gPush.respStrength > 0.0) {
+    if (nLen > 1e-4) {
         float rough = saturate(abs(nr.w));
         float mirrorBoost = lerp(1.25, 1.0, smoothstep(0.02, 0.10, rough));
-        resp = clamp(gPush.respStrength * mirrorBoost * (1.0 - smoothstep(0.02, 0.25, rough)), -1.0, 0.96);
+        resp = clamp(RESP_STRENGTH * mirrorBoost * (1.0 - smoothstep(0.02, 0.25, rough)), -1.0, 0.96);
     }
     gDstResponsivity[px] = resp;
 }

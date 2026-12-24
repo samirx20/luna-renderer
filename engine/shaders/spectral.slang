@@ -10,8 +10,8 @@
 // spectrum times D65 / Y(D65) (pbrt-v4 RGBIlluminantSpectrum); lights and volumes with a colour temperature emit
 // Planck's law normalised to luminance 1.
 //
-// Film: every contribution goes to the working RGB as XYZ = (1/4) sum_i L(l_i) cmf(l_i) / pdf(l_i), then the working
-// space's matrix (xyzToWorking) and its white balance (w: D65 at Y = 1 -> (1, 1, 1)). That is an unbiased estimate of
+// Film: every contribution goes to linear RGB as XYZ = (1/4) sum_i L(l_i) cmf(l_i) / pdf(l_i), then
+// Rec.709's matrix (xyzToRec709) and its white balance (w: D65 at Y = 1 -> (1, 1, 1)). That is an unbiased estimate of
 // the XYZ integral, linear in the radiance, so the path's sums, the shadow rays and every later pass stay RGB.
 //
 // The RGB kernels never include this file: their WfTp is float3 and every helper below is the identity there
@@ -32,7 +32,6 @@
 static const uint SPEC_OFS_RES = 0u;
 static const uint SPEC_OFS_INV_Y_D65 = 1u;
 static const uint SPEC_OFS_W_REC709 = 4u;
-static const uint SPEC_OFS_W_ACESCG = 8u;
 static const uint SPEC_OFS_D65 = 12u;
 static const uint SPEC_D65_COUNT = 44u;
 static const uint SPEC_OFS_BLACKBODY = 64u;
@@ -52,7 +51,7 @@ static const float SPEC_LN_T_MAX = 9.392662;   // ln 12000 K
 static float4 gSpecLambda;     // nm
 static float4 gSpecT;          // (l - 360) / 420: the sigmoid polynomial's variable
 static float4 gSpecIllum;      // D65(l) / Y(D65)
-static float3 gSpecBasis0;     // working RGB of one unit of radiance at wavelength i (cmf / (4 pdf), balanced)
+static float3 gSpecBasis0;     // linear RGB of one unit of radiance at wavelength i (cmf / (4 pdf), balanced)
 static float3 gSpecBasis1;
 static float3 gSpecBasis2;
 static float3 gSpecBasis3;
@@ -102,14 +101,12 @@ float specSampleVisible(float u) {
 }
 
 float3 specWhite() {
-    return wsAcescg()
-        ? float3(gSpecTable[SPEC_OFS_W_ACESCG], gSpecTable[SPEC_OFS_W_ACESCG + 1u], gSpecTable[SPEC_OFS_W_ACESCG + 2u])
-        : float3(gSpecTable[SPEC_OFS_W_REC709], gSpecTable[SPEC_OFS_W_REC709 + 1u], gSpecTable[SPEC_OFS_W_REC709 + 2u]);
+    return float3(gSpecTable[SPEC_OFS_W_REC709], gSpecTable[SPEC_OFS_W_REC709 + 1u], gSpecTable[SPEC_OFS_W_REC709 + 2u]);
 }
 
 float3 specBasisOf(float l, float3 invW) {
     float pdf = max(specVisiblePdf(l), 1e-8);
-    return xyzToWorking(specCmf(l) * (0.25 / pdf)) * invW;
+    return xyzToRec709(specCmf(l) * (0.25 / pdf)) * invW;
 }
 
 // The four wavelengths of hero sample u: the hero from the visible-range density, the rest a quarter of its CDF apart
@@ -137,7 +134,7 @@ void specBegin(uint2 px, uint qmcSample) {
     specBeginU(sobolBurley1D(qmcSample, qmcDimSeed(px, 0x5EC7u, 0x1EAD5u)));
 }
 
-// Radiance at the path's wavelengths -> working RGB (the film's estimate for this sample)
+// Radiance at the path's wavelengths -> linear RGB (the film's estimate for this sample)
 float3 specToRgb(float4 L) {
     return L.x * gSpecBasis0 + L.y * gSpecBasis1 + L.z * gSpecBasis2 + L.w * gSpecBasis3;
 }
@@ -180,14 +177,14 @@ float4 specUpsample709(float3 c709) {
     return m * specSigmoid((k.x * gSpecT + k.y) * gSpecT + k.z);
 }
 
-// A working-space reflectance / multiplier / absorption colour at the path's wavelengths
-float4 specReflect(float3 working) {
-    return specUpsample709(rec709GamutCompress(workingToRec709(working)));
+// A linear Rec.709 reflectance / multiplier / absorption colour at the path's wavelengths
+float4 specReflect(float3 rgb) {
+    return specUpsample709(rec709GamutCompress(rgb));
 }
 
-// A working-space illuminant (RGB light, dome, emission): the same spectrum x D65 / Y(D65)
-float4 specIlluminant(float3 working) {
-    return specReflect(working) * gSpecIllum;
+// A linear Rec.709 illuminant (RGB light, dome, emission): the same spectrum x D65 / Y(D65)
+float4 specIlluminant(float3 rgb) {
+    return specReflect(rgb) * gSpecIllum;
 }
 
 // Planck's law at the path's wavelengths, normalised to luminance 1 (the table's ln Y at 32 log-spaced temperatures)
@@ -209,9 +206,9 @@ float4 specPlanckNormalised(float kelvin) {
 
 // A light / emitter whose RGB carries a blackbody colour (blackbodyChromaRec709(T), Y = 1) times a tint: the tint
 // upsampled, times Planck's spectrum of luminance 1
-float4 specBlackbody(float3 working, float kelvin) {
+float4 specBlackbody(float3 rgb, float kelvin) {
     float3 bb = max(blackbodyChromaRec709(kelvin), float3(1e-3));
-    float3 tint709 = max(workingToRec709(working), float3(0.0)) / bb;
+    float3 tint709 = max(rgb, float3(0.0)) / bb;
     return specUpsample709(tint709) * specPlanckNormalised(kelvin);
 }
 
