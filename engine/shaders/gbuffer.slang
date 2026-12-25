@@ -1,5 +1,7 @@
 // Pass 1: Primary Visibility & G-Buffer + Motion Vectors
 #include "common.slang"
+#define RT_ENABLE_DECALS 1
+#include "decals.slang"
 #include "bsdf.slang"
 #include "lights.slang"
 #include "gbuf_material.slang"
@@ -37,30 +39,46 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
     generateCameraRay(px, jitter, rng, origin, dir);
 
     HitSurface hit;
-    bool gotHit = traceClosest(origin, dir, 1e-4, cameraClipTMax(dir), hit);  // Phase 1A: camera clip range
+    float tNear;
+    float tFar = cameraClip(origin, dir, tNear);  // Phase 1A: camera clip range
+    bool gotHit = tFar > tNear && traceClosest(origin, dir, max(tNear, 1e-4), tFar, hit);
 
+    // A film (bsdf.slang MAT_FILM) tints what is behind it and adds its light; Blender's Ray Portal BSDF shows what its
+    // other end sees, tinted (wavefront.slang wfShadeOne). The pixel's depth and motion are those of what a film covers,
+    // and a portal's own.
     float3 through = float3(1.0);
-#if RT_ENABLE_SVM && SVM_RARE
-    // Blender's Ray Portal BSDF: the picture there is what its other end sees, tinted (wavefront.slang wfShadeOne). The
-    // pixel keeps the portal's own depth and motion.
+    float3 glow = float3(0.0);
     HitSurface front = hit;
+    bool portal = false;
     EvalMaterial mat;
     [loop]
     for (uint ends = 0u; gotHit; ++ends) {
         mat = evaluateMaterial(hit);
-        if (ends >= 8u || gSvmPortal.w <= 0.0 || rand01(rng) >= gSvmPortal.w) break;
-        through *= gSvmPortal.rgb;
-        float3 from, way;
-        svmPortalRay(hit, dir, from, way);
+        if (ends >= 8u) break;
+        float3 from = origin, way = dir;
+        if (mat.film) {
+            glow += through * mat.emission;
+            through *= mat.baseColor;
+            from = offsetRay(hit.pos, -hit.geomNormal);
+        } else {
+#if RT_ENABLE_SVM && SVM_RARE
+            if (gSvmPortal.w <= 0.0 || rand01(rng) >= gSvmPortal.w) break;
+            through *= gSvmPortal.rgb;
+            svmPortalRay(hit, dir, from, way);
+            portal = true;
+#else
+            break;
+#endif
+        }
         origin = from;
         dir = way;
         gotHit = traceClosest(origin, dir, 0.0, 1e30, hit);
+        if (gotHit && !portal) front = hit;
     }
-#endif
 
     if (!gotHit) {
         bool domeVis = gCam.domeParams.y > 0.5;
-        float3 sky = domeVis ? evalDome(dir) * through : float3(0.0);
+        float3 sky = max((domeVis ? seenSky(dir) * through : float3(0.0)) + glow, float3(0.0));
         gOutDepth[px] = 1.0;
         gOutAlbedo[px] = float4(0.0, 0.0, 0.0, 0.0);
         gOutNormal[px] = float4(0.0, 0.0, 0.0, 0.0);
@@ -72,13 +90,8 @@ void csGBuffer(uint3 tid : SV_DispatchThreadID) {
         return;
     }
 
-#if RT_ENABLE_SVM && SVM_RARE
     mat.baseColor *= through;
-    mat.emission *= through;
-#else
-    EvalMaterial mat = evaluateMaterial(hit);
-    HitSurface front = hit;
-#endif
+    mat.emission = mat.emission * through + glow;
     float depth = computeWindowDepth(front.pos);
 
     // Screen-space motion vector: prevUV - currUV

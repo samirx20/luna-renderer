@@ -159,6 +159,11 @@ struct EvalMaterial {
     float subsurfScale;
     float hairRadialRoughness;
     float hairShiftRad;
+#if RT_ENABLE_HAIR
+    float4 hairLobes;     // Huang's R, TT and TRT; w = whose fibre it is (HAIR_*)
+    float hairAspect;     // Huang's cross-section, minor / major axis
+    float hairCoat;       // Chiang's Coat: how much smoother the first reflection is
+#endif
     bool isHair;
     bool isThinWalled;
     float thinFilmThickness;  // nm (0 = disabled)
@@ -175,7 +180,22 @@ struct EvalMaterial {
     // side as a Lambert lobe on the back hemisphere (Cycles bsdf_translucent: f = colour / pi there), and its colour
     float translucency;
     float3 translucentColor;
+    // No surface of its own (Blender's Transparent BSDF, with an Emission added): light goes on through it times
+    // baseColor, and `emission` joins it, below zero where the surface takes light away.
+    bool film;
 };
+
+// EvalMaterial.hairLobes.w: Principled Hair (Chiang, Huang), or the Hair BSDF's reflection or transmission
+static const float HAIR_HUANG = 1.0;
+static const float HAIR_REFLECTION = 2.0;
+static const float HAIR_TRANSMISSION = 3.0;
+
+// GpuMaterial.texIds1.z: MAT_FILM, MAT_FILM_TAKES (its glow is taken away), and how many surfaces it is mixed of
+static const uint MAT_FILM = 0x80u;
+static const uint MAT_FILM_TAKES = 0x100u;
+uint materialLayers(GpuMaterial gm) {
+    return (gm.texIds1.z >> 9u) & 0x7Fu;
+}
 
 // GpuMaterial.coatExtra.w: the translucent colour packed in a float's bits (renderPass.cpp: 0x3F | r8 | g8 | b8)
 float3 unpackTranslucentColor(float packed) {
@@ -199,7 +219,8 @@ struct BumpFrame {
     bool ok;        // the triangle's UVs span an area
 };
 
-BumpFrame hitBumpFrame(HitSurface hit, float3 N) {
+// (`second`: by the mesh's second UV set)
+BumpFrame hitBumpFrame(HitSurface hit, float3 N, bool second = false) {
     BumpFrame f;
     f.Rx = float3(0.0);
     f.Ry = float3(0.0);
@@ -217,6 +238,11 @@ BumpFrame hitBumpFrame(HitSurface hit, float3 N) {
     float3 e2 = transformDir3x3(inst.modelRow0, inst.modelRow1, inst.modelRow2, v2.pos - v0.pos);
     float2 d1 = v1.uv0 - v0.uv0;
     float2 d2 = v2.uv0 - v0.uv0;
+    if (second) {
+        float2 at = vertexUv1(inst, i0, v0.uv0);
+        d1 = vertexUv1(inst, i1, v1.uv0) - at;
+        d2 = vertexUv1(inst, i2, v2.uv0) - at;
+    }
     float uvDet = d1.x * d2.y - d1.y * d2.x;
     if (!(abs(uvDet) > 1e-14)) return f;
     float3 dPdu = (e1 * d2.y - e2 * d1.y) / uvDet;
@@ -240,6 +266,24 @@ float2 bumpUvRate(BumpFrame f, float3 d) {
     return float2(dot(d, f.Rx), dot(d, f.Ry)) * f.invDet;
 }
 
+// The way the picture's V runs over the surface, square to the normal and the tangent: turned round where the UVs lie
+// mirrored, as MikkTSpace's sign has it.
+float3 uvBitangent(HitSurface hit, float3 N) {
+    float3 B = normalize(cross(N, hit.tangent));
+    BumpFrame f = hitBumpFrame(hit, N);
+    return (f.ok && bumpUvRate(f, B).y < 0.0) ? -B : B;
+}
+
+// A tangent-space normal map's texel (`nm`, -1 to 1) as the shading normal, by Cycles' rule: read from behind its slopes
+// run the other way, and the strength goes from the plain normal to the mapped one.
+float3 normalFromMap(HitSurface hit, float3 N, float3 nm, float strength) {
+    if (!hit.frontFace) nm.xy = -nm.xy;
+    float3 mapped = normalize(hit.tangent * nm.x + uvBitangent(hit, N) * nm.y + N * max(nm.z, 1e-3));
+    float3 o = N + (mapped - N) * max(strength, 0.0);
+    float l = length(o);
+    return (l > 1e-8) ? (o / l) : N;
+}
+
 // Cycles svm_node_set_bump's output normal for world gradient grad, strength and distance (metres).
 float3 cyclesBumpNormal(float3 N, float3 grad, float strength, float dist) {
     float3 Np = N - grad * dist;
@@ -252,7 +296,7 @@ float3 cyclesBumpNormal(float3 N, float3 grad, float strength, float dist) {
     return (lo > 1e-8) ? (o / lo) : N;
 }
 
-EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleSalt = 0u) {
+EvalMaterial evaluateOneMaterial(HitSurface hit, bool evalBump, uint sampleSalt) {
     EvalMaterial m = (EvalMaterial)0;
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
     GpuMaterial gm = gMaterials[hit.materialIdx];
@@ -267,7 +311,7 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
         uint btex = matSlotTex(gm.texIds0.x, gm.udimTables.w, hit.uv, buv);
         float4 t = sampleHitTex(hit, btex, buv);
         base *= t.rgb;
-        if (gm.texIds1.y == TEX_NONE) alpha *= t.a;
+        // (its alpha is not the surface's: that is what is wired into, or laid on, its opacity)
     }
     if (hit.materialIdx == 0u) {
         base = hit.displayColor;
@@ -321,7 +365,7 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     float3 emitColor = gm.emissionStrength.rgb;
     float emitStrength = gm.emissionStrength.w;
     if (gm.texIds1.x != TEX_NONE) {
-        emitColor = sampleHitTex(hit, gm.texIds1.x, hit.uv).rgb;
+        emitColor *= sampleHitTex(hit, gm.texIds1.x, hit.uv).rgb;
     }
     float coatWeight = gm.coatParams.x;
     float coatRough = gm.coatParams.y;
@@ -365,6 +409,7 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     gSvmSpecTint = float4(0.0);
     gSvmAnisoTurn = float2(0.0);
     gSvmThinFilm = float2(0.0);
+    gSvmHairRadial = float2(0.0);
     gSvmCoatNormal = float4(0.0);
 #endif
 #if SVM_RARE
@@ -426,6 +471,10 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
 #endif
                 // the tap moves the point bEps metres along bT / bB, and its UV by the same step (the UV a metre
                 // covers there), so image and position-driven heights both give dh per metre
+                if (bumpTap != 0u) {
+                    BumpFrame second = hitBumpFrame(hit, N, true);
+                    if (second.ok) hPass.uv1 += bumpUvRate(second, bumpTap == 1u ? bT : bB) * bEps;
+                }
                 if (bumpTap == 1u) {
                     hPass.pos += bT * bEps;
                     hPass.localPos += instWorldToObjectDir(gInstances[hit.instanceIdx], bT) * bEps;
@@ -467,12 +516,11 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
         if (gm.texIds0.w != TEX_NONE && gm.sheenParams.w > 1e-4) {
             bool isNormalMap = (gm.texIds1.z & 4u) != 0u;
             float3 T = hit.tangent;
-            float3 B = normalize(cross(N, T));
+            float3 B = uvBitangent(hit, N);
             float bumpLod = hitTexLod(hit, gm.texIds0.w);
             if (isNormalMap) {
                 float3 nm = sampleHitTex(hit, gm.texIds0.w, hit.uv).xyz * 2.0 - 1.0;
-                nm.xy *= gm.sheenParams.w;
-                N = normalize(T * nm.x + B * nm.y + N * max(nm.z, 1e-3));
+                N = normalFromMap(hit, N, nm, gm.sheenParams.w);
             } else {
                 // Height bump map via finite differences (Cycles Bump: strength sheenParams.w, distance sigmaA.w)
                 // the difference step grows with the mip (one texel of the sampled level, never below 1/1024 UV)
@@ -524,12 +572,20 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
 #endif
 
     // ---- Luna v3 M3 look-dev: specular tint, independent coat normal, SSS g, absorption, full indirect detail ----
+    // the colour this copy is given, over whatever its material has there
+    if (hit.materialIdx == 0u || (gm.texIds2.z & MAT2_COPY_TINT) != 0u) {
+        float4 given = copyTint(gInstances[hit.instanceIdx]);
+        base = lerp(base, given.rgb, given.a);
+    }
     float3 specTint = gm.specTintSssG.rgb;
     if (gm.texIds2.x != TEX_NONE) {
         float2 tuv;
         uint ttex = matSlotTex(gm.texIds2.x, gm.udimTables.y, hit.uv, tuv);  // a UDIM tint: its own tile
         specTint *= sampleHitTex(hit, ttex, tuv).rgb;
     }
+#if defined(RT_ENABLE_DECALS) && RT_ENABLE_DECALS
+    decalsOver(hit, evalBump, base, rough, N);  // projected decals (decals.slang), before lighting
+#endif
     // Every shading normal (smooth, texture normal map, texture height bump, procedural bump, SVM bump / normal map)
     // passes Cycles' reflection guard here, the one place all of them meet: its mirror bounce never leaves behind Ng.
     N = ensureValidReflection(hit.geomNormal, hit.incoming, N);
@@ -587,11 +643,6 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
 #endif
 
     float3 emit = emitColor * emitStrength;
-#if defined(RT_ENABLE_PT_DECALS) && RT_ENABLE_PT_DECALS
-    // Projected decals over the base colour (decal_pt.slang; the path tracer only), before lighting, as Cycles mixes
-    // them into its Principled base colour. The furnace below still sees white.
-    base = ptDecalsOver(hit, base);
-#endif
     if (furnace) {
         base = float3(1.0, 1.0, 1.0);
         emit = float3(0.0, 0.0, 0.0);
@@ -655,6 +706,14 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     m.subsurfScale = subsurfScale;
     m.hairRadialRoughness = hairRadRgh;
     m.hairShiftRad = hairShift;
+#if RT_ENABLE_SVM && SVM_MORE
+    if (gSvmHairRadial.y > 0.0) m.hairRadialRoughness = clamp(gSvmHairRadial.x, 0.05, 1.0);
+#endif
+#if RT_ENABLE_HAIR
+    m.hairLobes = gm.procColorB;  // a fibre has no pattern of its own: these hold its other numbers
+    m.hairAspect = gm.procColorC.x;
+    m.hairCoat = gm.procColorC.y;
+#endif
     m.isHair = isHair && !furnace;
     m.isThinWalled = (gm.texIds1.z & 0x40u) != 0u;
     m.thinFilmThickness = furnace ? 0.0 : max(gm.subsurfColorRadius.w, 0.0);
@@ -672,7 +731,121 @@ EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleS
     m.sssG = clamp(gm.specTintSssG.w, -0.9, 0.9);
     m.sigmaA = (m.isThinWalled || furnace) ? float3(0.0) : max(gm.sigmaA.rgb, float3(0.0));
     m.fullDetail = ((gm.texIds2.z & 1u) != 0u) || ((gCam.sceneParams.z & 32u) != 0u);
+    if ((gm.texIds1.w & MAT_CUT) != 0u && alphaThresh > 0.0) {
+        m.opacity = m.opacity >= alphaThresh ? 1.0 : 0.0;
+        m.alphaThreshold = 0.0;
+    }
+    m.film = (gm.texIds1.z & MAT_FILM) != 0u && !furnace;
+    if (m.film && (gm.texIds1.z & MAT_FILM_TAKES) != 0u) m.emission = -m.emission;
     return m;
+}
+
+#if RT_ENABLE_SVM
+// Runs the program that shares a mixed surface out (SVM_LAYER; the gSvmLayer* above say what is asked)
+void runLayers(HitSurface hit, GpuMaterial gm, uint sampleSalt) {
+    float3 c0 = float3(0.0), c1 = c0, c2 = c0, c3 = c0, c4 = c0, n = hit.shadeNormal;
+    float f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0, f4 = 0.0, f5 = 0.0, f6 = 0.0, f7 = 0.0, f8 = 0.0, f9 = 0.0, f10 = 0.0;
+    float f11 = 1.0, f12 = 0.0, f13 = 0.0, f14 = 0.0;
+    gSvmLayerAt = 0u;
+    gSvmLayerSum = 0.0;
+    gSvmLayerMat = hit.materialIdx;
+    gSvmExportReg = 0xFFFFFFFFu;
+    gRcFootprint = hit.coneWidth;
+    svmRunGraph(hit, -hit.incoming, gm.svmSpan.x, gm.svmSpan.y, (gCam.sceneParams.z & 4u) != 0u, c0, f0, f1, f2, f3, c1, f4, f5,
+                f6, f7, c2, f8, f9, f10, c3, f11, f12, n, f13, c4, f14, false, false, sampleSalt);
+}
+
+#if SVM_LAYER_LIST
+// The `i`-th surface of a mixed one: its share, its material in `mat`. Asked in order from 0: the first ask runs the
+// program and writes the first SVM_LAYERS_KEPT down, each one past them runs it again.
+float layerOf(HitSurface hit, GpuMaterial gm, uint i, uint sampleSalt, out uint mat) {
+    if (i == 0u) {
+        [unroll]
+        for (uint k = 0u; k < SVM_LAYERS_KEPT; ++k) {
+            gSvmLayerMats[k] = hit.materialIdx;
+            gSvmLayerShares[k] = 0.0;
+        }
+    }
+    if (i == 0u || i >= SVM_LAYERS_KEPT) {
+        gSvmLayerWant = i == 0u ? 0xFFFFFFFEu : i;
+        runLayers(hit, gm, sampleSalt);  // (laid into the kernel once)
+    }
+    mat = i < SVM_LAYERS_KEPT ? gSvmLayerMats[i] : gSvmLayerMat;
+    return i < SVM_LAYERS_KEPT ? gSvmLayerShares[i] : gSvmLayerSum;
+}
+#endif
+
+// A hit on a surface mixed of several (Blender's Mix / Add Shader) becomes one of them, drawn by its share of the surface
+// there with `u`: exactly the mix over the samples, whatever each one is. Returns how much light the surface sends on in
+// all: 1 for a Mix, 2 for an Add.
+float pickLayer(inout HitSurface hit, float u, uint sampleSalt) {
+    GpuMaterial gm = gMaterials[hit.materialIdx];
+    if (materialLayers(gm) == 0u) return 1.0;
+    gSvmLayerWant = 0xFFFFFFFFu;
+    gSvmLayerU = u;
+    runLayers(hit, gm, sampleSalt);
+    hit.materialIdx = gSvmLayerMat;
+    return gSvmLayerSum;
+}
+
+EvalMaterial mixMaterials(EvalMaterial a, EvalMaterial b, float t) {
+    EvalMaterial m = a;
+    if (t > 0.5) m = b;  // what can't be half: hair, a thin wall, a film
+    m.baseColor = lerp(a.baseColor, b.baseColor, t);
+    m.roughness = lerp(a.roughness, b.roughness, t);
+    m.alpha = max(m.roughness * m.roughness, 1e-4);
+    m.metallic = lerp(a.metallic, b.metallic, t);
+    m.ior = lerp(a.ior, b.ior, t);
+    m.specularLevel = lerp(a.specularLevel, b.specularLevel, t);
+    m.diffuseRoughness = lerp(a.diffuseRoughness, b.diffuseRoughness, t);
+    m.emission = lerp(a.emission, b.emission, t);
+    m.coatWeight = lerp(a.coatWeight, b.coatWeight, t);
+    m.coatRoughness = lerp(a.coatRoughness, b.coatRoughness, t);
+    m.coatAlpha = max(m.coatRoughness * m.coatRoughness, 1e-4);
+    m.coatIor = lerp(a.coatIor, b.coatIor, t);
+    m.coatTint = lerp(a.coatTint, b.coatTint, t);
+    m.transmission = lerp(a.transmission, b.transmission, t);
+    m.sheenWeight = lerp(a.sheenWeight, b.sheenWeight, t);
+    m.sheenRoughness = lerp(a.sheenRoughness, b.sheenRoughness, t);
+    m.sheenTint = lerp(a.sheenTint, b.sheenTint, t);
+    m.opacity = lerp(a.opacity, b.opacity, t);
+    m.anisotropy = lerp(a.anisotropy, b.anisotropy, t);
+    m.subsurfWeight = lerp(a.subsurfWeight, b.subsurfWeight, t);
+    m.subsurfRadius = lerp(a.subsurfRadius, b.subsurfRadius, t);
+    m.specTint = lerp(a.specTint, b.specTint, t);
+    m.translucency = lerp(a.translucency, b.translucency, t);
+    m.translucentColor = lerp(a.translucentColor, b.translucentColor, t);
+    float3 n = lerp(a.normal, b.normal, t);
+    if (dot(n, n) > 1e-6) m.normal = normalize(n);
+    return m;
+}
+#endif
+
+// The surface at a hit. One mixed of several is one surface here, half way between them by their shares (Luna Raster, the
+// moving Rendered view); the path tracer draws one of them for each sample instead (pickLayer).
+EvalMaterial evaluateMaterial(HitSurface hit, bool evalBump = true, uint sampleSalt = 0u) {
+#if RT_ENABLE_SVM && SVM_LAYER_LIST
+    GpuMaterial gm = gMaterials[hit.materialIdx];
+    uint layers = materialLayers(gm);
+    EvalMaterial sum = (EvalMaterial)0;
+    float have = 0.0;
+    [loop]
+    for (uint i = 0u; i < max(layers, 1u); ++i) {
+        HitSurface h = hit;
+        float share = 1.0;
+        if (layers > 0u) {
+            share = layerOf(hit, gm, i, sampleSalt, h.materialIdx);
+            if (share <= 1e-3 && !(have <= 0.0 && i + 1u == layers)) continue;
+        }
+        EvalMaterial one = evaluateOneMaterial(h, evalBump, sampleSalt);
+        have += share;
+        if (have <= share) sum = one;
+        else sum = mixMaterials(sum, one, share / have);
+    }
+    return sum;
+#else
+    return evaluateOneMaterial(hit, evalBump, sampleSalt);
+#endif
 }
 
 // --- Anisotropic GGX & Chiang/Marschner Hair Helpers ---
@@ -756,26 +929,40 @@ float3 sampleGgxVndfAniso(float3 Ve, float ax, float ay, float2 u) {
 #endif
 #include "curves.slang"
 
-// The cosine every caller multiplies a hair BSDF value by (NEE: f * hairCosFactor * Li / pdf). evalHairBsdf divides
-// Chiang's throughput f*|cos| by this same factor, so the product is exactly Chiang's sum_p M_p A_p N_p whatever the
-// shading normal of the strand geometry is. The 0.15 floor keeps strand silhouettes (normal ~ perpendicular to the
-// light) from dividing by ~0; it cancels exactly, so it biases nothing.
-float hairCosFactor(EvalMaterial m, float3 wi) {
-    return max(abs(dot(m.normal, wi)), 0.15);
-}
-
 // Chiang 2016 parameters at a hair shading point. Units / spaces: wo, wi world directions; the fiber frame is built
 // from m.tangent (curve direction) and wo (curves.slang hairFrame). sigma_a from the base colour by Chiang's
-// reflectance inversion (eq. 9, the azimuthal roughness betaN); eta = max(IOR, 1.55) (as the previous hair lobe);
+// reflectance inversion (eq. 9, the azimuthal roughness betaN); eta = its IOR;
 // h = the shading normal's signed offset across the fiber in [-1, 1]; betaM = roughness (longitudinal), betaN =
 // hair radial roughness, alpha = cuticle tilt in radians (rostrum hair shift; Chiang's default is 2 degrees).
 HairChiangParams hairChiangParamsOf(EvalMaterial m, HairFrame f) {
     float betaN = clamp(m.hairRadialRoughness, 0.05, 1.0);
     float3 sigmaA = hairSigmaAFromReflectance(clamp(m.baseColor, float3(1e-4), float3(1.0)), betaN);
-    float eta = max(m.ior, 1.55);
+    float eta = max(m.ior, 1.0001);
     float h = hairOffsetH(f, m.normal);
     float betaM = clamp(m.roughness, 0.04, 1.0);
-    return hairChiangSetup(sigmaA, eta, h, betaM, betaN, m.hairShiftRad);
+    HairChiangParams hp = hairChiangSetup(sigmaA, eta, h, betaM, betaN, m.hairShiftRad);
+    if (m.hairLobes.w >= HAIR_REFLECTION) {
+        hp.only = m.hairLobes.w >= HAIR_TRANSMISSION ? 2u : 1u;
+        hp.plain = saturate(m.baseColor);
+        // (its roughness is the lobe's own: Chiang's TT is half as wide as his number)
+        if (hp.only == 2u) hp.v.y = hp.v.x;
+    } else if (m.hairLobes.w == HAIR_HUANG) {
+        hp.lobes = m.hairLobes.xyz;
+        hp.aspect = clamp(m.hairAspect, 0.01, 100.0);
+        // the flat side keeps one way along the strand: about the world's up, or its x along a strand that stands
+        float3 up = abs(f.x.y) < 0.95 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+        float3 across = cross(f.x, up);
+        float2 major = float2(dot(across, f.y), dot(across, f.z));
+        if (hp.aspect > 1.0) {
+            major = float2(-major.y, major.x);
+            hp.aspect = 1.0 / hp.aspect;
+        }
+        hp.major = major / max(length(major), 1e-6);
+    } else if (m.hairCoat > 0.0) {
+        float b0 = clamp((1.0 - saturate(m.hairCoat)) * betaM, 1e-3, 1.0);
+        hp.v.x = cvSq(0.726 * b0 + 0.812 * b0 * b0 + 3.7 * pow(b0, 20.0));
+    }
+    return hp;
 }
 
 BsdfEval evalHairBsdf(EvalMaterial m, float3 wo, float3 wi) {
@@ -787,8 +974,7 @@ BsdfEval evalHairBsdf(EvalMaterial m, float3 wo, float3 wi) {
     HairChiangParams hp = hairChiangParamsOf(m, f);
     HairChiangEval e = evalHairChiang(hp, hairToLocal(f, wo), hairToLocal(f, wi));
     if (!(e.pdf > 0.0) || isinf(e.pdf)) return res;
-    // value such that value * hairCosFactor(m, wi) == fCos (Chiang's throughput); all lobes are glossy
-    res.specular = e.fCos / hairCosFactor(m, wi);
+    res.specular = e.fCos;  // all lobes are glossy
     res.pdf = e.pdf;
     return res;
 }
@@ -800,6 +986,7 @@ BsdfSample sampleHairBsdf(EvalMaterial m, float3 wo, inout uint rng) {
     s.weight = float3(0.0);
     s.pdf = 0.0;
     s.isSpecular = false;
+    s.isGlossy = false;
     s.isTransmission = false;
     s.diffFrac = float3(0.0);
     s.noDgBudget = false;
@@ -815,6 +1002,7 @@ BsdfSample sampleHairBsdf(EvalMaterial m, float3 wo, inout uint rng) {
     // Chiang 2016 R / TT / TRT are glossy lobes: the bounce counts against glossyBounces and the ray is a glossy ray
     // (Cycles' principled hair), not a diffuse one that starves at diffuseBounces
     s.isSpecular = true;
+    s.isGlossy = true;
     // Wave 17 (optics portrait, white brush tips 0.54x Cycles, dark band 0.93x): TT is a transmission bounce, so it
     // spends no glossy budget (Cycles: transmission_bounce). Counting it against glossyBounces cut a white strand's
     // light off after a few fibres of a dense knot, where TT carries most of it; dark hair absorbs TT and never noticed.
@@ -870,7 +1058,7 @@ float ggxG2(float NoV, float NoL, float alpha) {
 // Bilinear lookup error <= 0.015 (worst near-mirror at grazing); no clamping to 0 at grazing.
 static const uint GGX_ALB_NR = 16u;
 static const uint GGX_ALB_NM = 32u;
-// Wave 24: the path tracer's kernels read the two tables from gGgxAlb (binding 54, 512 float2 = (A, B), uploaded once
+// Wave 24: the path tracer's kernels read the two tables from gGgxAlb (binding 54, its first 512 float2 = (A, B), uploaded once
 // by renderer.rs, which parses them from the arrays below: one source). As dynamically indexed static const arrays
 // they were 4 KB of constant data in every wf_shade_* kernel. The raster viewport (its own layout) keeps the arrays.
 #if !defined(LUNA_RASTER)
@@ -950,12 +1138,42 @@ float ggxDirectionalAlbedo(float NoV, float roughness) {
     return clamp(ab.x + ab.y, 0.05, 1.0);
 }
 
+// What single-scatter rough glass keeps of the light that meets it, mirrored and let through together: the rest is lost
+// between its facets, and evalBsdfV / evalGlassTransmissionV give it back by dividing by this (Cycles' ggx_glass_E).
+// 3072 float2 after the 512 above (engine/shaders/glass_albedo.txt, by tools/gen_ggx_albedo_lut.py): x = met from the
+// thin side (air), y = from the dense one; 12 IORs x 16 roughnesses x 16 cosines, z = 0.75 (k / 11)^2 = (n - 1) / (n + 1),
+// r = i / 15, mu = (j / 15)^2.
+float glassAlbedo(float NoV, float roughness, float etaI, float etaT) {
+#if GGX_ALB_FROM_BUFFER
+    float n = max(etaI, etaT) / max(min(etaI, etaT), 1e-4);
+    float3 at = float3(sqrt(saturate(NoV)) * 15.0, saturate(roughness) * 15.0, min(sqrt((n - 1.0) / ((n + 1.0) * 0.75)), 1.0) * 11.0);
+    uint3 i0 = min(uint3(at), uint3(14u, 14u, 10u));
+    float3 f = at - float3(i0);
+    float2 e = float2(0.0);
+    for (uint k = 0u; k < 8u; ++k) {
+        uint3 o = uint3(k & 1u, (k >> 1u) & 1u, k >> 2u);
+        float3 w = lerp(float3(1.0) - f, f, float3(o));
+        uint3 i = i0 + o;
+        e += gGgxAlb[512u + (i.z * 16u + i.y) * 16u + i.x] * (w.x * w.y * w.z);
+    }
+    return clamp((etaI < etaT) ? e.x : e.y, 0.2, 1.0);
+#else
+    return 1.0;
+#endif
+}
+
 // Hemispherical-average Schlick Fresnel: F_avg = F0 + (1 - F0) / 21.
 float3 fresnelSchlickAvg(float3 F0) { return F0 + (float3(1.0) - F0) * (1.0 / 21.0); }
 
-// Turquin 2019 multi-scatter energy compensation coupled to F_avg: 1 + F_avg (1 - E) / E.
-float3 ggxMultiScatterComp(float E, float3 Favg) {
-    return float3(1.0) + Favg * ((1.0 - E) / max(E, 0.05));
+// The light that bounces on between the facets, as a factor of the single-scatter lobe (Kulla & Conty 2017, as Cycles'
+// microfacet_ggx_preserve_energy): each bounce more takes the metal's colour again, so a rough coloured metal grows deeper,
+// not just brighter. F_avg = the lobe's mean Fresnel; E_avg = the cosine-weighted mean of E, a fit of the table above
+// (off by 0.002 at most).
+float3 ggxMultiScatterComp(float E, float roughness, float3 Favg) {
+    float r = saturate(roughness);
+    float Eavg = 1.0 + r * r * (0.24807 + r * (-2.05676 + r * 1.21874));
+    float3 Fms = Favg * Eavg / max(float3(1.0) - Favg * (1.0 - Eavg), float3(1e-4));
+    return float3(1.0) + Fms * ((1.0 - E) / max(E, 0.05));
 }
 
 // Total directional reflectance of the dielectric GGX specular lobe (single scatter x multi-scatter
@@ -967,8 +1185,7 @@ float dielectricSpecReflectance(float NoV, float roughness, float f0, float spec
     float E = clamp(ab.x + ab.y, 0.05, 1.0);
     float single = specScale * (f0 * ab.x + ab.y);
     float Favg = specScale * (f0 + (1.0 - f0) * (1.0 / 21.0));
-    float ms = 1.0 + Favg * ((1.0 - E) / E);
-    return clamp(single * ms, 0.0, 0.99);
+    return clamp(single * ggxMultiScatterComp(E, roughness, float3(Favg)).x, 0.0, 0.99);
 }
 
 float dielectricSpecReflectance(float NoV, float roughness, float f0) {
@@ -998,7 +1215,9 @@ float3 sampleCosineHemisphere(float2 u) {
 }
 
 struct BsdfEval {
-    float3 diffuse;  // f_diffuse * NoL (or unweighted f; we return f without NoL!)
+    // f times the cosine at the light, each lobe's with its own normal (a coat's, a sheen's, a fibre's): nobody
+    // multiplies by a cosine again
+    float3 diffuse;
     float3 specular;
     float pdf;
 };
@@ -1007,12 +1226,13 @@ struct BsdfSample {
     float3 wi;       // sampled world direction
     float3 weight;   // f * |NoL| / pdf
     float pdf;
-    bool isSpecular;
+    bool isSpecular;     // sharp: the integrators treat what it meets as seen, not as blurred light
+    bool isGlossy;       // a reflection off a glossy lobe, sharp or rough (Cycles LABEL_REFLECT | LABEL_GLOSSY): the glossy
+                         // bounce limit and ray visibility go by it
     bool isTransmission;
     float3 diffFrac;
-    // the bounce consumes no diffuse / glossy budget: Cycles path_state_next counts a LABEL_TRANSMIT bounce (Chiang
-    // hair's TT, LABEL_TRANSMIT | LABEL_GLOSSY) against max_transmission_bounce, not max_glossy_bounce. Luna's
-    // transmission has no budget of its own (maxBounces ends it), as isTransmission samples.
+    // the bounce counts as one through the surface, though isTransmission is false: Cycles path_state_next counts a
+    // LABEL_TRANSMIT bounce (Chiang hair's TT, LABEL_TRANSMIT | LABEL_GLOSSY) against max_transmission_bounce
     bool noDgBudget;
     // a Translucent BSDF bounce: diffuse light through to the far side (no medium entered, never delta-like: the
     // integrators treat it as a diffuse bounce leaving from the back of the surface)
@@ -1237,14 +1457,25 @@ float dispersiveIor(float iorD, float dispScale, float abbe, float wlNm) {
     return max(1.01, iorD + B * (1.0 / (wlUm * wlUm) - 2.896649));
 }
 
-// 5-bit quantized IOR code: 0 = air (1.00), 1..31 = 1.05..2.55 in 0.05 steps
+// 5-bit code of an IOR, the nearest of these; 0 = air. Fine where the media that touch each other are (ice 1.31 in water
+// 1.33, spirits 1.36, oils 1.47, glass 1.45 to 1.55), wide past them.
+static const float NESTED_IORS[32] = {
+    1.0, 1.05, 1.10, 1.15, 1.20, 1.25, 1.29, 1.31, 1.33, 1.345, 1.36, 1.38, 1.40, 1.42, 1.44, 1.45,
+    1.46, 1.47, 1.485, 1.50, 1.52, 1.54, 1.56, 1.59, 1.62, 1.66, 1.72, 1.77, 1.90, 2.10, 2.42, 2.60,
+};
+
 uint encodeNestedIor(float ior) {
     if (ior <= 1.025) return 0u;
-    return clamp(uint(round((ior - 1.0) * 20.0)), 1u, 31u);
+    uint best = 1u;
+    [loop]
+    for (uint i = 2u; i < 32u; ++i) {
+        if (abs(ior - NESTED_IORS[i]) < abs(ior - NESTED_IORS[best])) best = i;
+    }
+    return best;
 }
 
 float decodeNestedIor(uint code) {
-    return (code == 0u) ? 1.0 : (1.0 + float(code) * 0.05);
+    return NESTED_IORS[code & 31u];
 }
 
 // Nested Dielectrics 2-level inner-wins stack:
@@ -1305,35 +1536,6 @@ void resolveNestedInterface(
             nextBg = 0u;
         }
     }
-}
-
-// Compute lobe sampling probabilities for a given view angle
-void computeLobeWeights(EvalMaterial m, float NoV, out float pDiff, out float pSpec, out float pCoat, out float pTrans) {
-    float specScale = dielectricSpecScale(m);
-    float3 F = BSDF_THIN_FILM(m)
-        ? evalThinFilmIridescence(NoV, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, m.metallic)
-        : lerp(fresnelSchlick(NoV, dielectricF0(m)) * specScale, fresnelSchlick(NoV, m.baseColor), m.metallic);
-    // No spec samples wasted on a dielectric whose specular lobe is off (specularLevel 0)
-    float fLum = clamp(luma(F), 0.05 * max(specScale, m.metallic), 0.98);
-
-    float wCoat = m.coatWeight * fresnelDielectric(NoV, 1.0, m.coatIor);
-    float rem = 1.0 - wCoat;
-#if RT_BSDF_CORE
-    float wTrans = 0.0;
-    float wOpaque = rem;
-#else
-    float wTrans = rem * (1.0 - m.metallic) * m.transmission;
-    float wOpaque = rem * (1.0 - (1.0 - m.metallic) * m.transmission);
-#endif
-
-    float wSpec = wOpaque * lerp(fLum, 1.0, m.metallic);
-    float wDiff = wOpaque * (1.0 - m.metallic) * (1.0 - fLum) * (1.0 - m.sssSuppress);
-
-    float sum = max(wDiff + wSpec + wCoat + wTrans, 1e-6);
-    pDiff = wDiff / sum;
-    pSpec = wSpec / sum;
-    pCoat = wCoat / sum;
-    pTrans = wTrans / sum;
 }
 
 // Energy-Preserving Oren-Nayar Rough Diffuse (EON, Portsmouth et al. 2024 / OpenPBR / Cycles 4.3)
@@ -1447,57 +1649,86 @@ float moonrayShadowTerminatorFix(float3 Ng, float3 N, float3 wi) {
     return 2.0 / (1.0 + sqrt(1.0 + alpha2 * tan2I));
 }
 
-// DreamWorks MoonRay Kulla '17 / Kelemen '01 Rough Glass / Transmission Energy Compensation
-// Analytic polynomial fits against MoonRay TransmissionAlbedo.h (33x33x33 tables, RMSE <= 0.018 enter / 0.035 exit)
-float moonrayTransOneMinusEavg(float eta, float r, bool isExit) {
-    float f0 = (eta - 1.0) / max(eta + 1.0, 1e-4);
-    f0 *= f0;
-    float r2 = r * r;
-    float r3 = r2 * r;
-    float v = isExit
-        ? (-0.01369 * r + 0.23640 * r2 + 0.08020 * r3 + 0.64990 * r * f0 - 1.78393 * r2 * f0 + 3.49575 * r3 * f0 - 8.76626 * r2 * f0 * f0)
-        : ( 0.13833 * r - 0.29280 * r2 + 0.24003 * r3 - 0.05800 * r * f0 + 0.20046 * r2 * f0 + 0.06083 * r3 * f0 + 0.10709 * r2 * f0 * f0);
-    return clamp(v, 0.0, 0.70);
+// ---- Sheen: the fibres that stand on a cloth, a peach, dust on wood (Cycles' microfiber sheen, OpenPBR's fuzz) ----
+// Zeltner, Burley, Chiang 2022, "Practical Multiple-Scattering Sheen Using Linearly Transformed Cosines": light scattered
+// many times in a layer of fibres, fitted by a cosine lobe bent toward the light's far side. The fits are MaterialX's
+// (mx_microfacet_sheen.glsl). Its albedo is all of the light the layer keeps: what lies under it gets the rest.
+float sheenAlbedo(float NoV, float r) {
+    float x = saturate(NoV), y = clamp(r, 0.01, 1.0);
+    float s = y * (0.0206607 + 1.58491 * y) / (0.0379424 + y * (1.32227 + y));
+    float m = y * (-0.193854 + y * (-1.14885 + y * (1.7932 - 0.95943 * y * y))) / (0.046391 + y);
+    float o = y * (0.000654023 + (-0.0207818 + 0.119681 * y) * y) / (1.26264 + y * (-1.92021 + y));
+    float d = (x - m) / s;
+    return saturate(exp(-0.5 * d * d) / (s * 2.50662827) + o);
 }
 
-float moonrayTransEnergyLoss(float eta, float cosTheta, float r, bool isExit) {
-    if (r < 0.05) return 0.0;
-    float f0 = (eta - 1.0) / max(eta + 1.0, 1e-4);
-    f0 *= f0;
-    float invE = 1.0 / max(eta, 1.01);
-    float u = clamp(1.0 - cosTheta, 0.0, 1.0);
-    float r2 = r * r;
-    float r3 = r2 * r;
-    float v = isExit
-        ? (-1.29303 * r2 + 1.02708 * r3 - 2.05192 * r2 * u - 0.57408 * r2 * u * u - 0.93200 * r3 * u
-           + 3.58789 * r2 * invE - 2.97843 * r2 * invE * invE + 4.46137 * r2 * invE * u - 0.61727 * r3 * invE
-           + 0.20082 * r * u * u + 0.56505 * r2 * f0 + 5.66898 * r2 * f0 * u)
-        : ( 1.27131 * r2 - 0.24814 * r3 - 1.42035 * r2 * u - 0.49525 * r2 * u * u + 0.66148 * r3 * u
-           - 2.30269 * r2 * invE + 0.93939 * r2 * invE * invE + 1.35854 * r2 * invE * u + 0.27065 * r3 * invE
-           + 0.46963 * r * u * u - 1.46504 * r2 * f0 + 1.51046 * r2 * f0 * u);
-    return clamp(v, 0.0, 0.68);
+struct SheenLobe {
+    float3 N, X, Y;  // the lobe's frame: X in the plane of N and the view
+    float a, b;      // the inverse transform's two numbers
+    float albedo;
+};
+
+SheenLobe sheenLobe(EvalMaterial m, float3 wo) {
+    SheenLobe l;
+    // it lies on the coat, where there is one, and follows that layer's normal
+    l.N = normalize(lerp(m.normal, m.coatNormal, saturate(m.coatWeight)));
+    float x = clamp(dot(l.N, wo), 1e-3, 1.0), y = clamp(m.sheenRoughness, 0.01, 1.0);
+    float3 across = wo - l.N * dot(l.N, wo);
+    if (dot(across, across) > 1e-8) {
+        l.X = normalize(across);
+        l.Y = cross(l.N, l.X);
+    } else {
+        buildOnb(l.N, l.X, l.Y);
+    }
+    l.a = max((2.58126 * x + 0.813703 * y) * y / (1.0 + 0.310327 * x * x + 2.60994 * x * y), 1e-4);
+    l.b = sqrt(max(1.0 - x, 0.0)) * (y - 1.0) * y * y * y / (0.0000254053 + 1.71228 * x - 1.71506 * x * y + 1.34174 * y * y);
+    l.albedo = sheenAlbedo(x, y);
+    return l;
 }
 
-// Kulla '17 reciprocal reflection-vs-transmission ratio (MoonRay TransmissionCookTorranceEnergyCompensation.cc:117-140)
-float moonrayTransCompReflectProb(float etaI, float etaT, float r) {
-    float eta = (etaI < etaT) ? (etaT / etaI) : (etaI / etaT);
-    float invEta = 1.0 / max(eta, 1.01);
-    float favg = clamp((eta - 1.0) / (4.08567 + 1.00071 * eta), 0.0, 0.99);
-    float favgInv = clamp(0.997118 + 0.1014 * invEta - 0.965241 * invEta * invEta - 0.130607 * invEta * invEta * invEta, 0.0, 0.99);
-    float dEnter = max(moonrayTransOneMinusEavg(eta, r, false), 1e-4);
-    float dExit  = max(moonrayTransOneMinusEavg(eta, r, true), 1e-4);
-    float y = (dExit / dEnter) * (eta * eta);
-    float t = y * (1.0 - favgInv) / max(1.0 - favg, 1e-4);
-    float factor = max(0.0, t / (1.0 + t));
-    float ratioT = (etaI < etaT) ? ((1.0 - favg) * factor) : ((1.0 - favgInv) * (1.0 - factor));
-    return clamp(1.0 - ratioT, 0.0, 1.0);
+// The lobe itself: a density over directions, so its cosine is in it (f cos = tint x albedo x this)
+float sheenPdf(SheenLobe l, float3 wi) {
+    float3 w = float3(dot(wi, l.X), dot(wi, l.Y), dot(wi, l.N));
+    if (w.z <= 0.0) return 0.0;
+    float3 o = float3(l.a * w.x + l.b * w.z, l.a * w.y, w.z);
+    float k = l.a / max(dot(o, o), 1e-12);
+    return w.z * INV_PI * k * k;
+}
+
+float3 sampleSheen(SheenLobe l, float2 u) {
+    float3 o = sampleCosineHemisphere(u);
+    float3 w = normalize(float3(o.x - o.z * l.b, o.y, o.z * l.a));
+    return normalize(l.X * w.x + l.Y * w.y + l.N * w.z);
+}
+
+// The coat's tint along the view's way through it (OpenPBR 1.1 eq. 77, both ways taken as long as the view's), and what of
+// the light the coat's surface lets in
+float3 coatThrough(EvalMaterial m, float NoVc) {
+    float neta = 1.0 / max(m.coatIor, 1.01);
+    float cosP = sqrt(max(1.0 - neta * neta * max(1.0 - NoVc * NoVc, 0.0), 1e-4));
+    float3 tint = pow(max(m.coatTint, float3(1e-3)), float3(1.0 / cosP));
+    return lerp(float3(1.0), tint * (1.0 - fresnelDielectric(NoVc, 1.0, m.coatIor)), m.coatWeight);
+}
+
+// What the sheen and the coat leave of the light that crosses them once: a glow under them, light that comes through the
+// surface, light that enters skin (Cycles principled_bsdf_emission: sheen on top, then the coat, then the glow)
+float3 layersOver(EvalMaterial m, float3 wo) {
+    float3 t = float3(1.0);
+#if !RT_BSDF_CORE
+    if (BSDF_SHEEN(m)) t *= 1.0 - m.sheenWeight * sheenLobe(m, wo).albedo;
+#endif
+    if (m.coatWeight > 1e-4) t *= coatThrough(m, clamp(abs(dot(m.coatNormal, wo)), 1e-4, 1.0));
+    return t;
 }
 
 // Everything of the Principled BSDF that depends on the material and the view direction only (not on wi): lobe
 // selection weights (with their Fresnel / thin-film evaluation), F0, the multi-scatter terms, the clearcoat's
 // view-side terms and the tangent frame. A shading point evaluates the BSDF for several light samples and then
 // samples it; prepareBsdfView runs once for all of them (evalBsdfV / evalTransmissionBsdfV / sampleBsdfV).
-// The arithmetic is the same as computing these inside every call, in the same order.
+//
+// The layers, top to bottom, as Cycles' Principled and OpenPBR have them: sheen, coat, glow, then the base: metal, and
+// beside it glass (transmission), and what neither is: the specular film over the diffuse, skin or translucent body.
+//
 // Cycles' thin glass (bsdf_microfacet.h bsdf_thin_glass_fresnel / _transmission_roughness; OpenPBR thin-walled):
 // the sheet's two interfaces summed with their internal reflections at the MACRO normal. r = the front interface's
 // Fresnel at cos(theta_i) = NoV (thin film: its iridescent reflectance), t = 1 - r, the back interface the same; the
@@ -1531,24 +1762,28 @@ float thinGlassTransAlpha(float alpha, float ior) {
 struct BsdfViewData {
     bool valid;        // NoV > 1e-5
     float NoV;
+    // each lobe's share of the samples
     float pDiff;
     float pSpec;
     float pCoat;
     float pTrans;
-    float wCoat;       // coatWeight * Fresnel(NoV, coat)
-    float fTransV;     // Fresnel(NoV, 1, ior): transmission's share of the specular pdf (thin-walled: luma(R'))
-    // thin-walled glass (thinGlassFresnel at NoV): the sheet's reflectance R' and transmittance T', and the factor
-    // that lifts the dielectric specular lobe's single-interface reflectance to R' over the transmissive share
+    float pSheen;
+    float glass;       // the transmissive share of the base: (1 - metallic) x transmission
+    bool frontFace;
+    float etaI, etaT;  // the glass's two sides here, the view's first (a liquid in a glass: the liquid's own IOR)
+    float glassComp;   // 1 / glassAlbedo: what rough glass loses between its facets, given back
+    // thin-walled glass (thinGlassFresnel at NoV): the sheet's reflectance R', transmittance T', and the share mirrored
     float3 thinR;
     float3 thinT;
-    float thinReflScale;
+    float thinShare;
+    float thinCompR, thinCompT;
     float3 F0_diel;
-    float3 F0;
-    float E;           // GGX directional albedo at NoV
     float3 msComp;
     float rSpec;       // dielectric specular albedo coupling of the diffuse lobe
+    SheenLobe sheen;   // sheenWeight > 1e-4
+    float underSheen;  // what the sheen leaves for all under it
+    float3 through;    // layersOver: sheen and coat, crossed once
     // clearcoat (coatWeight > 1e-4)
-    float Ec;
     float msC;
     float Ti;
     float cosWoP;
@@ -1568,30 +1803,75 @@ struct BsdfViewData {
     float ay;
 };
 
-BsdfViewData prepareBsdfView(EvalMaterial m, float3 wo) {
+// The mirrored part of what meets the glass at a facet
+float3 glassFresnel(EvalMaterial m, BsdfViewData v, float VoH) {
+    if (v.frontFace && BSDF_THIN_FILM(m))
+        return saturate(evalThinFilmIridescence(VoH, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, 0.0));
+    return float3(fresnelDielectric(VoH, v.etaI, v.etaT));
+}
+
+// `etaI`, `etaT`: the IORs on the view's side of the surface and past it, where it is glass; 0: air and the material's own
+BsdfViewData prepareBsdfView(EvalMaterial m, float3 wo, bool frontFace = true, float etaI = 0.0, float etaT = 0.0) {
     BsdfViewData v = (BsdfViewData)0;
     float3 N = m.normal;
     v.NoV = dot(N, wo);
     v.valid = v.NoV > 1e-5;
     if (!v.valid) return v;
     float NoV = v.NoV;
+    v.frontFace = frontFace;
+    v.etaI = (etaI > 0.0) ? etaI : (frontFace ? 1.0 : m.ior);
+    v.etaT = (etaT > 0.0) ? etaT : (frontFace ? m.ior : 1.0);
     v.Nc = m.coatNormal;
     v.NoVc = clamp(dot(v.Nc, wo), 1e-4, 1.0);
-    computeLobeWeights(m, NoV, v.pDiff, v.pSpec, v.pCoat, v.pTrans);
-    v.wCoat = m.coatWeight * fresnelDielectric(v.NoVc, 1.0, m.coatIor);
-    v.fTransV = fresnelDielectric(NoV, 1.0, m.ior);
-    v.thinReflScale = 1.0;
-    if (m.isThinWalled && BSDF_TRANSMISSION(m)) {
-        thinGlassFresnel(m, NoV, v.thinR, v.thinT);
-        float rL = clamp(luma(v.thinR), 0.0, 0.999);
-        // Cycles: reflection = tw R' + (1 - tw) r (the thin glass closure under the specular layer's 1 - tw)
-        float tw = (1.0 - m.metallic) * m.transmission;
-        v.thinReflScale = 1.0 + tw * (rL / max(v.fTransV, 1e-4) - 1.0);
-        v.fTransV = rL;
+    v.F0_diel = dielectricF0(m);
+    float specScale = dielectricSpecScale(m);
+
+    // -- the layers over the base --
+    v.underSheen = 1.0;
+    float wSheen = 0.0;
+#if !RT_BSDF_CORE
+    if (BSDF_SHEEN(m)) {
+        v.sheen = sheenLobe(m, wo);
+        v.underSheen = 1.0 - m.sheenWeight * v.sheen.albedo;
+        wSheen = m.sheenWeight * v.sheen.albedo * max(luma(m.sheenTint), 0.05);
+    }
+#endif
+    v.through = float3(v.underSheen);
+    if (m.coatWeight > 1e-4) v.through *= coatThrough(m, v.NoVc);
+
+    // -- how often each lobe is sampled --
+    float3 F = BSDF_THIN_FILM(m)
+        ? evalThinFilmIridescence(NoV, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, m.metallic)
+        : lerp(fresnelSchlick(NoV, v.F0_diel) * specScale, fresnelSchlick(NoV, m.baseColor), m.metallic);
+    // No spec samples wasted on a dielectric whose specular lobe is off (specularLevel 0)
+    float fLum = clamp(luma(F), 0.05 * max(specScale, m.metallic), 0.98);
+    float wCoat = v.underSheen * m.coatWeight * fresnelDielectric(v.NoVc, 1.0, m.coatIor);
+    float rem = v.underSheen - wCoat;
+    v.glass = BSDF_TRANSMISSION(m) ? (1.0 - m.metallic) * m.transmission : 0.0;
+    float wTrans = rem * v.glass;
+    float wOpaque = rem * (1.0 - v.glass);
+    float wSpec = wOpaque * lerp(fLum, 1.0, m.metallic);
+    float wDiff = wOpaque * (1.0 - m.metallic) * (1.0 - fLum) * (1.0 - m.sssSuppress);
+    float each = 1.0 / max(wDiff + wSpec + wCoat + wTrans + wSheen, 1e-6);
+    v.pDiff = wDiff * each;
+    v.pSpec = wSpec * each;
+    v.pCoat = wCoat * each;
+    v.pTrans = wTrans * each;
+    v.pSheen = wSheen * each;
+
+    if (v.glass > 0.0) {
+        if (m.isThinWalled) {
+            thinGlassFresnel(m, NoV, v.thinR, v.thinT);
+            v.thinShare = clamp(luma(v.thinR), 0.0, 0.999);
+            v.thinCompR = 1.0 / ggxDirectionalAlbedo(NoV, m.roughness);
+            v.thinCompT = 1.0 / ggxDirectionalAlbedo(NoV, sqrt(thinGlassTransAlpha(m.alpha, m.ior)));
+        } else {
+            v.glassComp = 1.0 / glassAlbedo(NoV, m.roughness, v.etaI, v.etaT);
+        }
     }
     if (m.coatWeight > 1e-4) {
-        v.Ec = ggxDirectionalAlbedo(v.NoVc, m.coatRoughness);
-        v.msC = ggxMultiScatterComp(v.Ec, fresnelSchlickAvg(float3(fresnelDielectric(1.0, 1.0, m.coatIor)))).r;
+        float Ec = ggxDirectionalAlbedo(v.NoVc, m.coatRoughness);
+        v.msC = ggxMultiScatterComp(Ec, m.coatRoughness, fresnelSchlickAvg(float3(fresnelDielectric(1.0, 1.0, m.coatIor)))).r;
         float neta = 1.0 / max(m.coatIor, 1.01);
         v.cosWoP = sqrt(max(1.0 - neta * neta * max(1.0 - v.NoVc * v.NoVc, 0.0), 1e-4));
         v.Ti = 1.0 - fresnelDielectric(v.NoVc, 1.0, m.coatIor);
@@ -1606,14 +1886,12 @@ BsdfViewData prepareBsdfView(EvalMaterial m, float3 wo) {
         }
 #endif
     }
-    v.F0_diel = dielectricF0(m);
-    // M3 dielectric specular tint (energy conserving: the diffuse keeps the untinted coupling rSpec below)
-    v.F0 = lerp(v.F0_diel * saturate(m.specTint), m.baseColor, m.metallic);
-    v.E = ggxDirectionalAlbedo(NoV, m.roughness);
-    // Turquin multi-scatter coupled to F_avg (F0 + (1 - F0)/21) of the lobe evalBsdfV draws (gated dielectric part)
-    float specScale = dielectricSpecScale(m);
-    float3 Favg = lerp(fresnelSchlickAvg(v.F0_diel * saturate(m.specTint)) * specScale, fresnelSchlickAvg(m.baseColor), m.metallic);
-    v.msComp = ggxMultiScatterComp(v.E, Favg);
+    // Multi-scatter coupled to F_avg of the lobe evalBsdfV draws (gated dielectric part, untinted diffuse coupling rSpec);
+    // the metal's with its edge tint (fresnelF82Tint: the tint's own mean is b / 126)
+    float3 metalAvg = fresnelSchlickAvg(m.baseColor)
+        - fresnelSchlick(1.0 / 7.0, m.baseColor) * (float3(1.0) - saturate(m.specTint)) * (1.0 / (126.0 / 7.0 * 0.39657341));
+    float3 Favg = lerp(fresnelSchlickAvg(v.F0_diel * saturate(m.specTint)) * specScale, saturate(metalAvg), m.metallic);
+    v.msComp = ggxMultiScatterComp(ggxDirectionalAlbedo(NoV, m.roughness), m.roughness, Favg);
     v.rSpec = BSDF_THIN_FILM(m)
         ? clamp(luma(evalThinFilmIridescence(NoV, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, 0.0)), 0.0, 0.99)
         : dielectricSpecReflectance(NoV, m.roughness, v.F0_diel.r, specScale);
@@ -1644,13 +1922,22 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     float3 N = m.normal;
     float NoV = v.NoV;
     float NoL = dot(N, wi);
-    if (!v.valid || NoL <= 1e-5) return res;
+    // (a light under the horizon of the base's bumps can still stand over its smooth coat's)
+    if (!v.valid || (NoL <= 1e-5 && m.coatWeight <= 1e-4 && !BSDF_SHEEN(m))) return res;
 
     float3 H = normalize(wo + wi);
     float NoH = max(dot(N, H), 0.0);
     float VoH = max(dot(wo, H), 0.0);
 
     float pDiff = v.pDiff, pSpec = v.pSpec, pCoat = v.pCoat, pTrans = v.pTrans;
+#if !RT_BSDF_CORE
+    float pdfSheen = 0.0;
+    float3 sheen = float3(0.0);
+    if (BSDF_SHEEN(m)) {
+        pdfSheen = v.pSheen * sheenPdf(v.sheen, wi);
+        sheen = m.sheenTint * (m.sheenWeight * v.sheen.albedo * sheenPdf(v.sheen, wi));
+    }
+#endif
 
     // Clearcoat layer (DreamWorks MoonRay BsdfUnderClearcoat: refracted Beer-Lambert absorption
     // + infinite internal multi-bounce geometric series Ti * ct * Ft / (1 - ct * Fr * albedo))
@@ -1678,7 +1965,7 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
             Gc = (NoLc > 1e-5) ? ggxG2(NoVc, NoLc, m.coatAlpha) : 0.0;
             G1c = ggxG1(NoVc, m.coatAlpha);
         }
-        res.specular += float3(Fc * Dc * Gc * v.msC / max(4.0 * NoVc * max(NoLc, 1e-5), 1e-6));
+        res.specular += float3(v.underSheen * Fc * Dc * Gc * v.msC / max(4.0 * NoVc, 1e-6));
 
         float neta = 1.0 / max(m.coatIor, 1.01);
         float NoLcC = clamp(NoLc, 0.0, 1.0);
@@ -1699,15 +1986,23 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
         float3 darken = FtExit / max(float3(1.0) - ct * FrExit * underAlb, float3(0.05));
         float3 coatSeries = Ti * ct * lerp(float3(1.0), darken, m.coatDarkening);
         coatUnderAtten = lerp(float3(1.0), coatSeries, m.coatWeight);
-        pdfCoat = (G1c * Dc) / max(4.0 * NoVc, 1e-6);
+        pdfCoat = (NoLc > 1e-5) ? (G1c * Dc) / max(4.0 * NoVc, 1e-6) : 0.0;
     }
+    res.pdf = pCoat * pdfCoat;
+#if !RT_BSDF_CORE
+    res.pdf += pdfSheen;
+    res.diffuse = sheen;
+#endif
+    if (NoL <= 1e-5) return res;
+    coatUnderAtten *= v.underSheen;
 
     // Main specular GGX (anisotropic when m.anisotropy > 1e-3, isotropic fast path otherwise) with multi-scatter compensation
-    float3 F0 = v.F0;
     // M3: dielectric part tinted by specTint, conductor part F82-tinted (both = Schlick(F0) when untinted)
+    // (beside the glass, whose own mirror follows)
     float3 F = BSDF_THIN_FILM(m)
-        ? evalThinFilmIridescence(VoH, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, m.metallic)
-        : lerp(fresnelSchlick(VoH, v.F0_diel * saturate(m.specTint)) * dielectricSpecScale(m), fresnelF82Tint(VoH, m.baseColor, m.specTint), m.metallic);
+        ? evalThinFilmIridescence(VoH, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, m.metallic) * (1.0 - v.glass)
+        : lerp(fresnelSchlick(VoH, v.F0_diel * saturate(m.specTint)) * (dielectricSpecScale(m) * (1.0 - m.transmission)),
+               fresnelF82Tint(VoH, m.baseColor, m.specTint), m.metallic);
     float D, G, G1_v;
 #if RT_ENABLE_EXT_BSDF
     if (m.anisotropy > 1e-3) {
@@ -1726,11 +2021,15 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
         G = ggxG2(NoV, NoL, m.alpha);
         G1_v = ggxG1(NoV, m.alpha);
     }
-    float3 msComp = v.msComp;
-
-    float3 specLobe = (F * D * G * msComp) / max(4.0 * NoV * NoL, 1e-6);
-    if (m.isThinWalled) specLobe *= v.thinReflScale;  // a thin sheet reflects R' (both interfaces), Cycles thin glass
-    res.specular += coatUnderAtten * specLobe;
+    F *= v.msComp;
+    float glassShare = 0.0;  // of the samples sent to the glass, those mirrored at this facet
+    if (v.glass > 0.0) {
+        float3 Fg = m.isThinWalled ? v.thinR * v.thinCompR : glassFresnel(m, v, VoH) * v.glassComp;
+        glassShare = m.isThinWalled ? v.thinShare : saturate(luma(glassFresnel(m, v, VoH)));
+        F += v.glass * saturate(m.specTint) * Fg;
+    }
+    float pdfSpec = (G1_v * D) / max(4.0 * NoV, 1e-6);
+    res.specular += coatUnderAtten * F * (D * G / max(4.0 * NoV, 1e-6));
 
     // Diffuse lobe: OpenPBR EON rough diffuse + exact dielectric specular albedo coupling -> White Furnace = 1.000
     float rSpec = v.rSpec;
@@ -1740,25 +2039,7 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     // Lambert). Feeding m.roughness made every rough dielectric (roughness 0.9 walls) an Oren-Nayar surface, 12-15 %
     // darker than Cycles' Lambert.
     float3 diffBrdf = evalEonDiffuse(m.baseColor, m.diffuseRoughness, NoV, NoL, dot(wo, wi));
-    res.diffuse = coatUnderAtten * kD * diffBrdf;
-
-    // DreamWorks MoonRay FabricVelvetBsdfLobe (BsdfFabricVelvet.cc:68-86, MOONSHINE-921):
-    // Grazing microfiber sheen with extra cosThetaWi shadow-terminator softening for silky wool, linen & cloth
-    if (BSDF_SHEEN(m) && m.metallic < 0.99) {
-        float sr = clamp(m.sheenRoughness, 0.05, 1.0);
-        float invR = 1.0 / sr;
-        float sin2H = max(0.0, 1.0 - NoH * NoH);
-        float Dsheen = (2.0 + invR) * pow(sin2H, 0.5 * invR) / TWO_PI;
-        float Gsheen = 1.0 / max(4.0 * (NoL + NoV - NoL * NoV), 1e-4);
-        // Directional albedo approximation for grazing microfiber attenuation of underlying base layer
-        float eSheen = saturate(0.18 + 0.62 * pow(1.0 - max(NoV, NoL), 2.5) * (1.0 - 0.35 * sr));
-        float sheenAtten = 1.0 - m.sheenWeight * eSheen;
-        res.diffuse *= sheenAtten;
-        res.specular *= sheenAtten;
-        // MoonRay MOONSHINE-921 terminator softening factor (smooths grazing rim into soft velvet falloff)
-        float velvetTerm = lerp(1.0, NoL, 0.45);
-        res.diffuse += coatUnderAtten * (1.0 - m.metallic) * m.sheenWeight * m.sheenTint * Dsheen * Gsheen * velvetTerm * 0.42;
-    }
+    res.diffuse += coatUnderAtten * kD * diffBrdf * NoL;
 
     // DreamWorks MoonRay Shadow Terminator Smoothing (diffuse shadow bands only; never darken grazing mirror specular!)
     // It answers a traced shadow ray's self-hit on a coarse mesh. Luna Raster traces none (its shadow maps are biased
@@ -1775,9 +2056,8 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     float pdfDiff = (m.diffuseRoughness > 1e-4)
         ? pdfEon(float3(dot(wo, v.T), dot(wo, v.B), NoV), float3(dot(wi, v.T), dot(wi, v.B), NoL), m.diffuseRoughness)
         : NoL * INV_PI;
-    float pdfSpec = (G1_v * D) / max(4.0 * NoV, 1e-6);
     float pDiffRefl = BSDF_TRANSLUCENT(m) ? pDiff * (1.0 - m.translucency) : pDiff;  // sampleBsdfV's diffuse split
-    res.pdf = pDiffRefl * pdfDiff + (pSpec + pTrans * v.fTransV) * pdfSpec + pCoat * pdfCoat;
+    res.pdf += pDiffRefl * pdfDiff + (pSpec + pTrans * glassShare) * pdfSpec;
     return res;
 }
 
@@ -1790,8 +2070,8 @@ BsdfEval evalTranslucentV(EvalMaterial m, BsdfViewData v, float3 wi) {
     res.pdf = 0.0;
     float NoLt = -dot(m.normal, wi);
     if (!BSDF_TRANSLUCENT(m) || !v.valid || NoLt <= 1e-5) return res;
-    float kT = (1.0 - m.metallic) * (1.0 - m.transmission) * (1.0 - m.sssSuppress) * m.translucency;
-    res.diffuse = m.translucentColor * (kT * INV_PI);
+    float kT = (1.0 - m.metallic) * (1.0 - m.transmission) * (1.0 - m.sssSuppress) * (1.0 - v.rSpec) * m.translucency;
+    res.diffuse = v.through * m.translucentColor * (kT * NoLt * INV_PI);
     res.pdf = v.pDiff * m.translucency * NoLt * INV_PI;
     return res;
 }
@@ -1805,7 +2085,7 @@ BsdfEval evalBsdf(EvalMaterial m, float3 wo, float3 wi) {
 
 // Walter et al. (2007) Microfacet GGX Transmission BSDF evaluation + PDF for opposite-hemisphere NEE & MIS
 // Enables unbiased caustic convergence through rough frosted glass and filter_glossy-regularized windows/bottles.
-BsdfEval evalGlassTransmissionV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi, bool frontFace) {
+BsdfEval evalGlassTransmissionV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     BsdfEval res;
     res.diffuse = float3(0.0);
     res.specular = float3(0.0);
@@ -1813,12 +2093,8 @@ BsdfEval evalGlassTransmissionV(EvalMaterial m, BsdfViewData v, float3 wo, float
     float3 N = m.normal;
     float NoV = v.NoV;
     float NoL_t = -dot(N, wi);
-    if (!v.valid || NoL_t <= 1e-5) return res;
-
-    float pTrans = v.pTrans;
-    float wCoat = v.wCoat;
-    float wTrans = (1.0 - wCoat) * (1.0 - m.metallic) * m.transmission;
-    if (pTrans <= 1e-5 || wTrans <= 1e-5) return res;
+    if (!v.valid || NoL_t <= 1e-5 || v.glass <= 1e-5 || v.pTrans <= 1e-5) return res;
+    float3 under = v.through * v.glass;
 
     if (m.isThinWalled) {
         // Cycles bsdf_thin_glass_transmission_eval: GGX reflection of the mirrored direction at thinGlassTransAlpha,
@@ -1827,18 +2103,13 @@ BsdfEval evalGlassTransmissionV(EvalMaterial m, BsdfViewData v, float3 wo, float
         float3 H = normalize(wo + wiRefl);
         float NoH = max(dot(N, H), 0.0);
         float aT = thinGlassTransAlpha(m.alpha, m.ior);
-        float D = ggxD(NoH, aT);
-        float G2 = ggxG2(NoV, NoL_t, aT);
-        float G1 = ggxG1(NoV, aT);
-        float pT = 1.0 - v.fTransV;
-        // Wave 18: uncapped, as the sampled weight below (sampleBsdfV) is: see the solid lobe's note
-        res.specular = v.thinT * (wTrans * ((D * G2) / max(4.0 * NoV * NoL_t, 1e-6)));
-        res.pdf = pTrans * pT * (G1 * D) / max(4.0 * NoV, 1e-6);
+        float D = ggxD(NoH, aT) / max(4.0 * NoV, 1e-6);
+        res.specular = under * v.thinT * (v.thinCompT * D * ggxG2(NoV, NoL_t, aT));
+        res.pdf = v.pTrans * (1.0 - v.thinShare) * D * ggxG1(NoV, aT);
         return res;
     }
 
-    float etaI = frontFace ? 1.0 : m.ior;
-    float etaT = frontFace ? m.ior : 1.0;
+    float etaI = v.etaI, etaT = v.etaT;
     float3 Ht = -(etaI * wo + etaT * wi);
     float hLen = length(Ht);
     if (hLen < 1e-5) return res;
@@ -1849,50 +2120,41 @@ BsdfEval evalGlassTransmissionV(EvalMaterial m, BsdfViewData v, float3 wo, float
     float LoH = dot(wi, Ht);
     if (NoH <= 1e-5 || VoH <= 1e-5 || LoH >= -1e-5) return res;
 
-    float F = fresnelDielectric(VoH, etaI, etaT);
-    float D = ggxD(NoH, m.alpha);
-    float G2 = ggxG2(NoV, NoL_t, m.alpha);
-    float G1 = ggxG1(NoV, m.alpha);
+    float3 F = glassFresnel(m, v, VoH);
     float denom = etaI * VoH + etaT * LoH;
-    float denom2 = max(denom * denom, 1e-6);
-    float dwh_dwi = (etaT * etaT * abs(LoH)) / denom2;
-    float pMs = moonrayTransEnergyLoss(max(m.ior, 1.05), NoV, m.roughness, !frontFace);
+    // the facet's density as one of directions past it
+    float D = ggxD(NoH, m.alpha) * VoH / max(NoV, 1e-5) * (etaT * etaT * abs(LoH)) / max(denom * denom, 1e-6);
     float3 tint = any(m.sigmaA > 0.0) ? float3(1.0) : sqrt(max(m.baseColor, float3(1e-4)));  // M3: absorbing = Beer-Lambert
-    float fVal = (abs(VoH) * abs(LoH) / max(NoV * NoL_t, 1e-5)) * (etaT * etaT * (1.0 - F) * D * G2) / denom2;
-    // Wave 18 (pool caustics FAULT-LOG #3): no cap on the BTDF. A light reached through smooth water / glass that
-    // filter_glossy widened to roughness 0.25 (alpha 0.0625) peaks at f ~ 700 (a ray leaving water near the normal:
-    // D ~ 81 over (etaI VoH + etaT LoH)^2 ~ 0.11), and the old min(f, 50) cut 30-60 % of the lobe's integral, but
-    // only on this NEE side: sampleBsdfV's refraction weight ((1 - F) G2 / G1) never was capped, so the MIS pair
-    // disagreed and the sun (NEE takes nearly all of its MIS weight) reached the floor under water at ~0.5x Cycles.
-    // Fireflies are the shot's light clamps' job (clampLightSum), as in Cycles.
-    res.specular = tint * (wTrans * fVal);
-    res.pdf = pTrans * (1.0 - pMs) * (1.0 - F) * (G1 * VoH * D / max(NoV, 1e-5)) * dwh_dwi;
+    // Wave 18 (pool caustics FAULT-LOG #3): no cap on the BTDF: fireflies are the shot's light clamps' job
+    // (clampLightSum), as in Cycles.
+    res.specular = under * tint * (float3(1.0) - F) * (v.glassComp * D * ggxG2(NoV, NoL_t, m.alpha));
+    res.pdf = v.pTrans * (1.0 - saturate(luma(F))) * D * ggxG1(NoV, m.alpha);
     return res;
 }
 
 // The far side's BSDF (opposite-hemisphere NEE and MIS): the Translucent BSDF's lobe, plus rough glass transmission
-BsdfEval evalTransmissionBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi, bool frontFace) {
+BsdfEval evalTransmissionBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     BsdfEval res = evalTranslucentV(m, v, wi);
     if (m.transmission <= 1e-4 || m.roughness < 0.08) return res;
-    BsdfEval glass = evalGlassTransmissionV(m, v, wo, wi, frontFace);
+    BsdfEval glass = evalGlassTransmissionV(m, v, wo, wi);
     glass.diffuse += res.diffuse;
     glass.pdf += res.pdf;
     return glass;
 }
 
-BsdfEval evalTransmissionBsdf(EvalMaterial m, float3 wo, float3 wi, bool frontFace) {
-    if ((m.transmission <= 1e-4 || m.roughness < 0.08) && !BSDF_TRANSLUCENT(m)) {
-        BsdfEval res;
-        res.diffuse = float3(0.0);
-        res.specular = float3(0.0);
-        res.pdf = 0.0;
-        return res;
-    }
-    return evalTransmissionBsdfV(m, prepareBsdfView(m, wo), wo, wi, frontFace);
+// The direction a lobe picked, weighed with every lobe that could have sent it (one-sample MIS)
+bool finishSample(inout BsdfSample s, BsdfEval ev, float3 wi) {
+    if (!(ev.pdf > 1e-6)) return false;
+    s.wi = wi;
+    s.pdf = ev.pdf;
+    float3 f = ev.diffuse + ev.specular;
+    s.weight = f / ev.pdf;
+    s.diffFrac = ev.diffuse / max(f, float3(1e-7));
+    return true;
 }
 
 // Sample Principled BSDF (supports diffuse, metallic, dielectric spec, anisotropic GGX, clearcoat, glass, hair)
-BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0), float etaI_override = 0.0, float etaT_override = 0.0) {
+BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0)) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return sampleHairBsdf(m, wo, rng);
 #endif
@@ -1903,6 +2165,7 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
     s.weight = float3(0.0);
     s.pdf = 0.0;
     s.isSpecular = false;
+    s.isGlossy = false;
     s.isTransmission = false;
     s.diffFrac = float3(0.0);
     s.noDgBudget = false;
@@ -1922,143 +2185,59 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
     float uSelect = (uSelQmc >= 0.0) ? uSelQmc : rand01(rng);
     float2 u = (uDirQmc.x >= 0.0) ? uDirQmc : rand02(rng);
 
-    // 1. Transmission / Glass lobe (solid dielectric + thin-walled sheet + thin-film soap-bubble iridescence)
+    // 1. Glass (solid, or a thin-walled sheet): mirrored or let through at the facet the view sees
     if (uSelect < pTrans && BSDF_TRANSMISSION(m)) {
-        // Wave 12 variance: the glass events (multi-scatter pick, Fresnel reflect / refract) take the rest of the
-        // lobe-selection number, remapped to [0, 1) (Cycles reuses its lobe-pick random the same way) instead of fresh
-        // white noise: with the caller's Owen-scrambled Sobol dimension the reflect / refract split is stratified
-        // across a pixel's samples, the main source of the salt-and-pepper noise inside smooth glass.
+        // Wave 12 variance: mirrored or through is the rest of the lobe-selection number, remapped to [0, 1) (Cycles
+        // reuses its lobe-pick random the same way) instead of fresh white noise: with the caller's Owen-scrambled Sobol
+        // dimension the split is stratified across a pixel's samples, the main source of the salt-and-pepper noise
+        // inside smooth glass.
         float uEvt = (uSelQmc >= 0.0) ? min(uSelect / max(pTrans, 1e-6), 0.99999994) : rand01(rng);
-        if (m.isThinWalled) {
-            // Cycles thin glass (bsdf_thin_glass_setup): reflect with the sheet's reflectance R' on the GGX lobe of
-            // the material's alpha, else transmit with T' on the GGX lobe of thinGlassTransAlpha mirrored through
-            // the sheet (no Snell bending; the base colour by Beer-Lambert along the refracted path). The pick uses
-            // the macro (NoV) Fresnel, as Cycles weights its two closures.
-            float pR = clamp(v.fTransV, 0.0, 0.999);
-            if (uEvt < pR) {
-                float3 hLocal = sampleGgxVndf(woLocal, m.alpha, u);
-                float3 H = normalize(T * hLocal.x + B * hLocal.y + N * hLocal.z);
-                float3 wi = reflect(-wo, H);
-                float NoL = dot(N, wi);
-                if (NoL <= 1e-5) return s;
-                float G2 = ggxG2(NoV, NoL, m.alpha);
-                float G1 = ggxG1(NoV, m.alpha);
-                s.wi = wi;
-                s.weight = (v.thinR / max(pR, 1e-4)) * min(G2 / max(G1, 1e-6), 2.5);
-                s.pdf = max(pTrans * pR * (G1 * ggxD(max(dot(N, H), 0.0), m.alpha)) / max(4.0 * NoV, 1e-6), 1e-6);
-                s.isSpecular = m.roughness < 0.25;
-                s.isTransmission = false;
-                return s;
-            } else {
-                // Mirror microfacet reflection across macro-normal N -> exact -wo for smooth sheet, GGX blur for frosted sheet!
-                float aT = thinGlassTransAlpha(m.alpha, m.ior);
-                float3 hLocal = sampleGgxVndf(woLocal, aT, u);
-                float3 H = normalize(T * hLocal.x + B * hLocal.y + N * hLocal.z);
-                float3 rVec = reflect(-wo, H);
-                float3 wi = normalize(rVec - 2.0 * dot(rVec, N) * N);
-                float NoL = -dot(N, wi);
-                // Wave 14: a microfacet that mirrors the ray back onto the viewer's side is no transmission: the
-                // sample ends (Cycles bsdf_microfacet_ggx_sample returns LABEL_NONE). It used to be sent straight
-                // through (wi = -wo) at the full T' weight: light the sheet's lobe never scatters there, added on top.
-                // A smooth sheet (aT ~1e-4) never gets here.
-                if (NoL <= 1e-5) return s;
-                float G2 = ggxG2(NoV, NoL, aT);
-                float G1 = ggxG1(NoV, aT);
-                float pT = 1.0 - pR;
-                s.wi = wi;
-                s.weight = (v.thinT / max(pT, 1e-4)) * min(G2 / max(G1, 1e-6), 2.5);
-                s.pdf = (m.roughness >= 0.08)
-                    ? max(pTrans * pT * (G1 * ggxD(max(dot(N, H), 0.0), aT)) / max(4.0 * NoV, 1e-6), 1e-6)
-                    : 1.0;
-                s.isSpecular = m.roughness < 0.25;
-                s.isTransmission = true;
-                return s;
-            }
+        // (a sheet's split goes by the view's angle, not the facet's, as Cycles weighs its two closures)
+        bool mirrored = m.isThinWalled && uEvt < v.thinShare;
+        // a sheet scatters what it lets through by a sharper lobe than it mirrors with
+        float a = (m.isThinWalled && !mirrored) ? thinGlassTransAlpha(m.alpha, m.ior) : m.alpha;
+        float3 hLocal = sampleGgxVndf(woLocal, a, u);
+        float3 H = normalize(T * hLocal.x + B * hLocal.y + N * hLocal.z);
+        float VoH = max(dot(wo, H), 1e-5);
+        float3 F = m.isThinWalled ? float3(0.0) : glassFresnel(m, v, VoH);
+        float share = saturate(luma(F));
+        if (!m.isThinWalled) mirrored = uEvt < share;
+        s.isSpecular = m.roughness < 0.25;
+        if (mirrored) {
+            float3 wi = reflect(-wo, H);
+            if (dot(wi, m.geomNormal) <= 0.0 || dot(N, wi) <= 1e-5) return s;
+            s.isGlossy = true;
+            finishSample(s, evalBsdfV(m, v, wo, wi), wi);
+            return s;
         }
-
-        float etaI = (etaI_override > 0.0) ? etaI_override : (frontFace ? 1.0 : m.ior);
-        float etaT = (etaT_override > 0.0) ? etaT_override : (frontFace ? m.ior : 1.0);
-        float eta = etaI / etaT;
+        s.isTransmission = true;
+        float3 wi;
+        if (m.isThinWalled) {
+            // the mirror of the mirrored direction: straight on through a smooth sheet, blurred by a frosted one
+            float3 r = reflect(-wo, H);
+            wi = normalize(r - 2.0 * dot(r, N) * N);
+        } else {
+            wi = refract(-wo, H, v.etaI / v.etaT);
+            if (dot(wi, wi) < 0.25) return s;
+            wi = normalize(wi);
+        }
+        float NoL = -dot(N, wi);
+        if (NoL <= 1e-5) return s;
+        if (m.roughness >= 0.08) {
+            finishSample(s, evalTransmissionBsdfV(m, v, wo, wi), wi);
+            return s;
+        }
+        // smooth: no light sample finds this direction, so the pdf only says "sharp"
+        s.wi = wi;
+        s.pdf = 1.0;
         // Exact Cycles 4.x Principled v2 solid dielectric transmission tint: sqrt(baseColor) per interface
         // so entering + exiting a solid applies baseColor^1 exactly (matching Cycles to 4 decimal places!).
         // M3: an absorbing solid (sigmaA > 0) tints by Beer-Lambert along the path inside instead (wavefront.slang)
         float3 tint = any(m.sigmaA > 0.0) ? float3(1.0) : sqrt(max(m.baseColor, float3(1e-4)));
-
-        // MoonRay Kulla '17 / Kelemen '01 multi-scatter compensation for rough frosted glass / ice / jade
-        float pMs = moonrayTransEnergyLoss(max(m.ior, 1.05), NoV, m.roughness, !frontFace);
-        bool msPick = false;
-        if (pMs > 0.005) {
-            // one uniform, two nested choices: [0, pMs) = the multi-scatter lobe, the rest the single-scatter one
-            msPick = (uEvt < pMs);
-            uEvt = msPick ? min(uEvt / pMs, 0.99999994) : min((uEvt - pMs) / max(1.0 - pMs, 1e-6), 0.99999994);
-        }
-        if (msPick) {
-            float pReflMs = moonrayTransCompReflectProb(etaI, etaT, m.roughness);
-            float3 wiLocal = sampleCosineHemisphere(u);
-            if (uEvt < pReflMs) {
-                float3 wi = normalize(T * wiLocal.x + B * wiLocal.y + N * wiLocal.z);
-                s.wi = wi;
-                s.weight = frontFace ? float3(1.0) : tint;
-                s.pdf = max(pTrans * pMs * pReflMs * (wiLocal.z * INV_PI), 1e-6);
-                s.isSpecular = false;
-                s.isTransmission = false;
-                return s;
-            } else {
-                float3 wi = normalize(T * wiLocal.x + B * wiLocal.y - N * wiLocal.z);
-                s.wi = wi;
-                s.weight = tint;
-                s.pdf = 1.0;
-                s.isSpecular = false;
-                s.isTransmission = true;
-                return s;
-            }
-        }
-        float ssInvProb = 1.0 / max(1.0 - pMs, 0.25);
-
-        float3 hLocal = sampleGgxVndf(woLocal, m.alpha, u);
-        float3 H = normalize(T * hLocal.x + B * hLocal.y + N * hLocal.z);
-        float VoH = max(dot(wo, H), 1e-5);
-        float3 F_rgb = (frontFace && BSDF_THIN_FILM(m))
-            ? evalThinFilmIridescence(VoH, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, 0.0)
-            : float3(fresnelDielectric(VoH, etaI, etaT));
-        float F = clamp(luma(F_rgb), 0.0, 1.0);
-
-        float uRefl = uEvt;
-        if (uRefl < F) {
-            // Dielectric reflection
-            float3 wi = reflect(-wo, H);
-            float NoL = dot(N, wi);
-            if (NoL <= 1e-5) return s;
-            float G2 = ggxG2(NoV, NoL, m.alpha);
-            float G1 = ggxG1(NoV, m.alpha);
-            s.wi = wi;
-            s.weight = (F_rgb / max(F, 1e-4)) * min((G2 / max(G1, 1e-6)) * ssInvProb, 2.5);
-            s.pdf = max(pTrans * (1.0 - pMs) * F * (G1 * ggxD(max(dot(N, H), 0.0), m.alpha)) / max(4.0 * NoV, 1e-6), 1e-6);
-            s.isSpecular = m.roughness < 0.25;
-            s.isTransmission = false;
-            return s;
-        } else {
-            // Dielectric refraction (Snell's law)
-            float3 wi = refract(-wo, H, eta);
-            float NoL = -dot(N, wi);
-            if (length(wi) < 0.5 || NoL <= 1e-5) return s;
-            wi = normalize(wi);
-            float G2 = ggxG2(NoV, NoL, m.alpha);
-            float G1 = ggxG1(NoV, m.alpha);
-            s.wi = wi;
-            s.weight = tint * ((float3(1.0) - F_rgb) / max(1.0 - F, 1e-4)) * min((G2 / max(G1, 1e-6)) * ssInvProb, 2.5);
-            if (m.roughness >= 0.08) {
-                float LoH = dot(wi, H);
-                float denom = etaI * VoH + etaT * LoH;
-                float dwh_dwi = (etaT * etaT * abs(LoH)) / max(denom * denom, 1e-6);
-                s.pdf = max(pTrans * (1.0 - pMs) * (1.0 - F) * (G1 * VoH * ggxD(max(dot(N, H), 0.0), m.alpha) / max(NoV, 1e-5)) * dwh_dwi, 1e-6);
-            } else {
-                s.pdf = 1.0; // delta-like for smooth glass MIS handling
-            }
-            s.isSpecular = m.roughness < 0.25;
-            s.isTransmission = true;
-            return s;
-        }
+        float3 let = m.isThinWalled ? v.thinT * (v.thinCompT / max(1.0 - v.thinShare, 1e-4))
+                                    : tint * (float3(1.0) - F) * (v.glassComp / max(1.0 - share, 1e-4));
+        s.weight = v.through * let * (v.glass / pTrans * ggxG2(NoV, NoL, a) / max(ggxG1(NoV, a), 1e-6));
+        return s;
     }
 
     // 2. Clearcoat lobe
@@ -2090,15 +2269,9 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
         // Below the geometric surface: reject (pdf 0). Bending wi up to the horizon without its pdf biased
         // grazing samples toward distant lit walls.
         if (dot(wi, m.geomNormal) <= 0.0) return s;
-        float NoL = dot(N, wi);
-        if (NoL <= 1e-5) return s;
-        BsdfEval ev = evalBsdfV(m, v, wo, wi);
-        if (ev.pdf <= 1e-6) return s;
-        s.wi = wi;
-        s.weight = (ev.diffuse + ev.specular) * NoL / ev.pdf;
-        s.pdf = ev.pdf;
         s.isSpecular = m.coatRoughness < 0.25;
-        s.diffFrac = ev.diffuse / max(ev.diffuse + ev.specular, float3(1e-7));
+        s.isGlossy = true;
+        finishSample(s, evalBsdfV(m, v, wo, wi), wi);
         return s;
     }
 
@@ -2119,37 +2292,33 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
         // Below the geometric surface: reject (pdf 0). Bending wi up to the horizon without its pdf biased
         // grazing samples toward distant lit walls.
         if (dot(wi, m.geomNormal) <= 0.0) return s;
-        float NoL = dot(N, wi);
-        if (NoL <= 1e-5) return s;
-        BsdfEval ev = evalBsdfV(m, v, wo, wi);
-        if (ev.pdf <= 1e-6) return s;
-        s.wi = wi;
-        s.weight = (ev.diffuse + ev.specular) * NoL / ev.pdf;
-        s.pdf = ev.pdf;
+        if (dot(N, wi) <= 1e-5) return s;
+        s.isGlossy = true;
         s.isSpecular = (m.roughness < 0.25) || (m.metallic > 0.5 && m.roughness < 0.55);
-        s.diffFrac = ev.diffuse / max(ev.diffuse + ev.specular, float3(1e-7));
+        finishSample(s, evalBsdfV(m, v, wo, wi), wi);
+        return s;
+    }
+
+    // 3b. Sheen
+    if (BSDF_SHEEN(m) && uSelect < pTrans + pCoat + pSpec + v.pSheen) {
+        float3 wi = sampleSheen(v.sheen, u);
+        if (dot(wi, m.geomNormal) <= 0.0) return s;
+        finishSample(s, evalBsdfV(m, v, wo, wi), wi);
         return s;
     }
 
     // 4b. Translucent BSDF: its share of the diffuse pick, cosine-sampled on the far side (Cycles bsdf_translucent_sample).
     // The rest of the lobe-selection number picks it, remapped as the glass events do, so the direction keeps u.
     if (BSDF_TRANSLUCENT(m)) {
-        float accDiff = pTrans + pCoat + pSpec;
+        float accDiff = pTrans + pCoat + pSpec + v.pSheen;
         float uDiff = saturate((uSelect - accDiff) / max(pDiff, 1e-6));
         if (uDiff < m.translucency) {
             float3 wl = sampleCosineHemisphere(u);
             float3 wiT = normalize(T * wl.x + B * wl.y - N * wl.z);
             // leaves through the geometric back side (a translucent sample above Ng is no transmission: none)
             if (dot(wiT, m.geomNormal) >= 0.0 || wl.z <= 1e-5) return s;
-            BsdfEval et = evalTranslucentV(m, v, wiT);
-            if (et.pdf <= 1e-6) return s;
-            s.wi = wiT;
-            s.weight = et.diffuse * wl.z / et.pdf;
-            s.pdf = et.pdf;
-            s.isSpecular = false;
-            s.isTransmission = false;
             s.isDiffuseTrans = true;
-            s.diffFrac = float3(1.0);
+            finishSample(s, evalTransmissionBsdfV(m, v, wo, wiT), wiT);
             return s;
         }
     }
@@ -2160,21 +2329,14 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, bool frontFace
     // Below the geometric surface: reject (pdf 0), as the specular and coat lobes do. A bumped N's cosine
     // hemisphere dips under Ng; those samples would leave through a single-sided wall into the sky behind it.
     if (dot(wi, m.geomNormal) <= 0.0) return s;
-    float NoL = dot(N, wi);
-    if (NoL <= 1e-5) return s;
-    BsdfEval ev = evalBsdfV(m, v, wo, wi);
-    if (ev.pdf <= 1e-6) return s;
-    s.wi = wi;
-    s.weight = (ev.diffuse + ev.specular) * NoL / ev.pdf;
-    s.pdf = ev.pdf;
-    s.isSpecular = false;
-    s.diffFrac = ev.diffuse / max(ev.diffuse + ev.specular, float3(1e-7));
+    if (dot(N, wi) <= 1e-5) return s;
+    finishSample(s, evalBsdfV(m, v, wo, wi), wi);
     return s;
 }
 
-BsdfSample sampleBsdf(EvalMaterial m, float3 wo, bool frontFace, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0), float etaI_override = 0.0, float etaT_override = 0.0) {
+BsdfSample sampleBsdf(EvalMaterial m, float3 wo, bool frontFace, inout uint rng) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return sampleHairBsdf(m, wo, rng);
 #endif
-    return sampleBsdfV(m, prepareBsdfView(m, wo), wo, frontFace, rng, uSelQmc, uDirQmc, etaI_override, etaT_override);
+    return sampleBsdfV(m, prepareBsdfView(m, wo, frontFace), wo, rng);
 }

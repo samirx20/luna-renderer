@@ -1,9 +1,8 @@
 // Line Style post pass (line_gpu.rs): the viewport's comic / anime outlines, drawn over Luna Raster's own targets
 // (colour, depth-out, pick) after its render pass, once a frame, only while the shot's Line Style is on.
 //
-// The SAME method as line_style.rs (Luna finals) and apps/3d/core/src/line_style_pass.h (Cycles finals); its rule and
-// constants are written out in line_style.rs's header, and line_gpu.rs's test draws line_style_scene.txt through this
-// shader and holds it to that mask. Two dispatches:
+// The SAME method as line_style.rs (finals); its rule and
+// constants are written out in line_style.rs's header. Two dispatches:
 //   csLineEdges:     each pixel against its 4 neighbours (silhouette on the nearer side, object border, material
 //                    border, crease); an edge pixel writes its dab's half-width (px, tapered by depth) to gLineEdge,
 //                    every other pixel 0;

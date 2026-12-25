@@ -107,9 +107,13 @@ pub fn changed_runs<T: bytemuck::Pod>(held: &[T], data: &[T]) -> Vec<(usize, usi
     runs
 }
 
+/// The most a table's change is copied behind the frame that is drawn (its staging memory lives until the copy is done).
+const QUEUED_MOST: usize = 8 << 20;
+
 /// Brings a storage buffer to `data`: only what differs from `held` (what it holds now) is written, a table that has
 /// outgrown it gets a new one with some room (scene_geometry.rs room_for; the exact size on a full card). Whether the
-/// buffer is another one. The caller has waited for whatever may read it.
+/// buffer is another one. A little (a slider's step, a lamp dragged) is written behind the frame that is drawn, and nobody
+/// waits; else what may read the buffer is waited for here.
 pub fn put_table<T: bytemuck::Pod>(
     ctx: &VkContext,
     buf: &mut Option<GpuBuffer>,
@@ -121,6 +125,7 @@ pub fn put_table<T: bytemuck::Pod>(
     let new = !buf.as_ref().is_some_and(|b| b.size >= need);
     if new {
         if let Some(old) = buf.take() {
+            ctx.wait_in_flight()?;
             old.destroy(ctx);
         }
         held.clear();
@@ -136,8 +141,8 @@ pub fn put_table<T: bytemuck::Pod>(
         .collect();
     // unknown until the write is done
     held.clear();
-    if let Some(b) = buf.as_ref() {
-        b.write_runs(ctx, &runs)?;
+    if let Some(b) = buf.as_ref().filter(|_| !runs.is_empty()) {
+        b.write_behind(ctx, &runs)?;
     }
     held.extend_from_slice(data);
     Ok(new)
@@ -742,10 +747,30 @@ impl GpuBuffer {
         })
     }
 
+    /// `write_runs` behind the frame that is drawn, so nobody waits; more than `QUEUED_MOST`, or no memory for that: once
+    /// everything that may read them is done.
+    pub fn write_behind(&self, ctx: &VkContext, runs: &[(u64, std::borrow::Cow<[u8]>)]) -> Result<(), String> {
+        let some: Vec<(u64, &[u8])> = runs.iter().filter(|(_, b)| !b.is_empty()).map(|(at, b)| (*at, &b[..])).collect();
+        let bytes: usize = some.iter().map(|r| r.1.len()).sum();
+        if bytes == 0 || (bytes <= QUEUED_MOST && self.write_runs_queued(ctx, &some).is_ok()) {
+            return Ok(());
+        }
+        ctx.wait_in_flight()?;
+        self.write_runs(ctx, runs)
+    }
+
     pub fn write_mapped(&self, data: &[u8]) {
         assert!(!self.mapped.is_null() && data.len() as u64 <= self.size);
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped, data.len());
+        }
+    }
+
+    /// `write_mapped`, `at` bytes into the buffer.
+    pub fn write_mapped_at(&self, at: usize, data: &[u8]) {
+        assert!(!self.mapped.is_null() && (at + data.len()) as u64 <= self.size);
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.add(at), data.len());
         }
     }
 
@@ -848,6 +873,16 @@ pub struct GpuImage {
 /// The full mip chain of a w x h image: floor(log2(max(w, h))) + 1 levels (down to 1 x 1).
 pub fn full_mip_count(width: u32, height: u32) -> u32 {
     32 - width.max(height).max(1).leading_zeros()
+}
+
+/// How a view of a sampled image reads: a grey of 16 bits in all three colours, opaque, as an RGBA picture of it would;
+/// any other as it is.
+pub fn read_as(format: vk::Format) -> vk::ComponentMapping {
+    use vk::ComponentSwizzle as S;
+    match format {
+        vk::Format::R16_UNORM => vk::ComponentMapping { r: S::R, g: S::R, b: S::R, a: S::ONE },
+        _ => vk::ComponentMapping::default(),
+    }
 }
 
 /// Side of mip `level` of a `size`-texel side (never below 1).
@@ -954,6 +989,7 @@ impl GpuImage {
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(format)
+                .components(read_as(format))
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -1049,8 +1085,8 @@ impl GpuImage {
     }
 
     pub fn destroy(mut self, ctx: &VkContext) {
+        ctx.drop_view(self.view);
         unsafe {
-            ctx.device.destroy_image_view(self.view, None);
             ctx.device.destroy_image(self.image, None);
         }
         ctx.give_back(self.memory, self.alloc_size);

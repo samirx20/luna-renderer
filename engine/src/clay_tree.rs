@@ -216,15 +216,14 @@ impl ClayTree {
         self.parts.iter_mut().for_each(|p| p.stale = false);
     }
 
-    /// The parts as instances after the scene's own, for each of the clay's (`slots`).
-    pub fn spread(&self, slots: std::ops::Range<u32>, to: &mut Vec<vk::AccelerationStructureInstanceKHR>) {
-        for slot in slots {
-            let Some(&of) = to.get(slot as usize) else { continue };
+    /// The parts as instances after the scene's own, for each of the clay's (`of`).
+    pub fn spread(&self, of: &[vk::AccelerationStructureInstanceKHR], to: &mut Vec<vk::AccelerationStructureInstanceKHR>) {
+        for of in of {
             let flags = of.instance_shader_binding_table_record_offset_and_flags.high_8();
             to.extend(self.parts.iter().map(|p| vk::AccelerationStructureInstanceKHR {
                 instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(p.first, flags),
                 acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: p.address },
-                ..of
+                ..*of
             }));
         }
     }

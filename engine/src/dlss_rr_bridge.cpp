@@ -306,6 +306,23 @@ void dlss_rr_destroy(void* raw) {
     delete ctx;
 }
 
+// The network and its history go, with their memory on the card; NGX stays (dlss_rr_configure makes them again).
+void dlss_rr_let_go(void* raw) {
+    auto* ctx = static_cast<DlssRrCtx*>(raw);
+    if (!ctx || !ctx->handle) return;
+    // (NGX keeps a released feature's memory for the next one unless told so)
+    if (ctx->params) NVSDK_NGX_Parameter_SetI(ctx->params, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
+    NVSDK_NGX_VULKAN_ReleaseFeature(ctx->handle);
+    ctx->handle = nullptr;
+    if (ctx->params) NVSDK_NGX_Parameter_SetI(ctx->params, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 0);
+}
+
+// Whether the network is there (dlss_rr_configure made it).
+int dlss_rr_there(void* raw) {
+    auto* ctx = static_cast<DlssRrCtx*>(raw);
+    return ctx && ctx->handle ? 1 : 0;
+}
+
 int dlss_rr_get_optimal_size(
     void* raw,
     uint32_t outW,

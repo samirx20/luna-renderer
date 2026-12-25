@@ -18,8 +18,10 @@ const BINDINGS: usize = 4;
 const PUSH: u32 = 24;
 /// Workgroups every card takes in one dispatch.
 const MOST_GROUPS: u32 = 65535;
-/// The sums' buffer goes after this many pictures without a mesh that moved whole.
+/// What is kept from one move to the next goes after this many pictures without one.
 const SPARE: u32 = 120;
+/// What is sent lies in a buffer of whole pieces this large, so that the next move of about as many vertices fits too.
+const PIECE: u64 = 64 << 10;
 
 /// What of a mesh moved, as the host packs it.
 #[derive(Clone, Copy, Debug)]
@@ -119,16 +121,27 @@ const KERNELS: [(&str, &[u8]); 3] = [
     ("csMovedTangents", include_bytes!(concat!(env!("OUT_DIR"), "/moved_tangents.spv")) as &[u8]),
 ];
 
+/// Where one move is sent: host memory the kernels read it from, and the set that names it. Used again once the card has
+/// read it (a frame of a cloth that plays had 9 MB of new memory and a new pool each).
+struct Sent {
+    /// the last submission that may read it
+    by: u64,
+    buf: GpuBuffer,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+}
+
 pub struct Movers {
     dsl: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
     pipes: Vec<vk::Pipeline>,
     /// The tangents' sums, of the largest mesh that moved whole: one mesh after another uses it.
     sums: Option<GpuBuffer>,
-    /// Pictures since it was used.
+    sent: Vec<Sent>,
+    /// Pictures since the last move.
     idle: u32,
-    /// Let go, each with the last submission that may read it (`tidy`).
-    gone: Vec<(u64, vk::DescriptorPool, Option<GpuBuffer>)>,
+    /// Sums let go, each with the last submission that may use it (`tidy`).
+    gone: Vec<(u64, GpuBuffer)>,
 }
 
 impl Movers {
@@ -138,6 +151,7 @@ impl Movers {
             layout: vk::PipelineLayout::null(),
             pipes: Vec::new(),
             sums: None,
+            sent: Vec::new(),
             idle: 0,
             gone: Vec::new(),
         };
@@ -178,19 +192,43 @@ impl Movers {
         }
     }
 
-    fn free(ctx: &VkContext, (_, pool, buf): (u64, vk::DescriptorPool, Option<GpuBuffer>)) {
-        unsafe { ctx.device.destroy_descriptor_pool(pool, None) };
-        if let Some(b) = buf {
-            b.destroy(ctx);
+    fn free(ctx: &VkContext, s: Sent) {
+        unsafe { ctx.device.destroy_descriptor_pool(s.pool, None) };
+        s.buf.destroy(ctx);
+    }
+
+    /// Mapped memory of `bytes` nothing queued reads, with its set: one of before, or new.
+    fn room(&mut self, ctx: &VkContext, bytes: u64) -> Result<Sent, String> {
+        ctx.reclaim_uploads(false);
+        let oldest = ctx.oldest_upload().unwrap_or(u64::MAX);
+        let read = |s: &Sent| s.by < oldest;
+        let fits = (0..self.sent.len()).filter(|&i| read(&self.sent[i]) && self.sent[i].buf.size >= bytes).min_by_key(|&i| self.sent[i].buf.size);
+        if let Some(i) = fits {
+            return Ok(self.sent.swap_remove(i));
+        }
+        // (one too small makes way for it)
+        if let Some(i) = self.sent.iter().position(read) {
+            Self::free(ctx, self.sent.swap_remove(i));
+        }
+        let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let buf = GpuBuffer::new(ctx, bytes.next_multiple_of(PIECE), vk::BufferUsageFlags::STORAGE_BUFFER, plain, false)?;
+        if buf.mapped.is_null() {
+            buf.destroy(ctx);
+            return Err("moving points on the card: memory that isn't mapped".into());
+        }
+        match sets(ctx, self.dsl, BINDINGS, 1) {
+            Ok((pool, set)) => Ok(Sent { by: 0, buf, pool, set: set[0] }),
+            Err(e) => {
+                buf.destroy(ctx);
+                Err(e)
+            }
         }
     }
 
     /// Nothing queued may still run. (A null handle is nothing to destroy.)
     pub fn destroy(mut self, ctx: &VkContext) {
-        self.gone.drain(..).for_each(|g| Self::free(ctx, g));
-        if let Some(b) = self.sums.take() {
-            b.destroy(ctx);
-        }
+        self.sent.drain(..).for_each(|s| Self::free(ctx, s));
+        self.gone.drain(..).map(|g| g.1).chain(self.sums.take()).for_each(|b| b.destroy(ctx));
         unsafe {
             for p in self.pipes.drain(..) {
                 ctx.device.destroy_pipeline(p, None);
@@ -200,64 +238,56 @@ impl Movers {
         }
     }
 
-    /// Once a picture: what was let go and nothing queued reads any more is freed, the sums too when no mesh moves whole.
+    /// Once a picture: what was let go and nothing queued reads any more is freed, all of it when no mesh moves.
     pub fn tidy(&mut self, ctx: &VkContext) {
         self.idle = self.idle.saturating_add(1);
-        if self.idle > SPARE {
-            if let Some(b) = self.sums.take() {
-                self.gone.push((ctx.last_upload(), vk::DescriptorPool::null(), Some(b)));
-            }
+        let over = self.idle > SPARE;
+        if over {
+            self.gone.extend(self.sums.take().map(|b| (ctx.last_upload(), b)));
         }
-        if self.gone.is_empty() {
+        if self.gone.is_empty() && !(over && !self.sent.is_empty()) {
             return;
         }
         ctx.reclaim_uploads(false);
         let oldest = ctx.oldest_upload().unwrap_or(u64::MAX);
         let (done, still): (Vec<_>, Vec<_>) = self.gone.drain(..).partition(|g| g.0 < oldest);
         self.gone = still;
-        done.into_iter().for_each(|g| Self::free(ctx, g));
+        done.into_iter().for_each(|g| g.1.destroy(ctx));
+        if over {
+            let (read, still): (Vec<_>, Vec<_>) = self.sent.drain(..).partition(|s| s.by < oldest);
+            self.sent = still;
+            read.into_iter().for_each(|s| Self::free(ctx, s));
+        }
     }
 
     pub fn held_bytes(&self) -> u64 {
-        self.sums.iter().chain(self.gone.iter().filter_map(|g| g.2.as_ref())).map(|b| b.size).sum()
+        self.sums.iter().chain(self.gone.iter().map(|g| &g.1)).chain(self.sent.iter().map(|s| &s.buf)).map(|b| b.size).sum()
     }
 
     /// `m` into the mesh where it lies, queued ahead of the next frame; nothing waits. Err: nothing of it was written.
     pub fn lay(&mut self, ctx: &VkContext, at: &Lies, m: &Moved) -> Result<(), String> {
-        let storage = vk::BufferUsageFlags::STORAGE_BUFFER;
         let need = at.v_cnt as u64 * 12;
+        self.idle = 0;
         if m.whole() {
-            self.idle = 0;
             if self.sums.as_ref().map_or(true, |b| b.size < need) {
-                let usage = storage | vk::BufferUsageFlags::TRANSFER_DST;
+                let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
                 let new = GpuBuffer::new(ctx, need, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?;
                 if let Some(old) = self.sums.replace(new) {
-                    self.gone.push((ctx.last_upload(), vk::DescriptorPool::null(), Some(old)));
+                    self.gone.push((ctx.last_upload(), old));
                 }
             }
         }
-        let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let bytes = std::mem::size_of_val(m.at) + std::mem::size_of_val(m.words);
-        // (the kernel reads it where it lies, once a vertex; the context frees it when that is done)
-        let sent = GpuBuffer::new(ctx, bytes as u64, storage, plain, false)?;
-        if sent.mapped.is_null() {
-            sent.destroy(ctx);
-            return Err("moving points on the card: memory that isn't mapped".into());
-        }
+        // (the kernel reads it where it lies, once a vertex)
+        let mut sent = self.room(ctx, bytes as u64)?;
         unsafe {
-            let to = sent.mapped as *mut u32;
+            let to = sent.buf.mapped as *mut u32;
             std::ptr::copy_nonoverlapping(m.at.as_ptr(), to, m.at.len());
             std::ptr::copy_nonoverlapping(m.words.as_ptr(), to.add(m.at.len()), m.words.len());
         }
-        let (pool, set) = match sets(ctx, self.dsl, BINDINGS, 1) {
-            Ok((pool, s)) => (pool, s[0]),
-            Err(e) => {
-                sent.destroy(ctx);
-                return Err(e);
-            }
-        };
+        let (set, words) = (sent.set, sent.buf.buffer);
         let sums = self.sums.as_ref().map(|b| b.buffer);
-        name_buffers(ctx, set, &[sent.buffer, at.vertices, at.indices, sums.unwrap_or(sent.buffer)]);
+        name_buffers(ctx, set, &[words, at.vertices, at.indices, sums.unwrap_or(words)]);
         let run = |cmd: vk::CommandBuffer, kernel: usize, count: u32| unsafe {
             let d = &ctx.device;
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipes[kernel]);
@@ -269,7 +299,7 @@ impl Movers {
             }
             barrier(ctx, cmd);
         };
-        let queued = ctx.submit_ahead(Some(sent), |cmd| {
+        let queued = ctx.submit_ahead(None, |cmd| {
             unsafe { ctx.device.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]) };
             barrier(ctx, cmd);
             if let Some(sums) = sums.filter(|_| m.whole()) {
@@ -281,8 +311,9 @@ impl Movers {
                 run(cmd, 2, at.v_cnt);
             }
         });
-        // (after a failure nothing was queued that reads it: gone all the same, once what is queued is done)
-        self.gone.push((ctx.last_upload(), pool, None));
+        // (after a failure nothing was queued that reads it: free again all the same, once what is queued is done)
+        sent.by = ctx.last_upload();
+        self.sent.push(sent);
         queued
     }
 }

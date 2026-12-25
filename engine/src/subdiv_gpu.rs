@@ -113,10 +113,7 @@ const P_PATCH: usize = 76;
 const P_SCR: usize = 88;
 const P_D_SCALE: usize = 100;
 const P_D_MID: usize = 101;
-const P_D_KIND: usize = 102;
-const P_D_PSCALE: usize = 103;
-const P_D_DETAIL: usize = 104;
-const P_D_ROUGH: usize = 105;
+const P_D_EACH: usize = 102;
 const P_D_W: usize = 106;
 const P_D_H: usize = 107;
 
@@ -220,10 +217,8 @@ pub struct RtSubdivGpuDisplaceDesc {
     pub height_h: u32,
     pub scale: f32,
     pub mid: f32,
-    pub proc_kind: u32,
-    pub proc_scale: f32,
-    pub proc_detail: f32,
-    pub proc_roughness: f32,
+    /// `height` holds one for each vertex, not an image
+    pub per_vertex: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -992,14 +987,14 @@ impl SubdivGpu {
         ensure(ctx, &mut self.out_v, nverts as u64 * V_STRIDE as u64 * 4, false)?;
         ensure(ctx, &mut self.out_i, t * 12, false)?;
         ensure(ctx, &mut self.out_f, t * 4, false)?;
-        ensure(ctx, &mut self.out_g, nverts as u64 * 4, false)?;
+        ensure(ctx, &mut self.out_g, nverts as u64 * 16, false)?;
         ensure(ctx, &mut self.acc, nverts as u64 * 24, false)?;
-        let rb_bytes = nverts as u64 * (V_STRIDE as u64 * 4 + 4) + t * 16;
+        let rb_bytes = nverts as u64 * (V_STRIDE as u64 * 4 + 16) + t * 16;
         ensure(ctx, &mut self.readback, rb_bytes, true)?;
         self.bind(ctx, Some(ci));
 
         let (v_bytes, i_bytes, f_bytes, g_bytes) =
-            (nverts as u64 * V_STRIDE as u64 * 4, t * 12, t * 4, nverts as u64 * 4);
+            (nverts as u64 * V_STRIDE as u64 * 4, t * 12, t * 4, nverts as u64 * 16);
         let has_uv = info.has_uv;
         ctx.submit_one_shot(|cmd| unsafe {
             self.dispatch(ctx, cmd, K_CORNER_VERTS, info.ncs, 0, 0, 0, 0.0);
@@ -1046,17 +1041,19 @@ impl SubdivGpu {
         Ok(res)
     }
 
-    /// Copies the last dicing out: `V_STRIDE` floats per vertex, 3 indices + 1 face per triangle, 1 point per vertex.
+    /// Copies the last dicing out: `V_STRIDE` floats per vertex, 3 indices + 1 face per triangle, 1 point and 3 words of
+    /// its place (refined face, u and v as bits) per vertex.
     pub fn take(
         &mut self,
         verts: &mut [f32],
         indices: &mut [u32],
         faces: &mut [u32],
         geo: &mut [u32],
+        places: &mut [u32],
     ) -> Result<(), String> {
         let (nv, nt) = self.last.take().ok_or("no dicing to take")?;
         let (nv, nt) = (nv as usize, nt as usize);
-        if verts.len() < nv * V_STRIDE || indices.len() < nt * 3 || faces.len() < nt || geo.len() < nv {
+        if verts.len() < nv * V_STRIDE || indices.len() < nt * 3 || faces.len() < nt || geo.len() < nv || places.len() < nv * 3 {
             return Err("take: output arrays too small".into());
         }
         let rb = self.readback.as_ref().ok_or("no readback buffer")?;
@@ -1070,6 +1067,8 @@ impl SubdivGpu {
             std::ptr::copy_nonoverlapping(base.add(off) as *const u32, faces.as_mut_ptr(), nt);
             off += nt * 4;
             std::ptr::copy_nonoverlapping(base.add(off) as *const u32, geo.as_mut_ptr(), nv);
+            off += nv * 4;
+            std::ptr::copy_nonoverlapping(base.add(off) as *const u32, places.as_mut_ptr(), nv * 3);
         }
         Ok(())
     }
@@ -1130,10 +1129,7 @@ impl SubdivGpu {
         let mut p = [0u32; P_WORDS];
         p[P_D_SCALE] = d.scale.to_bits();
         p[P_D_MID] = d.mid.to_bits();
-        p[P_D_KIND] = d.proc_kind;
-        p[P_D_PSCALE] = d.proc_scale.to_bits();
-        p[P_D_DETAIL] = d.proc_detail.to_bits();
-        p[P_D_ROUGH] = d.proc_roughness.to_bits();
+        p[P_D_EACH] = u32::from(d.per_vertex != 0 && hw as u64 * hh as u64 == nv);
         p[P_D_W] = hw;
         p[P_D_H] = hh;
         self.write_params(&p);
@@ -1311,7 +1307,8 @@ pub unsafe extern "C" fn rt_subdiv_gpu_dice(
 }
 
 /// The last dicing's arrays (sizes from rt_subdiv_gpu_dice): verts = 12 floats per vertex (position, normal, tangent
-/// xyz + sign, uv), indices = 3 per triangle, face_of_tri = 1 per triangle, geo_of_vertex = 1 per vertex. 1 = copied.
+/// xyz + sign, uv), indices = 3 per triangle, face_of_tri = 1 per triangle, geo_of_vertex = 1 per vertex, place_of_vertex
+/// = 3 per vertex (a refined face it is on, u and v there as bits). 1 = copied.
 #[no_mangle]
 pub unsafe extern "C" fn rt_subdiv_gpu_take(
     ptr: *mut RtRenderer,
@@ -1319,11 +1316,13 @@ pub unsafe extern "C" fn rt_subdiv_gpu_take(
     indices: *mut u32,
     face_of_tri: *mut u32,
     geo_of_vertex: *mut u32,
+    place_of_vertex: *mut u32,
     vertex_count: u32,
     triangle_count: u32,
 ) -> i32 {
     guard("rt_subdiv_gpu_take", 0, || {
-        if ptr.is_null() || verts.is_null() || indices.is_null() || face_of_tri.is_null() || geo_of_vertex.is_null() {
+        let missing = verts.is_null() || indices.is_null() || face_of_tri.is_null() || geo_of_vertex.is_null();
+        if ptr.is_null() || missing || place_of_vertex.is_null() {
             return 0;
         }
         let (nv, nt) = (vertex_count as usize, triangle_count as usize);
@@ -1333,7 +1332,8 @@ pub unsafe extern "C" fn rt_subdiv_gpu_take(
         let i = std::slice::from_raw_parts_mut(indices, nt * 3);
         let f = std::slice::from_raw_parts_mut(face_of_tri, nt);
         let g = std::slice::from_raw_parts_mut(geo_of_vertex, nv);
-        match s.take(v, i, f, g) {
+        let p = std::slice::from_raw_parts_mut(place_of_vertex, nv * 3);
+        match s.take(v, i, f, g, p) {
             Ok(()) => 1,
             Err(e) => {
                 report("readback", &e);

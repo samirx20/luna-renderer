@@ -5,7 +5,7 @@
 //! those are sent: groom_frames.rs works the turns out from its points, in the command buffer that bent them, once for all
 //! the coats that lie on it: they share one table of its places (`Table`).
 //!
-//! The strands at rest are kept by the card too, copied out of gCvSegments before the first pose: the processor has them
+//! The strands at rest are kept by the card too, their rows copied out of gCvSegments before the first pose: the processor has them
 //! no more by then (strand_rows.rs `Groom`), and they are put back when the ride ends.
 //!
 //! Standard: Blender 5's curves and Unreal's Groom deform the strands on the card from their guides or the skin's root
@@ -21,8 +21,10 @@ use std::ffi::CString;
 use ash::vk;
 
 use crate::curves::GpuCurveSegment;
+use crate::deform_gpu::barrier;
 use crate::groom_frames::{GroomFrames, OnSkin, RideSkin};
 use crate::mem::GpuBuffer;
+use crate::strand_rows::{Facts, Row};
 use crate::vk_ctx::VkContext;
 
 /// Where the strands' roots stand on the skin, the same for every pose, as the host sends it.
@@ -161,22 +163,40 @@ const RIDE: usize = 0;
 const BOXES: usize = 1;
 const REST: usize = 2;
 const TUBES: usize = 3;
-const BINDINGS: u32 = 7;
+const BINDINGS: u32 = 8;
 const GROUP: u32 = 256;
-/// Segments or points one dispatch covers: the groups every device takes (maxComputeWorkGroupCount is at least 65535).
+/// Strands, segments or rows one dispatch covers: the groups every device takes (maxComputeWorkGroupCount is at least 65535).
 const RUN: u32 = 65535 * GROUP;
-/// csStrandRest's `count`: the points are put back, not kept.
-const PUT_BACK: u32 = 1 << 31;
+/// csStrandRest's `more`: the rows are put back, not kept.
+const PUT_BACK: u32 = 1;
 
-/// Where a groom lies in gCvSegments (strand_rows.rs): its first row, its segments, its control points.
+/// Where a groom lies in gCvSegments (strand_rows.rs): its first row, its segments, what a pose goes through one by one
+/// (`Facts::lays`) and the rows it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct At {
     pub base: u32,
     pub segs: u32,
-    pub points: u32,
+    pub lays: u32,
+    pub rows: u32,
 }
 
-/// The dispatches over `count` segments or points: the first of each, and its groups.
+impl At {
+    pub fn new(base: u32, f: &Facts) -> Self {
+        At { base, segs: f.segs, lays: f.lays, rows: f.laid.1 }
+    }
+
+    /// For its boxes alone, `boxes` of them.
+    pub fn boxes(base: u32, boxes: u32) -> Self {
+        At { base, segs: boxes, lays: 0, rows: 0 }
+    }
+}
+
+/// gCvSegments in a groom's set: written a word at a time, and read by the row.
+fn named(segments: vk::Buffer) -> [(u32, vk::Buffer); 2] {
+    [(0, segments), (7, segments)]
+}
+
+/// The dispatches over `count` strands, segments or rows: the first of each, and its groups.
 fn runs(count: u32) -> impl Iterator<Item = (u32, u32)> {
     (0..count).step_by(RUN as usize).map(move |first| (first, (count - first).min(RUN).div_ceil(GROUP)))
 }
@@ -197,8 +217,8 @@ struct Bound {
 struct Table {
     count: u32,
     places: GpuBuffer,
-    /// The pose, 12 floats a skin point (gTurn): written straight, the caller having waited for whatever read it, or by
-    /// csGroomFrames where `skin` is there.
+    /// The pose, 12 floats a skin point (gTurn): copied from what the host sent (`lay`), or written by csGroomFrames where
+    /// `skin` is there. Both behind the pictures that read the last one.
     turns: GpuBuffer,
     skin: Option<OnSkin>,
     /// The rig's points `skin`'s set names; None: to be named again.
@@ -208,11 +228,8 @@ struct Table {
 impl Table {
     fn new(ctx: &VkContext, frames: &GroomFrames, rest: &[[f32; 3]], skin: Option<&RideSkin>) -> Result<Self, String> {
         let places = listed(ctx, bytemuck::cast_slice(rest))?;
-        let kind = match skin {
-            Some(_) => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            None => vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-        };
-        let turns = match GpuBuffer::new(ctx, rest.len() as u64 * 48, vk::BufferUsageFlags::STORAGE_BUFFER, kind, false) {
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        let turns = match GpuBuffer::new(ctx, rest.len() as u64 * 48, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false) {
             Ok(t) => t,
             Err(e) => {
                 places.destroy(ctx);
@@ -249,10 +266,12 @@ impl Table {
 struct OnCard {
     /// The strands these are the rest of (scene_geometry.rs `Stamp::curves`).
     stamp: u64,
-    points: u32,
+    /// Those of its points (`Facts::laid`), as they were sent.
+    rows: u32,
     rest: GpuBuffer,
-    /// The segments and the rig's points its sets name (`ready_on`); None: to be named again.
-    named: Option<(vk::Buffer, vk::Buffer)>,
+    /// The segments and the rig's points its sets name (`ready`; no points: the host sends its turns); None: to be named
+    /// again.
+    named: Option<(vk::Buffer, Option<vk::Buffer>)>,
     /// What its BLAS is refitted from, once it has been (`ready_boxes`).
     boxes: Option<GpuBuffer>,
     /// The segments and the scene's vertices its set names for its tubes (`ready_tubes`); None: to be named again.
@@ -288,7 +307,16 @@ pub struct StrandRider {
     /// By mesh, whether its strands lie on the card yet or not
     bounds: HashMap<u64, Bound>,
     tables: HashMap<TableOf, Table>,
+    /// Host memory the poses are sent in, each with the last submission that may read it: used again once it is done.
+    sent: Vec<(u64, GpuBuffer)>,
+    /// Pictures since the host last sent a pose.
+    quiet: u32,
 }
+
+/// What poses are sent in goes after this many pictures without one.
+const SPARE: u32 = 120;
+/// It is in whole pieces this large.
+const PIECE: u64 = 64 << 10;
 
 /// A set of `BINDINGS` storage buffers at most, and the pool it is alone in.
 pub(crate) fn one_set(ctx: &VkContext, dsl: vk::DescriptorSetLayout) -> Result<(vk::DescriptorPool, vk::DescriptorSet), String> {
@@ -353,6 +381,7 @@ impl StrandRider {
         self.held.values().map(OnCard::bytes).sum::<u64>()
             + self.bounds.values().map(|b| b.strands.size).sum::<u64>()
             + self.tables.values().map(Table::bytes).sum::<u64>()
+            + self.sent.iter().map(|s| s.1.size).sum::<u64>()
     }
 
     pub fn new(ctx: &VkContext) -> Result<Self, String> {
@@ -376,6 +405,8 @@ impl StrandRider {
             held: Default::default(),
             bounds: Default::default(),
             tables: Default::default(),
+            sent: Vec::new(),
+            quiet: 0,
         };
         let made = (|| -> Result<(), String> {
             let said = |e: vk::Result| format!("strand ride: {e}");
@@ -410,6 +441,7 @@ impl StrandRider {
         self.held.drain().for_each(|(_, h)| h.destroy(ctx));
         self.bounds.drain().for_each(|(_, b)| b.strands.destroy(ctx));
         self.tables.drain().for_each(|(_, t)| t.destroy(ctx));
+        self.sent.drain(..).for_each(|(_, b)| b.destroy(ctx));
         if let Some(f) = self.frames.take() {
             f.destroy(ctx);
         }
@@ -521,14 +553,14 @@ impl StrandRider {
         })
     }
 
-    /// Kernel `k` over `count` of the groom at `at`, and the barrier that lets anything read or write what it wrote.
-    fn dispatch(&self, ctx: &VkContext, cmd: vk::CommandBuffer, k: usize, set: vk::DescriptorSet, at: At, count: u32, last: u32) {
+    /// Kernel `k` over `count` of the groom whose first row is `base`, and the barrier that lets anything read or write what it wrote.
+    fn dispatch(&self, ctx: &VkContext, cmd: vk::CommandBuffer, k: usize, set: vk::DescriptorSet, base: u32, count: u32, more: u32) {
         let d = &ctx.device;
         unsafe {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipes[k]);
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[set], &[]);
             for (first, groups) in runs(count) {
-                let push = [at.base, at.segs, first, last];
+                let push = [base, count, first, more];
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, bytemuck::bytes_of(&push));
                 d.cmd_dispatch(cmd, groups, 1, 1);
             }
@@ -555,7 +587,7 @@ impl StrandRider {
         if let Some(old) = self.held.remove(&id) {
             old.destroy(ctx);
         }
-        let bytes = at.points as u64 * 12;
+        let bytes = at.rows as u64 * std::mem::size_of::<Row>() as u64;
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC;
         let rest = if ctx.vram_free_headroom() > bytes {
             GpuBuffer::new(ctx, bytes, usage, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)
@@ -570,9 +602,10 @@ impl StrandRider {
                 return Err(e);
             }
         };
-        let h = OnCard { stamp, points: at.points, rest, named: None, boxes: None, tubes: None, pool, set };
-        bind(ctx, set, &[(0, segments), (1, h.rest.buffer)]);
-        match ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, REST, set, at, at.points, at.points)) {
+        let h = OnCard { stamp, rows: at.rows, rest, named: None, boxes: None, tubes: None, pool, set };
+        bind(ctx, set, &named(segments));
+        bind(ctx, set, &[(1, h.rest.buffer)]);
+        match ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, REST, set, at.base, at.rows, 0)) {
             Ok(()) => {
                 self.held.insert(id, h);
                 Ok(())
@@ -582,16 +615,6 @@ impl StrandRider {
                 Err(e)
             }
         }
-    }
-
-    /// All `record` needs to lay the strands of `id` (of stamp `stamp`, at `at` in `segments`) in the pose `r`, brought to
-    /// the card: their rest, the first time; the pose. What they ride on is there (`take`). The caller has waited for
-    /// whatever reads `segments` or an earlier pose. Err: they lie where they lay.
-    pub fn ready(&mut self, ctx: &VkContext, segments: vk::Buffer, at: At, id: u64, stamp: u64, r: &Ride) -> Result<(), String> {
-        let on = self.bring(ctx, segments, at, id, stamp, r)?;
-        let t = self.tables.get(&on).ok_or("strand ride: nothing to ride on")?;
-        t.turns.write_mapped(bytemuck::cast_slice(&r.turns));
-        Ok(())
     }
 
     /// The strands' rest brought to the card, and it and what they ride on named in the groom's set. The table they read.
@@ -604,14 +627,17 @@ impl StrandRider {
         let (b, t) = (&self.bounds[&id], &self.tables[&on]);
         let h = self.held.get_mut(&id).ok_or("strand ride: nothing held")?;
         h.named = None;
-        bind(ctx, h.set, &[(0, segments), (1, h.rest.buffer), (2, b.strands.buffer), (3, t.places.buffer), (4, t.turns.buffer)]);
+        bind(ctx, h.set, &named(segments));
+        bind(ctx, h.set, &[(1, h.rest.buffer), (2, b.strands.buffer), (3, t.places.buffer), (4, t.turns.buffer)]);
         Ok(on)
     }
 
-    /// `ready` for strands on a rig whose points lie in `points`: a pose brings nothing, so nothing is waited for but the
-    /// first time (`idle`: until no command buffer that names the groom's buffers runs).
+    /// All it takes to lay the strands of `id` (of stamp `stamp`, at `at` in `segments`) as `r` says, but the pose: their
+    /// rest, the first time, and the names. What they ride on is there (`take`). `points`: the rig's, for strands on one
+    /// (`record`); None: the host sends the turns (`lay`). A pose changes nothing of it, so nothing is waited for but the
+    /// first time (`idle`: until no command buffer that names the groom's buffers runs). Err: they lie where they lay.
     #[allow(clippy::too_many_arguments)]
-    pub fn ready_on(
+    pub fn ready(
         &mut self,
         ctx: &VkContext,
         segments: vk::Buffer,
@@ -619,24 +645,86 @@ impl StrandRider {
         id: u64,
         stamp: u64,
         r: &Ride,
-        points: vk::Buffer,
+        points: Option<vk::Buffer>,
         idle: impl FnOnce() -> Result<(), String>,
     ) -> Result<(), String> {
         let on = r.table(id);
-        let table = self.tables.get(&on).is_some_and(|t| t.named == Some(points));
-        if table && self.holds(id, r) && self.held.get(&id).is_some_and(|h| h.stamp == stamp && h.named == Some((segments, points))) {
+        let names = Some((segments, points));
+        let table = self.tables.get(&on).is_some_and(|t| points.is_none() || t.named == points);
+        if table && self.holds(id, r) && self.held.get(&id).is_some_and(|h| h.stamp == stamp && h.named == names) {
             return Ok(());
         }
         idle()?;
         self.bring(ctx, segments, at, id, stamp, r)?;
         let t = self.tables.get_mut(&on).ok_or("strand ride: nothing to ride on")?;
-        if t.named != Some(points) {
-            t.skin.as_ref().ok_or("strand ride: no skin under it")?.name(ctx, points, t.turns.buffer);
-            t.named = Some(points);
+        if let Some(p) = points.filter(|_| t.named != points) {
+            t.skin.as_ref().ok_or("strand ride: no skin under it")?.name(ctx, p, t.turns.buffer);
+            t.named = points;
         }
         let h = self.held.get_mut(&id).ok_or("strand ride: nothing held")?;
-        h.named = Some((segments, points));
+        h.named = names;
         Ok(())
+    }
+
+    /// Mapped memory of `bytes` nothing queued reads: that of a pose before, or new.
+    fn room(&mut self, ctx: &VkContext, bytes: u64) -> Result<GpuBuffer, String> {
+        ctx.reclaim_uploads(false);
+        let oldest = ctx.oldest_upload().unwrap_or(u64::MAX);
+        if let Some(i) = self.sent.iter().position(|(by, b)| *by < oldest && b.size >= bytes) {
+            return Ok(self.sent.swap_remove(i).1);
+        }
+        // (one too small makes way for it)
+        if let Some(i) = self.sent.iter().position(|(by, _)| *by < oldest) {
+            self.sent.swap_remove(i).1.destroy(ctx);
+        }
+        let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let b = GpuBuffer::new(ctx, bytes.max(1).next_multiple_of(PIECE), vk::BufferUsageFlags::TRANSFER_SRC, plain, false)?;
+        if b.mapped.is_null() {
+            b.destroy(ctx);
+            return Err("strand ride: memory that isn't mapped".into());
+        }
+        Ok(b)
+    }
+
+    /// Once a picture: with no pose sent for long, what they were sent in goes.
+    pub fn tidy(&mut self, ctx: &VkContext) {
+        self.quiet = self.quiet.saturating_add(1);
+        if self.quiet <= SPARE || self.sent.is_empty() {
+            return;
+        }
+        ctx.reclaim_uploads(false);
+        let oldest = ctx.oldest_upload().unwrap_or(u64::MAX);
+        let (read, still): (Vec<_>, Vec<_>) = self.sent.drain(..).partition(|s| s.0 < oldest);
+        self.sent = still;
+        read.into_iter().for_each(|(_, b)| b.destroy(ctx));
+    }
+
+    /// The strands of each of `coats` laid as the turns the host sent say, after `ready`: queued ahead of the frame, behind
+    /// the ones that read where they lay, and waited for by nobody.
+    pub fn lay(&mut self, ctx: &VkContext, coats: &[(u64, At, &Ride)]) -> Result<(), String> {
+        self.quiet = 0;
+        let from = self.room(ctx, coats.iter().map(|c| c.2.bytes() as u64).sum())?;
+        let mut copies: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::with_capacity(coats.len());
+        let mut end = 0usize;
+        for (id, _, r) in coats {
+            let bytes: &[u8] = bytemuck::cast_slice(&r.turns);
+            let Some(t) = self.tables.get(&r.table(*id)).filter(|t| !bytes.is_empty() && bytes.len() as u64 <= t.turns.size) else { continue };
+            from.write_mapped_at(end, bytes);
+            copies.push((t.turns.buffer, vk::BufferCopy { src_offset: end as u64, dst_offset: 0, size: bytes.len() as u64 }));
+            end += bytes.len();
+        }
+        let at: Vec<(u64, At)> = coats.iter().map(|c| (c.0, c.1)).collect();
+        let queued = ctx.submit_ahead(None, |cmd| {
+            barrier(ctx, cmd);
+            for (to, part) in &copies {
+                unsafe { ctx.device.cmd_copy_buffer(cmd, from.buffer, *to, &[*part]) };
+            }
+            barrier(ctx, cmd);
+            self.record(ctx, cmd, &at);
+        });
+        // (after a failure nothing was queued that reads it: free again all the same, once what is queued is done)
+        self.sent.push((ctx.last_upload(), from));
+        queued
     }
 
     /// The groom's sets, and its table's, are named again before it is laid (None: every groom's): a buffer they name went.
@@ -646,8 +734,7 @@ impl StrandRider {
         self.tables.iter_mut().filter(|(k, _)| of.map_or(true, |of| of == Some(**k))).for_each(|(_, t)| t.named = None);
     }
 
-    /// Lays the strands of each of `coats` as `gTurn` says, in `cmd`, after `ready`; after `ready_on`, as the rig's points
-    /// say: the turns of a skin are worked out once, however many coats lie on it.
+    /// Lays the strands of each of `coats` in `cmd`, after `ready`, as `gTurn` says; those on a rig as its points say: the turns of a skin are worked out once, however many coats lie on it.
     pub fn record(&self, ctx: &VkContext, cmd: vk::CommandBuffer, coats: &[(u64, At)]) {
         let of: Vec<(vk::DescriptorSet, At, TableOf)> =
             coats.iter().filter_map(|&(id, at)| Some((self.held.get(&id)?.set, at, self.bounds.get(&id)?.on))).collect();
@@ -661,12 +748,12 @@ impl StrandRider {
             }
         }
         for (set, at, _) in of {
-            self.dispatch(ctx, cmd, RIDE, set, at, at.segs, 0);
+            self.dispatch(ctx, cmd, RIDE, set, at.base, at.lays, 0);
         }
     }
 
     /// The groom's own buffer of boxes (`record_boxes`), kept from one refit of its BLAS to the next: its address.
-    /// `idle` as `ready_on`'s.
+    /// `idle` as `ready`'s.
     pub fn ready_boxes(&mut self, ctx: &VkContext, at: At, id: u64, idle: impl FnOnce() -> Result<(), String>) -> Result<vk::DeviceAddress, String> {
         let h = self.held.get_mut(&id).ok_or("strand ride: nothing held")?;
         let size = at.segs as u64 * 24;
@@ -687,12 +774,12 @@ impl StrandRider {
     /// The boxes of the strands of `id` as they were last laid, in `cmd`, after `ready_boxes`.
     pub fn record_boxes(&self, ctx: &VkContext, cmd: vk::CommandBuffer, at: At, id: u64) {
         if let Some(h) = self.held.get(&id).filter(|h| h.boxes.is_some()) {
-            self.dispatch(ctx, cmd, BOXES, h.set, at, at.segs, 0);
+            self.dispatch(ctx, cmd, BOXES, h.set, at.base, at.segs, 0);
         }
     }
 
     /// All `record_tubes` needs for the strands of `id`, posed in `segments`, whose tubes lie in `vertices`. `idle` as
-    /// `ready_on`'s.
+    /// `ready`'s.
     pub fn ready_tubes(
         &mut self,
         ctx: &VkContext,
@@ -704,7 +791,8 @@ impl StrandRider {
         let h = self.held.get_mut(&id).ok_or("strand ride: nothing held")?;
         if h.tubes != Some((segments, vertices)) {
             idle()?;
-            bind(ctx, h.set, &[(0, segments), (6, vertices)]);
+            bind(ctx, h.set, &named(segments));
+            bind(ctx, h.set, &[(6, vertices)]);
             h.tubes = Some((segments, vertices));
         }
         Ok(())
@@ -721,29 +809,31 @@ impl StrandRider {
         unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&before)) };
         for &(id, at, first) in coats {
             if let Some(h) = self.held.get(&id) {
-                self.dispatch(ctx, cmd, TUBES, h.set, at, at.segs, first);
+                self.dispatch(ctx, cmd, TUBES, h.set, at.base, at.segs, first);
             }
         }
     }
 
     /// Puts the strands of `id` back in `segments` as they were sent, waited for.
     pub fn put_back(&self, ctx: &VkContext, segments: vk::Buffer, at: At, id: u64) -> Result<(), String> {
-        let h = self.held.get(&id).filter(|h| h.points == at.points).ok_or("strand ride: no rest kept")?;
-        bind(ctx, h.set, &[(0, segments), (1, h.rest.buffer)]);
-        ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, REST, h.set, at, at.points, at.points | PUT_BACK))
+        let h = self.held.get(&id).filter(|h| h.rows == at.rows).ok_or("strand ride: no rest kept")?;
+        bind(ctx, h.set, &named(segments));
+        bind(ctx, h.set, &[(1, h.rest.buffer)]);
+        ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, REST, h.set, at.base, at.rows, PUT_BACK))
     }
 
-    /// The control points of `id` at rest, for the processor.
-    pub fn rest_points(&self, ctx: &VkContext, id: u64) -> Result<Vec<[f32; 3]>, String> {
+    /// The rows of the points of `id` at rest, for the processor.
+    pub fn rest_rows(&self, ctx: &VkContext, id: u64) -> Result<Vec<Row>, String> {
         let h = self.held.get(&id).ok_or("strand ride: no rest kept")?;
-        h.rest.read(ctx, 0, h.points as usize)
+        h.rest.read(ctx, 0, h.rows as usize)
     }
 
     /// The BLAS build input of a groom's segments as they lie in `segments` now (curves.rs build_input's, on the card).
     pub fn boxes(&self, ctx: &VkContext, segments: vk::Buffer, at: At) -> Result<GpuBuffer, String> {
         let out = boxes_buffer(ctx, at.segs as u64 * 24)?;
-        bind(ctx, self.set, &[(0, segments), (5, out.buffer)]);
-        match ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, BOXES, self.set, at, at.segs, 0)) {
+        bind(ctx, self.set, &named(segments));
+        bind(ctx, self.set, &[(5, out.buffer)]);
+        match ctx.submit_one_shot(|cmd| self.dispatch(ctx, cmd, BOXES, self.set, at.base, at.segs, 0)) {
             Ok(()) => Ok(out),
             Err(e) => {
                 out.destroy(ctx);

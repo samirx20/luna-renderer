@@ -1,6 +1,8 @@
 // Pass 3: Indirect GI + Glossy Reflections + World-Space Spatial Hash Radiance Cache + 1-Bounce ReSTIR GI
 // Gives fast, stable, infinite-bounce indoor GI with zero ML runtime dependencies (~8 MB VRAM hash table).
 #include "common.slang"
+#define RT_ENABLE_DECALS 1
+#include "decals.slang"
 #include "bsdf.slang"
 #include "lights.slang"
 #include "gbuf_material.slang"
@@ -175,7 +177,7 @@ float3 evalSecondaryDirect(HitSurface hit, EvalMaterial mat, float3 wo, inout ui
         if (NoL > 1e-5 && dot(hit.geomNormal, dDir) > 0.0 && any(dRad > 0.0)) {
             if (traceVisibility(shadowOrig, dDir, 1e-4, 1e20)) {
                 BsdfEval ev = evalBsdf(mat, wo, dDir);
-                rad += (ev.diffuse + ev.specular) * dRad * NoL / max(dPdf * pPick, 1e-6);
+                rad += (ev.diffuse + ev.specular) * dRad / max(dPdf * pPick, 1e-6);
             }
         }
     } else {
@@ -227,7 +229,7 @@ float3 evalSecondaryDirect(HitSurface hit, EvalMaterial mat, float3 wo, inout ui
                         || traceVisibilityEx(shadowOrig, bestLs.dir, 1e-4, tMax, -1.0, lightShadowLinkTag(bestLi)) == 0u) {
                         BsdfEval bestEv = evalBsdf(mat, wo, bestLs.dir);
                         float pSelect = (bestW / wSum) * (float(nScan) / float(numLights)) * pPick;
-                        rad += (bestEv.diffuse + bestEv.specular) * bestLs.radiance * bestNoL / max(bestLs.pdf * pSelect, 1e-7);
+                        rad += (bestEv.diffuse + bestEv.specular) * bestLs.radiance / max(bestLs.pdf * pSelect, 1e-7);
                     }
                 }
             }
@@ -277,7 +279,7 @@ float3 giSuffixRadiance(HitSurface h2, EvalMaterial m2, float3 wo2, float3 direc
         }
         HitSurface hn;
         // a miss is lit by the sky only: NEE at this vertex already sampled it (adding it here would count it twice)
-        if (!traceClosest(offsetRay(h.pos, h.geomNormal), bs.wi, 1e-4, 1e20, hn)) break;
+        if (!traceClosest(offsetRay(h.pos, h.geomNormal), bs.wi, 1e-4, 1e20, hn, RAY_DIFFUSE)) break;
         vWeight[n - 1u] = w;
         th *= w;
         pathT += hn.t;
@@ -387,7 +389,7 @@ bool giReplayX2(uint seed, float3 v, float3 n, out HitSurface h2, out float3 wi,
     buildOnb(n, T, B);
     float3 l = sampleCosineHemisphere(rand02(prng));
     wi = normalize(T * l.x + B * l.y + n * l.z);
-    return traceClosest(offsetRay(v, n), wi, 1e-4, 1e20, h2);
+    return traceClosest(offsetRay(v, n), wi, 1e-4, 1e20, h2, RAY_DIFFUSE);
 }
 
 // Replay-domain target (solid angle at the visible point): the radiance cache's luma at x2 (+ eps, so the target is
@@ -490,7 +492,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
         float3 sampleNorm = -wi;
         bool reconnect = false;
 
-        if (traceClosest(rayOrig, wi, 1e-4, 1e20, h2)) {
+        if (traceClosest(rayOrig, wi, 1e-4, 1e20, h2, RAY_DIFFUSE)) {
             pathIsDiffuse(1u);
             EvalMaterial m2 = evaluateMaterial(h2, false);
             float3 direct2 = evalSecondaryDirect(h2, m2, -wi, prng);
@@ -554,7 +556,8 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
                 rd = bs.wi;
 
                 HitSurface hg;
-                bool hitG = traceClosest(ro, rd, 1e-4, 1e20, hg);
+                bool hitG = traceClosest(ro, rd, 1e-4, 1e20, hg,
+                                         (bs.isTransmission || bs.isDiffuseTrans) ? RAY_TRANSMISSION : RAY_GLOSSY);
                 float tMax = hitG ? hg.t : 1e20;
                 float3 lRad;
                 float lPdf;
@@ -635,7 +638,7 @@ void csIndirectGi(uint3 tid : SV_DispatchThreadID) {
                 }
 
                 HitSurface hs;
-                bool hitS = traceClosest(ro, wi, 2e-3, 1e20, hs);
+                bool hitS = traceClosest(ro, wi, 2e-3, 1e20, hs, RAY_GLOSSY);
                 float tMax = hitS ? hs.t : 1e20;
                 float3 lRad;
                 float lPdf;

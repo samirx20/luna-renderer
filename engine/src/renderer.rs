@@ -10,12 +10,13 @@ use crate::accel::{no_instance, Blas, BlasFrom, BlasInput, BlasSpec, Tlas};
 use crate::clay_mesh::{MeshPatch, Runs};
 use crate::clay_tree::ClayTree;
 use crate::two_sizes::{Turn, TwoSizes};
-use crate::frame_images::{FrameTargets, Img, SHOWN_BYTES, DLSS, HELD_STILL, HISTORY, LIVE, RASTER_PICTURES_LET_GO, TRACED, UNSHADOWED_PICTURES_LET_GO};
+use crate::frame_images::{FrameTargets, Img, SHOWN_BYTES, DLSS, HELD_STILL, HISTORY, LIVE, TRACED};
 use crate::mem::{changed_runs, put_table, GpuBuffer, GpuImage};
 use crate::oidn::OidnDenoiser;
 use crate::outline::{OutlineAsk, OutlineKey, OutlineMark, OutlineOut};
 use crate::kernel_bank::{KernelBank, Maker, Wait};
 use crate::light_tables::Table;
+use crate::light_tree::LightTree;
 use crate::pipeline_cache::{shader_set_hash, KernelFiles, PersistentPipelineCache};
 use crate::raster::{
     accel_policy, env_key, gl_to_vk_depth_remap, map_pick_elements, pick_frame_plan, pick_size_guard, plan_passes,
@@ -25,6 +26,9 @@ use crate::raster::{
     HOST_FLAGS, MAX_RASTER_LIGHTS, OBJECT_TAG_HAIR, PICK_ID_MASK,
 };
 use crate::live_times::{LiveTimes, Pass};
+use crate::raster_shadow::LayerWork;
+use crate::shadow_watch::{Casting, Look, ShadowWatch};
+use crate::raster_sky::{sky_map_size, SkyInputs, SkyPace, SkyStep, SkyTable};
 use crate::raster_pipes::{drawn_as, needed, stand_in_plan, Drawn, MatShader, RasterPipe};
 use crate::curves::GpuCurveSegment;
 use crate::held::Held;
@@ -39,10 +43,13 @@ use crate::trace_kernels;
 use crate::types::*;
 use crate::vk_ctx::{CmdRing, GpuTimestamps, TsStage, VkContext};
 
+mod instances;
 mod moved;
 mod rigs;
 mod still;
 mod structures;
+
+use instances::Due;
 
 
 
@@ -74,7 +81,7 @@ pub const CAUSTIC_BIND_PARAMS: u32 = 72;
 pub const GGX_ALB_BIND: u32 = 54;
 /// Wave 24: common.slang gWfAcc, the cold half of the wavefront path state (gWfRay, the hot half, is binding 35).
 pub const WF_ACC_STATE_BIND: u32 = 55;
-/// decal_pt.slang gPtDecals: the projected decals the path tracer lays over each surface hit's base colour
+/// decals.slang gDecals: the projected decals laid over each surface hit, in the path tracer and the moving view
 /// (raster.rs GpuRasterDecal, 112 bytes each; the count rides in gCam.clipParams.z, 0 = none).
 pub const PT_DECALS_BIND: u32 = 56;
 /// composite.slang gTaaHistA / gTaaHistB: the viewport TAA resolve's ping-pong history (past temporal_denoise.slang's
@@ -167,25 +174,22 @@ pub fn hash_resolve_groups() -> u32 {
     (HASH_TABLE_SIZE as u32).div_ceil(HASH_RESOLVE_GROUP)
 }
 
-/// Slice E: the samples slice `k` of `n` renders of a `total`-sample render (the first `total % n` slices take one
-/// more): every sample is rendered once.
-pub fn slice_spp(total: u32, n: u32, k: u32) -> u32 {
-    let n = n.max(1);
-    total / n + u32::from(k < total % n)
+/// Who is told how far a render is, some times a second, and says whether it is to end there (rt_set_watch).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Watch {
+    pub tell: extern "C" fn(*mut std::ffi::c_void, f32) -> i32,
+    pub user: usize,
 }
 
-/// LUNA-NEXT rank 6: the most time slices a render takes (rt_set_motion_slices). Each slice is one shutter time for
-/// all its samples, so more slices = smoother blur; a render never takes more slices than samples.
-pub const MOTION_SLICES_MAX: u32 = 4096;
-
-/// LUNA-NEXT rank 6: shutter time (0..1) of slice `k` of `n` in the `round`-th sliced render of one accumulation:
-/// stratum k, at its centre in the first render (round 0) and rotated by the golden ratio in every later one
-/// (Cranley-Patterson), so an accumulation of sliced renders fills the shutter instead of repeating `n` instants.
-pub fn slice_time(k: u32, n: u32, round: u32) -> f32 {
-    let n = n.max(1);
-    let j = (0.5 + round as f64 * 0.618_033_988_749_894_9).fract();
-    ((k.min(n - 1) as f64 + j) / n as f64) as f32
+impl Watch {
+    fn ends(&self, done: f32) -> bool {
+        (self.tell)(self.user as *mut std::ffi::c_void, done) != 0
+    }
 }
+
+/// What a render the host ended says.
+const STOPPED: &str = "stopped by the host";
 
 /// LUNA-NEXT rank 6: the samples per pixel a wavefront render chooses by (light split, path guiding): the whole
 /// sliced render's (`motion_render`) for a time slice, its own for anything else and for the 1-spp texture prepass.
@@ -208,10 +212,9 @@ pub fn slice_guide_fit_due(since_fit: u32, slice_spp: u32) -> bool {
     since_fit.saturating_add(slice_spp) >= WF_ROUND_SPP
 }
 
-/// Slice E: whether gInstances (now `current` bytes, None = none) takes `need` bytes in place. In-engine motion blur
-/// is time slices on every device: Luna traces with ray queries, and VK_NV_ray_tracing_motion_blur moves rays in
-/// time only in ray-tracing pipelines (traceRayMotionNV), so its motion TLAS (accel.rs Tlas::build_motion) can't
-/// serve the wavefront kernels.
+/// Whether gInstances (now `current` bytes, None = none) takes `need` bytes in place. Motion blur is time slices on every
+/// device: Luna traces with ray queries, and VK_NV_ray_tracing_motion_blur moves rays in time only in ray-tracing pipelines
+/// (traceRayMotionNV).
 pub fn instance_buf_reusable(current: Option<u64>, need: u64) -> bool {
     current.is_some_and(|c| need > 0 && need <= c)
 }
@@ -434,6 +437,10 @@ const RT_EXTRA_PIPES: &[(&str, &[u8], &str)] = &[
     ("wf_shade_svm_aov_spectral", SPV_WF_SHADE_SVM_AOV_SPECTRAL, "csWfShade"),
     ("wf_shadow_spectral", SPV_WF_SHADOW_SPECTRAL, "csWfShadow"),
     ("wf_shadow_aov_spectral", SPV_WF_SHADOW_AOV_SPECTRAL, "csWfShadow"),
+    ("wf_shadow_cut", include_bytes!(concat!(env!("OUT_DIR"), "/wf_shadow_cut.spv")), "csWfShadow"),
+    ("wf_shadow_aov_cut", include_bytes!(concat!(env!("OUT_DIR"), "/wf_shadow_aov_cut.spv")), "csWfShadow"),
+    ("wf_shadow_cut_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/wf_shadow_cut_spectral.spv")), "csWfShadow"),
+    ("wf_shadow_aov_cut_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/wf_shadow_aov_cut_spectral.spv")), "csWfShadow"),
     ("wf_guide_record", SPV_WF_GUIDE_RECORD, "csWfGuideRecord"),
     ("wf_guide_fit", SPV_WF_GUIDE_FIT, "csWfGuideFit"),
 ];
@@ -507,6 +514,19 @@ const RT_EXTRA_SOFT: &[(&str, &[u8])] = &[
     ("wf_msort_count", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_msort_count.spv"))),
     ("wf_msort_prefix", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_msort_prefix.spv"))),
     ("wf_msort_scatter", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_msort_scatter.spv"))),
+    ("hash_cache_resolve", include_bytes!(concat!(env!("OUT_DIR"), "/soft_hash_cache_resolve.spv"))),
+    ("wf_intersect_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect_spectral.spv"))),
+    ("wf_intersect_aov_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_intersect_aov_spectral.spv"))),
+    ("wf_shade_simple_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_simple_spectral.spv"))),
+    ("wf_shade_simple_aov_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_simple_aov_spectral.spv"))),
+    ("wf_shade_svm_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_spectral.spv"))),
+    ("wf_shade_svm_aov_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shade_svm_aov_spectral.spv"))),
+    ("wf_shadow_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_spectral.spv"))),
+    ("wf_shadow_aov_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov_spectral.spv"))),
+    ("wf_shadow_cut", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_cut.spv"))),
+    ("wf_shadow_aov_cut", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov_cut.spv"))),
+    ("wf_shadow_cut_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_cut_spectral.spv"))),
+    ("wf_shadow_aov_cut_spectral", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_shadow_aov_cut_spectral.spv"))),
     ("wf_guide_record", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_guide_record.spv"))),
     ("wf_guide_fit", include_bytes!(concat!(env!("OUT_DIR"), "/soft_wf_guide_fit.spv"))),
 ];
@@ -568,6 +588,10 @@ fn kernels_in_order(af: bool, ser: bool) -> Vec<String> {
 fn no_prewarm() -> bool {
     std::env::var("ROSTRUM_RT_NO_PREWARM").is_ok_and(|v| !matches!(v.trim(), "" | "0"))
 }
+
+/// How long what only one look's pictures are drawn into outlives the view's leaving that look: Rendered's images and
+/// pools, Material's shadow maps. Big, and made again within the first picture back.
+const PICTURES_KEPT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// How long what only Rendered draws with, and is slow to make, outlives the view's leaving it.
 const RENDERED_KEPT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -773,7 +797,8 @@ struct WfBatchPlan {
     nee_one: bool,
     /// Wave 23: SVM hits that need hair take their own queue (wavefront.slang WF_P2_SVM_SPLIT)
     svm_split: bool,
-    eff_max_b: u32,
+    /// the most steps one path takes
+    path_steps: u32,
     sort_rays: bool,
     /// M3: sort the shade queues by material before shading
     sort_materials: bool,
@@ -1163,13 +1188,48 @@ fn guide_luma_norm(lights: &[GpuLight], dome_rgb: [f32; 3], dome_intensity: f32,
     1.0 / est[idx.min(est.len() - 1)].clamp(1e-3, 1e4)
 }
 
-/// Camera scene_params.y bits 24..31 (wavefront.slang wfMaxVolumeBounces): volume bounces + 1, 0 = default (4).
-fn pack_volume_bounces(volume_bounces: i32) -> u32 {
-    if volume_bounces < 0 {
-        0
-    } else {
-        (volume_bounces as u32).min(254) + 1
+/// How often a path may scatter by kind, as Cycles counts them (rt_set_bounce_limits); < 0 = the engine's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BounceLimits {
+    pub diffuse: i32,
+    pub glossy: i32,
+    /// through a surface: glass, a translucent sheet, a hair fibre
+    pub transmission: i32,
+    /// see-through layers a ray passes; what lies past the last is drawn solid. Never counted as a bounce.
+    pub see_through: i32,
+    /// scatters in a volume a path may go on from (each still takes its light)
+    pub volume: i32,
+}
+
+impl Default for BounceLimits {
+    fn default() -> Self {
+        Self { diffuse: -1, glossy: -1, transmission: -1, see_through: -1, volume: -1 }
     }
+}
+
+/// The most scatters a path may take in all, and see-through layers on top (wavefront.slang WF_MAX_STEP, 63 steps).
+const MOST_BOUNCES: u32 = 32;
+const MOST_SEE_THROUGH: u32 = 30;
+
+impl BounceLimits {
+    /// The limits a trace of `max` bounces in all uses: diffuse, glossy, transmission (31 = none), see-through, volume
+    /// (8 = none).
+    fn resolved(&self, max: u32) -> [u32; 5] {
+        let or = |v: i32, unset: u32| u32::try_from(v).unwrap_or(unset);
+        let few = if max >= 8 { 4 } else { max };
+        [
+            or(self.diffuse, few).min(31),
+            or(self.glossy, few).min(31),
+            or(self.transmission, max).min(31),
+            or(self.see_through, 16).min(MOST_SEE_THROUGH),
+            or(self.volume, 4).min(8),
+        ]
+    }
+}
+
+/// Camera scene_params.y (wavefront.slang wfMaxBounces and the ones after it).
+fn pack_bounce_limits(max: u32, [diffuse, glossy, transmission, see_through, volume]: [u32; 5]) -> u32 {
+    max | (diffuse << 6) | (glossy << 11) | (transmission << 16) | (see_through << 21) | (volume << 26)
 }
 
 /// The M4 ray sort's smallest queue (wavefront.slang WF_SORT_MIN_RAYS): smaller queues are copied unsorted.
@@ -1209,7 +1269,7 @@ fn submit_timed<F: FnOnce(vk::CommandBuffer)>(
 /// Shade-queue routing bits of an instance's material (bits 0..2: SVM surface, SVM bump, subsurface; bit 3: the
 /// hit needs the extended shade kernel, wavefront.slang WF_P2_EXT_SPLIT) packed with its optional secondary UV
 /// (`st1`) base offset (`(uv1_off_plus_1 << 4) | (route & 0xF)`) into `GpuInstance.normal_row2[3]` via
-/// `f32::from_bits`.
+/// `f32::from_bits`. Strands have no second UVs: their first row in gCvSegments is there instead (instCurveBase).
 fn shade_route_bits_u32(materials: &[GpuMaterial], mat_id: u32) -> u32 {
     let Some(m) = materials.get(mat_id as usize) else { return 0 };
     let mut bits = 0u32;
@@ -1230,18 +1290,91 @@ fn shade_route_bits_u32(materials: &[GpuMaterial], mat_id: u32) -> u32 {
     bits
 }
 
-/// What Luna Raster cuts a mesh's pixels away with in its shadow maps and its picks: the opacity, the cut-out and the
-/// program that may drive them.
-fn cutout_key(m: &GpuMaterial) -> [u32; 7] {
-    [
-        m.base_color_alpha[3].to_bits(),
-        m.sheen_params[2].to_bits(),
-        m.tex_ids1[1],
-        m.tex_ids1[2] & 2,
-        m.udim_tables[0],
-        m.svm_span[0],
-        m.svm_span[1],
-    ]
+/// What Luna Raster cuts a mesh's pixels away with in its shadow maps (raster_shadow.slang fsShadow): the opacity, the
+/// cut-out and its picture, with a UDIM one's table of tiles; whether it lets light through, for the sky's maps leave
+/// such a thing out; and of one whose own program cuts holes in it (fsShadowCut) all that program is made of. Nothing else
+/// of a material is in a shadow map.
+#[derive(Clone, Debug, PartialEq)]
+struct CutKey {
+    alpha: [u32; 4],
+    tiles: Vec<[u32; 4]>,
+    clear: bool,
+    program: Option<u64>,
+}
+
+/// The materials whose own programs cut holes in them: what each draws of the scene's programs, and the pictures in it.
+struct CutPrograms<'a> {
+    table: &'a [GpuMaterial],
+    nodes: &'a [SvmNode],
+    data: &'a [[f32; 4]],
+    /// Where each node's data in `data` starts, in order: it ends where the next one's does.
+    starts: Vec<usize>,
+}
+
+impl<'a> CutPrograms<'a> {
+    fn new(table: &'a [GpuMaterial], nodes: &'a [SvmNode], data: &'a [[f32; 4]]) -> Self {
+        let mut starts = Vec::new();
+        if table.iter().any(crate::types::material_is_cut) {
+            starts.extend(nodes.iter().filter(|n| crate::types::svm_reads_data(n)).map(|n| n.op[3] as usize));
+            starts.sort_unstable();
+            starts.dedup();
+        }
+        Self { table, nodes, data, starts }
+    }
+
+    /// Its surface program; and, of a mixed one, the materials it is mixed of.
+    fn program(&self, m: &GpuMaterial) -> (&'a [SvmNode], Vec<&'a GpuMaterial>) {
+        let (from, count) = (m.svm_span[0] as usize, m.svm_span[1] as usize);
+        let nodes = self.nodes.get(from..from.saturating_add(count).min(self.nodes.len())).unwrap_or(&[]);
+        let mixed = nodes.iter().filter_map(crate::types::svm_layer_material).filter_map(|i| self.table.get(i as usize));
+        (nodes, mixed.collect())
+    }
+
+    fn data_of(&self, n: &SvmNode) -> &'a [[f32; 4]] {
+        if !crate::types::svm_reads_data(n) {
+            return &[];
+        }
+        let from = n.op[3] as usize;
+        let next = self.starts.partition_point(|&s| s <= from);
+        let to = self.starts.get(next).map_or(self.data.len(), |&s| s.min(self.data.len()));
+        self.data.get(from..to).unwrap_or(&[])
+    }
+
+    fn key(&self, m: &GpuMaterial) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (own, mixed) = self.program(m);
+        for m in std::iter::once(m).chain(mixed.iter().copied()) {
+            h.write(bytemuck::bytes_of(m));
+        }
+        for n in std::iter::once(own).chain(mixed.iter().map(|m| self.program(m).0)).flatten() {
+            h.write(bytemuck::bytes_of(n));
+            h.write(bytemuck::cast_slice(self.data_of(n)));
+        }
+        h.finish()
+    }
+
+    /// Whether its program looks at the texture `idx`.
+    fn shows(&self, m: &GpuMaterial, idx: u32) -> bool {
+        let (own, mixed) = self.program(m);
+        std::iter::once(own).chain(mixed.iter().map(|m| self.program(m).0)).flatten().any(|n| {
+            crate::types::svm_picture(n) == Some(idx)
+                || crate::types::svm_picture_table(n) && self.data_of(n).iter().flatten().any(|v| v.to_bits() == idx)
+        })
+    }
+}
+
+fn cutout_key(m: &GpuMaterial, programs: &CutPrograms) -> CutKey {
+    let (table, nodes, data) = (programs.table, programs.nodes, programs.data);
+    let pictured = m.sheen_params[2] > 0.0 && m.tex_ids1[1] != TEX_NONE;
+    let from = (m.udim_tables[0] as usize).wrapping_sub(1);
+    let tiles = data.get(from..from.saturating_add(crate::udim::UDIM_TABLE_FLOATS / 4)).filter(|_| pictured && m.udim_tables[0] != 0);
+    CutKey {
+        alpha: [m.base_color_alpha[3].to_bits(), m.sheen_params[2].to_bits(), if pictured { m.tex_ids1[1] } else { TEX_NONE }, m.tex_ids1[2] & 2],
+        tiles: tiles.map_or_else(Vec::new, |t| t.iter().map(|v| v.map(f32::to_bits)).collect()),
+        clear: crate::types::material_is_clear(m, table, nodes),
+        program: crate::types::material_is_cut(m).then(|| programs.key(m)),
+    }
 }
 
 /// Whether `perf-info` lines are printed (ROSTRUM_PERF).
@@ -1285,8 +1418,8 @@ impl SlowPicture {
     }
 }
 
-fn pack_instance_nr2_w(uv1_off_plus_1: u32, route_bits: u32) -> f32 {
-    f32::from_bits((uv1_off_plus_1 << 4) | (route_bits & 0xF))
+fn pack_instance_nr2_w(base: u32, route_bits: u32) -> f32 {
+    f32::from_bits((base << 4) | (route_bits & 0xF))
 }
 
 /// LUNA-NEXT rank 14: what an opacity micromap bake of a material depends on: alpha texture, threshold, alpha
@@ -1297,7 +1430,7 @@ fn omm_material_key(m: &GpuMaterial) -> [u32; 5] {
         m.sheen_params[2].to_bits(),
         m.base_color_alpha[3].to_bits(),
         m.tex_ids1[2] & 2,
-        (m.coat_params[3] < 0.01) as u32,
+        (m.coat_params[3] < 0.01 && !crate::types::material_is_cut(m)) as u32,
     ]
 }
 
@@ -1378,7 +1511,7 @@ fn build_omm_blas(
 }
 
 /// Records a mesh's new instance transforms. `prev_transforms` stays at the transforms of the last rendered
-/// frame (`commit_rendered_transforms`), so several host updates between two frames still give motion vectors
+/// frame (`end_frame_motion`), so several host updates between two frames still give motion vectors
 /// from what was on screen. A changed instance count starts without motion. Returns whether the instance count
 /// stayed the same (a TLAS refit is enough).
 fn stage_mesh_transforms(m: &mut MeshCpu, transforms: Vec<Mat4>) -> bool {
@@ -1421,22 +1554,6 @@ fn hash_cache_stale(
     raster_changed: bool,
 ) -> bool {
     scene_dirty || tlas_dirty || materials_dirty || lights_dirty || volumes_dirty || raster_changed
-}
-
-/// End of a rendered frame: the transforms just drawn become the next frame's previous transforms. Returns
-/// whether any mesh had motion. gInstances then still holds prev != current and must be rewritten, or else an
-/// object that stopped keeps its last motion vector forever, and SVGF / ReSTIR reproject history from the wrong
-/// pixels every frame (the smear across a moved object's faces).
-fn commit_rendered_transforms<'a>(meshes: impl IntoIterator<Item = &'a mut MeshCpu>) -> bool {
-    let mut any = false;
-    for m in meshes {
-        let moved = mesh_has_motion(m);
-        any |= moved;
-        if moved || m.prev_transforms.len() != m.transforms.len() {
-            m.prev_transforms.clone_from(&m.transforms);
-        }
-    }
-    any
 }
 
 /// Brings the geometry buffers to `change`: a buffer that is full or keeps too much empty is laid out again (`spare`:
@@ -1665,12 +1782,94 @@ pub struct InstanceScene<'a> {
     pub meshes: &'a HashMap<u64, MeshCpu>,
     pub materials: &'a [GpuMaterial],
     pub links: &'a HashMap<u64, [u32; 4]>,
+    /// the colours the copies of a mesh are given (RtRenderer::mesh_tints)
+    pub tints: &'a HashMap<u64, Vec<u32>>,
     /// the object ids of the meshes whose instances are items of their own (RtRenderer::item_meshes)
     pub items: &'a HashSet<u32>,
     /// the meshes Solid shows in their display colour (RtRenderer::solid_colored)
     pub solid: &'a HashSet<u64>,
     /// how many slots there are (SceneGeometry::slot_count)
     pub slots: u32,
+}
+
+impl InstanceScene<'_> {
+    /// The material a range is drawn in: the first for one past the table.
+    fn material_of(&self, r: &MeshRange) -> u32 {
+        if (r.mat_id as usize) < self.materials.len() { r.mat_id } else { 0 }
+    }
+}
+
+/// The instances of a range, one a place: its slot, the raster pass's, and the TLAS's when its BLAS and flags are given.
+pub fn range_instances(
+    scene: &InstanceScene,
+    r: &MeshRange,
+    blas: Option<(vk::DeviceAddress, vk::GeometryInstanceFlagsKHR)>,
+    each: &mut dyn FnMut(u32, GpuInstance, Option<vk::AccelerationStructureInstanceKHR>),
+) {
+    let identity = [Mat4::IDENTITY];
+    let (xforms, prev_xforms): (&[Mat4], &[Mat4]) = if scene.placeholder {
+        (&identity[..], &identity[..])
+    } else {
+        let Some(m) = scene.meshes.get(&r.mesh_id) else { return };
+        let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
+        (&m.transforms[..], &prev[..])
+    };
+    let safe_mat = scene.material_of(r);
+    let route = shade_route_bits_u32(scene.materials, safe_mat);
+    let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
+    let inst_flags = (if r.curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
+        | (if r.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 })
+        | (if scene.items.contains(&(r.obj_id & OBJECT_ID_MASK)) { INSTANCE_FLAG_ITEMS } else { 0 })
+        | (if scene.solid.contains(&r.mesh_id) { INSTANCE_FLAG_SOLID_COLOR } else { 0 });
+    let link_masks = scene.links.get(&r.mesh_id).copied().unwrap_or(UNLINKED);
+    let tints = scene.tints.get(&r.mesh_id);
+    for (j, (xf, pxf)) in xforms.iter().zip(prev_xforms.iter()).take(r.inst_cnt as usize).enumerate() {
+        let row_mat = xf.transpose();
+        let r0 = row_mat.x_axis.to_array();
+        let r1 = row_mat.y_axis.to_array();
+        let r2 = row_mat.z_axis.to_array();
+        let prow_mat = pxf.transpose();
+        let nmat = Mat3::from_mat4(*xf).inverse().transpose();
+        let nr = nmat.transpose();
+
+        let inst_idx = r.inst_off + j as u32;
+        let gpu = GpuInstance {
+            vertex_offset: r.v_off,
+            index_offset: r.i_off,
+            material_index: safe_mat,
+            object_id: r.obj_id,
+            model_row0: r0,
+            model_row1: r1,
+            model_row2: r2,
+            prev_model_row0: prow_mat.x_axis.to_array(),
+            prev_model_row1: prow_mat.y_axis.to_array(),
+            prev_model_row2: prow_mat.z_axis.to_array(),
+            normal_row0: [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow],
+            normal_row1: [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, inst_flags as f32],
+            normal_row2: [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.strands.map_or(r.uv1_off_plus_1, |s| s.seg_off), route)],
+            // the fourth: the colour this copy is given (common.slang copyTint)
+            display_color: [
+                r.disp_col[0],
+                r.disp_col[1],
+                r.disp_col[2],
+                tints.and_then(|t| t.get(j)).map_or(0.0, |&t| f32::from_bits(t)),
+            ],
+            link_masks,
+        };
+        let traced = blas.map(|(address, flags)| {
+            let mut matrix = [0.0f32; 12];
+            matrix[0..4].copy_from_slice(&r0);
+            matrix[4..8].copy_from_slice(&r1);
+            matrix[8..12].copy_from_slice(&r2);
+            vk::AccelerationStructureInstanceKHR {
+                transform: vk::TransformMatrixKHR { matrix },
+                instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, r.ray_mask),
+                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags.as_raw() as u8),
+                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR { device_handle: address },
+            }
+        });
+        each(inst_idx, gpu, traced);
+    }
 }
 
 /// gInstances (each range's in its own slots, zero where a slot is free), their TLAS instances when the BLAS addresses are given
@@ -1685,79 +1884,22 @@ pub fn instance_lists(
     let mut vk_instances: Vec<vk::AccelerationStructureInstanceKHR> =
         if blas_addrs.is_some() { (0..scene.slots).map(no_instance).collect() } else { Vec::new() };
     let mut draws: Vec<RasterDraw> = Vec::new();
-    let identity = [Mat4::IDENTITY];
     for (ri, r) in scene.ranges.iter().enumerate() {
-        let (xforms, prev_xforms): (&[Mat4], &[Mat4]) = if scene.placeholder {
-            (&identity[..], &identity[..])
+        let places = if scene.placeholder {
+            1
         } else {
             let Some(m) = scene.meshes.get(&r.mesh_id) else { continue };
-            let prev = if m.prev_transforms.len() == m.transforms.len() { &m.prev_transforms } else { &m.transforms };
-            (&m.transforms[..], &prev[..])
+            m.transforms.len()
         };
         let first_instance = r.inst_off;
-        let placed = xforms.len().min(r.inst_cnt as usize);
-        let safe_mat = if (r.mat_id as usize) < scene.materials.len() { r.mat_id } else { 0 };
-        for (j, (xf, pxf)) in xforms.iter().zip(prev_xforms.iter()).take(placed).enumerate() {
-            let row_mat = xf.transpose();
-            let r0 = row_mat.x_axis.to_array();
-            let r1 = row_mat.y_axis.to_array();
-            let r2 = row_mat.z_axis.to_array();
-
-            let prow_mat = pxf.transpose();
-            let pr0 = prow_mat.x_axis.to_array();
-            let pr1 = prow_mat.y_axis.to_array();
-            let pr2 = prow_mat.z_axis.to_array();
-
-            let nmat = Mat3::from_mat4(*xf).inverse().transpose();
-            let nr = nmat.transpose();
-            let casts_shadow = if (r.ray_mask & 2) != 0 { 1.0 } else { 0.0 };
-            let nr0 = [nr.x_axis.x, nr.x_axis.y, nr.x_axis.z, casts_shadow];
-            let inst_flags = (if r.curve.is_some() { INSTANCE_FLAG_CURVES } else { 0 })
-                | (if r.prim_color { INSTANCE_FLAG_PRIM_COLOR } else { 0 })
-                | (if scene.items.contains(&(r.obj_id & OBJECT_ID_MASK)) { INSTANCE_FLAG_ITEMS } else { 0 })
-                | (if scene.solid.contains(&r.mesh_id) { INSTANCE_FLAG_SOLID_COLOR } else { 0 });
-            let nr1 = [nr.y_axis.x, nr.y_axis.y, nr.y_axis.z, inst_flags as f32];
-            let nr2 = [nr.z_axis.x, nr.z_axis.y, nr.z_axis.z, pack_instance_nr2_w(r.uv1_off_plus_1, shade_route_bits_u32(scene.materials, safe_mat))];
-
-            let inst_idx = first_instance + j as u32;
-            gpu_instances[inst_idx as usize] = GpuInstance {
-                vertex_offset: r.v_off,
-                index_offset: r.i_off,
-                material_index: safe_mat,
-                object_id: r.obj_id,
-                model_row0: r0,
-                model_row1: r1,
-                model_row2: r2,
-                prev_model_row0: pr0,
-                prev_model_row1: pr1,
-                prev_model_row2: pr2,
-                normal_row0: nr0,
-                normal_row1: nr1,
-                normal_row2: nr2,
-                // a curves instance: its first segment in gCvSegments (common.slang instCurveBase)
-                display_color: [r.disp_col[0], r.disp_col[1], r.disp_col[2], r.strand_base()],
-                link_masks: scene.links.get(&r.mesh_id).copied().unwrap_or(LINK_ALL),
-            };
-
-            if let Some(addrs) = blas_addrs {
-                let mut matrix = [0.0f32; 12];
-                matrix[0..4].copy_from_slice(&r0);
-                matrix[4..8].copy_from_slice(&r1);
-                matrix[8..12].copy_from_slice(&r2);
-                let flags = flags_of(r.opaque, addrs[ri]);
-                vk_instances[inst_idx as usize] = vk::AccelerationStructureInstanceKHR {
-                    transform: vk::TransformMatrixKHR { matrix },
-                    instance_custom_index_and_mask: vk::Packed24_8::new(inst_idx & 0x00FF_FFFF, r.ray_mask),
-                    instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(
-                        0,
-                        flags.as_raw() as u8,
-                    ),
-                    acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                        device_handle: addrs[ri],
-                    },
-                };
+        let placed = places.min(r.inst_cnt as usize);
+        let safe_mat = scene.material_of(r);
+        range_instances(scene, r, blas_addrs.map(|a| (a[ri], flags_of(r.opaque, a[ri]))), &mut |at, gpu, traced| {
+            gpu_instances[at as usize] = gpu;
+            if let Some(t) = traced {
+                vk_instances[at as usize] = t;
             }
-        }
+        });
         // Raster draws camera-visible meshes; the empty scene's placeholder is not drawn. Hair / curves: their
         // segments as camera-facing ribbons (raster.slang vsRibbon), 6 vertices a segment.
         // A mesh no camera sees that still casts (rostrumRayVisibility: shadow without camera) is drawn into
@@ -1787,8 +1929,8 @@ pub fn instance_lists(
     (gpu_instances, vk_instances, draws)
 }
 
-/// GpuInstance.normal_row1[3] bit of a curves instance (common.slang INST_FLAG_CURVES); its segments start at
-/// display_color[3]'s bits.
+/// GpuInstance.normal_row1[3] bit of a curves instance (common.slang INST_FLAG_CURVES); where its segments
+/// start: pack_instance_nr2_w.
 pub const INSTANCE_FLAG_CURVES: u32 = 2;
 /// GpuInstance.normal_row1[3] bit of curves / points with authored per-curve / per-point colour (INST_FLAG_PRIM_COLOR).
 pub const INSTANCE_FLAG_PRIM_COLOR: u32 = 4;
@@ -2201,6 +2343,7 @@ struct KeptDome {
     key: u64,
     tex: GpuTexture,
     cdf: GpuBuffer,
+    light: SkyTable,
     w: u32,
     h: u32,
 }
@@ -2269,7 +2412,7 @@ pub struct RtRenderer {
     /// Set while the 1-spp feedback prepass of a final render runs (render_wavefront_impl).
     sparse_prepass: bool,
     /// Wave 15: samples per pixel of the accumulation the current wavefront render belongs to (set by
-    /// render_wavefront_sliced at each accumulation reset). The camera ray cone's pixel footprint is scaled by
+    /// render_pathtrace_impl at each accumulation reset). The camera ray cone's pixel footprint is scaled by
     /// max(1 / sqrt(spp), 1 / 8) (pbrt-v4's camera ray-differential scale): jittered samples already integrate
     /// the pixel, so each sample's mip only needs to cover the sample spacing, not the whole pixel.
     tex_cone_spp: u32,
@@ -2355,10 +2498,15 @@ pub struct RtRenderer {
     attr_table_held: Vec<[u32; 4]>,
     light_held: Vec<GpuLight>,
     light_grid_held: Vec<u32>,
+    /// the light tree over the local lights as last laid: fitted to them again while the same ones are there
+    light_tree: Option<LightTree>,
     /// Where the meshes' primvars lie in attr_data_buf (float4s), by the stamp of their bytes.
     attr_room: Room,
-    /// A material edit changed what cuts pixels away (cutout_key): the shadow maps and picks are drawn again.
+    /// The materials, their programs or a picture painted on changed: what cuts pixels away may have (note_cuts).
     cutouts_dirty: bool,
+    /// What each material cut away when the shadow maps last heard of it, and those whose picture was painted on since.
+    cut_keys: Vec<CutKey>,
+    cut_painted: HashSet<u32>,
     /// The emissive meshes the light tree was built with (emissive_key).
     lit_by: Option<Vec<u32>>,
     /// The stamp each glowing mesh's shapes were made under (`glow`): its own, or, while `lit_loosely`, an earlier pose's.
@@ -2415,15 +2563,25 @@ pub struct RtRenderer {
     time_limit: f32,
     /// when the wavefront render in hand is to end, at the round it is in
     trace_until: Option<std::time::Instant>,
+    /// told how far a render is (rt_set_watch), and the part of the whole that this trace is: where it starts, its share
+    pub watch: Option<Watch>,
+    watch_part: (f32, f32),
     pub all_opaque_scene: bool,
     pub aov_mask: u32,
     /// The AOVs the host asked for (rt_set_aov_mask); `aov_mask` adds what the Line Style reads (apply_aov_mask).
     pub aov_host_mask: u32,
     pub aov_slot_count: u32,
-    pub aov_slots: [u32; 22],
+    pub aov_slots: [u32; crate::xpu::AOV_COUNT as usize],
+    /// The light groups and the material passes (AOV output blocks) the host asked for: a slot each, after the others'.
+    pub aov_groups: u32,
+    pub aov_named: u32,
     pub dome_light_group: u32,
-    /// Luna v3 M3 light & shadow linking: per-mesh GpuInstance.link_masks (rt_set_mesh_links); absent = LINK_ALL.
+    /// What the camera sees in place of the dome's picture, and how bright (rt_set_backdrop; TEX_NONE: the dome's own).
+    backdrop: (u32, f32),
+    /// Luna v3 M3 light & shadow linking: per-mesh GpuInstance.link_masks (rt_set_mesh_links); absent = UNLINKED.
     pub mesh_links: HashMap<u64, [u32; 4]>,
+    /// The colour each copy of a mesh is given, packed (rt_set_mesh_tints); absent = none.
+    pub mesh_tints: HashMap<u64, Vec<u32>>,
     /// The object ids of the meshes that items of one shape share: the id passes tell their instances apart
     /// (rt_set_item_meshes).
     item_meshes: HashSet<u32>,
@@ -2461,20 +2619,15 @@ pub struct RtRenderer {
     /// again here.
     pub clamp_indirect: f32,
     pub clamp_direct: f32,
-    pub diffuse_bounces: u32,
-    pub glossy_bounces: u32,
-    /// rostrum:rt:volume_bounces: volume scatter vertices a path may continue from (each still takes NEE); < 0 = the
-    /// engine default (4). Packed in camera scene_params.y bits 24..31 as value + 1 (0 = default).
-    pub volume_bounces: i32,
+    pub bounce_limits: BounceLimits,
     pub lock_accum: bool,
     pub progress_done: Arc<AtomicU32>,
 
     // Frame targets & interop
     targets: Option<FrameTargets>,
-    /// Still pictures drawn by Luna Raster since the path tracer or the live view last drew (count_raster_picture).
-    raster_pictures: u32,
-    /// Pictures in a row drawn without shadow maps (count_unshadowed).
-    unshadowed_pictures: u32,
+    /// The card holds shadow maps of a picture that had them, and since when pictures come without (drawn_unshadowed).
+    shadows_held: bool,
+    left_shadows: Option<std::time::Instant>,
     /// ROSTRUM_RT_MEM=1: what the card held when it was last said (say_held).
     held_said: Option<Vec<(&'static str, u64)>>,
     pub export_win32: bool,
@@ -2523,9 +2676,14 @@ pub struct RtRenderer {
     pub oidn_tried: bool,
     /// the denoiser of a view that left Rendered a moment ago (`put_oidn_by`)
     oidn_by: Option<crate::put_by::PutBy<OidnDenoiser>>,
-    /// when a Rendered picture was last drawn; None: its structures are let go
-    rendered_at: Option<std::time::Instant>,
-    /// Rendered pictures drawn since the view last left it
+    /// since when the view shows another look than Rendered, while something of Rendered's is still held
+    left_rendered: Option<std::time::Instant>,
+    /// Rendered's images and pools are held (free_rendered)
+    rendered_images: bool,
+    /// The other panes of the split view this picture is one of, by what they show (`rt_set_beside`): what they need stays.
+    pub rendered_beside: bool,
+    pub shadows_beside: bool,
+    /// Rendered pictures drawn, till what they needed is let go
     traced_pictures: u32,
     /// The same of Luna Raster's (Solid, Material), since the last traced one (count_drawn_picture).
     drawn_pictures: u32,
@@ -2536,6 +2694,10 @@ pub struct RtRenderer {
     oidn_run: Option<still::OidnRun>,
     /// The still view the window looks at, and how far its picture is (renderer/still.rs).
     still: still::Still,
+    /// what it is traced to (set_still)
+    still_spp: u32,
+    still_bounces: u32,
+    still_clean: bool,
     /// Its render stopped part way: the next ask goes on from there. Any other picture of the path tracer's drops it.
     wf_paused: Option<Box<WfJob>>,
     /// The next render_wavefront_impl sends one batch and leaves the rest for later asks (taken by it).
@@ -2694,19 +2856,18 @@ pub struct RtRenderer {
     idle_guide_live: bool,
     /// idle-refine samples per pixel traced since the table's last fit (idle_guide_fit_due)
     idle_guide_spp: u32,
-    /// LUNA-NEXT rank 6: set by render_wavefront_sliced to the whole render's samples per pixel while its time slices
-    /// run (each slice traces only its share): every per-render choice (light split, path guiding) is the render's
-    motion_render_spp: Option<u32>,
-    /// LUNA-NEXT rank 6: the host's own slice loop (core hydra.cpp, deforming scenes: one Hydra render per slice,
-    /// accumulated) names its whole render's samples per pixel here (rt_set_render_samples; None = not in one): its
-    /// slices decide and share the guide table as the in-engine slices do
+    /// LUNA-NEXT rank 6: a render cut into the times of its shutter (rt_set_slice, one picture each, accumulated) names its
+    /// whole samples per pixel here (rt_set_render_samples; None = not in one): every per-render choice of a slice (light
+    /// split, path guiding) is the render's, and the slices share one guide table
     host_render_spp: Option<u32>,
+    /// The picture being made is its render's last (rt_set_render_ends): nothing it was made with is wanted after it.
+    pub render_ends: bool,
     /// the guide table holds this sliced render's training so far (the next slice continues it)
     slice_guide_live: bool,
     /// samples per pixel the slices traced since the table's last fit (slice_guide_fit_due)
     slice_guide_spp: u32,
-    /// sliced renders accumulated since the last reset: each rotates the slices' shutter times (slice_time)
-    motion_accum_round: u32,
+    /// The time of the shutter the next picture is of (set_slice; < 0: none)
+    slice_at: f32,
     /// Wave 8 `rostrum:rt:noise_threshold` (Cycles' adaptive_threshold, default 0.01; 0 = adaptive sampling off) and
     /// `rostrum:rt:min_samples` (0 = automatic): the wavefront resolve's adaptive test (wf_adaptive_push_bits)
     noise_threshold: f32,
@@ -2832,18 +2993,28 @@ pub struct RtRenderer {
     /// Bumped when what casts shadows changed (geometry, instances, materials' cut-outs, a sculpt step): Luna
     /// Raster's shadow maps are drawn again (raster_shadow.rs keys).
     shadow_casters_serial: u64,
-    /// The scene box the shadow maps were fitted to, and the casters serial it was measured at.
-    shadow_bounds: Option<(u64, [f32; 6])>,
+    /// What casts, and what of it moved since each map was drawn (shadow_watch.rs).
+    shadow_watch: ShadowWatch,
+    /// The meshes it hasn't been told of since (with those whose stamp changed: Stamps::take_changed).
+    casters_due: Due,
+    /// The pipelines that draw materials' own holes into the shadow maps, of those the maps in hand were drawn with; and
+    /// whether they can't be made here (said once: the maps then go without the holes).
+    shadow_cuts: Vec<RasterPipe>,
+    shadow_cuts_failed: bool,
+    /// The moving camera's sun maps (raster_shadow.rs).
+    held_sun: crate::raster_shadow::HeldSun,
     /// Deferred depth decals (rt_set_raster_decals), uploaded into the raster state when dirty.
     raster_decals: Vec<GpuRasterDecal>,
     raster_decals_dirty: bool,
-    /// The same decals for the path tracer (decal_pt.slang gPtDecals at PT_DECALS_BIND), uploaded when dirty;
+    /// The same decals for every traced surface hit (decals.slang gDecals at PT_DECALS_BIND), uploaded when dirty;
     /// `pt_decal_count` is what the buffer holds (gCam.clipParams.z; 0 = none, the shade reads nothing).
     pt_decal_buf: Option<GpuBuffer>,
     pt_decal_count: u32,
     pt_decals_dirty: bool,
     /// Bumped whenever the dome picture changes: the raster prefiltered dome is made again (raster::env_key).
     dome_serial: u64,
+    /// Where the dome is bright: by it Luna Raster chooses the directions of the sky's shadow (raster_sky.rs).
+    dome_light: SkyTable,
     /// Slices of vertex_buf / index_buf per mesh (instance order), kept for a deferred BLAS build.
     scene_ranges: Vec<MeshRange>,
     /// Where each mesh lies in the geometry buffers, and what of it is written there (upload_scene_geometry).
@@ -2867,11 +3038,8 @@ pub struct RtRenderer {
     soft_blases: HashMap<u64, crate::cwbvh::BlasBlock>,
     /// A number per clay mask (set_mesh_mask_shade), so raster's mask buffer takes only the changed ones.
     mask_stamps: HashMap<u64, u64>,
-    /// Luna M5 Slice E: per mesh, each instance's shutter-open / shutter-close transform (row-major 3x4), from
-    /// rt_set_mesh_motion_transforms. Used only while `motion_slices > 1`.
-    mesh_motion: HashMap<u64, Vec<crate::accel::MotionTransformPair>>,
-    /// LUNA-NEXT rank 6: the meshes that change shape over the shutter (rt_set_mesh_deform_motion): deformation blur on top
-    /// of the transform slices (apply_deform_slice).
+    /// LUNA-NEXT rank 6: the meshes that change shape over the shutter (rt_set_mesh_deform_motion): deformation blur
+    /// (apply_deform_slice).
     shutter: Option<crate::shutter::Shutter>,
     /// What the light tree has of each glowing shape (its stamp) in each way it is stretched (glow.rs).
     glow: HashMap<(u64, crate::glow::Stretch), crate::glow::GlowShape>,
@@ -2891,8 +3059,6 @@ pub struct RtRenderer {
     coverage_serial: u64,
     /// The BLASes built with a micromap: their instances drop FORCE_NO_OPAQUE, which would override its states.
     omm_blases: HashSet<vk::DeviceAddress>,
-    /// Luna M5 Slice E: time slices per wavefront render (1 = no in-engine motion blur; rt_set_motion_slices).
-    motion_slices: u32,
     /// The only range is the empty scene's placeholder triangle (Vulkan needs a non-empty TLAS); raster skips it.
     has_placeholder_mesh: bool,
     /// The geometry buffers are newer than the BLAS / TLAS (or there are none): build before tracing.
@@ -2921,10 +3087,15 @@ pub struct RtRenderer {
     /// (tighten_blases builds them well then).
     blas_loose: HashSet<u64>,
     loose_for: u32,
-    /// Instance transforms changed since instance_buf was written (raster rewrites it without a TLAS refit).
-    instances_dirty: bool,
-    /// Display colours changed since instance_buf was written, and nothing else of the instances.
-    colors_dirty: bool,
+    /// Whose instances (places, links, flags) changed since instance_buf was written (raster rewrites it without a TLAS
+    /// refit).
+    instances_due: Due,
+    /// Whose display colour alone changed since then.
+    colors_due: HashSet<u64>,
+    /// Whose instances changed since the TLAS was brought to them (`tlas_dirty` with none: only BLASes under it did).
+    tlas_due: Due,
+    /// The meshes that were set or moved since the last rendered frame (end_frame_motion).
+    stirred: HashSet<u64>,
     /// Raster consumed scene / material changes the path tracer's derived data (emissive light tree, hash
     /// cache) has not seen yet.
     rt_derived_stale: bool,
@@ -3419,8 +3590,11 @@ impl RtRenderer {
             attr_table_held: Vec::new(),
             light_held: Vec::new(),
             light_grid_held: Vec::new(),
+            light_tree: None,
             attr_room: Room::default(),
             cutouts_dirty: false,
+            cut_keys: Vec::new(),
+            cut_painted: HashSet::new(),
             lit_by: None,
             glow_of: HashMap::new(),
             glow_follows: false,
@@ -3455,13 +3629,19 @@ impl RtRenderer {
             noise_seed: 0,
             time_limit: 0.0,
             trace_until: None,
+            watch: None,
+            watch_part: (0.0, 1.0),
             all_opaque_scene: false,
             aov_mask: 0,
             aov_host_mask: 0,
             aov_slot_count: 0,
-            aov_slots: [u32::MAX; 22],
+            aov_slots: [u32::MAX; crate::xpu::AOV_COUNT as usize],
+            aov_groups: 0,
+            aov_named: 0,
             dome_light_group: 0,
+            backdrop: (TEX_NONE, 1.0),
             mesh_links: HashMap::new(),
+            mesh_tints: HashMap::new(),
             item_meshes: HashSet::new(),
             light_tex_lum: HashMap::new(),
             portals: Vec::new(),
@@ -3487,9 +3667,7 @@ impl RtRenderer {
             ev_gain: 1.0,
             clamp_indirect: 200.0,
             clamp_direct: 0.0,
-            diffuse_bounces: 0,
-            glossy_bounces: 0,
-            volume_bounces: -1,
+            bounce_limits: BounceLimits::default(),
             lock_accum: false,
             progress_done: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             targets: None,
@@ -3517,12 +3695,17 @@ impl RtRenderer {
             oidn: None,
             oidn_tried: false,
             oidn_by: None,
-            rendered_at: None,
+            left_rendered: None,
             traced_pictures: 0,
-            raster_pictures: 0,
+            rendered_images: false,
+            rendered_beside: false,
+            shadows_beside: false,
             oidn_prewarm: None,
             oidn_run: None,
             still: Default::default(),
+            still_spp: still::STILL_SPP,
+            still_bounces: 4,
+            still_clean: true,
             wf_paused: None,
             wf_aside: false,
             waits_for: vec![],
@@ -3605,11 +3788,11 @@ impl RtRenderer {
             idle_guide_frame: false,
             idle_guide_live: false,
             idle_guide_spp: 0,
-            motion_render_spp: None,
+            render_ends: false,
             host_render_spp: None,
             slice_guide_live: false,
             slice_guide_spp: 0,
-            motion_accum_round: 0,
+            slice_at: -1.0,
             noise_threshold: 0.01,
             adaptive_min_samples: 0,
             caustics: true,
@@ -3645,7 +3828,8 @@ impl RtRenderer {
             line_pt_drawn: false,
             accum_keep: None,
             drawn_pictures: 0,
-            unshadowed_pictures: 0,
+            shadows_held: false,
+            left_shadows: None,
             held_said: std::env::var_os("ROSTRUM_RT_MEM").map(|_| Vec::new()),
             display_over_accum: false,
             cinema_post_failed: false,
@@ -3677,15 +3861,19 @@ impl RtRenderer {
             raster_light_held: Vec::new(),
             raster_lights_dirty: true,
             shadow_casters_serial: 0,
-            shadow_bounds: None,
+            shadow_watch: ShadowWatch::default(),
+            casters_due: Due::whole(),
+            shadow_cuts: Vec::new(),
+            shadow_cuts_failed: false,
+            held_sun: Default::default(),
             raster_decals: Vec::new(),
             raster_decals_dirty: false,
             pt_decal_buf: None,
             pt_decal_count: 0,
             pt_decals_dirty: false,
             dome_serial: 0,
+            dome_light: SkyTable::even(),
             scene_ranges: Vec::new(),
-            mesh_motion: HashMap::new(),
             shutter: None,
             glow: HashMap::new(),
             mesh_prim_color: HashSet::new(),
@@ -3697,7 +3885,6 @@ impl RtRenderer {
             texture_coverage: HashMap::new(),
             coverage_serial: 0,
             omm_blases: HashSet::new(),
-            motion_slices: 1,
             has_placeholder_mesh: false,
             accel_pending: false,
             dynamic_meshes: HashSet::new(),
@@ -3721,8 +3908,10 @@ impl RtRenderer {
             blas_refit_pending: HashSet::new(),
             blas_loose: HashSet::new(),
             loose_for: 0,
-            instances_dirty: false,
-            colors_dirty: false,
+            instances_due: Due::default(),
+            colors_due: HashSet::new(),
+            tlas_due: Due::default(),
+            stirred: HashSet::new(),
             rt_derived_stale: false,
             xpu_sample_base: 0,
             xpu_peers: Vec::new(),
@@ -3830,7 +4019,7 @@ impl RtRenderer {
             b(WF_SHADOW_SPEC_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             // Wave 24: the cold half of the wavefront path state
             b(WF_ACC_STATE_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
-            // decal_pt.slang gPtDecals: projected decals over surface hits' base colour
+            // decals.slang gDecals: projected decals over surface hits
             b(PT_DECALS_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             // § 4 item 3: the viewport TAA's history (composite.slang)
             b(VP_TAA_BIND_A, vk::DescriptorType::STORAGE_IMAGE, 1),
@@ -3922,13 +4111,15 @@ impl RtRenderer {
         }
         self.mask_stamps.remove(&id);
         self.deforms_no_more(id);
-        // links start unlinked again; the host sends them after each rt_set_mesh (rt_set_mesh_links)
+        // links and the copies' colours start anew; the host sends them after each rt_set_mesh (rt_set_mesh_links, _tints)
         self.mesh_links.remove(&id);
+        self.mesh_tints.remove(&id);
         self.mesh_prim_color.remove(&id);
         if self.mesh_primvars.remove(&id).is_some() {
             self.attr_bufs_dirty = true;
         }
         self.meshes.insert(id, mesh);
+        self.stirred.insert(id);
         self.scene_dirty = true;
         if !self.lock_accum {
             self.accum_index = 0;
@@ -3967,6 +4158,7 @@ impl RtRenderer {
         m.opaque = opaque;
         m.ray_mask = ray_mask;
         stage_mesh_transforms(m, transforms);
+        self.stirred.insert(id);
         self.scene_dirty = true;
         if !self.lock_accum {
             self.accum_index = 0;
@@ -4176,7 +4368,7 @@ impl RtRenderer {
             }
             self.hold_bounds(id);
             // (one that is bent is read in its pose, once that is laid)
-            if !bent && self.meshes.get(&id).is_some_and(|m| self.mesh_light(m.material_id).is_some()) {
+            if !bent && self.mesh_light(id).is_some() {
                 if let Err(e) = self.hold_glow(id) {
                     eprintln!("[rostrum-rt] the light of {id}: {e}");
                 }
@@ -4476,7 +4668,7 @@ impl RtRenderer {
 
     /// Whether the mesh glows and is no clay: its triangles are read here at each change of its shape (`hold_glow`).
     fn lights_by(&self, id: u64) -> bool {
-        !self.clays.contains(&id) && self.meshes.get(&id).is_some_and(|m| self.mesh_light(m.material_id).is_some())
+        !self.clays.contains(&id) && self.mesh_light(id).is_some()
     }
 
     /// The card's free bytes and its largest buffer, when a clay's stroke can run there. Not on several cards (each traces
@@ -4513,6 +4705,21 @@ impl RtRenderer {
         self.card_writes(id, (draw.bricks > 0).then_some((draw.lo, draw.hi)));
         let Some(cards) = self.clay_cards.as_mut() else { return false };
         cards.take(&self.ctx, id, ops, data, draw)
+    }
+
+    /// A clay's lines run now, without a picture (clay_card.rs `run_now`).
+    pub fn clay_run_now(&mut self, id: u64, ops: &[crate::clay_card::ClayOp], data: &[u8]) -> bool {
+        if !self.clay_kernels_ready() {
+            crate::clay_card::lose(ops);
+            return false;
+        }
+        self.clay_cards.as_mut().is_some_and(|c| c.run_now(&self.ctx, id, ops, data))
+    }
+
+    /// Nobody sculpts any more, or the card's memory is wanted `now`: what was kept for the next stroke goes. Whether some
+    /// is left for the next frame (clay_card.rs `rest`).
+    pub fn clay_rest(&mut self, now: bool) -> bool {
+        self.clay_cards.as_mut().is_some_and(|c| c.rest(&self.ctx, now))
     }
 
     /// The card can run a clay's kernels now. They are made aside from the first clay in the picture on and never waited
@@ -4570,6 +4777,9 @@ impl RtRenderer {
 
     /// The strokes' work and the drags' since the last frame, queued ahead of the next, once the scene lies in its buffers.
     fn run_clay_cards(&mut self) {
+        if let Some(c) = self.clay_cards.as_mut() {
+            c.tidy(&self.ctx);
+        }
         if self.scene_dirty {
             return;
         }
@@ -4757,7 +4967,7 @@ impl RtRenderer {
             }
             let at = self.blas_at[ri];
             if let Some(c) = r.curve {
-                let place = r.strands.map(|s| At { base: s.seg_off, segs: c.seg_cnt, points: 0 });
+                let place = r.strands.map(|s| At::boxes(s.seg_off, c.boxes));
                 let rigs = &mut self.rigs;
                 let ctx = &self.ctx;
                 let boxes = match (self.strand_rider.as_mut(), place) {
@@ -4775,7 +4985,7 @@ impl RtRenderer {
                     self.accel_pending = true;
                     return Ok(());
                 };
-                let input = BlasInput::Boxes { bda, count: c.seg_cnt };
+                let input = BlasInput::Boxes { bda, count: c.boxes };
                 if !self.blases[at].updatable() {
                     ctx.wait_in_flight()?;
                     let rider = self.strand_rider.as_ref().ok_or("strands without their kernels")?;
@@ -4979,12 +5189,12 @@ impl RtRenderer {
             }
             let input = match (r.curve, r.strands) {
                 (Some(c), Some(s)) => {
-                    let place = At { base: s.seg_off, segs: c.seg_cnt, points: 0 };
+                    let place = At::boxes(s.seg_off, c.boxes);
                     // (its boxes are those of its last refit)
                     let Some(Ok(bda)) = self.strand_rider.as_mut().map(|x| x.ready_boxes(&self.ctx, place, r.mesh_id, || Err("none".into()))) else {
                         continue;
                     };
-                    BlasInput::Boxes { bda, count: c.seg_cnt }
+                    BlasInput::Boxes { bda, count: c.boxes }
                 }
                 (Some(_), None) => continue,
                 (None, _) => r.traced(vertex_bda, index_bda),
@@ -5013,8 +5223,7 @@ impl RtRenderer {
         self.tlas = Some(tlas);
         self.put_instances(&gpu_instances, false)?;
         self.raster_draws = draws;
-        self.tlas_dirty = false;
-        self.instances_dirty = false;
+        self.all_brought();
         Ok(())
     }
 
@@ -5117,7 +5326,7 @@ impl RtRenderer {
                 match rider.ready_tubes(ctx, segments.buffer, vertices.buffer, id, idle) {
                     Ok(()) => {
                         ranges.push(ri);
-                        coats.push((id, At { base, segs: g.facts.segs, points: g.facts.points }, r.v_off));
+                        coats.push((id, At::new(base, &g.facts), r.v_off));
                     }
                     Err(e) => eprintln!("[rostrum-rt] the light of hair {id} stays where it was: {e}"),
                 }
@@ -5241,9 +5450,9 @@ impl RtRenderer {
         let mut rows: Vec<Row> = buf.read(&self.ctx, first as u64 * Stream::Segments.unit(), count as usize)?;
         if self.card_posed.contains(&id) {
             let rider = self.strand_rider.as_ref().ok_or("posed strands without their rest")?;
-            let at = g.facts.segs as usize;
-            for (row, p) in rows[at..].iter_mut().zip(rider.rest_points(&self.ctx, id)?) {
-                row[..3].copy_from_slice(&p.map(f32::to_bits));
+            let (from, count) = g.facts.laid;
+            for (row, r) in rows[from as usize..][..count as usize].iter_mut().zip(rider.rest_rows(&self.ctx, id)?) {
+                *row = r;
             }
         }
         Ok(Arc::new(Rows { rows, facts: g.facts }))
@@ -5252,7 +5461,7 @@ impl RtRenderer {
     /// The strands of `id` where they are: in their pose, or as they were sent.
     fn strands_now(&self, id: u64) -> Result<Vec<GpuCurveSegment>, String> {
         let sent = self.strands_sent(id)?;
-        let segs = unpack(&sent.rows, sent.facts.segs as usize);
+        let segs = unpack(&sent.rows);
         let Some(r) = self.mesh_rides.get(&id) else { return Ok(segs) };
         let on = self.strand_rider.as_ref().ok_or("strands that ride without their kernels")?.lists(&self.ctx, id)?;
         // on a rig: as its points say, which the card has
@@ -5320,28 +5529,35 @@ impl RtRenderer {
     }
 
     /// The strands that are due and not on a rig: laid from the turns the host sent, or put back. Those on a rig are
-    /// laid with it (rigs.rs lay_rigs), and nothing waits for them.
+    /// laid with it (rigs.rs lay_rigs).
     fn rides_to_lay(&self) -> HashSet<u64> {
         let on_rig = |id: &u64| self.mesh_rides.get(id).is_some_and(|r| r.on.is_some());
         self.rides_due.iter().copied().filter(|id| !on_rig(id)).collect()
     }
 
     /// Lays the strands whose pose changed in gCvSegments, on the card (strand_ride.rs), and puts back those that ride no
-    /// more. After any upload of the scene, before anything draws or builds from them.
+    /// more. After any upload of the scene, before anything draws or builds from them. Queued ahead of the frame: only the
+    /// first pose of a coat, and one put back, wait for the frames in flight.
     fn lay_rides(&mut self) -> Result<(), String> {
+        if let Some(r) = self.strand_rider.as_mut() {
+            r.tidy(&self.ctx);
+        }
         let due = self.rides_to_lay();
         if due.is_empty() {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
-        let _ = self.ctx.wait_in_flight();
-        self.rigs_settle();
         self.rides_due.retain(|id| !due.contains(id));
         let mut back: Vec<u64> = Vec::new();
         self.ensure_rider();
         let (Some(rider), Some(buf)) = (self.strand_rider.as_mut(), self.curve_buf.as_ref()) else { return Ok(()) };
+        let (ctx, rigs) = (&self.ctx, &mut self.rigs);
+        let mut idle = || {
+            ctx.wait_in_flight()?;
+            rigs.as_mut().map_or(Ok(()), |r| r.wait(ctx))
+        };
         let (mut sent, mut strands) = (0usize, 0usize);
-        let mut laid: Vec<(u64, At)> = Vec::new();
+        let mut laid: Vec<(u64, At, &Ride)> = Vec::new();
         for &id in &due {
             let (Some(g), Some((base, _, true))) = (self.mesh_curves.get(&id), self.geometry.strand_rows(id)) else { continue };
             // (rows still on their way: the upload that brings them asks again)
@@ -5349,7 +5565,7 @@ impl RtRenderer {
                 self.rides_due.insert(id);
                 continue;
             }
-            let at = At { base, segs: g.facts.segs, points: g.facts.points };
+            let at = At::new(base, &g.facts);
             match self.mesh_rides.get(&id) {
                 Some(ride) => {
                     let stamp = self.stamps.of(id).curves;
@@ -5358,17 +5574,17 @@ impl RtRenderer {
                         eprintln!("[rostrum-rt] hair {id} has lost its rest");
                         continue;
                     }
-                    match rider.ready(&self.ctx, buf.buffer, at, id, stamp, ride) {
+                    match rider.ready(ctx, buf.buffer, at, id, stamp, ride, None, &mut idle) {
                         Ok(()) => {
                             sent += ride.bytes();
                             strands += ride.bind.strands as usize;
-                            laid.push((id, at));
+                            laid.push((id, at, &**ride));
                         }
                         Err(e) => eprintln!("[rostrum-rt] hair {id} stays where it lay: {e}"),
                     }
                 }
                 None if self.card_posed.contains(&id) => {
-                    if let Err(e) = rider.put_back(&self.ctx, buf.buffer, at, id) {
+                    if let Err(e) = idle().and_then(|()| rider.put_back(ctx, buf.buffer, at, id)) {
                         self.rides_due.extend(&due);
                         return Err(e);
                     }
@@ -5379,8 +5595,7 @@ impl RtRenderer {
             }
         }
         if !laid.is_empty() {
-            let rider = &*rider;
-            let done = self.ctx.submit_one_shot(|cmd| rider.record(&self.ctx, cmd, &laid));
+            let done = rider.lay(ctx, &laid);
             // (laid or not: their rest is kept either way)
             self.card_posed.extend(laid.iter().map(|l| l.0));
             if let Err(e) = done {
@@ -5388,7 +5603,8 @@ impl RtRenderer {
                 return Err(e);
             }
         }
-        for id in laid.iter().map(|l| l.0).chain(back) {
+        back.extend(laid.iter().map(|l| l.0));
+        for id in back {
             self.strands_laid(id);
         }
         if perf_info_on() {
@@ -5419,7 +5635,7 @@ impl RtRenderer {
             .keys()
             .filter_map(|id| {
                 let m = self.meshes.get(id)?;
-                let want = all || self.mesh_light(m.material_id).is_some();
+                let want = all || self.mesh_light(*id).is_some();
                 (want == m.vertices.is_empty()).then_some((*id, want))
             })
             .collect();
@@ -5449,9 +5665,15 @@ impl RtRenderer {
         }
     }
 
+    /// The light a mesh gives off (`material_light`), when the light tree samples it. One no matte bounce sees (a panel's
+    /// card, which the camera alone sees) lights nothing.
+    fn mesh_light(&self, id: u64) -> Option<([f32; 3], f32)> {
+        self.meshes.get(&id).filter(|m| m.ray_mask & RAY_DIFFUSE != 0).and_then(|m| self.material_light(m.material_id))
+    }
+
     /// The light a material's surface gives off as (colour, strength), when the light tree samples its meshes; None =
     /// it doesn't glow, or its glow comes from a node graph (no closed form here: its hits still add emission).
-    fn mesh_light(&self, mat_id: u32) -> Option<([f32; 3], f32)> {
+    fn material_light(&self, mat_id: u32) -> Option<([f32; 3], f32)> {
         let mat = self.materials.get(mat_id as usize).or_else(|| self.materials.first())?;
         let op_scale = if mat.sheen_params[2] <= 0.0 && mat.tex_ids1[1] == TEX_NONE {
             mat.base_color_alpha[3].clamp(0.0, 1.0)
@@ -5459,9 +5681,9 @@ impl RtRenderer {
             1.0
         };
         let e_str = mat.emission_strength[3].max(0.0) * op_scale;
-        // An emission texture REPLACES the emission colour (bsdf.slang emitColor = texture rgb; lights.slang
-        // emissiveMeshRadiance does the same per sample), so the tree's energy uses the texture's mean
-        // luminance when we hold one (light_tex_lum), else a conservative 0.5.
+        // An emission texture is multiplied by the emission colour (bsdf.slang evalMaterial; lights.slang
+        // emissiveMeshRadiance does the same per sample): the tree's energy takes the texture's mean luminance when
+        // we hold one (light_tex_lum), else a conservative 0.5.
         let emit_tex = mat.tex_ids1[0];
         let emit_rgb: [f32; 3] = if emit_tex != TEX_NONE {
             let mean = self
@@ -5470,7 +5692,7 @@ impl RtRenderer {
                 .filter(|(_, _, lum)| !lum.is_empty())
                 .map(|(_, _, lum)| (lum.iter().map(|v| v.max(0.0)).sum::<f32>() / lum.len() as f32).max(0.0))
                 .unwrap_or(0.5);
-            [mean, mean, mean]
+            std::array::from_fn(|k| mean * mat.emission_strength[k])
         } else {
             [mat.emission_strength[0], mat.emission_strength[1], mat.emission_strength[2]]
         };
@@ -5484,9 +5706,10 @@ impl RtRenderer {
         let mut key: Vec<u32> = Vec::new();
         for (b, r) in self.mesh_blas_info.iter().zip(&self.scene_ranges) {
             let Some(m) = self.meshes.get(&b.0) else { continue };
-            if let Some((rgb, strength)) = self.mesh_light(b.4) {
+            if let Some((rgb, strength)) = self.mesh_light(b.0) {
                 let stamp = self.stamps.of(b.0).mesh;
-                key.extend([stamp as u32, (stamp >> 32) as u32, r.inst_off, m.transforms.len() as u32, strength.to_bits()]);
+                let group = self.materials.get(m.material_id as usize).map_or(0, crate::types::material_light_group);
+                key.extend([stamp as u32, (stamp >> 32) as u32, r.inst_off, m.transforms.len() as u32, strength.to_bits(), group]);
                 key.extend(rgb.map(f32::to_bits));
                 m.transforms.iter().for_each(|t| key.extend(t.to_cols_array().map(f32::to_bits)));
             }
@@ -5551,9 +5774,11 @@ impl RtRenderer {
             }
             // prev_transforms keeps what the last rendered frame drew (motion vectors are frame to frame).
             let same_count = stage_mesh_transforms(m, transforms);
+            self.stirred.insert(id);
             if same_count && !self.scene_dirty {
                 self.tlas_dirty = true;
-                self.instances_dirty = true;
+                self.tlas_due.mesh(id);
+                self.instances_due.mesh(id);
                 if !self.lock_accum {
                     self.accum_index = 0;
                 }
@@ -5566,32 +5791,6 @@ impl RtRenderer {
             return true;
         }
         false
-    }
-
-    /// Luna M5 Slice E: each instance's transform at shutter open (`t0`) and close (`t1`) for in-engine motion
-    /// blur (`t0.len() == t1.len()` == the mesh's instance count; empty clears). The renderer's current transforms
-    /// stay what raster, picking and a non-sliced render use. False = no such mesh or mismatched counts.
-    pub fn set_mesh_motion_transforms(&mut self, id: u64, t0: &[Mat4], t1: &[Mat4]) -> bool {
-        let Some(m) = self.meshes.get(&id) else { return false };
-        if t0.is_empty() {
-            if self.mesh_motion.remove(&id).is_some() && self.motion_slices > 1 && !self.lock_accum {
-                self.accum_index = 0;
-            }
-            return true;
-        }
-        if t0.len() != t1.len() || t0.len() != m.transforms.len() {
-            return false;
-        }
-        let pairs = t0
-            .iter()
-            .zip(t1.iter())
-            .map(|(a, b)| crate::accel::MotionTransformPair { t0: mat4_rows3x4(a), t1: mat4_rows3x4(b) })
-            .collect();
-        self.mesh_motion.insert(id, pairs);
-        if self.motion_slices > 1 && !self.lock_accum {
-            self.accum_index = 0;
-        }
-        true
     }
 
     /// LUNA-NEXT rank 6: a mesh's vertex positions (and optional shutter normals when available at both shutter
@@ -5617,8 +5816,8 @@ impl RtRenderer {
             if (!n0.is_empty() || !n1.is_empty()) && (n0.len() != n || n1.len() != n) {
                 return false;
             }
-            // (a card without ray tracing has no slices: motion_slice_setup)
-            if self.ctx.supports_rt && crate::shutter::is_moving(p0, p1, crate::accel::MOTION_EPS) {
+            // (a card without ray tracing draws no slices)
+            if self.ctx.supports_rt && crate::shutter::is_moving(p0, p1) {
                 if let Err(e) = self.deform_on_card(id, p0, p1, n0, n1) {
                     eprintln!("[rostrum-rt] mesh {id} is not blurred as it deforms: {e}");
                     self.deforms_no_more(id);
@@ -5632,9 +5831,6 @@ impl RtRenderer {
         if self.deforms(id) && !had {
             self.scene_dirty |= self.stamps.shared(id); // (as update_mesh_verts)
             self.accel_pending = self.ctx.supports_rt;
-        }
-        if self.motion_slices > 1 && !self.lock_accum {
-            self.accum_index = 0;
         }
         true
     }
@@ -5702,9 +5898,16 @@ impl RtRenderer {
         Ok(())
     }
 
-    /// Luna M5 Slice E: time slices per wavefront render (1 = off; at most MOTION_SLICES_MAX, and never more than a
-    /// render's samples). With > 1 and a moving instance, a render's samples are split evenly over `slices` shutter
-    /// times (stratified: slice_time): the TLAS is refit and gInstances rewritten at each, all into one accumulation.
+    /// The next picture's time of the shutter and its part of the render (rt_set_slice).
+    pub fn set_slice(&mut self, t: f32, part: (f32, f32)) {
+        self.slice_at = t;
+        self.watch_part = part;
+        if t < 0.0 && self.shutter.as_ref().is_some_and(|s| s.any_apart()) {
+            self.shutter_shuts();
+            self.tlas_dirty = true;
+        }
+    }
+
     /// LUNA-NEXT rank 6: the whole render's samples per pixel while the host renders it as accumulated slices
     /// (0 = no such render). Changes no picture by itself: the next slices choose and guide as that render.
     pub fn set_render_samples(&mut self, spp: u32) {
@@ -5712,175 +5915,6 @@ impl RtRenderer {
         if spp == 0 {
             self.slice_guide_live = false;
         }
-    }
-
-    pub fn set_motion_slices(&mut self, slices: u32) {
-        let s = slices.clamp(1, MOTION_SLICES_MAX);
-        if s != self.motion_slices {
-            self.motion_slices = s;
-            if !self.lock_accum {
-                self.accum_index = 0;
-            }
-        }
-    }
-
-    /// Slice E: the scene's instances in TLAS order with their motion pairs (MotionTransformPair, custom index,
-    /// mask, instance flags, BLAS address), plus gInstances as they stand. None when nothing moves (or no TLAS).
-    fn motion_slice_setup(
-        &self,
-    ) -> Option<(Vec<GpuInstance>, Vec<(crate::accel::MotionTransformPair, u32, u8, u8, vk::DeviceAddress)>)> {
-        if self.has_placeholder_mesh || (self.mesh_motion.is_empty() && !self.shutter.as_ref().is_some_and(|s| !s.is_empty())) || self.tlas.is_none() {
-            return None;
-        }
-        if self.mesh_blas_info.len() != self.scene_ranges.len() {
-            return None;
-        }
-        let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
-        let (gpu, _, _) = self.build_instance_lists(None);
-        // (a free slot stays one)
-        let still = crate::accel::MotionTransformPair::fixed(mat4_rows3x4(&Mat4::IDENTITY));
-        let mut pairs: Vec<_> = (0..gpu.len() as u32).map(|i| (still, i, 0u8, 0u8, 0 as vk::DeviceAddress)).collect();
-        // LUNA-NEXT rank 6: a deforming mesh moves too (apply_deform_slice)
-        let mut moving = self
-            .scene_ranges
-            .iter()
-            .any(|r| r.curve.is_none() && self.deforms(r.mesh_id));
-        for (ri, r) in self.scene_ranges.iter().enumerate() {
-            let Some(m) = self.meshes.get(&r.mesh_id) else { continue };
-            let mm = self.mesh_motion.get(&r.mesh_id).filter(|v| v.len() == m.transforms.len());
-            let flags = self.instance_flags(r.opaque, addrs[ri]);
-            for (j, xf) in m.transforms.iter().take(r.inst_cnt as usize).enumerate() {
-                let pair = match mm {
-                    Some(v) => v[j],
-                    None => crate::accel::MotionTransformPair::fixed(mat4_rows3x4(xf)),
-                };
-                moving |= crate::accel::is_moving_transform(&pair, crate::accel::MOTION_EPS);
-                let inst_idx = r.inst_off + j as u32;
-                pairs[inst_idx as usize] = (pair, inst_idx, r.ray_mask, flags.as_raw() as u8, addrs[ri]);
-            }
-        }
-        if !moving || gpu.len() != pairs.len() {
-            return None;
-        }
-        Some((gpu, pairs))
-    }
-
-    /// Slice E: gInstances + the TLAS at shutter time `t` (0..1). `t` < 0 = the current transforms.
-    fn apply_motion_slice(
-        &mut self,
-        gpu_base: &[GpuInstance],
-        pairs: &[(crate::accel::MotionTransformPair, u32, u8, u8, vk::DeviceAddress)],
-        t: f32,
-    ) -> Result<(), String> {
-        let inst = if t < 0.0 {
-            let fixed: Vec<_> = pairs
-                .iter()
-                .zip(gpu_base.iter())
-                .map(|(p, g)| {
-                    let mut m = [0.0f32; 12];
-                    m[0..4].copy_from_slice(&g.model_row0);
-                    m[4..8].copy_from_slice(&g.model_row1);
-                    m[8..12].copy_from_slice(&g.model_row2);
-                    (crate::accel::MotionTransformPair::fixed(m), p.1, p.2, p.3, p.4)
-                })
-                .collect();
-            crate::accel::build_motion_tlas_instances_at_time(&fixed, 0.0)
-        } else {
-            crate::accel::build_motion_tlas_instances_at_time(pairs, t)
-        };
-        let mut gpu = gpu_base.to_vec();
-        if t >= 0.0 {
-            for (g, vi) in gpu.iter_mut().zip(inst.iter()) {
-                let m = vi.transform.matrix;
-                g.model_row0.copy_from_slice(&m[0..4]);
-                g.model_row1.copy_from_slice(&m[4..8]);
-                g.model_row2.copy_from_slice(&m[8..12]);
-                // normal rows = (M^-1)^T as rows = the columns of M^-1 (as build_instance_lists), .w flags kept
-                let inv = Mat3::from_mat4(crate::accel::rows_to_mat4(&m)).inverse();
-                let inv = if inv.is_finite() { inv } else { Mat3::IDENTITY };
-                g.normal_row0 = [inv.x_axis.x, inv.x_axis.y, inv.x_axis.z, g.normal_row0[3]];
-                g.normal_row1 = [inv.y_axis.x, inv.y_axis.y, inv.y_axis.z, g.normal_row1[3]];
-                g.normal_row2 = [inv.z_axis.x, inv.z_axis.y, inv.z_axis.z, g.normal_row2[3]];
-            }
-        }
-        // The slice before is done on the GPU (render_wavefront_impl waits for its ring; the refit below
-        // is queued ahead of this one, each behind its own barrier): only an interactive frame still in flight may read these. No
-        // whole-device drain per slice (§ 4 item 2).
-        self.ctx.wait_async()?;
-        // LUNA-NEXT rank 6: the deforming meshes' vertices at t and their BLASes refit, before the TLAS takes their
-        // new bounds
-        self.apply_deform_slice(t)?;
-        let inst = self.with_parts(inst);
-        self.tlas.as_mut().ok_or("No TLAS")?.refit(&self.ctx, &inst)?;
-        // the same slots every slice: gInstances written in place, its descriptors untouched
-        let had = self.instance_buf.as_ref().map(|b| b.buffer);
-        self.put_instances(&gpu, false)?;
-        if self.instance_buf.as_ref().map(|b| b.buffer) != had {
-            self.maybe_refresh_descriptors();
-        }
-        Ok(())
-    }
-
-    /// Slice E: a wavefront render split over `motion_slices` shutter times when something moves (else one plain
-    /// render). Slice k renders spp_k = its share of `total_spp` at t = (k + 0.5) / n, all into one accumulation
-    /// (reset only at k = 0; adaptive early-out off until the last sample, so every pixel sees every slice). The
-    /// TLAS and gInstances go back to the current transforms afterwards; OIDN / readback run once, after this.
-    fn render_wavefront_sliced(
-        &mut self,
-        width: u32,
-        height: u32,
-        view_mat: Mat4,
-        proj_mat: Mat4,
-        total_spp: u32,
-        max_bounces: u32,
-        reset_accum: bool,
-    ) -> Result<(), String> {
-        if reset_accum {
-            // every slice (and the sparse-texture prepass) of this accumulation uses the same cone scale
-            // (a host slice loop's first slice: the whole render's, LUNA-NEXT rank 6)
-            self.tex_cone_spp = self.host_render_spp.unwrap_or(0).max(total_spp).max(1);
-        }
-        let limit = (self.time_limit > 0.0 && !self.wf_interactive).then(|| std::time::Duration::from_secs_f32(self.time_limit.min(1e6)));
-        let began = limit.map(|_| std::time::Instant::now());
-        let n = self.motion_slices.min(total_spp.max(1));
-        let setup = if n > 1 { self.motion_slice_setup() } else { None };
-        let Some((gpu_base, pairs)) = setup else {
-            self.trace_until = began.zip(limit).map(|(at, s)| at + s);
-            return self.render_wavefront_impl(width, height, view_mat, proj_mat, total_spp, max_bounces, reset_accum);
-        };
-        self.wf_aside = false; // (the scene is moved from slice to slice: none stops part way)
-        let total = total_spp.max(1);
-        let was_locked = self.lock_accum;
-        self.lock_accum = true;
-        // LUNA-NEXT rank 6: every slice decides (light split, path guiding) as this whole render and the slices share
-        // one guide table; an accumulation of several sliced renders rotates their shutter times (slice_time)
-        self.motion_render_spp = Some(total);
-        self.slice_guide_live = false;
-        self.motion_accum_round = if reset_accum { 0 } else { self.motion_accum_round.wrapping_add(1) };
-        let round = self.motion_accum_round;
-        let mut res = Ok(());
-        for k in 0..n {
-            let spp_k = slice_spp(total, n, k);
-            if spp_k == 0 {
-                continue;
-            }
-            let t = slice_time(k, n, round);
-            // (every slice its share: a limit that ended the render at one of them would cut the blur short)
-            self.trace_until = began.zip(limit).map(|(at, s)| at + s * (k + 1) / n);
-            res = self
-                .apply_motion_slice(&gpu_base, &pairs, t)
-                .and_then(|_| {
-                    self.render_wavefront_impl(width, height, view_mat, proj_mat, spp_k, max_bounces, reset_accum && k == 0)
-                });
-            if res.is_err() {
-                break;
-            }
-        }
-        self.lock_accum = was_locked;
-        self.motion_render_spp = None;
-        self.slice_guide_live = false;
-        let restored = self.apply_motion_slice(&gpu_base, &pairs, -1.0);
-        res.and(restored)
     }
 
     /// Hydra's face for each triangle of a mesh already set (`faces.len()` = its triangle count; empty clears it).
@@ -5898,7 +5932,7 @@ impl RtRenderer {
         true
     }
 
-    /// Light / shadow link masks of a mesh already set (RtMeshData::lightMask / shadowLightMask, `u64::MAX` =
+    /// Light / shadow link masks of a mesh already set (RtMeshData::lightMask / shadowLightMask, 0 =
     /// unlinked). Only the instance buffer changes (TLAS refit path, no BLAS work).
     pub fn set_mesh_links(&mut self, id: u64, light_mask: u64, shadow_mask: u64) -> bool {
         if !self.meshes.contains_key(&id) {
@@ -5907,18 +5941,40 @@ impl RtRenderer {
         let l = split_mask64(light_mask);
         let sh = split_mask64(shadow_mask);
         let v = [l[0], l[1], sh[0], sh[1]];
-        let old = self.mesh_links.get(&id).copied().unwrap_or(LINK_ALL);
-        if v == LINK_ALL {
+        let old = self.mesh_links.get(&id).copied().unwrap_or(UNLINKED);
+        if v == UNLINKED {
             self.mesh_links.remove(&id);
         } else {
             self.mesh_links.insert(id, v);
         }
         if old != v {
             self.tlas_dirty = true;
-            self.instances_dirty = true;
+            self.instances_due.mesh(id);
             if !self.lock_accum {
                 self.accum_index = 0;
             }
+        }
+        true
+    }
+
+    /// The colour each copy of a mesh already set is given (common.slang copyTint; empty: none): its instances alone are
+    /// written again.
+    pub fn set_mesh_tints(&mut self, id: u64, tints: &[u32]) -> bool {
+        if !self.meshes.contains_key(&id) {
+            return false;
+        }
+        if self.mesh_tints.get(&id).map_or(&[][..], |t| &t[..]) == tints {
+            return true;
+        }
+        if tints.is_empty() {
+            self.mesh_tints.remove(&id);
+        } else {
+            self.mesh_tints.insert(id, tints.to_vec());
+        }
+        self.colors_due.insert(id);
+        self.still_frames = 0;
+        if !self.lock_accum {
+            self.accum_index = 0;
         }
         true
     }
@@ -5944,7 +6000,7 @@ impl RtRenderer {
                 r.disp_col = *c;
             }
         }
-        self.colors_dirty = true;
+        self.colors_due.extend(other.keys());
         self.still_frames = 0;
         if !self.lock_accum {
             self.accum_index = 0;
@@ -5956,7 +6012,7 @@ impl RtRenderer {
         if objects != self.item_meshes {
             self.item_meshes = objects;
             self.tlas_dirty = true;
-            self.instances_dirty = true;
+            self.instances_due.all();
             if !self.lock_accum {
                 self.accum_index = 0;
             }
@@ -6019,8 +6075,8 @@ impl RtRenderer {
         self.stamps.removed(id);
         self.mask_stamps.remove(&id);
         self.deforms_no_more(id);
-        self.mesh_motion.remove(&id);
         self.mesh_links.remove(&id);
+        self.mesh_tints.remove(&id);
         self.mesh_prim_color.remove(&id);
         self.solid_colored.remove(&id);
         if self.mesh_primvars.remove(&id).is_some() {
@@ -6052,9 +6108,9 @@ impl RtRenderer {
         // one past the table: written again only when that is another for a mesh drawn
         let route = |m: &[GpuMaterial], i: u32| ((i as usize) < m.len(), shade_route_bits_u32(m, if (i as usize) < m.len() { i } else { 0 }));
         if self.scene_ranges.iter().any(|r| route(&mats, r.mat_id) != route(&self.materials, r.mat_id)) {
-            self.instances_dirty = true;
+            self.instances_due.all();
         }
-        self.cutouts_dirty |= self.materials.iter().zip(&mats).any(|(a, b)| cutout_key(a) != cutout_key(b));
+        self.cutouts_dirty = true;
         self.materials = mats;
         self.materials_dirty = true;
         if !self.lock_accum {
@@ -6063,7 +6119,9 @@ impl RtRenderer {
     }
 
     /// The analytic lights, whole; the same again changes nothing.
-    pub fn set_lights(&mut self, lights: Vec<GpuLight>) {
+    pub fn set_lights(&mut self, mut lights: Vec<GpuLight>) {
+        // the suns first (lights.slang seenSuns)
+        lights.sort_by_key(|l| l.pos_type[3].to_bits() != LIGHT_DISTANT);
         if same_bytes(&self.analytic_lights, &lights) {
             return;
         }
@@ -6085,7 +6143,7 @@ impl RtRenderer {
         self.svm_data = data.to_vec();
         self.svm_dirty = true;
         self.materials_dirty = true; // the bump annotations (upload_materials) follow the program
-        self.cutouts_dirty = true; // a program may drive the opacity
+        self.cutouts_dirty = true; // a program says whether light goes through
         if !self.lock_accum {
             self.accum_index = 0;
         }
@@ -6318,7 +6376,7 @@ impl RtRenderer {
     pub fn add_texture_rgba8(&mut self, w: u32, h: u32, rgba: &[u8], srgb: bool) -> Result<u32, String> {
         let perf_on = std::env::var("ROSTRUM_PERF").ok().is_some_and(|v| !matches!(v.trim(), "" | "0" | "false" | "no" | "off"));
         let t0 = if perf_on { Some(std::time::Instant::now()) } else { None };
-        let kind = crate::textures::TexKind { srgb, normal_map: false };
+        let kind = crate::textures::TexKind { srgb, ..Default::default() };
         let out = self.add_texture_streamed_first(
             w,
             h,
@@ -6359,20 +6417,31 @@ impl RtRenderer {
     }
 
     /// A picture that is painted on (rt_add_texture_plain), never through the sparse pool.
-    pub fn add_texture_plain(&mut self, w: u32, h: u32, rgba: &[u8], srgb: bool) -> Result<u32, String> {
+    pub fn add_texture_plain(&mut self, w: u32, h: u32, px: &[u8], kind: crate::textures::TexKind) -> Result<u32, String> {
         if self.texture_table_full() {
             return Err("Bindless texture limit reached".into());
         }
-        let tex = GpuTexture::plain(&self.ctx, w, h, rgba, srgb)?;
+        let tex = GpuTexture::plain(&self.ctx, w, h, px, kind)?;
         Ok(self.place_texture(tex))
     }
 
-    /// Boxes of the `w` × `h` texture `idx` (add_texture_plain's) written, drawn with the next frame.
-    pub fn update_texture(&mut self, idx: u32, w: u32, h: u32, rgba: &[u8], boxes: &[[u32; 4]]) -> Result<(), String> {
+    /// Boxes of the `w` × `h` texture `idx` (add_texture_plain's, `texel` bytes each) written, drawn with the next frame.
+    pub fn update_texture(&mut self, idx: u32, w: u32, h: u32, px: &[u8], texel: usize, boxes: &[[u32; 4]]) -> Result<(), String> {
         let tex = self.textures.get(idx as usize).filter(|_| !self.tex_slots.is_free(idx) && !self.sparse_tex.contains_key(&idx));
         let tex = tex.filter(|t| (t.image.width, t.image.height) == (w, h)).ok_or_else(|| format!("no {w}x{h} texture {idx}"))?;
-        tex.update(&self.ctx, rgba, boxes)?;
+        tex.update(&self.ctx, px, texel, boxes)?;
         self.last_raster = None; // a cut-out's opacity says what a pick hits
+        let tiled = |m: &GpuMaterial| {
+            let from = (m.udim_tables[0] as usize).wrapping_sub(1);
+            let table = self.svm_data.get(from..from.saturating_add(crate::udim::UDIM_TABLE_FLOATS / 4)).filter(|_| m.udim_tables[0] != 0);
+            table.is_some_and(|t| t.iter().flatten().any(|v| v.to_bits() == idx))
+        };
+        let cuts = |m: &GpuMaterial| m.sheen_params[2] > 0.0 && m.tex_ids1[1] != TEX_NONE && (m.tex_ids1[1] == idx || tiled(m));
+        let programs = CutPrograms::new(&self.materials, &self.svm_nodes, &self.svm_data);
+        let cuts = |m: &GpuMaterial| cuts(m) || crate::types::material_is_cut(m) && programs.shows(m, idx);
+        let painted: Vec<u32> = (0u32..).zip(&self.materials).filter(|(_, m)| cuts(m)).map(|(i, _)| i).collect();
+        self.cutouts_dirty |= !painted.is_empty();
+        self.cut_painted.extend(painted);
         if !self.lock_accum {
             self.accum_index = 0;
         }
@@ -6738,6 +6807,7 @@ impl RtRenderer {
             let old_cdf = std::mem::replace(&mut self.dome_cdf_buf, new_cdf);
             old_cdf.destroy(&self.ctx);
             self.dome_tex = Some(tex);
+            self.dome_light = SkyTable::of_picture(w, h, &pixels[..need]);
             self.dome_w = w;
             self.dome_h = h;
             self.dome_serial += 1;
@@ -6768,6 +6838,7 @@ impl RtRenderer {
             key: std::mem::take(&mut self.dome_key),
             tex,
             cdf: std::mem::replace(&mut self.dome_cdf_buf, empty),
+            light: std::mem::replace(&mut self.dome_light, SkyTable::even()),
             w: std::mem::take(&mut self.dome_w),
             h: std::mem::take(&mut self.dome_h),
         };
@@ -6818,6 +6889,7 @@ impl RtRenderer {
             }
             std::mem::replace(&mut self.dome_cdf_buf, next.cdf).destroy(&self.ctx);
             self.dome_tex = Some(next.tex);
+            self.dome_light = next.light;
             self.dome_w = next.w;
             self.dome_h = next.h;
             self.dome_key = key;
@@ -6894,9 +6966,28 @@ impl RtRenderer {
         true
     }
 
-    pub fn set_aov_mask(&mut self, mask: u32) {
+    pub fn set_aov_mask(&mut self, mask: u32, groups: u32, named: u32) {
         self.aov_host_mask = mask;
+        if (self.aov_groups, self.aov_named) != (groups, named) {
+            (self.aov_groups, self.aov_named) = (groups, named);
+            self.aov_mask = !mask; // laid out again
+        }
         self.apply_aov_mask();
+    }
+
+    /// Where a pass lies in the passes' buffer: one of the fixed ones, or a light group's or material pass's own.
+    pub fn aov_slot(&self, id: u32) -> Option<usize> {
+        let extra = self.aov_groups + self.aov_named;
+        if let Some(k) = id.checked_sub(crate::xpu::AOV_EXTRA) {
+            return (k < extra).then(|| (self.aov_slot_count - extra + k) as usize);
+        }
+        self.aov_slots.get(id as usize).filter(|s| **s != u32::MAX).map(|s| *s as usize)
+    }
+
+    /// The slots that hold light by groups (what is in no group among them): noise clean-up takes these.
+    fn light_group_slots(&self) -> Vec<usize> {
+        let groups = (0..self.aov_groups).map(|k| crate::xpu::AOV_EXTRA + k);
+        std::iter::once(crate::xpu::AOV_LG_REST).chain(groups).filter_map(|id| self.aov_slot(id)).collect()
     }
 
     /// The AOVs rendered: the host's, plus sample 0's object / material / hit distance (AOV 8) while the Line Style
@@ -6909,7 +7000,7 @@ impl RtRenderer {
         }
         self.aov_mask = mask;
         let mut slot = 0u32;
-        for i in 0..22u32 {
+        for i in 0..crate::xpu::AOV_COUNT {
             if (mask & (1u32 << i)) != 0 {
                 self.aov_slots[i as usize] = slot;
                 slot += 1;
@@ -6917,14 +7008,32 @@ impl RtRenderer {
                 self.aov_slots[i as usize] = u32::MAX;
             }
         }
-        self.aov_slot_count = slot;
+        self.aov_slot_count = slot + self.aov_groups + self.aov_named;
         self.accum_index = 0;
     }
 
+    pub fn set_backdrop(&mut self, texture: u32, gain: f32) {
+        if self.backdrop != (texture, gain) {
+            self.backdrop = (texture, gain);
+            if !self.lock_accum {
+                self.accum_index = 0;
+            }
+        }
+    }
+
+    /// The clipping region (rt_set_clip_planes), of every view and the path tracer's camera rays.
+    pub fn set_clip_planes(&mut self, planes: [[f32; 4]; crate::raster::MAX_CLIP_PLANES]) {
+        if self.raster_opts.clip != planes {
+            self.raster_opts.clip = planes;
+            if !self.lock_accum {
+                self.accum_index = 0;
+            }
+        }
+    }
+
     pub fn set_dome_light_group(&mut self, lg_one_based: u32) {
-        let clamped = if lg_one_based <= 8 { lg_one_based } else { 0 };
-        if self.dome_light_group != clamped {
-            self.dome_light_group = clamped;
+        if self.dome_light_group != lg_one_based {
+            self.dome_light_group = lg_one_based;
             if !self.lock_accum {
                 self.accum_index = 0;
             }
@@ -7236,19 +7345,15 @@ impl RtRenderer {
             101 => &self.aov_spec_cpu,
             102 => &self.aov_albedo_cpu,
             103 => &self.aov_normal_cpu,
-            id if (id as usize) < self.aov_slots.len() => {
-                let slot = self.aov_slots[id as usize];
-                if slot == u32::MAX {
-                    return Err(format!("AOV slot {id} not enabled"));
-                }
-                let start = (slot as usize) * px * 4;
+            id => {
+                let slot = self.aov_slot(id).ok_or_else(|| format!("no AOV {id} asked for"))?;
+                let start = slot * px * 4;
                 let end = start + px * 4;
                 if end > self.aov_cpu.len() {
                     return Err(format!("AOV slot {id} data missing"));
                 }
                 &self.aov_cpu[start..end]
             }
-            _ => return Err(format!("Unknown AOV id {aov_id}")),
         };
         if src.len() < px * 4 {
             return Err(format!("AOV {aov_id} buffer empty"));
@@ -7384,6 +7489,9 @@ impl RtRenderer {
         }
         self.drop_shared_picture()?;
         self.ctx.wait_async()?;
+        if self.left_rendered.is_some() {
+            self.let_rendered_go()?;
+        }
         self.free_rendered();
         if let Some(t) = self.targets.take() {
             t.destroy(&self.ctx);
@@ -7391,9 +7499,7 @@ impl RtRenderer {
         if let Some(r) = self.raster.as_mut() {
             r.free_targets(&self.ctx);
         }
-        if let Some(c) = self.clay_cards.as_mut() {
-            c.rest(&self.ctx);
-        }
+        self.clay_rest(true);
         self.last_raster = None;
         self.outline_shown = None;
         self.descriptors_dirty = true;
@@ -7521,6 +7627,7 @@ impl RtRenderer {
         let _ = self.ctx.wait_in_flight();
         self.shutter_shuts();
         self.ctx.reclaim_uploads(true);
+        self.clay_rest(true);
         self.bring_strands_back();
         self.bring_meshes_back();
         self.forget_geometry();
@@ -7675,13 +7782,21 @@ impl RtRenderer {
         self.raster_draws = draws;
         self.scene_dirty = false;
         // The pending build takes the current transforms: no separate refit.
-        self.tlas_dirty = false;
-        self.instances_dirty = false;
+        self.all_brought();
+        self.casters_due.all();
         // (the soft path's CWBVH too: build_accel builds it on the CPU)
         self.accel_pending = true;
         self.raster_mask_dirty = true;
         self.descriptors_dirty = true;
         Ok(())
+    }
+
+    /// gInstances, and the TLAS or the build that makes it, have every instance as it is now.
+    fn all_brought(&mut self) {
+        self.tlas_dirty = false;
+        self.tlas_due.clear();
+        self.instances_due.clear();
+        self.colors_due.clear();
     }
 
     /// Brings gInstances to `instances`: only the ones that differ are written, in place while the buffer holds them
@@ -7741,16 +7856,7 @@ impl RtRenderer {
         &self,
         blas_addrs: Option<&[vk::DeviceAddress]>,
     ) -> (Vec<GpuInstance>, Vec<vk::AccelerationStructureInstanceKHR>, Vec<RasterDraw>) {
-        let scene = InstanceScene {
-            ranges: &self.scene_ranges,
-            placeholder: self.has_placeholder_mesh,
-            meshes: &self.meshes,
-            materials: &self.materials,
-            links: &self.mesh_links,
-            items: &self.item_meshes,
-            solid: &self.solid_colored,
-            slots: self.geometry.slot_count(self.has_placeholder_mesh),
-        };
+        let scene = self.instance_scene();
         let (gpu, traced, draws) = instance_lists(&scene, blas_addrs, &|opaque, blas| self.instance_flags(opaque, blas));
         (gpu, self.with_parts(traced), draws)
     }
@@ -7758,11 +7864,13 @@ impl RtRenderer {
     /// The TLAS's instances with those of the clays in parts after them.
     fn with_parts(&self, mut traced: Vec<vk::AccelerationStructureInstanceKHR>) -> Vec<vk::AccelerationStructureInstanceKHR> {
         if !self.clay_trees.is_empty() && !traced.is_empty() {
+            let mut parts = Vec::new();
             for r in &self.scene_ranges {
                 if let Some(t) = self.clay_trees.get(&r.mesh_id) {
-                    t.spread(r.inst_off..r.inst_off + r.inst_cnt, &mut traced);
+                    t.spread(&traced[r.inst_off as usize..(r.inst_off + r.inst_cnt) as usize], &mut parts);
                 }
             }
+            traced.extend(parts);
         }
         traced
     }
@@ -7826,13 +7934,12 @@ impl RtRenderer {
         }
         self.tlas = Some(tlas);
         // an upload just before wrote the same instances
-        if self.instances_dirty || self.instance_buf.is_none() {
+        if self.instances_due.any() || !self.colors_due.is_empty() || self.instance_buf.is_none() {
             self.put_instances(&gpu_instances, false)?;
         }
         self.raster_draws = draws;
         self.accel_pending = false;
-        self.tlas_dirty = false;
-        self.instances_dirty = false;
+        self.all_brought();
         self.descriptors_dirty = true;
         self.last_timings.bvh_ms += t_bvh.elapsed().as_secs_f64() * 1000.0;
         Ok(())
@@ -7862,8 +7969,7 @@ impl RtRenderer {
                 // strands lie on the card: their boxes are made there
                 let boxes = match (self.strand_rider.as_ref(), self.curve_buf.as_ref(), r.strands) {
                     (Some(rider), Some(b), Some(s)) if c.path == crate::curves::CurvePath::Analytic => {
-                        // (its points follow its segments: csStrandBoxes finds them by each segment's row)
-                        rider.boxes(&self.ctx, b.buffer, At { base: s.seg_off, segs: c.seg_cnt, points: 0 }).ok()
+                        rider.boxes(&self.ctx, b.buffer, At::boxes(s.seg_off, c.boxes)).ok()
                     }
                     _ => None,
                 };
@@ -7871,10 +7977,12 @@ impl RtRenderer {
                     Some(b) => b,
                     None => {
                         let segs = self.strands_now(r.mesh_id)?;
-                        crate::curves::build_input(&self.ctx, &crate::curves::traced(&segs, c.path), c.path)?
+                        let each = if c.boxes < segs.len() as u32 { crate::curves::segments_a_box() } else { 1 };
+                        let per = r.strands.map_or(0, |s| s.shape.per);
+                        crate::curves::build_input(&self.ctx, &crate::curves::traced(&segs, c.path), c.path, (each as usize, per as usize))?
                     }
                 };
-                let made = Blas::build_curves(&self.ctx, c.path, input.device_address, c.seg_cnt);
+                let made = Blas::build_curves(&self.ctx, c.path, input.device_address, c.boxes);
                 input.destroy(&self.ctx);
                 have[at] = Some(made?);
                 continue;
@@ -7981,15 +8089,13 @@ impl RtRenderer {
         self.put_instances(&gpu_instances, false)?;
         self.raster_draws = draws;
         self.accel_pending = false;
-        self.tlas_dirty = false;
-        self.instances_dirty = false;
+        self.all_brought();
         self.descriptors_dirty = true;
         self.last_timings.bvh_ms += t_bvh.elapsed().as_secs_f64() * 1000.0;
         Ok(())
     }
 
     fn upload_materials(&mut self) -> Result<(), String> {
-        let _ = self.ctx.wait_in_flight();
         // M3 §3 fast bump: the analytic flag / fused tap-0 register against the current SVM program (on a copy, so
         // a later program upload re-derives them from what the host sent)
         let mut mats = self.materials.clone();
@@ -8003,7 +8109,6 @@ impl RtRenderer {
 
     /// The SVM bytecode + data buffers (shared by the path tracer and raster's material mode).
     fn upload_svm(&mut self) -> Result<(), String> {
-        let _ = self.ctx.wait_in_flight();
         let nodes_slice: &[SvmNode] = if self.svm_nodes.is_empty() {
             &[SvmNode::default()]
         } else {
@@ -8025,7 +8130,15 @@ impl RtRenderer {
     /// its record, and its grids' maps, into the buffers there.
     fn upload_volumes(&mut self) -> Result<(), String> {
         let from = std::time::Instant::now();
-        let _ = self.ctx.wait_in_flight();
+        // (a volume that moves alone writes its record behind the frame that is drawn; grids go straight into their buffers)
+        let grid_len = self.nvdb_bytes.len() as u64;
+        let grid_stays = match self.nvdb_buf.as_ref() {
+            Some(b) => !self.nvdb_dirty && !self.nvdb_volumes.is_empty() && b.size >= grid_len && b.size / 2 <= grid_len,
+            None => self.nvdb_volumes.is_empty(),
+        };
+        if self.voxels_dirty || self.volume_voxel_buf.is_none() || !grid_stays {
+            let _ = self.ctx.wait_in_flight();
+        }
         let vols_slice: &[GpuVolume] = if self.volumes.is_empty() {
             &[GpuVolume::default()]
         } else {
@@ -8082,7 +8195,7 @@ impl RtRenderer {
                 .into_iter()
                 .map(|(at, n)| (at as u64, std::borrow::Cow::Borrowed(&self.nvdb_bytes[at..at + n])))
                 .collect();
-            b.write_runs(&self.ctx, &runs)?;
+            b.write_behind(&self.ctx, &runs)?;
             sent += self.nvdb_written.iter().map(|w| w.1).sum::<usize>();
         }
         self.nvdb_moved.clear();
@@ -8096,7 +8209,6 @@ impl RtRenderer {
 
     /// Raster material mode's lights: the analytic lights alone (no emissive-mesh entries, no light tree).
     fn upload_raster_lights(&mut self) -> Result<(), String> {
-        let _ = self.ctx.wait_in_flight();
         let one = [GpuLight::default()];
         let data: &[GpuLight] = if self.analytic_lights.is_empty() {
             &one
@@ -8110,7 +8222,7 @@ impl RtRenderer {
     }
 
     /// Projected decals: raster material mode's deferred depth decals (against Luna's depth)
-    /// and the path tracer's (decal_pt.slang, over each surface hit's base colour). The same set again changes
+    /// and the path tracer's (decals.slang, over each surface hit). The same set again changes
     /// nothing (no upload, the path tracer keeps accumulating).
     pub fn set_raster_decals(&mut self, decals: Vec<GpuRasterDecal>) {
         if decals == self.raster_decals {
@@ -8153,22 +8265,18 @@ impl RtRenderer {
             // LUNA-NEXT rank 14: a baked cut-out whose threshold / alpha / texture / transmission changed re-bakes
             self.note_cutouts();
         }
-        if self.scene_dirty || self.materials_dirty || self.raster_mask_dirty || !self.rides_to_lay().is_empty() {
+        if self.scene_dirty || self.raster_mask_dirty {
             self.ctx.wait_async()?;
         }
         if self.scene_dirty {
             self.upload_scene_geometry()?;
             self.rt_derived_stale = true;
-        } else if self.instances_dirty || self.colors_dirty {
+        } else if self.instances_due.any() || !self.colors_due.is_empty() {
             // Transform-only edit (gizmo drag): rewrite gInstances; a TLAS refit waits (tlas_dirty stays set).
             // Written in place, queued before the frame that draws them, so nothing waits for the copy.
-            let (gpu_instances, _, draws) = self.build_instance_lists(None);
-            self.put_instances(&gpu_instances, true)?;
-            self.raster_draws = draws;
-            self.rt_derived_stale |= self.instances_dirty;
-            self.instances_dirty = false;
+            self.rt_derived_stale |= self.instances_due.any();
+            self.write_instances()?;
         }
-        self.colors_dirty = false;
         steps.at("geometry");
         self.run_clay_cards();
         self.lay_rigs()?;
@@ -8214,12 +8322,34 @@ impl RtRenderer {
     /// Luna Raster's shadow maps learn that what casts changed, before the dirty flags are consumed (by either
     /// renderer: a change the path tracer took in still redraws the maps when the view goes back to Material).
     fn note_shadow_casters(&mut self) {
-        let cut = std::mem::take(&mut self.cutouts_dirty);
+        let cut = self.note_cuts();
         let written = self.shapes_due();
         self.trees_aside(written);
-        if written || self.instances_dirty || cut {
+        if self.scene_dirty || cut {
+            self.casters_due.all();
+        } else {
+            self.casters_due.join(&self.instances_due);
+        }
+        if written || self.instances_due.any() || cut {
             self.shadow_casters_serial = self.shadow_casters_serial.wrapping_add(1);
         }
+    }
+
+    /// Tells the shadow maps which materials' holes changed since they last heard; whether any did.
+    fn note_cuts(&mut self) -> bool {
+        if !std::mem::take(&mut self.cutouts_dirty) {
+            return false;
+        }
+        let programs = CutPrograms::new(&self.materials, &self.svm_nodes, &self.svm_data);
+        let keys: Vec<CutKey> = self.materials.iter().map(|m| cutout_key(m, &programs)).collect();
+        let mut cut = std::mem::take(&mut self.cut_painted);
+        cut.extend((0..keys.len().max(self.cut_keys.len())).filter(|&i| keys.get(i) != self.cut_keys.get(i)).map(|i| i as u32));
+        self.cut_keys = keys;
+        if cut.is_empty() {
+            return false;
+        }
+        self.shadow_watch.cut_changed(Some(cut));
+        true
     }
 
     /// Whether a mesh or strands are to be written, or bent, before the next frame.
@@ -8233,7 +8363,7 @@ impl RtRenderer {
 
     /// Whether the next frame's ids may be others than the last one's: `pick_scene_key` hears of it then.
     fn ids_due(&self) -> bool {
-        self.shapes_due() || self.instances_dirty || self.cutouts_dirty
+        self.shapes_due() || self.instances_due.any() || self.cutouts_dirty
     }
 
     pub fn rebuild_scene_if_dirty(&mut self) -> Result<(), String> {
@@ -8252,9 +8382,9 @@ impl RtRenderer {
             self.still_frames = 0;
         }
         // Items that moved, poses and drags are queued ahead of the frame, each behind a barrier of its own, while the last
-        // one still draws. What is written from here, or into a new buffer, waits for it
-        let anew = self.scene_dirty || self.materials_dirty || self.lights_dirty || self.svm_dirty;
-        if anew || self.rt_derived_stale || self.accel_pending || !self.rides_to_lay().is_empty() {
+        // one still draws; so are the tables of materials, programs and lights (mem.rs put_table): a slider's step or a dragged
+        // lamp waits for no picture. New geometry and what goes into a new buffer waits for it
+        if self.scene_dirty || self.rt_derived_stale || self.accel_pending {
             self.ctx.wait_async()?;
         }
         if hash_cache_stale(
@@ -8267,6 +8397,16 @@ impl RtRenderer {
             raster_changed,
         ) {
             self.hash_cache_dirty = true;
+        }
+        // The structures of new geometry are built where the last frame's pool and denoiser planes stood, when the card is
+        // short of room for both (the live view's reservoirs lie with the pool: they stay)
+        if (self.scene_dirty || self.accel_pending)
+            && self.di_res.is_none()
+            && (self.wf_state_buf.is_some() || self.oidn_shared_buf.is_some())
+            && self.ctx.vram_free_headroom() < self.ctx.vram_safety_reserve().saturating_mul(2)
+        {
+            self.free_oidn_shared_buf();
+            self.free_wf_buffers();
         }
         if self.scene_dirty {
             self.upload_scene_geometry()?;
@@ -8321,36 +8461,18 @@ impl RtRenderer {
             }
         } else if self.tlas_dirty {
             // the TLAS brought to them in place, all BLASes and the vertex / index arenas kept; queued, nothing waits
-            let addrs: Vec<vk::DeviceAddress> = self.mesh_blas_info.iter().map(|b| b.9).collect();
-            let (gpu_instances, vk_instances, draws) = self.build_instance_lists(Some(&addrs));
-            let t_refit = std::time::Instant::now();
-            match self.tlas.as_mut().map(|t| t.refit(&self.ctx, &vk_instances)) {
-                None => {}
-                Some(Ok(())) => {
-                    if perf_info_on() {
-                        eprintln!("perf-info 3d rt.tlas {:.1} ms mode=refit instances={}", t_refit.elapsed().as_secs_f64() * 1000.0, vk_instances.len());
-                    }
-                    self.put_instances(&gpu_instances, true)?;
-                    self.raster_draws = draws;
-                    self.tlas_dirty = false;
-                    self.instances_dirty = false;
-                }
-                Some(Err(_)) => {
-                    // Refit refused (e.g. instance count changed): the TLAS built again, over the BLASes it has.
-                    self.accel_pending = true;
-                    self.tlas_dirty = false;
-                    return self.rebuild_scene_if_dirty();
-                }
+            if self.refit_tlas().is_err() {
+                // (e.g. another number of instances): the TLAS built again, over the BLASes it has.
+                self.accel_pending = true;
+                self.tlas_dirty = false;
+                return self.rebuild_scene_if_dirty();
             }
-        } else if self.instances_dirty || self.colors_dirty {
-            // Motion settle (end_frame_motion): an object stopped, so gInstances gets prev = current. The TLAS,
-            // BLASes and hash cache stay as they are: nothing moved, only the motion vectors go back to zero.
-            let (gpu_instances, _, draws) = self.build_instance_lists(None);
-            self.put_instances(&gpu_instances, true)?;
-            self.raster_draws = draws;
-            self.instances_dirty = false;
         }
-        self.colors_dirty = false;
+        // (Motion settle, end_frame_motion: an object stopped, so gInstances gets prev = current. The TLAS, BLASes and hash
+        // cache stay as they are: nothing moved, only the motion vectors go back to zero.)
+        if self.instances_due.any() || !self.colors_due.is_empty() {
+            self.write_instances()?;
+        }
 
         if self.materials_dirty {
             self.upload_materials()?;
@@ -8361,7 +8483,6 @@ impl RtRenderer {
         let lit = self.lit_by.as_ref() == Some(&lit_by) && (self.glow_follows || !self.lit_loosely);
         if self.lights_dirty || self.light_buf.is_none() || !lit {
             self.lit_by = None;
-            let _ = self.ctx.wait_in_flight();
 
             // Start from UsdLux analytic lights, then harvest constant-emission mesh triangles
             // into the SAME unified GPU Binary Light Tree BVH (exact MIS via emissive hash table).
@@ -8370,7 +8491,7 @@ impl RtRenderer {
             // Object-Clustered Emissive Light Tree: 1 LIGHT_EMISSIVE_MESH leaf per emissive mesh instance
             // + compact per-mesh triangle-area CDF, one for all the places that don't stretch it apart (glow.rs)
             let mut em_mesh_count = 0usize;
-            let glowing: Vec<u64> = self.mesh_blas_info.iter().filter(|b| self.mesh_light(b.4).is_some()).map(|b| b.0).collect();
+            let glowing: Vec<u64> = self.mesh_blas_info.iter().filter(|b| self.mesh_light(b.0).is_some()).map(|b| b.0).collect();
             self.glow_of.retain(|id, _| glowing.contains(id));
             let mut shapes: HashMap<u64, (u64, bool)> = HashMap::new();
             for id in glowing {
@@ -8379,10 +8500,11 @@ impl RtRenderer {
             self.lit_loosely = shapes.values().any(|s| s.1);
             // (each such light's, which its tangent_width[3] counts until they are laid)
             let mut shares: Vec<Table> = Vec::new();
-            for (&(mesh_id, _v_off, _i_off, _uv1_off_plus_1, mat_id, _obj_id, _disp_col, _opaque, _ray_mask, _blas_addr), r) in self.mesh_blas_info.iter().zip(&self.scene_ranges) {
+            for (&(mesh_id, _v_off, _i_off, _uv1_off_plus_1, _mat_id, _obj_id, _disp_col, _opaque, _ray_mask, _blas_addr), r) in self.mesh_blas_info.iter().zip(&self.scene_ranges) {
                 let Some(m) = self.meshes.get(&mesh_id) else { continue };
                 let mut inst_idx = r.inst_off;
-                let glow = self.mesh_light(mat_id);
+                let glow = self.mesh_light(mesh_id);
+                let group = self.materials.get(m.material_id as usize).map_or(0, crate::types::material_light_group);
                 let tri_cnt = m.indices.len() / 3;
                 let (stamp, earlier) = shapes.get(&mesh_id).copied().unwrap_or_default();
                 let posed = self.mesh_local_aabb.get(&mesh_id).filter(|_| earlier).map(|(_, b)| [Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5])]);
@@ -8399,7 +8521,7 @@ impl RtRenderer {
                                 color_area: [emit_rgb[0], emit_rgb[1], emit_rgb[2], total_area],
                                 tangent_width: [bmin.x, bmin.y, bmin.z, f32::from_bits(shares.len() as u32)],
                                 bitangent_height: [bmax.x, bmax.y, bmax.z, f32::from_bits(tri_cnt as u32)],
-                                extra: [f32::from_bits(inst_idx), 0.0, 0.0, 0.0],
+                                extra: [f32::from_bits(inst_idx), 0.0, (group << 2) as f32, 0.0],
                                 ..GpuLight::default()
                             });
                             shares.push(Table::Glow(stamp, stretch));
@@ -8434,9 +8556,8 @@ impl RtRenderer {
 
             self.lights.sort_by_key(|l| if l.pos_type[3].to_bits() == LIGHT_DISTANT { 0u32 } else { 1u32 });
 
-            // Build GPU Binary Light Tree BVH (Conty & Kulla 2018) by partitioning
-            // local lights in-place BEFORE uploading `self.light_buf` so every subtree
-            // corresponds to a contiguous index range [start, split_idx) / [split_idx, end).
+            // The tree over the local lights (light_tree.rs), laid before they go to the card: it puts them in its own
+            // order, each of its parts a run of them.
             let first_local = self
                 .lights
                 .iter()
@@ -8445,317 +8566,9 @@ impl RtRenderer {
             let num_local = self.lights.len().saturating_sub(first_local);
 
             let mut grid_words: Vec<u32> = if num_local > 0 {
-                #[derive(Clone, Copy)]
-                struct LtItem {
-                    light: GpuLight,
-                    bmin: Vec3,
-                    bmax: Vec3,
-                    centroid: Vec3,
-                    energy: f32,
-                    axis: Vec3,
-                    theta_o: f32,
-                    theta_e: f32,
-                }
-                #[derive(Clone, Copy)]
-                struct LtNode {
-                    bmin: Vec3,
-                    bmax: Vec3,
-                    energy: f32,
-                    axis: Vec3,
-                    theta_o: f32,
-                    theta_e: f32,
-                    child0: u32,
-                    child1: u32,
-                    split_idx: u32,
-                }
-
-                fn cone_union(
-                    mut a_ax: Vec3, mut a_to: f32, a_te: f32,
-                    mut b_ax: Vec3, mut b_to: f32, b_te: f32,
-                ) -> (Vec3, f32, f32) {
-                    let pi = std::f32::consts::PI;
-                    let te = a_te.max(b_te);
-                    if a_to >= pi - 1e-4 || b_to >= pi - 1e-4 {
-                        return (Vec3::Y, pi, pi.max(te));
-                    }
-                    if b_to > a_to {
-                        std::mem::swap(&mut a_ax, &mut b_ax);
-                        std::mem::swap(&mut a_to, &mut b_to);
-                    }
-                    let cos_d = a_ax.dot(b_ax).clamp(-1.0, 1.0);
-                    let theta_d = cos_d.acos();
-                    if (theta_d + b_to).min(pi) <= a_to {
-                        return (a_ax, a_to, te);
-                    }
-                    let theta_o = 0.5 * (a_to + theta_d + b_to);
-                    if theta_o >= pi - 1e-4 {
-                        return (Vec3::Y, pi, te);
-                    }
-                    let theta_r = theta_o - a_to;
-                    let sin_d = theta_d.sin();
-                    let ax = if sin_d < 1e-4 {
-                        a_ax
-                    } else {
-                        ((a_ax * (theta_d - theta_r).sin() + b_ax * theta_r.sin()) / sin_d)
-                            .normalize_or_zero()
-                    };
-                    let ax = if ax.length_squared() > 1e-6 { ax } else { a_ax };
-                    (ax, theta_o, te)
-                }
-
-                fn bbox_area(bmin: Vec3, bmax: Vec3) -> f32 {
-                    let e = (bmax - bmin).max(Vec3::ZERO);
-                    2.0 * (e.x * e.y + e.y * e.z + e.z * e.x)
-                }
-
-                fn build_rec(
-                    items: &mut [LtItem],
-                    start: usize,
-                    end: usize,
-                    first_local: usize,
-                    nodes: &mut Vec<LtNode>,
-                ) -> u32 {
-                    let node_idx = nodes.len() as u32;
-                    nodes.push(LtNode {
-                        bmin: Vec3::ZERO,
-                        bmax: Vec3::ZERO,
-                        energy: 0.0,
-                        axis: Vec3::Y,
-                        theta_o: std::f32::consts::PI,
-                        theta_e: std::f32::consts::PI,
-                        child0: 0,
-                        child1: 0xFFFF_FFFF,
-                        split_idx: 0,
-                    });
-
-                    if end - start == 1 {
-                        let it = items[start];
-                        nodes[node_idx as usize] = LtNode {
-                            bmin: it.bmin,
-                            bmax: it.bmax,
-                            energy: it.energy,
-                            axis: it.axis,
-                            theta_o: it.theta_o,
-                            theta_e: it.theta_e,
-                            child0: (first_local + start) as u32,
-                            child1: 0xFFFF_FFFF,
-                            split_idx: (first_local + start) as u32,
-                        };
-                        return node_idx;
-                    }
-
-                    // 8-bin flux-weighted SAH split across X, Y, Z
-                    let mut best_cost = f32::INFINITY;
-                    let mut best_axis = 0usize;
-                    let mut best_split = 0.0f32;
-                    let mut found_split = false;
-
-                    for ax in 0..3usize {
-                        let mut cmin = f32::INFINITY;
-                        let mut cmax = f32::NEG_INFINITY;
-                        for it in &items[start..end] {
-                            let c = it.centroid[ax];
-                            if c < cmin { cmin = c; }
-                            if c > cmax { cmax = c; }
-                        }
-                        let span = cmax - cmin;
-                        if span < 1e-5 { continue; }
-                        let inv_span = 8.0 / span;
-
-                        let mut bin_min = [Vec3::splat(f32::INFINITY); 8];
-                        let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); 8];
-                        let mut bin_e = [0.0f32; 8];
-                        let mut bin_cnt = [0u32; 8];
-
-                        for it in &items[start..end] {
-                            let b = (((it.centroid[ax] - cmin) * inv_span) as usize).min(7);
-                            bin_min[b] = bin_min[b].min(it.bmin);
-                            bin_max[b] = bin_max[b].max(it.bmax);
-                            bin_e[b] += it.energy;
-                            bin_cnt[b] += 1;
-                        }
-
-                        let mut l_min = [Vec3::splat(f32::INFINITY); 7];
-                        let mut l_max = [Vec3::splat(f32::NEG_INFINITY); 7];
-                        let mut l_e = [0.0f32; 7];
-                        let mut l_cnt = [0u32; 7];
-                        let mut acc_min = Vec3::splat(f32::INFINITY);
-                        let mut acc_max = Vec3::splat(f32::NEG_INFINITY);
-                        let mut acc_e = 0.0f32;
-                        let mut acc_cnt = 0u32;
-                        for p in 0..7 {
-                            if bin_cnt[p] > 0 {
-                                acc_min = acc_min.min(bin_min[p]);
-                                acc_max = acc_max.max(bin_max[p]);
-                                acc_e += bin_e[p];
-                                acc_cnt += bin_cnt[p];
-                            }
-                            l_min[p] = acc_min;
-                            l_max[p] = acc_max;
-                            l_e[p] = acc_e;
-                            l_cnt[p] = acc_cnt;
-                        }
-
-                        let mut r_min = Vec3::splat(f32::INFINITY);
-                        let mut r_max = Vec3::splat(f32::NEG_INFINITY);
-                        let mut r_e = 0.0f32;
-                        let mut r_cnt = 0u32;
-                        for p in (0..7).rev() {
-                            if bin_cnt[p + 1] > 0 {
-                                r_min = r_min.min(bin_min[p + 1]);
-                                r_max = r_max.max(bin_max[p + 1]);
-                                r_e += bin_e[p + 1];
-                                r_cnt += bin_cnt[p + 1];
-                            }
-                            if l_cnt[p] > 0 && r_cnt > 0 {
-                                let cost = (bbox_area(l_min[p], l_max[p]) + 1e-4) * l_e[p]
-                                    + (bbox_area(r_min, r_max) + 1e-4) * r_e;
-                                if cost < best_cost {
-                                    best_cost = cost;
-                                    best_axis = ax;
-                                    best_split = cmin + (p + 1) as f32 * (span / 8.0);
-                                    found_split = true;
-                                }
-                            }
-                        }
-                    }
-
-                    let mut mid = if found_split {
-                        let mut i = start;
-                        let mut j = end;
-                        while i < j {
-                            if items[i].centroid[best_axis] < best_split {
-                                i += 1;
-                            } else {
-                                j -= 1;
-                                items.swap(i, j);
-                            }
-                        }
-                        i
-                    } else {
-                        (start + end) / 2
-                    };
-                    if mid <= start || mid >= end {
-                        mid = (start + end) / 2;
-                    }
-
-                    let left_idx = build_rec(items, start, mid, first_local, nodes);
-                    let right_idx = build_rec(items, mid, end, first_local, nodes);
-                    let ln = nodes[left_idx as usize];
-                    let rn = nodes[right_idx as usize];
-                    let (axis, theta_o, theta_e) = cone_union(
-                        ln.axis, ln.theta_o, ln.theta_e,
-                        rn.axis, rn.theta_o, rn.theta_e,
-                    );
-                    nodes[node_idx as usize] = LtNode {
-                        bmin: ln.bmin.min(rn.bmin),
-                        bmax: ln.bmax.max(rn.bmax),
-                        energy: ln.energy + rn.energy,
-                        axis,
-                        theta_o,
-                        theta_e,
-                        child0: left_idx,
-                        child1: right_idx,
-                        split_idx: (first_local + mid) as u32,
-                    };
-                    node_idx
-                }
-
-                let pi = std::f32::consts::PI;
-                let mut items: Vec<LtItem> = Vec::with_capacity(num_local);
-                for l in &self.lights[first_local..] {
-                    let p = Vec3::new(l.pos_type[0], l.pos_type[1], l.pos_type[2]);
-                    let lt = l.pos_type[3].to_bits();
-                    let (bmin, bmax) = if lt == LIGHT_RECT {
-                        let t = Vec3::new(l.tangent_width[0], l.tangent_width[1], l.tangent_width[2]) * (0.5 * l.tangent_width[3].abs());
-                        let b = Vec3::new(l.bitangent_height[0], l.bitangent_height[1], l.bitangent_height[2]) * (0.5 * l.bitangent_height[3].abs());
-                        let ext = t.abs() + b.abs();
-                        (p - ext, p + ext)
-                    } else if lt == LIGHT_EMISSIVE_MESH {
-                        (
-                            Vec3::new(l.tangent_width[0], l.tangent_width[1], l.tangent_width[2]),
-                            Vec3::new(l.bitangent_height[0], l.bitangent_height[1], l.bitangent_height[2]),
-                        )
-                    } else if lt == LIGHT_TRIANGLE {
-                        let p1 = p + Vec3::new(l.tangent_width[0], l.tangent_width[1], l.tangent_width[2]);
-                        let p2 = p + Vec3::new(l.bitangent_height[0], l.bitangent_height[1], l.bitangent_height[2]);
-                        (p.min(p1).min(p2), p.max(p1).max(p2))
-                    } else {
-                        let r = l.tangent_width[3].abs().max(1e-3);
-                        (p - Vec3::splat(r), p + Vec3::splat(r))
-                    };
-                    let lum = (0.2126 * l.color_area[0] + 0.7152 * l.color_area[1] + 0.0722 * l.color_area[2]).max(0.0);
-                    let intensity = l.dir_intensity[3].abs();
-                    let lflags = (l.extra[2] + 0.5) as u32;
-                    let area_factor = if (lflags & 1) != 0 { 1.0 } else { l.color_area[3].max(1e-4) };
-                    let energy = (lum * intensity * area_factor).max(1e-4);
-
-                    let dir_v = Vec3::new(l.dir_intensity[0], l.dir_intensity[1], l.dir_intensity[2]);
-                    let dir_n = if dir_v.length_squared() > 1e-6 { dir_v.normalize() } else { Vec3::Y };
-                    let (axis, theta_o, theta_e) = match lt {
-                        LIGHT_RECT => {
-                            let spread_cos = l.extra[1];
-                            let te = if spread_cos > 0.001 { spread_cos.clamp(-1.0, 1.0).acos() } else { pi * 0.5 };
-                            (dir_n, 0.0, te)
-                        }
-                        LIGHT_DISK => (dir_n, 0.0, pi * 0.5),
-                        LIGHT_SPOT => {
-                            let cos_outer = l.bitangent_height[3].clamp(-1.0, 1.0);
-                            (dir_n, 0.0, cos_outer.acos())
-                        }
-                        _ => (Vec3::Y, pi, pi), // LIGHT_SPHERE omnidirectional
-                    };
-
-                    items.push(LtItem {
-                        light: *l,
-                        bmin,
-                        bmax,
-                        centroid: 0.5 * (bmin + bmax),
-                        energy,
-                        axis,
-                        theta_o,
-                        theta_e,
-                    });
-                }
-
-                let mut nodes: Vec<LtNode> = Vec::with_capacity(num_local * 2);
-                let root_idx = build_rec(&mut items, 0, num_local, first_local, &mut nodes);
-
-                // Write partitioned local lights back into self.lights before GPU upload!
-                for (i, it) in items.iter().enumerate() {
-                    self.lights[first_local + i] = it.light;
-                }
-
-                // Pack header (8 words) + 16 words (64B) per node
-                let mut words = Vec::with_capacity(8 + nodes.len() * 16);
-                words.push(2u32); // magic = 2 (Binary Light Tree BVH)
-                words.push(root_idx);
-                words.push(nodes.len() as u32);
-                words.push(first_local as u32);
-                words.push(num_local as u32);
-                words.push(0u32);
-                words.push(0u32);
-                words.push(1u32); // valid flag
-
-                for n in &nodes {
-                    words.push(n.bmin.x.to_bits());
-                    words.push(n.bmin.y.to_bits());
-                    words.push(n.bmin.z.to_bits());
-                    words.push(n.energy.to_bits());
-                    words.push(n.bmax.x.to_bits());
-                    words.push(n.bmax.y.to_bits());
-                    words.push(n.bmax.z.to_bits());
-                    words.push(n.child0);
-                    words.push(n.axis.x.to_bits());
-                    words.push(n.axis.y.to_bits());
-                    words.push(n.axis.z.to_bits());
-                    words.push(n.theta_o.cos().to_bits());
-                    words.push(n.theta_e.cos().to_bits());
-                    words.push(n.child1);
-                    words.push(n.split_idx);
-                    // sin(theta_o): wfLightTreeImportance bounds the cone angle with cos / sin identities, no trig
-                    words.push(n.theta_o.sin().max(0.0).to_bits());
-                }
+                let tree = LightTree::lay(self.light_tree.take(), &mut self.lights[first_local..]);
+                let mut words = tree.words(first_local);
+                self.light_tree = Some(tree);
 
                 // Append O(1) direct instIdx -> lightIdx lookup table for emissive-mesh MIS (zero collisions!)
                 let mut inst_to_light = vec![0xFFFF_FFFFu32; total_instances];
@@ -8787,6 +8600,7 @@ impl RtRenderer {
                 words.extend_from_slice(&analytic_locals);
                 words
             } else {
+                self.light_tree = None;
                 vec![0u32; 8]
             };
 
@@ -9147,6 +8961,8 @@ impl RtRenderer {
 
         let prev_vp = self.prev_view_proj;
         self.prev_view_proj = view_proj;
+        // the moving view, DLSS's too, is sharp all over and a plain perspective one: its motion vectors are such a camera's
+        let live = interactive || self.dlss_rr_active;
 
         CameraUniforms {
             view_proj: view_proj.to_cols_array_2d(),
@@ -9159,7 +8975,7 @@ impl RtRenderer {
             // camera ray-differential scale. Jittered samples integrate the pixel themselves; a full-pixel mip per
             // sample under the pixel filter blurred every texture ~1-2 mips past Cycles (full-res texels).
             cam_right_fov: [right.x, right.y, right.z, tex_cone_pixel_scale(self.tex_cone_spp)],
-            cam_up_aspect: [up.x, up.y, up.z, if interactive { 0.0 } else { self.aperture_radius }],
+            cam_up_aspect: [up.x, up.y, up.z, if live { 0.0 } else { self.aperture_radius }],
             cam_forward_focus: [forward.x, forward.y, forward.z, self.focus_distance],
             dome_color_intensity: [self.dome_color[0], self.dome_color[1], self.dome_color[2], self.dome_intensity],
             dome_params: [
@@ -9173,7 +8989,7 @@ impl RtRenderer {
             ortho_params: [
                 self.gi_parity as f32,
                 // 1.0 while an instance moved since the last rendered frame: temporal passes shorten history
-                if self.meshes.values().any(mesh_has_motion) { 1.0 } else { 0.0 },
+                if self.any_mesh_moving() { 1.0 } else { 0.0 },
                 // the clamps arrive already in Luna's radiance units: the host (hydra.cpp, as for Cycles) scales
                 // the picture clamps by the EV gain once; scaling here again clamped at gain^2 x the picture value
                 self.clamp_indirect,
@@ -9186,7 +9002,7 @@ impl RtRenderer {
                 if interactive { 0.0 } else { self.filter_width },
             ],
             pano_params: [
-                if interactive { -1.0 } else { self.pano_type as f32 },
+                if live { -1.0 } else { self.pano_type as f32 },
                 self.fisheye_fov,
                 self.fisheye_lens,
                 self.ev_gain,
@@ -9206,7 +9022,7 @@ impl RtRenderer {
             aov_slots0: [self.aov_slots[0], self.aov_slots[1], self.aov_slots[2], self.aov_slots[3]],
             aov_slots1: [self.aov_slots[4], self.aov_slots[5], self.aov_slots[6], self.aov_slots[7]],
             aov_slots2: [self.aov_slots[8], self.aov_slots[9], self.aov_slots[10], self.aov_slots[11]],
-            aov_slots3: [self.aov_slots[12], self.aov_slots[13], self.aov_slots[14], self.aov_slots[15]],
+            aov_slots3: [self.aov_slots[12], self.aov_slots[13], self.backdrop.0, self.backdrop.1.to_bits()],
             aov_flags: [
                 (if self.cast_shadows { 1 } else { 0 })
                     | (if self.transparent_bg && !interactive { 2 } else { 0 })
@@ -9219,23 +9035,27 @@ impl RtRenderer {
                     | (if !self.caustics { 128 } else { 0 })
                     // M5-A XPU sample base (wavefront wfXpuSampleBase); DLSS-RR frames keep their own indexing
                     | (if !interactive && !self.dlss_rr_active { xpu_sample_base_bits(self.xpu_sample_base) } else { 0 }),
-                self.aov_slots[16],
+                0,
                 self.dlss_jitter[0].to_bits(),
                 self.dlss_jitter[1].to_bits(),
             ],
-            aov_slots4: [self.aov_slots[17], self.aov_slots[18], self.aov_slots[19], self.aov_slots[20]],
+            aov_slots4: {
+                let named = self.aov_slot_count - self.aov_named;
+                [named - self.aov_groups, self.aov_groups, named, self.aov_named]
+            },
             aov_slots5: [
-                self.aov_slots[21],
+                0,
                 self.dome_light_group,
                 self.portal_table_off,
                 if self.portal_table_off != 0 { self.portals.len() as u32 } else { 0 },
             ],
             clip_params: {
                 let (near, far) = camera_clip_range(&proj_mat, is_ortho);
-                // z: the path tracer's projected decal count (decal_pt.slang ptDecalCount; exact in f32)
+                // z: the path tracer's projected decal count (decals.slang DECALS_COUNT; exact in f32)
                 let seed = if interactive { 0 } else { self.noise_seed };
                 [near, (far - near).min(1e20), self.pt_decal_count as f32, f32::from_bits(seed)]
             },
+            clip_planes: self.raster_opts.clip,
         }
     }
 
@@ -9313,6 +9133,13 @@ impl RtRenderer {
         let was_mat_dirty = self.materials_dirty;
         let was_light_dirty = self.lights_dirty;
         self.rebuild_scene_if_dirty()?;
+        if self.slice_at >= 0.0 && self.shutter.as_ref().is_some_and(|s| !s.is_empty()) {
+            // the meshes that change shape, as they are at this time of the shutter, before the TLAS takes their new bounds
+            self.ctx.wait_async()?;
+            self.apply_deform_slice(self.slice_at)?;
+            self.tlas_dirty = true;
+            self.rebuild_scene_if_dirty()?;
+        }
         if std::env::var_os("ROSTRUM_RT_PROFILE").is_some() {
             eprintln!(
                 "[rostrum-rt-prof] rebuild={:.2}ms (scene={} tlas={} mat={} light={})",
@@ -9355,7 +9182,13 @@ impl RtRenderer {
         }
 
         self.wf_white_furnace = white_furnace;
-        let res = self.render_wavefront_sliced(width, height, view_mat, proj_mat, total_spp, max_bounces, reset_accum);
+        if reset_accum {
+            // every slice (and the sparse-texture prepass) of this accumulation uses the same cone scale
+            self.tex_cone_spp = self.host_render_spp.unwrap_or(0).max(total_spp);
+        }
+        let limit = (self.time_limit > 0.0 && !self.wf_interactive).then(|| std::time::Duration::from_secs_f32(self.time_limit.min(1e6)));
+        self.trace_until = limit.map(|most| std::time::Instant::now() + most);
+        let res = self.render_wavefront_impl(width, height, view_mat, proj_mat, total_spp, max_bounces, reset_accum);
         self.wf_white_furnace = false;
         res?;
         if async_ok {
@@ -9365,15 +9198,6 @@ impl RtRenderer {
             self.sem_ready_out = sig_sem.is_some();
         }
         Ok(())
-    }
-
-    /// After a rendered frame: the transforms it drew become the previous transforms. If anything moved, the
-    /// next frame rewrites gInstances with prev = current (unless the host moves it again first), so an object
-    /// that stopped has zero motion again instead of its last drag step's motion vectors forever.
-    fn end_frame_motion(&mut self) {
-        if commit_rendered_transforms(self.meshes.values_mut()) {
-            self.instances_dirty = true;
-        }
     }
 
     fn maybe_refresh_descriptors(&mut self) {
@@ -9658,7 +9482,10 @@ impl RtRenderer {
     /// The frame images `set` (frame_images.rs) for a frame of the path tracer or the live view; true when one was made
     /// (it holds nothing yet, and the descriptor set is due).
     fn ensure_images(&mut self, set: &[Img]) -> Result<bool, String> {
-        self.raster_pictures = 0;
+        if std::mem::take(&mut self.drawn_pictures) > 0 {
+            self.clay_rest(true); // (Rendered is entered: it needs the room)
+        }
+        self.rendered_images = true;
         let mut made = self.targets.as_mut().ok_or("No frame targets")?.ensure(&self.ctx, set);
         if made.is_err() && self.sizes.by().is_some() {
             self.give_up_sizes();
@@ -9719,6 +9546,7 @@ impl RtRenderer {
             }
             self.maybe_refresh_descriptors();
         }
+        self.rendered_images = false;
         self.display_over_accum = false;
         self.idle_dn_samples = 0;
         self.accum_index = 0;
@@ -9732,7 +9560,8 @@ impl RtRenderer {
         let Some(oidn) = self.oidn.take() else { return };
         self.oidn_tried = false;
         let short = self.ctx.vram_free_headroom() < self.ctx.vram_safety_reserve();
-        let keep = if short { std::time::Duration::ZERO } else { RENDERED_KEPT };
+        let gone_for = self.left_rendered.map_or(std::time::Duration::ZERO, |t| t.elapsed());
+        let keep = if short { std::time::Duration::ZERO } else { RENDERED_KEPT.saturating_sub(gone_for) };
         self.oidn_by = Some(crate::put_by::PutBy::new(oidn, keep, || {
             if perf_info_on() {
                 eprintln!("perf-info 3d mem at=denoiser-gone in=process private={}", crate::kernel_helper::os::private_bytes() >> 20);
@@ -9740,14 +9569,76 @@ impl RtRenderer {
         }));
     }
 
-    /// The view has been out of Rendered for `RENDERED_KEPT`: the ray tracing structures go too. The first picture back
-    /// builds them from the buffers that stay (`perf-info 3d rt.blas`: 44 ms for a clay, 179 ms for a furry character).
+    /// The view shows another look and still holds something of the one it left (Rendered's memory, Material's shadow
+    /// maps): `rendered_left` is to be asked for a while, for no picture may come that would let it go.
+    pub fn holds_rendered(&self) -> bool {
+        self.left_rendered.is_some() || self.left_shadows.is_some()
+    }
+
+    /// Asked now and then by the host's clock, picture or not. Once the view has been out of Rendered for `PICTURES_KEPT`,
+    /// its images and pools go, after `RENDERED_KEPT` all that only Rendered needs; Material's shadow maps after
+    /// `PICTURES_KEPT` too. True: ask again, something's time isn't up. Nothing goes while a render accumulates, or its
+    /// diffuse / glossy passes are read back.
+    pub fn rendered_left(&mut self) -> Result<bool, String> {
+        if self.lock_accum || self.aov_mask & (1u32 << 22) != 0 {
+            return Ok(self.holds_rendered());
+        }
+        let past = |left: Option<std::time::Instant>, kept| left.is_some_and(|t| t.elapsed() >= kept);
+        if past(self.left_shadows, PICTURES_KEPT) {
+            self.let_shadows_go()?;
+        }
+        if past(self.left_rendered, RENDERED_KEPT) {
+            self.let_rendered_go()?;
+        } else if self.rendered_images && past(self.left_rendered, PICTURES_KEPT) {
+            self.ctx.wait_async()?;
+            self.say_process("rendered-left");
+            let from = std::time::Instant::now();
+            self.free_rendered();
+            if perf_info_on() {
+                eprintln!("perf-info 3d rt.free {:.1} ms aside={}", from.elapsed().as_secs_f64() * 1000.0, self.ctx.let_go.owed() >> 20);
+            }
+            self.say_process("rendered-freed");
+        }
+        Ok(self.holds_rendered())
+    }
+
+    /// What only Rendered needs goes: its images and pools, the denoiser, the ray tracing structures, the kernels and
+    /// DLSS's network. The first picture back builds the structures from the buffers that stay (`perf-info 3d rt.blas`:
+    /// 44 ms for a clay, 179 ms for a furry character), reads the kernels back from disk and loads the network.
+    fn let_rendered_go(&mut self) -> Result<(), String> {
+        self.ctx.wait_async()?;
+        self.free_rendered();
+        self.traced_pictures = 0;
+        self.left_rendered = None;
+        self.let_kernels_go();
+        if let Some(d) = self.dlss_rr.as_mut() {
+            d.let_feature_go(&self.ctx);
+        }
+        self.let_structures_go()?;
+        self.say_process("rendered-gone");
+        Ok(())
+    }
+
+    /// The path tracer's kernels go, those that are on disk: the driver holds some megabytes for each.
+    fn let_kernels_go(&mut self) {
+        let _ = self.ctx.wait_in_flight();
+        let kernels: Vec<String> = self.extra_pipes.keys().filter(|k| self.kernels.on_disk(k)).cloned().collect();
+        for p in kernels.iter().filter_map(|k| self.extra_pipes.remove(k)).collect::<Vec<_>>() {
+            p.destroy(&self.ctx);
+        }
+        let there = |(k, p): (&String, &Option<crate::ser::SerShadePipeline>)| {
+            (p.is_some() && self.kernels.on_disk(&format!("{k}{SER_KEY}"))).then(|| k.clone())
+        };
+        let by_ser: Vec<String> = self.ser_pipes.iter().filter_map(there).collect();
+        for p in by_ser.iter().filter_map(|k| self.ser_pipes.remove(k)).flatten().collect::<Vec<_>>() {
+            p.destroy(&self.ctx);
+        }
+    }
+
     fn let_structures_go(&mut self) -> Result<(), String> {
-        let left = self.rendered_at.is_some_and(|t| t.elapsed() >= RENDERED_KEPT);
-        if !left || self.lock_accum || !self.ctx.supports_rt || (self.tlas.is_none() && self.kept_blases.is_empty() && self.blas_job.is_none()) {
+        if !self.ctx.supports_rt || (self.tlas.is_none() && self.kept_blases.is_empty() && self.blas_job.is_none()) {
             return Ok(());
         }
-        self.rendered_at = None;
         self.trees_aside(true);
         self.ctx.wait_in_flight()?;
         self.drop_tlas();
@@ -9759,7 +9650,6 @@ impl RtRenderer {
             k.destroy(&self.ctx);
         }
         self.accel_pending = true;
-        self.say_process("rendered-gone");
         Ok(())
     }
 
@@ -9795,7 +9685,7 @@ impl RtRenderer {
 
     /// A Rendered picture was drawn: the first, and then each doubling, says what is held.
     fn count_traced_picture(&mut self) {
-        self.rendered_at = Some(std::time::Instant::now());
+        self.left_rendered = None;
         self.drawn_pictures = 0;
         self.traced_pictures += 1;
         if self.traced_pictures.is_power_of_two() {
@@ -9803,13 +9693,19 @@ impl RtRenderer {
         }
     }
 
-    /// Counts a picture drawn without shadow maps; at the eighth in a row Material's go.
-    fn count_unshadowed(&mut self) -> Result<(), String> {
-        self.unshadowed_pictures = self.unshadowed_pictures.saturating_add(1);
-        if self.unshadowed_pictures != UNSHADOWED_PICTURES_LET_GO {
-            return Ok(());
+    /// A picture without shadow maps was drawn: Material's go once such pictures have been shown for `PICTURES_KEPT`
+    /// (`rendered_left`), unless a pane beside this one has them.
+    fn drawn_unshadowed(&mut self) {
+        if self.shadows_held && !self.shadows_beside {
+            self.left_shadows.get_or_insert_with(std::time::Instant::now);
         }
+    }
+
+    /// Material's shadow maps go: the next picture that has them makes them anew.
+    fn let_shadows_go(&mut self) -> Result<(), String> {
         self.ctx.wait_async()?;
+        (self.shadows_held, self.left_shadows) = (false, None);
+        (self.shadow_watch, self.held_sun) = Default::default();
         match self.raster.as_mut() {
             Some(r) => r.release_shadows(&self.ctx),
             None => Ok(()),
@@ -9904,27 +9800,13 @@ impl RtRenderer {
         self.held_said = Some(held);
     }
 
-    /// Counts a picture of a still Solid, Wireframe or Material view; at the eighth in a row Rendered's memory goes. Not
-    /// while a render accumulates, or its diffuse / glossy passes are read back.
-    fn count_raster_picture(&mut self) -> Result<(), String> {
-        self.raster_pictures = self.raster_pictures.saturating_add(1);
-        if self.raster_pictures != RASTER_PICTURES_LET_GO || self.lock_accum || self.aov_mask & (1u32 << 22) != 0 {
-            return Ok(());
-        }
-        self.ctx.wait_async()?;
-        if self.traced_pictures > 0 {
-            self.say_process("rendered-left");
-        }
-        let from = std::time::Instant::now();
-        self.free_rendered();
-        let (ms, owed) = (from.elapsed().as_secs_f64() * 1000.0, self.ctx.let_go.owed() >> 20);
-        if std::mem::take(&mut self.traced_pictures) > 0 {
-            if perf_info_on() {
-                eprintln!("perf-info 3d rt.free {ms:.1} ms aside={owed}");
-            }
-            self.say_process("rendered-freed");
-        }
-        Ok(())
+    /// What a picture is traced with goes: the path pool, the guiding table with its samples, the reservoirs. The picture
+    /// stays in its images.
+    fn free_tracing(&mut self) {
+        self.free_wf_buffers();
+        self.free_di_buffers();
+        self.free_gi_buffers();
+        self.free_guide_buffers();
     }
 
     fn free_oidn_shared_buf(&mut self) {
@@ -10189,25 +10071,11 @@ impl RtRenderer {
     /// The scene's world box as it stands (meshes x instances + volume grids), padded 1 % (min 1 cm): the M4 grid's
     /// (update_scene_aabb grows it) and Luna Raster's shadow maps' (fitted to it).
     fn scene_bounds_now(&mut self) -> (Vec3, Vec3) {
+        self.local_boxes(None);
         let mut lo = Vec3::splat(f32::MAX);
         let mut hi = Vec3::splat(f32::MIN);
-        // (their boxes were found as they went: `let_meshes_go`)
-        let boxless: Vec<u64> = self.meshes.iter().filter(|(_, m)| m.away()).map(|(&id, _)| id).collect();
-        boxless.into_iter().for_each(|id| self.hold_bounds(id));
-        let cache = &mut self.mesh_local_aabb;
-        cache.retain(|k, _| self.meshes.contains_key(k));
         for (key, m) in &self.meshes {
-            // strands by their segments: they have no triangles, or some only while the path tracer needs them
-            let strands = self.mesh_curves.get(key).map(|g| g.facts);
-            let count = strands.map_or(m.vertices.len(), |f| f.segs as usize);
-            if m.transforms.is_empty() || count == 0 {
-                continue;
-            }
-            let entry = cache.entry(*key).or_insert((usize::MAX, [0.0; 6]));
-            if entry.0 != count {
-                *entry = (count, strands.map_or_else(|| box_of(m.vertices.all().unwrap_or(&[])), |f| f.shape.bounds));
-            }
-            let a = entry.1;
+            let Some(&(_, a)) = self.mesh_local_aabb.get(key) else { continue };
             for t in &m.transforms {
                 for corner in 0..8u32 {
                     let p = Vec3::new(
@@ -10223,6 +10091,43 @@ impl RtRenderer {
                 }
             }
         }
+        self.with_volumes(lo, hi)
+    }
+
+    /// The box every mesh has in its own space, in `mesh_local_aabb`. `only`: these meshes', the others have theirs.
+    fn local_boxes(&mut self, only: Option<&HashSet<u64>>) {
+        let ids: Vec<u64> = match only {
+            Some(l) => l.iter().copied().filter(|id| self.meshes.contains_key(id)).collect(),
+            None => self.meshes.keys().copied().collect(),
+        };
+        // (their boxes were found as they went: `let_meshes_go`)
+        for id in &ids {
+            if self.meshes[id].away() {
+                self.hold_bounds(*id);
+            }
+        }
+        let cache = &mut self.mesh_local_aabb;
+        if only.is_none() {
+            cache.retain(|k, _| self.meshes.contains_key(k));
+        }
+        for key in &ids {
+            let m = &self.meshes[key];
+            // strands by their segments: they have no triangles, or some only while the path tracer needs them
+            let strands = self.mesh_curves.get(key).map(|g| g.facts);
+            let count = strands.map_or(m.vertices.len(), |f| f.segs as usize);
+            if m.transforms.is_empty() || count == 0 {
+                cache.remove(key);
+                continue;
+            }
+            let entry = cache.entry(*key).or_insert((usize::MAX, [0.0; 6]));
+            if entry.0 != count {
+                *entry = (count, strands.map_or_else(|| box_of(m.vertices.all().unwrap_or(&[])), |f| f.shape.bounds));
+            }
+        }
+    }
+
+    /// The meshes' box `lo`..`hi` with the volume grids', padded.
+    fn with_volumes(&self, mut lo: Vec3, mut hi: Vec3) -> (Vec3, Vec3) {
         for v in &self.volumes {
             let (a, b) = (v.bbox_min_dens, v.bbox_max_maxext);
             lo = lo.min(Vec3::new(a[0], a[1], a[2]));
@@ -10233,9 +10138,47 @@ impl RtRenderer {
             hi = Vec3::splat(1.0);
         }
         let pad = ((hi - lo) * 0.01).max(Vec3::splat(0.01));
-        lo -= pad;
-        hi += pad;
-        (lo, hi)
+        (lo - pad, hi + pad)
+    }
+
+    /// Tells `shadow_watch` what casts now, where it changed, and gives the box the shadow maps are fitted to: the scene's
+    /// own for a still, one that stands while things move in it for a live view.
+    fn watch_casters(&mut self, still: bool) -> Result<[f32; 6], String> {
+        let serial = self.shadow_casters_serial;
+        if self.shadow_watch.stale(serial) {
+            // told of what changed, or, the first time, of all
+            let mut due = std::mem::take(&mut self.casters_due);
+            self.stamps.take_changed().into_iter().for_each(|id| due.mesh(id));
+            if !self.shadow_watch.begun() {
+                due.all();
+            }
+            self.local_boxes(due.meshes());
+            let ranges: &[MeshRange] = if self.has_placeholder_mesh { &[] } else { &self.scene_ranges };
+            let casting = ranges.iter().filter(|r| due.meshes().map_or(true, |l| l.contains(&r.mesh_id))).filter_map(|r| {
+                let places = &self.meshes.get(&r.mesh_id)?.transforms;
+                Some(Casting {
+                    mesh: r.mesh_id,
+                    look: Look {
+                        shape: self.stamps.of(r.mesh_id),
+                        material: if (r.mat_id as usize) < self.materials.len() { r.mat_id } else { 0 },
+                        casts: r.ray_mask & 2 != 0,
+                        links: self.mesh_links.get(&r.mesh_id).copied().unwrap_or(UNLINKED),
+                    },
+                    first: r.inst_off,
+                    shape: self.mesh_local_aabb.get(&r.mesh_id)?.1,
+                    places: &places[..places.len().min(r.inst_cnt as usize)],
+                })
+            });
+            self.shadow_watch.step(serial, due.meshes(), casting);
+        } else if self.shadow_watch.rest() {
+            if let Some(r) = self.raster.as_mut() {
+                r.all_still(&self.ctx)?;
+            }
+        }
+        let b = self.shadow_watch.bounds.unwrap_or([f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN]);
+        let (lo, hi) = self.with_volumes(Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5]));
+        let b = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
+        Ok(if still { b } else { self.shadow_watch.fit(b) })
     }
 
     fn render_wavefront_impl(
@@ -10260,6 +10203,9 @@ impl RtRenderer {
             self.sparse_prepass = false;
             r?;
         }
+        if reset_accum && !self.wf_interactive {
+            self.let_shadows_go()?; // (a final's room is the paths' and the trees')
+        }
         let first_local = self
             .lights
             .iter()
@@ -10272,7 +10218,7 @@ impl RtRenderer {
         let total_spp = total_spp.max(1);
         // LUNA-NEXT rank 6: a motion-blur time slice chooses as the whole render it is part of (a 256-spp final in 64
         // slices traced 4 spp a slice: under GUIDE_MIN_SPP, so path guiding was off, and the low-spp light split)
-        let render_spp = self.motion_render_spp.or(self.host_render_spp);
+        let render_spp = self.host_render_spp;
         let decide_spp = render_decide_spp(total_spp, render_spp, self.sparse_prepass);
 
         // Bounce-0 light-tree splitting (how many local-light shadow rays a camera hit casts). Low spp: the most.
@@ -10345,8 +10291,8 @@ impl RtRenderer {
         let range_cap = (range / WF_STATE_BYTES)
             .min(range / (WF_SHADOW_BYTES * (k_u + k_m)))
             .min((range / 4).saturating_sub(frame_px) / 6);
-        // VRAM budget law (vram_budget::plan): P scales with free VRAM (512 K paths on 4 GB, tens of millions on
-        // 80-400 GB), independent of the image size. The wavefront buffers this renderer already holds count as free.
+        // VRAM budget law (vram_budget::plan): P scales with free VRAM up to what the card's threads keep busy
+        // (vram_budget busy_paths), independent of the image size. The wavefront buffers this renderer already holds count as free.
         // M4 path guiding: the table comes out of the plan (guide_cells); its training-sample buffer is held back
         // from the headroom at the GPU class's full size
         let final_guiding = path_guiding_wanted(self.path_guiding, decide_spp);
@@ -10430,7 +10376,7 @@ impl RtRenderer {
         // LUNA-NEXT rank 6: a time slice after the first continues the table the render's slices so far trained, and
         // fits it at its end once a final's fit interval of samples is in (slice_guide_fit_due)
         let slice_guiding =
-            guiding && (self.motion_render_spp.is_some() || self.host_render_spp.is_some()) && !self.sparse_prepass;
+            guiding && self.host_render_spp.is_some() && !self.sparse_prepass;
         let guide_continue = idle_guide_continues(idle_guiding, reset_accum, self.idle_guide_live)
             || slice_guide_continues(slice_guiding, reset_accum, self.slice_guide_live);
         if !guide_continue {
@@ -10664,7 +10610,12 @@ impl RtRenderer {
         // kernel does MNEE (on its own queue only) and volumes at run time
         // (Wave 24: an AOV render without 3D volumes: the lean AOV kernel, fog analytic as in wf_shadow; MNEE keeps
         // wf_shadow_aov on its own queue)
-        let key_shadow_u = if aov_on && has_volumes {
+        // (materials whose programs say what light goes through them: one general kernel that runs them, on both queues)
+        let cut = self.materials.iter().any(crate::types::material_is_cut);
+        let key_cut = if aov_on { "wf_shadow_aov_cut" } else { "wf_shadow_cut" };
+        let key_shadow_u = if cut {
+            key_cut
+        } else if aov_on && has_volumes {
             "wf_shadow_aov"
         } else if aov_on {
             "wf_shadow_aov_lean"
@@ -10679,12 +10630,20 @@ impl RtRenderer {
         if !behind.is_empty() {
             self.kernels.ahead(behind);
         }
-        let key_shadow_m = if aov_on { "wf_shadow_aov" } else { "wf_shadow_mnee" };
+        let key_shadow_m = if cut {
+            key_cut
+        } else if aov_on { "wf_shadow_aov" } else { "wf_shadow_mnee" };
         let k_shadow_m = pipe_key(key_shadow_m);
         // Luna (e): a spectral final's shadow rays carry their light at the path's wavelengths (the side records):
         // one general spectral shadow kernel (MNEE, SMS and grid volumes at run time) for both queues, CAS atomics
         let (k_shadow_u, k_shadow_m) = if spectral {
-            let k = if aov_on { "wf_shadow_aov_spectral" } else { "wf_shadow_spectral" }.to_string();
+            let k = match (cut, aov_on) {
+                (true, true) => "wf_shadow_aov_cut_spectral",
+                (true, false) => "wf_shadow_cut_spectral",
+                (false, true) => "wf_shadow_aov_spectral",
+                (false, false) => "wf_shadow_spectral",
+            }
+            .to_string();
             (k.clone(), k)
         } else {
             (k_shadow_u, k_shadow_m)
@@ -10732,35 +10691,25 @@ impl RtRenderer {
         let hash_buf = self.hash_cache_buf.as_ref().ok_or("no radiance cache")?.buffer;
         let hash_bytes = (HASH_TABLE_SIZE * std::mem::size_of::<HashCacheCell>()) as u64;
 
-        let max_b = max_bounces.max(1);
-        let diff_b = if self.diffuse_bounces > 0 {
-            self.diffuse_bounces.min(max_b)
-        } else if max_b >= 8 {
-            4
-        } else {
-            max_b
-        };
-        let glossy_b = if self.glossy_bounces > 0 {
-            self.glossy_bounces.min(max_b)
-        } else if max_b >= 8 {
-            4
-        } else {
-            max_b
-        };
+        let max_b = max_bounces.min(MOST_BOUNCES);
+        let limits = self.bounce_limits.resolved(max_b);
+        let [diff_b, glossy_b, ..] = limits;
         let has_trans_or_op = self.materials.iter().any(|m| {
             m.coat_params[3] > 0.01
                 || m.base_color_alpha[3] < 0.999
                 || m.tex_ids1[1] != TEX_NONE
         });
-        let eff_max_b = if has_trans_or_op {
-            max_b.min(12)
-        } else {
-            max_b.min(diff_b.max(glossy_b)).min(12)
-        };
-        let packed_bounces = (eff_max_b & 0xFF)
-            | ((diff_b.min(255) & 0xFF) << 8)
-            | ((glossy_b.min(255) & 0xFF) << 16)
-            | (pack_volume_bounces(self.volume_bounces) << 24);
+        // (a node material may be glass or see-through by its nodes, a hair passes light through its fibres)
+        let passes_light = has_trans_or_op || has_svm || has_hair;
+        let eff_max_b = if passes_light || has_media { max_b } else { max_b.min(diff_b + glossy_b) };
+        let packed_bounces = pack_bounce_limits(eff_max_b, limits);
+        // the most steps one path takes: its scatters, the hit after the last, and the layers it goes straight through
+        // between them, where there can be any (glass and hair scatter)
+        let sees_through = self.svm_uses.through
+            || self.materials.iter().any(|m| {
+                m.base_color_alpha[3] < 0.999 || m.tex_ids1[1] != TEX_NONE || crate::types::material_is_film(m) || crate::types::material_is_cut(m)
+            });
+        let path_steps = eff_max_b + 1 + if sees_through { limits[3] } else { 0 };
         if frame_px >= 1920 * 1080 && !self.vp_quiet {
             eprintln!(
                 "[rostrum-rt] WF opt: core={} split={} nee1={} svmsplit={} svm8={} (maxReg={}) sss={} media={} mnee={} sort={} msort={} af={} b=(tot:{} d:{} g:{})",
@@ -10879,7 +10828,7 @@ impl RtRenderer {
                 ext_split,
                 nee_one,
                 svm_split,
-                eff_max_b,
+                path_steps,
                 sort_rays,
                 sort_materials,
                 guiding,
@@ -11002,7 +10951,7 @@ impl RtRenderer {
             ext_split,
             nee_one,
             svm_split,
-            eff_max_b,
+            path_steps,
             sort_rays,
             sort_materials,
             guiding,
@@ -11028,10 +10977,10 @@ impl RtRenderer {
             left -= r;
         }
         let num_rounds = sched.len();
-        // L = most steps one path takes (bounces 0..=eff_max_b); S = steps per batch: sized by how long the last batch
-        // held the GPU (wf_next_steps), up to most_steps
-        let path_steps = (eff_max_b + 1) as u64;
-        let most_steps = (eff_max_b + 2).clamp(4, 16);
+        // L = most steps one path takes; S = steps per batch: sized by how long the last batch held the GPU
+        // (wf_next_steps), up to most_steps
+        let most_steps = (path_steps + 1).clamp(4, 16);
+        let path_steps = u64::from(path_steps);
         let batch_ms = if self.wf_interactive { WF_LIVE_BATCH_TARGET_MS } else { WF_BATCH_TARGET_MS };
         // Upper bound of a round's steps: every slot is busy while work is left (a slot freed in step j is
         // refilled and traced in step j + 1), so a round of W items ends within ceil(W * L / P) + L steps.
@@ -11558,6 +11507,11 @@ impl RtRenderer {
                 let frac_round = if work > 0 { cursor as f32 / work as f32 } else { 1.0 };
                 let frac = ((round as f32 + frac_round) / num_rounds as f32).clamp(0.0, 1.0);
                 self.progress_done.store(frac.to_bits(), Ordering::Relaxed);
+                if let Some(w) = self.watch.filter(|_| !self.wf_interactive) {
+                    if w.ends(self.watch_part.0 + self.watch_part.1 * frac) {
+                        return Err(STOPPED.into());
+                    }
+                }
             }
             if round_done {
                 let done = sched[round];
@@ -11778,7 +11732,7 @@ impl RtRenderer {
             self.refining = true;
             return Ok(());
         }
-        self.count_unshadowed()?;
+        self.drawn_unshadowed();
         self.last_timings = RtFrameTimings::default();
         self.outline_shown = None;
         self.ensure_targets(width, height)?;
@@ -11913,7 +11867,7 @@ impl RtRenderer {
                     self.idle_dn_samples = 1;
                 }
             }
-            let dn_due = !self.idle_dn_off
+            let dn_due = !self.still_raw()
                 && accum_after >= IDLE_DN_START
                 && (self.idle_dn_samples == 0 || accum_after >= self.idle_dn_samples.saturating_mul(2));
             let hold = dn_due || self.idle_dn_samples > 0;
@@ -11933,7 +11887,7 @@ impl RtRenderer {
                 view_mat,
                 proj_mat,
                 spp_idle,
-                4,
+                self.still_bounces,
                 false,
                 first_pt,
                 use_async && !hold && !lined && !outlined,
@@ -11998,7 +11952,7 @@ impl RtRenderer {
                 }
                 self.read_back_shown(width, height)?;
             }
-            self.finish_outline(true, use_async);
+            self.finish_outline_traced(true, use_async);
             return Ok(());
         }
         self.idle_dn_samples = 0;
@@ -12280,7 +12234,7 @@ impl RtRenderer {
         if let Some(t) = self.live_times.as_mut() {
             t.sent(self.still_frames == 0, (width, height));
         }
-        self.finish_outline(true, use_async);
+        self.finish_outline_traced(true, use_async);
 
         if clear_hash_cache {
             self.hash_cache_dirty = false;
@@ -12376,7 +12330,7 @@ impl RtRenderer {
         } else {
             self.ctx.submit_one_shot(trace)?;
         }
-        self.finish_outline(true, use_async);
+        self.finish_outline_traced(true, use_async);
         self.first_light.samples = after;
         self.first_light.drew = true;
         self.accum_index = after;
@@ -12531,10 +12485,6 @@ impl RtRenderer {
         ))
     }
 
-    fn any_mesh_moving(&self) -> bool {
-        self.meshes.values().any(mesh_has_motion)
-    }
-
     /// (meshes, triangles and strand segments): what a topology rebuild changes and a transform drag or a sculpt
     /// stroke doesn't.
     fn topology_signature(&self) -> (usize, usize) {
@@ -12640,9 +12590,9 @@ impl RtRenderer {
         let tier = self.vp_dlss_policy.step(mode, moving);
         let (q_w, q_h) = self
             .dlss_rr
-            .as_ref()
+            .as_mut()
             .ok_or("DLSS-RR unavailable")?
-            .optimal_input_size(width, height, DlssRrMode::Quality);
+            .optimal_input_size(&self.ctx, width, height, DlssRrMode::Quality);
         let (render_w, render_h) = match tier {
             ViewportTier::Quality => (q_w.clamp(8u32.min(width), width), q_h.clamp(8u32.min(height), height)),
             ViewportTier::Native => (width, height),
@@ -12658,6 +12608,8 @@ impl RtRenderer {
         } else {
             ((width, height), DlssRrMode::Dlaa)
         };
+        // (loaded beside the kernels and the structures, not after them)
+        let there = self.dlss_rr.as_mut().is_some_and(|d| d.network_there(&self.ctx, cfg_in, (width, height), cfg_mode, !self.no_wait));
         let feature_recreated =
             self.vp_dlss_frames > 0 && self.vp_dlss_last_cfg != (cfg_in.0, cfg_in.1, cfg_mode as i32);
 
@@ -12723,6 +12675,11 @@ impl RtRenderer {
         traced?;
         self.ctx.wait_async()?;
         self.read_live_times();
+        if !there {
+            // the host shows Material, or the first light, and asks again
+            self.kernels_pending = true;
+            return Err(KERNELS_PENDING.into());
+        }
         let traced_ms = t_traced.elapsed().as_secs_f64() * 1000.0;
 
         let now = std::time::Instant::now();
@@ -12790,7 +12747,7 @@ impl RtRenderer {
                 t.traced(traced_ms);
             }
         }
-        self.finish_outline(eval, use_async);
+        self.finish_outline_traced(eval, use_async);
         self.sem_ready_out = signal.is_some(); // submitted (accepted or refused), its ready-signal with it
         if !eval {
             // submitted (GL's ready-signal went with it), NGX refused: the raw trace shows this once
@@ -12889,13 +12846,15 @@ impl RtRenderer {
     ) -> Result<(), String> {
         let o = self.raster_opts;
         let moving = o.picture == crate::raster::PICTURE_MOVING;
-        if !moving && !self.pick_frame {
-            self.count_raster_picture()?;
-        }
         if !self.pick_frame {
             // (a pick in a Rendered view draws beside its picture)
             self.drop_paused();
-            self.let_structures_go()?;
+            if self.rendered_beside {
+                self.left_rendered = None;
+            } else if self.traced_pictures > 0 || self.rendered_images {
+                self.left_rendered.get_or_insert_with(std::time::Instant::now);
+            }
+            self.rendered_left()?;
             self.count_drawn_picture();
         }
         // the window's shared picture: its smooth edges gather over the pictures the window asks of a still camera
@@ -12981,6 +12940,36 @@ impl RtRenderer {
         // (a pick answers for the picture shown and asks for nothing)
         self.kernels_pending |= drawn != Drawn::Asked && !self.pick_frame;
         Ok(as_drawn)
+    }
+
+    /// Whether the shadow maps can show the holes that materials' own programs cut (fsShadowCut); `want`: the pipelines for
+    /// it. While they are compiled aside the maps are drawn without, and once they are there again with them.
+    fn shadow_cuts_there(&mut self, want: &[RasterPipe]) -> bool {
+        if want.is_empty() || self.shadow_cuts_failed || !self.materials.iter().any(crate::types::material_is_cut) {
+            return false;
+        }
+        let wait = if self.no_wait && (self.wf_interactive || self.pick_frame) { Wait::Never } else { Wait::ForAll };
+        let Some(raster) = self.raster.as_mut() else { return false };
+        match raster.pipes.ready(want, wait) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.kernels_pending = true;
+                return false;
+            }
+            Err(e) => {
+                eprintln!("[rostrum-rt] shadows without the holes of materials' programs: {e}");
+                self.shadow_cuts_failed = true;
+                return false;
+            }
+        }
+        if want.iter().any(|p| !self.shadow_cuts.contains(p)) {
+            self.shadow_cuts.extend(want);
+            let cut = (0u32..).zip(&self.materials).filter(|(_, m)| crate::types::material_is_cut(m)).map(|(i, _)| i).collect();
+            self.shadow_watch.cut_changed(Some(cut));
+            self.casters_due.all();
+            self.shadow_casters_serial = self.shadow_casters_serial.wrapping_add(1);
+        }
+        true
     }
 
     /// Luna Raster's state made, if it isn't yet.
@@ -13080,6 +13069,10 @@ impl RtRenderer {
     /// The outline over a picture of the path tracer's, before the submission that draws it (`record_outline_traced`) and
     /// with none in flight. A card that can't draw it draws none; the picture never fails for it.
     fn prepare_outline_traced(&mut self, w: u32, h: u32, view: Mat4, proj: Mat4, shared: bool, still: bool) {
+        // one made ready for a frame that then failed never went to the card
+        if let Some(r) = self.raster.as_mut() {
+            r.outline.finish(false);
+        }
         let ask = if self.outline_marks.is_empty() || self.raster_there().is_err() {
             None
         } else {
@@ -13115,6 +13108,14 @@ impl RtRenderer {
     fn record_outline_traced(&self, cmd: vk::CommandBuffer) {
         if let Some(r) = self.raster.as_ref() {
             r.record_outline_traced(&self.ctx, cmd);
+        }
+    }
+
+    /// The path tracer's picture an outline was made ready for went to the card (or didn't).
+    fn finish_outline_traced(&mut self, submitted: bool, shared: bool) {
+        self.finish_outline(submitted, shared);
+        if let Some(r) = self.raster.as_mut().filter(|_| submitted && shared) {
+            r.next_turn();
         }
     }
 
@@ -13165,9 +13166,13 @@ impl RtRenderer {
             self.rebuild_attr_buffers()?;
         }
         steps.at("primvars");
-        // The previous (async) frame may still read the uniforms, the descriptor set and the attachments.
-        self.ctx.wait_async()?;
-        steps.at("last frame's wait");
+        // A shared picture is made ready while the card still draws the last one: what the processor writes for it is its
+        // own (raster.rs `RasterState::turn`), and it is queued behind that one. Any other is waited for, as all before it.
+        let use_async = direct_gl && self.sem_ready.is_some();
+        if !use_async {
+            self.ctx.wait_async()?;
+            steps.at("last frame's wait");
+        }
         if self.raster_decals_dirty {
             let _ = self.ctx.wait_in_flight();
             if let Some(raster) = self.raster.as_mut() {
@@ -13176,16 +13181,15 @@ impl RtRenderer {
             self.raster_decals_dirty = false;
         }
 
-        // The path tracer's camera uniforms (gCam): material mode's dome colour / rotation / flags read them, and
-        // the path tracer is not running while raster is, so its buffer is free to take this frame's camera.
+        // The camera as the path tracer has it (gCam): material mode's dome colour / rotation / flags read it, from a
+        // buffer of the raster frame's own (RasterState::write_camera).
         // (the path tracer's accumulation is its own: a raster frame's camera, a pick's above all, never moves its
-        // camera signature or starts its samples over; the path tracer writes cam_buf again on its next frame)
+        // camera signature or starts its samples over)
         let (keep_accum, keep_sig) = (self.accum_index, self.last_camera_sig);
         let cam =
             self.build_camera_uniforms(width, height, view_mat, proj_mat, 1, 1, false, true, false);
         self.accum_index = keep_accum;
         self.last_camera_sig = keep_sig;
-        self.cam_buf.write_mapped(bytemuck::bytes_of(&cam));
 
         if !direct_gl && !self.pick_frame {
             self.ensure_shown()?;
@@ -13213,7 +13217,10 @@ impl RtRenderer {
             ),
             _ => return Err("No frame targets".into()),
         };
-        let bindings = self.raster_bindings();
+        let mut bindings = self.raster_bindings();
+        if let Some(r) = self.raster.as_ref() {
+            bindings.camera = r.write_camera(&cam);
+        }
 
         // Same camera as the path tracer (build_camera_uniforms): GL projection, z remapped to Vulkan [0, 1].
         let view_proj = gl_to_vk_depth_remap() * proj_mat * view_mat;
@@ -13225,43 +13232,37 @@ impl RtRenderer {
         steps.at("camera");
         let (mode, shader) = self.raster_drawable(raster_mode_for(self.view_mode))?;
         steps.at("pipelines");
-        let use_async = direct_gl && self.sem_ready.is_some();
         let ready_sig = if use_async { self.ready_sem_for_signal()? } else { None };
         // The lights' shadow maps (raster_shadow.rs): Material (the quick look, the window's Material on a GPU
         // without RT, the engine's own views), never a pick-only frame (its picture is not shown), and only while the
         // scene casts shadows at all (Luna Path's castShadows). Fitted to the camera's unjittered projection.
         let shadow_lights = self.analytic_lights.len().min(MAX_RASTER_LIGHTS as usize);
         let shadow_size = crate::raster_shadow::shadow_map_size(self.ctx.total_vram_bytes);
-        let shadow_setup = if mode.raster_shading() == crate::raster::SHADE_MATERIAL
-            && !self.pick_frame
-            && self.cast_shadows
-            && shadow_lights > 0
-        {
-            let serial = self.shadow_casters_serial;
-            let bounds = match self.shadow_bounds {
-                Some((s, b)) if s == serial => b,
-                _ => {
-                    let (lo, hi) = self.scene_bounds_now();
-                    let b = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z];
-                    self.shadow_bounds = Some((serial, b));
-                    b
-                }
-            };
-            Some(crate::raster_shadow::build_shadows(&crate::raster_shadow::ShadowInputs {
+        let shadowed =
+            mode.raster_shading() == crate::raster::SHADE_MATERIAL && !self.pick_frame && self.cast_shadows;
+        // the sky's own shadow (raster_sky.rs): only where a dome lights the scene
+        let sky_lights = shadowed && self.dome_intensity > 0.0 && o.ibl_strength > 0.0;
+        let still = !direct_gl && o.picture != crate::raster::PICTURE_MOVING;
+        let cut_pipes = [(shadowed && shadow_lights > 0, RasterPipe::ShadowCut), (sky_lights, RasterPipe::SkyCut)];
+        let cut_pipes: Vec<RasterPipe> = cut_pipes.into_iter().filter_map(|(used, p)| used.then_some(p)).collect();
+        let cut_shadows = self.shadow_cuts_there(&cut_pipes);
+        let bounds = if shadowed && (shadow_lights > 0 || sky_lights) { Some(self.watch_casters(still)?) } else { None };
+        let shadow_setup = bounds.filter(|_| shadow_lights > 0).map(|scene| {
+            let inputs = crate::raster_shadow::ShadowInputs {
                 lights: &self.analytic_lights[..shadow_lights],
                 view: view_mat,
                 proj_gl: fit_proj,
-                scene: bounds,
+                scene,
                 size: shadow_size,
-                casters_serial: serial,
-            }))
-        } else {
-            None
-        };
-        if shadow_setup.is_some() {
-            self.unshadowed_pictures = 0;
+                moving: o.picture == crate::raster::PICTURE_MOVING,
+            };
+            crate::raster_shadow::build_shadows(&inputs, &mut self.held_sun)
+        });
+        let sky_scene = bounds.filter(|b| sky_lights && b.iter().all(|v| v.is_finite()) && (0..3).all(|k| b[k] <= b[k + 3]));
+        if shadow_setup.is_some() || sky_scene.is_some() {
+            (self.shadows_held, self.left_shadows) = (true, None);
         } else if !self.pick_frame && !self.raster_as_first {
-            self.count_unshadowed()?;
+            self.drawn_unshadowed();
         }
         // A hiding pick frame (pick_prepare_hiding) draws every mesh but the hidden objects.
         let kept_draws: Option<Vec<RasterDraw>> = (!self.pick_hidden.is_empty() || !self.pick_hidden_places.is_empty())
@@ -13300,12 +13301,13 @@ impl RtRenderer {
         // shared ones must not remake the targets
         raster.set_view_size(ctx, self.sizes.full());
         raster.ensure_targets(ctx, w, h, line_targets, o.samples > 1)?;
-        // the maps whose casters, light or matrix changed (before bind: a remade atlas is a new view)
-        let mut shadow_redraw: Vec<u32> = Vec::new();
+        // the maps whose light or matrix changed, or that something moved in (before bind: a remade atlas is a new view)
+        let mut shadow_redraw: Vec<LayerWork> = Vec::new();
+        let mut shadow_moving: Vec<u32> = Vec::new();
         let shadows_ready = match shadow_setup.as_ref() {
-            Some(setup) => match raster.prepare_shadows(ctx, setup, shadow_size) {
-                Ok(list) => {
-                    shadow_redraw = list;
+            Some(setup) => match raster.prepare_shadows(ctx, setup, shadow_size, &self.shadow_watch, draws) {
+                Ok(made) => {
+                    (shadow_redraw, shadow_moving) = made;
                     true
                 }
                 Err(e) => {
@@ -13315,11 +13317,56 @@ impl RtRenderer {
             },
             None => false,
         };
+        // the sky's maps: a still has them all from its first frame; a live view's come within a few pictures, fewer while
+        // it moves, and once they are there each picture of a resting one takes in new directions (raster_sky.rs)
+        let (materials, nodes) = (&self.materials, &self.svm_nodes);
+        let clear = |m: u32| materials.get(m as usize).is_some_and(|m| crate::types::material_is_clear(m, materials, nodes));
+        let cut = |m: u32| materials.get(m as usize).is_some_and(crate::types::material_is_cut);
+        let cut: Option<&dyn Fn(u32) -> bool> = if cut_shadows { Some(&cut) } else { None };
+        let mut sky_step = SkyStep::default();
+        let mut sky_levels = 0u32;
+        let mut sky_tris = 0u64;
+        if let Some(scene) = sky_scene {
+            sky_tris = crate::raster::sky_triangles(draws, &clear);
+            let pace = if still {
+                SkyPace::Still { first: !self.raster_as_first }
+            } else if o.picture == crate::raster::PICTURE_MOVING || self.raster_live.is_some_and(|(restart, _)| restart) {
+                SkyPace::Moving
+            } else {
+                SkyPace::Resting { more: self.raster_live.is_some_and(|(_, n)| raster.mean_takes_more(n)) }
+            };
+            let made = raster.prepare_sky(
+                ctx,
+                &SkyInputs {
+                    table: &self.dome_light,
+                    dome: self.dome_serial,
+                    turn: self.dome_rot_rad,
+                    view: view_mat,
+                    scene,
+                    watch: &self.shadow_watch,
+                    tris: sky_tris,
+                    pace,
+                    size: sky_map_size(ctx.total_vram_bytes),
+                },
+            );
+            match made {
+                Ok(step) => {
+                    sky_step = step;
+                    sky_levels = raster.sky_levels();
+                }
+                Err(e) => eprintln!("[rostrum-rt] Luna Raster sky shadows: {e}"),
+            }
+        } else if !self.pick_frame && !self.raster_as_first {
+            if let Err(e) = raster.without_sky(ctx) {
+                raster.invalidate_shadows(); // (this frame's were to be drawn with it)
+                return Err(e);
+            }
+        }
         // a shadow drawn again is a new picture: the live view's mean starts over
         // (as is Material taking over from the Solid shown while its shaders were compiled)
         let shown = if self.pick_frame { &mut self.raster_pick_drawn } else { &mut self.raster_drawn };
         let other = shown.replace((mode, shader)) != Some((mode, shader));
-        let live = self.raster_live.take().map(|(restart, n)| (restart || other || !shadow_redraw.is_empty(), n));
+        let live = self.raster_live.take().map(|(restart, n)| (restart || other || !shadow_redraw.is_empty() || sky_step.renewed, n));
         let accum = live.and_then(|(restart, n)| raster.prepare_accum(ctx, restart, n));
         // a frame of the mean is drawn a sub-pixel apart (its first and a held one: the camera's own)
         let view_proj = match accum {
@@ -13340,16 +13387,16 @@ impl RtRenderer {
         if raster.has_mask {
             flags |= FLAG_HAS_MASK;
         }
-        let plan = plan_passes(
-            mode,
-            flags,
-            ribbon_draws,
-            raster.decal_count(),
-            volume_count,
-            show_dome,
-        )
-        .ok_or("render_raster: the rendered view is the path tracer's")?;
+        if self.pick_frame {
+            flags |= crate::raster::FLAG_PICK;
+        }
+        let Some(plan) = plan_passes(mode, flags, ribbon_draws, raster.decal_count(), volume_count, show_dome) else {
+            raster.invalidate_shadows();
+            return Err("render_raster: the rendered view is the path tracer's".into());
+        };
         let plan = if self.pick_frame { plan.ids_only() } else { plan };
+        // (a moving view's picture, and a resting one's first, stand alone: their taps stay put)
+        let sky_turns = accum.is_some_and(|s| s.k > 0) || (still && o.samples > 1);
         let mut env_bits = 0u32;
         if plan.needs_env {
             env_bits |= ENV_PREFILTERED; // record() runs the prefilter first when the dome changed
@@ -13378,7 +13425,12 @@ impl RtRenderer {
                 o.hair_width_scale,
                 o.volume_grid_alpha,
             ],
-            line: [line_push.is_some() as u32, self.frame_index, shadows_ready as u32, o.matcap],
+            line: [
+                line_push.is_some() as u32,
+                self.frame_index,
+                shadows_ready as u32 | u32::from(sky_turns) << 1 | sky_levels << 8,
+                o.matcap,
+            ],
             clip: o.clip,
         });
 
@@ -13389,12 +13441,21 @@ impl RtRenderer {
             }
         }
 
-        let (materials, nodes) = (&self.materials, &self.svm_nodes);
-        let clear = |m: u32| materials.get(m as usize).is_some_and(|m| crate::types::material_is_clear(m, nodes));
+        // a still's sky maps go ahead of its frame, in parts none of which holds the card for long
+        if still {
+            for part in crate::raster_sky::in_parts(&sky_step.draw, sky_tris) {
+                let sent = ctx.submit_one_shot(|cmd| unsafe { raster.record_sky(ctx, cmd, draws, Some(&clear), cut, part) });
+                if let Err(e) = sent {
+                    raster.invalidate_shadows();
+                    return Err(e);
+                }
+            }
+        }
         let frame = RasterFrame {
             draws,
             // (a pick frame's picture is not shown: its ids are the same in one pass; Wireframe draws edges, no surface)
             clear: if self.pick_frame || mode == crate::raster::ViewMode::Wireframe { None } else { Some(&clear) },
+            cut,
             thin: self.raster_opts.picture == crate::raster::PICTURE_MOVING && !self.pick_frame,
             strands: &strand_lods,
             plan,
@@ -13409,7 +13470,9 @@ impl RtRenderer {
             shadows: shadow_setup.as_ref().filter(|_| shadows_ready).map(|s| crate::raster::ShadowDraw {
                 layers: &shadow_redraw,
                 layer_light: &s.layer_light,
+                moving: &shadow_moving,
             }),
+            sky: if still { &[] } else { &sky_step.draw },
         };
         steps.at("shadows and bindings");
         let mut rec_err: Option<String> = None;
@@ -13425,18 +13488,21 @@ impl RtRenderer {
         };
         let t_trace = std::time::Instant::now();
         let submitted = if use_async {
-            ctx.submit_async(None, ready_sig, record)
+            ctx.submit_frame(ready_sig, record)
         } else {
             ctx.submit_one_shot(record)
         };
-        if submitted.is_err() || rec_err.is_some() {
-            // the maps this frame was to draw may not be there: all drawn again next time
-            if let Some(r) = self.raster.as_mut() {
+        if let Some(r) = self.raster.as_mut() {
+            if submitted.is_err() || rec_err.is_some() {
+                // the maps this frame was to draw may not be there: all drawn again next time
                 r.invalidate_shadows();
+            }
+            if use_async && submitted.is_ok() {
+                r.next_turn();
             }
         }
         steps.at(if use_async { "recorded and sent" } else { "recorded, sent and drawn" });
-        steps.say(self.pick_frame, shadow_redraw.len(), ribbon_draws);
+        steps.say(self.pick_frame, shadow_redraw.len() + sky_step.draw.len(), ribbon_draws);
         let drawn = submitted.is_ok() && rec_err.is_none();
         if !self.pick_frame {
             self.finish_outline(drawn, use_async);
@@ -13448,6 +13514,10 @@ impl RtRenderer {
         self.last_timings.trace_ms += t_trace.elapsed().as_secs_f64() * 1000.0;
         if let Some(e) = rec_err {
             self.last_raster = None;
+            // (it went to the card as far as it was recorded: what the next one writes is to be free)
+            if use_async {
+                self.ctx.wait_frame_before()?;
+            }
             return Err(e);
         }
         self.last_raster = Some(RasterCam {
@@ -13459,6 +13529,9 @@ impl RtRenderer {
         self.last_raster_of = self.pick_scene_key();
         self.last_mode_pathtrace = false;
         self.frame_index = self.frame_index.wrapping_add(1);
+        if use_async {
+            self.ctx.wait_frame_before()?;
+        }
         Ok(())
     }
     /// Pick ids and window depth of a region of the last raster frame, rows bottom-up (row 0 = bottom, as every
@@ -13725,6 +13798,10 @@ impl RtRenderer {
         denoise: bool,
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         let res = self.readback_color_and_depth_impl(denoise);
+        if self.render_ends {
+            self.free_oidn_shared_buf();
+            self.put_oidn_by();
+        }
         // ROSTRUM_RT_TIMESTAMPS=1: the frame ends with its output, so its per-stage summary prints here
         if let Some(t) = self.gpu_ts.as_mut() {
             t.report("frame");
@@ -13795,6 +13872,11 @@ impl RtRenderer {
     ) -> Result<(Vec<f32>, Vec<f32>), String> {
         self.ctx.wait_async()?;
         self.settle_oidn();
+        // A still's pool and the denoiser never stand beside each other: 280 to 460 MB of the first, then as much of the
+        // second. A film keeps both from frame to frame while there is room (below).
+        if self.render_ends && self.last_mode_pathtrace {
+            self.free_tracing();
+        }
         self.ensure_cinema_post();
         let (w, h) = {
             let t = self.targets.as_ref().ok_or("No frame targets")?;
@@ -14157,6 +14239,7 @@ impl RtRenderer {
                     Err(e) => eprintln!("[rostrum-rt] OIDN unavailable: {e}"),
                 }
             }
+            let lg_slots = if has_lazy_aovs { self.light_group_slots() } else { Vec::new() };
             let albedo = &self.aov_albedo_cpu;
             let normal = &self.aov_normal_cpu;
             let t_oidn = std::time::Instant::now();
@@ -14173,19 +14256,10 @@ impl RtRenderer {
                 } else {
                     oidn.denoise_rgba32f(w as usize, h as usize, &mut color, albedo, normal)?;
                 }
-                // M4: the light groups (lg0..lg7 + lgRest, AOV ids 13..=21) and the readable diffuse / glossy passes
+                // M4: the light groups (and the light in none) and the readable diffuse / glossy passes
                 // are denoised against ONE prefiltered albedo / normal pair (OIDN cleanAux, as Cycles / Blender's
                 // light-group denoising): every pass sees the same guides, so the sum of the denoised light groups
                 // stays the denoised beauty and Compose relights without noise.
-                let lg_slots: Vec<usize> = if has_lazy_aovs {
-                    (13usize..=21)
-                        .map(|id| self.aov_slots[id])
-                        .filter(|s| *s != u32::MAX)
-                        .map(|s| s as usize)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
                 let ds_on = need_builtin && self.aov_diff_cpu.len() >= px * 4 && self.aov_spec_cpu.len() >= px * 4;
                 if !lg_slots.is_empty() || ds_on {
                     let mut g_albedo = albedo.clone();
@@ -14287,7 +14361,7 @@ impl RtRenderer {
     }
 
     /// Luna rank 16 XPU: the AOV passes of a merged multi-device frame (xpu.rs XpuAovMerger: (aov id, px x 4)) become
-    /// this renderer's passes, exactly where its own readback puts them (ids 0..21 in `aov_cpu` by slot, 100..103 the
+    /// this renderer's passes, exactly where its own readback puts them (the others in `aov_cpu` by slot, 100..103 the
     /// built-in diffuse / glossy / albedo / normal), so read_aov hands them out as after a one-device frame.
     pub fn set_xpu_merged_aovs(&mut self, px: usize, passes: Vec<(u32, Vec<f32>)>) {
         let nf = (self.aov_slot_count as usize) * px * 4;
@@ -14303,32 +14377,24 @@ impl RtRenderer {
                 101 => self.aov_spec_cpu = data,
                 102 => self.aov_albedo_cpu = data,
                 103 => self.aov_normal_cpu = data,
-                id if (id as usize) < self.aov_slots.len() => {
-                    let slot = self.aov_slots[id as usize];
-                    if slot == u32::MAX {
-                        continue;
-                    }
-                    let start = slot as usize * px * 4;
+                id => {
+                    let Some(slot) = self.aov_slot(id) else { continue };
+                    let start = slot * px * 4;
                     if start + px * 4 <= self.aov_cpu.len() {
                         self.aov_cpu[start..start + px * 4].copy_from_slice(&data[..px * 4]);
                     }
                 }
-                _ => {}
             }
         }
     }
 
-    /// Luna rank 16 XPU: denoises a merged frame's light groups (ids 13..21) and built-in diffuse / glossy passes
+    /// Luna rank 16 XPU: denoises a merged frame's light groups and built-in diffuse / glossy passes
     /// against one prefiltered albedo / normal pair, as readback_color_and_depth does after a one-device frame (the
     /// sum of the denoised light groups stays the denoised beauty). Guides: the merged built-in albedo / normal when
     /// present, else this device's first-hit guides.
     pub fn denoise_xpu_merged_aovs(&mut self, w: u32, h: u32) -> Result<(), String> {
         let px = (w as usize) * (h as usize);
-        let lg_slots: Vec<usize> = (13usize..=21)
-            .map(|id| self.aov_slots[id])
-            .filter(|s| *s != u32::MAX && (*s as usize + 1) * px * 4 <= self.aov_cpu.len())
-            .map(|s| s as usize)
-            .collect();
+        let lg_slots: Vec<usize> = self.light_group_slots().into_iter().filter(|s| (s + 1) * px * 4 <= self.aov_cpu.len()).collect();
         let need_builtin = (self.aov_mask & (1u32 << 22)) != 0;
         let ds_on = need_builtin && self.aov_diff_cpu.len() >= px * 4 && self.aov_spec_cpu.len() >= px * 4;
         if lg_slots.is_empty() && !ds_on {
@@ -14578,19 +14644,10 @@ fn camera_clip_range(proj: &Mat4, is_ortho: bool) -> (f32, f32) {
     (n, if f.is_finite() { f } else { 1e20 })
 }
 
-/// A glam affine Mat4 as the row-major 3x4 a VkTransformMatrixKHR holds (as build_instance_lists packs it).
-fn mat4_rows3x4(m: &Mat4) -> [f32; 12] {
-    let r = m.transpose();
-    let mut out = [0.0f32; 12];
-    out[0..4].copy_from_slice(&r.x_axis.to_array());
-    out[4..8].copy_from_slice(&r.y_axis.to_array());
-    out[8..12].copy_from_slice(&r.z_axis.to_array());
-    out
-}
-
 /// Wave 24: bsdf.slang's GGX directional-albedo split-sum table as the GPU reads it (gGgxAlb: 512 x (A, B), row-major
 /// 16 roughness rows x 32 NoV columns), parsed from the shader's own GGX_ALB_A / GGX_ALB_B arrays (one source; the
-/// raster viewport still compiles them in).
+/// raster viewport still compiles them in); after them the 12 x 16 x 16 rough glass table (glassAlbedo: IOR ratio x
+/// roughness x NoV, x from the thin side, y from the dense one), made by tools/gen_ggx_albedo_lut.py glass.
 fn ggx_albedo_table() -> Vec<[f32; 2]> {
     const SRC: &str = include_str!("../shaders/bsdf.slang");
     let parse = |name: &str| -> Vec<f32> {
@@ -14606,7 +14663,13 @@ fn ggx_albedo_table() -> Vec<[f32; 2]> {
     };
     let (a, b) = (parse("GGX_ALB_A"), parse("GGX_ALB_B"));
     assert!(a.len() == 512 && b.len() == 512, "bsdf.slang GGX albedo tables must hold 512 values each");
-    a.into_iter().zip(b).map(|(a, b)| [a, b]).collect()
+    let glass: Vec<f32> = include_str!("../shaders/glass_albedo.txt")
+        .split_ascii_whitespace()
+        .map(|t| t.parse::<u16>().expect("glass_albedo.txt value") as f32 / 65535.0)
+        .collect();
+    assert!(glass.len() == 12 * 16 * 16 * 2, "glass_albedo.txt must hold 6144 values");
+    let glass = glass.chunks_exact(2).map(|v| [v[0], v[1]]);
+    a.into_iter().zip(b).map(|(a, b)| [a, b]).chain(glass).collect()
 }
 
 /// Slice D: the photon light-pick CDF over `lights` (numLights + 1 floats, cdf[0] = 0, cdf[n] = 1). Only point-like

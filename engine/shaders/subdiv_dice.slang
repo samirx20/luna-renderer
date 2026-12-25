@@ -43,7 +43,7 @@ struct SdPush {
 [[vk::binding(4, 0)]] RWStructuredBuffer<float> gOutV;    // V_STRIDE floats per output vertex
 [[vk::binding(5, 0)]] RWStructuredBuffer<uint> gOutI;     // triangle list
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> gOutF;     // control face of each triangle
-[[vk::binding(7, 0)]] RWStructuredBuffer<uint> gOutG;     // geometric point of each vertex
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint> gOutG;     // geometric point of each vertex, then (a dicing's) its place: refined face, u, v
 [[vk::binding(8, 0)]] RWStructuredBuffer<uint> gAcc;      // float sums as bits (CAS adds) + counts
 [[vk::binding(9, 0)]] RWStructuredBuffer<float> gHeight;  // displacement height image (w * h), or 1 dummy float
 [[vk::binding(10, 0)]] RWStructuredBuffer<uint> gParams;  // P_* (host-visible)
@@ -76,10 +76,7 @@ static const uint P_PATCH = 76u;        // 9 offsets into gPatch (PO_*)
 static const uint P_SCR = 88u;          // 9 offsets into gScratch (SO_*)
 static const uint P_D_SCALE = 100u;
 static const uint P_D_MID = 101u;
-static const uint P_D_KIND = 102u;
-static const uint P_D_PSCALE = 103u;
-static const uint P_D_DETAIL = 104u;
-static const uint P_D_ROUGH = 105u;
+static const uint P_D_EACH = 102u;  // gHeight holds a height for each vertex, not an image
 static const uint P_D_W = 106u;
 static const uint P_D_H = 107u;
 
@@ -647,7 +644,8 @@ float3 normalTerm(uint f, float u, float v) {
     return float3(0.0f);
 }
 
-void writeVertex(uint id, float3 p, float3 n, float2 uv, uint geo) {
+// `at`: a refined face the vertex is on, `on` = where on it
+void writeVertex(uint id, float3 p, float3 n, float2 uv, uint geo, uint at, float2 on) {
     uint o = id * V_STRIDE;
     gOutV[o + V_POS + 0u] = p.x;
     gOutV[o + V_POS + 1u] = p.y;
@@ -662,6 +660,10 @@ void writeVertex(uint id, float3 p, float3 n, float2 uv, uint geo) {
     gOutV[o + V_UV + 0u] = uv.x;
     gOutV[o + V_UV + 1u] = uv.y;
     gOutG[id] = geo;
+    uint w = pu(P_NCS) + gScratch[H_SP] + gScratch[H_IP] + id * 3u;
+    gOutG[w] = at;
+    gOutG[w + 1u] = asuint(on.x);
+    gOutG[w + 2u] = asuint(on.y);
 }
 
 // one vertex per corner slot: the limit point, its UV corner, the normal summed over the slot's faces in face order
@@ -675,13 +677,17 @@ void csSdCornerVerts(uint3 tid : SV_DispatchThreadID) {
     float2 uv = float2(0.0f);
     if (pu(P_HAS_UV) != 0u) uv = loadP(po(PO_CORNER_UV), topo(S_CS_UV, s), 2u).xy;
     float3 n = float3(0.0f);
+    uint at = 0u;
+    float2 on = float2(0.0f);
     for (uint i = topo(S_CS_INC_START, s); i < topo(S_CS_INC_START, s + 1u); ++i) {
         uint inc = topo(S_CS_INC, i);
         float cu, cv;
         cornerUV(inc & 3u, cu, cv);
         n = n + normalTerm(inc >> 2u, cu, cv);
+        at = inc >> 2u;
+        on = float2(cu, cv);
     }
-    writeVertex(s, p, sdNormalizeOr(n, float3(0.0f, 0.0f, 1.0f)), uv, v);
+    writeVertex(s, p, sdNormalizeOr(n, float3(0.0f, 0.0f, 1.0f)), uv, v, at, on);
 }
 
 uint findLastLE(uint off, uint count, uint t) {
@@ -711,6 +717,8 @@ void csSdEdgeVerts(uint3 tid : SV_DispatchThreadID) {
         uv = evalCubic(po(PO_UV_EDGE_CURVE), topo(S_ES_UVEDGE, s), 2u, float(cui) / float(m)).xy;
     }
     float3 n = float3(0.0f);
+    uint at = 0u;
+    float2 on = float2(0.0f);
     for (uint i = topo(S_ES_INC_START, s); i < topo(S_ES_INC_START, s + 1u); ++i) {
         uint inc = topo(S_ES_INC, i);
         uint f = inc >> 2u, k = inc & 3u;
@@ -719,9 +727,11 @@ void csSdEdgeVerts(uint3 tid : SV_DispatchThreadID) {
         float eu, ev;
         edgeUV(k, float(fi) / float(m), eu, ev);
         n = n + normalTerm(f, eu, ev);
+        at = f;
+        on = float2(eu, ev);
     }
     uint geo = pu(P_NV) + gScratch[so(SO_EDGE_PTB) + e] + ci - 1u;
-    writeVertex(pu(P_NCS) + t, p, sdNormalizeOr(n, float3(0.0f, 0.0f, 1.0f)), uv, geo);
+    writeVertex(pu(P_NCS) + t, p, sdNormalizeOr(n, float3(0.0f, 0.0f, 1.0f)), uv, geo, at, on);
 }
 
 // each quad's inner grid (i in 1 .. nu - 1, j in 1 .. nv - 1)
@@ -742,7 +752,7 @@ void csSdInnerVerts(uint3 tid : SV_DispatchThreadID) {
     if (pu(P_HAS_UV) != 0u) uv = evalPatch(1u, f, u, v, du, dv).xy;
     float3 n = float3(0.0f) + normalTerm(f, u, v);
     uint geo = pu(P_NV) + gScratch[H_EP] + t;
-    writeVertex(pu(P_NCS) + gScratch[H_SP] + t, p, sdNormalizeOr(n, float3(0.0f, 0.0f, 1.0f)), uv, geo);
+    writeVertex(pu(P_NCS) + gScratch[H_SP] + t, p, sdNormalizeOr(n, float3(0.0f, 0.0f, 1.0f)), uv, geo, f, float2(u, v));
 }
 
 // the vertex at index i (0 .. m) of face f's side k, in face direction
@@ -919,66 +929,7 @@ void csSdTangentFinal(uint3 tid : SV_DispatchThreadID) {
     gOutV[o + 3u] = dot(cross(N, T), bSum) < 0.0f ? -1.0f : 1.0f;
 }
 
-// ---- renderPass.cpp's displacement heights (EvalProcDispHeight, SampleHeightBilinear)
-
-float dispHash31(int ix, int iy, int iz) {
-    uint h = uint(ix) * 374761393u + uint(iy) * 668265263u + uint(iz) * 2147483647u;
-    h = (h ^ (h >> 13u)) * 1274126177u;
-    return float((h ^ (h >> 16u)) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
-}
-
-float dispValueNoise3(float x, float y, float z) {
-    int ix = int(floor(x)), iy = int(floor(y)), iz = int(floor(z));
-    float fx = x - float(ix), fy = y - float(iy), fz = z - float(iz);
-    float ux = fx * fx * (3.0f - 2.0f * fx);
-    float uy = fy * fy * (3.0f - 2.0f * fy);
-    float uz = fz * fz * (3.0f - 2.0f * fz);
-    float c000 = dispHash31(ix, iy, iz), c100 = dispHash31(ix + 1, iy, iz);
-    float c010 = dispHash31(ix, iy + 1, iz), c110 = dispHash31(ix + 1, iy + 1, iz);
-    float c001 = dispHash31(ix, iy, iz + 1), c101 = dispHash31(ix + 1, iy, iz + 1);
-    float c011 = dispHash31(ix, iy + 1, iz + 1), c111 = dispHash31(ix + 1, iy + 1, iz + 1);
-    float a0 = c000 + (c100 - c000) * ux, a1 = c010 + (c110 - c010) * ux;
-    float b0 = c001 + (c101 - c001) * ux, b1 = c011 + (c111 - c011) * ux;
-    float a = a0 + (a1 - a0) * uy, b = b0 + (b1 - b0) * uy;
-    return a + (b - a) * uz;
-}
-
-float evalProcDispHeight(uint kind, float scale, float detail, float roughness, float3 pos) {
-    float px = pos.x * scale, py = pos.y * scale, pz = pos.z * scale;
-    if (kind == 1u) {
-        int octs = clamp(int(ceil(detail)), 1, 8);
-        float amp = 1.0f, freq = 1.0f, sum = 0.0f, norm = 0.0f;
-        float gain = clamp(roughness, 0.1f, 0.9f);
-        for (int o = 0; o < octs; ++o) {
-            sum += amp * dispValueNoise3(px * freq, py * freq, pz * freq);
-            norm += amp;
-            amp *= gain;
-            freq *= 2.0f;
-        }
-        return (norm > 1e-6f) ? (sum / norm) : 0.5f;
-    }
-    if (kind == 2u) {
-        int cx = int(floor(px)), cy = int(floor(py)), cz = int(floor(pz));
-        float minD2 = 1e9f;
-        for (int dz = -1; dz <= 1; ++dz)
-            for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx) {
-                    int nx = cx + dx, ny = cy + dy, nz = cz + dz;
-                    float jx = float(nx) + dispHash31(nx * 3 + 1, ny * 5 + 2, nz * 7 + 3);
-                    float jy = float(ny) + dispHash31(nx * 7 + 4, ny * 3 + 5, nz * 5 + 6);
-                    float jz = float(nz) + dispHash31(nx * 5 + 7, ny * 7 + 8, nz * 3 + 9);
-                    float d2 = (jx - px) * (jx - px) + (jy - py) * (jy - py) + (jz - pz) * (jz - pz);
-                    if (d2 < minD2) minD2 = d2;
-                }
-        return clamp(sqrt(minD2), 0.0f, 1.0f);
-    }
-    if (kind == 3u) return 0.5f + 0.5f * sin(px * 20.0f - 3.14159265358979323846f * 0.5f);
-    if (kind == 4u) {
-        int c = (int(floor(px + 1e-5f)) + int(floor(py + 1e-5f)) + int(floor(pz + 1e-5f))) & 1;
-        return c != 0 ? 1.0f : 0.0f;
-    }
-    return 0.5f;
-}
+// ---- renderPass.cpp's displacement heights (SampleHeightBilinear)
 
 int wrapIndex(int i, int n) {
     int r = i % n;
@@ -1006,13 +957,12 @@ float sampleHeightBilinear(int w, int h, float u, float v) {
 }
 
 float dispHeight(uint id) {
+    if (pu(P_D_EACH) != 0u) return gHeight[id];
     int w = int(pu(P_D_W)), h = int(pu(P_D_H));
     if (w > 0 && h > 0) {
         float2 uv = vUv(id);
         return sampleHeightBilinear(w, h, uv.x, uv.y);
     }
-    uint kind = pu(P_D_KIND);
-    if (kind != 0u) return evalProcDispHeight(kind, pf(P_D_PSCALE), pf(P_D_DETAIL), pf(P_D_ROUGH), vPos(id));
     return pf(P_D_MID);
 }
 

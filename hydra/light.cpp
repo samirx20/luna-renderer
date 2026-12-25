@@ -1,6 +1,7 @@
 // Light sync: reads UsdLux Rect, Disk, Sphere, Spot, Distant, Dome lights with exact Cycles/H19 physical units, plus
 // the M3 look-dev inputs kept on the prim (RtLightLookDev, prims.h): light / shadow linking, textured panels and spot
 // gobos, IES profiles (parsed here, LM-63) and portals.
+#include "instancer.h"
 #include "prims.h"
 
 #include <pxr/imaging/hd/collectionSchema.h>
@@ -291,7 +292,8 @@ void HdRostrumRTLight::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *b
 
     RtLightData l;
     l.type = _type;
-    if (auto m = HdXformSchema::GetFromParent(prim.dataSource).GetMatrix()) l.xform = m->GetTypedValue(0.0f);
+    HdMatrixDataSourceHandle const place = HdXformSchema::GetFromParent(prim.dataSource).GetMatrix();
+    l.travels = RtVaries(place);
     l.color = r.Typed<GfVec3f>(HdLightTokens->color, GfVec3f(1));
     if (r.Typed<bool>(HdLightTokens->enableColorTemperature, false)) {
         l.colorTemperature = r.Typed<float>(HdLightTokens->colorTemperature, 6500.0f);
@@ -301,12 +303,9 @@ void HdRostrumRTLight::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *b
                   std::exp2(r.Typed<float>(HdLightTokens->exposure, 0.0f));
     l.normalize = r.Typed<bool>(HdLightTokens->normalize, false);
 
-    double sx = l.xform.GetRow3(0).GetLength();
-    double sy = l.xform.GetRow3(1).GetLength();
-    double sz = l.xform.GetRow3(2).GetLength();
-    l.width = float(r.Typed<float>(HdLightTokens->width, 1.0f) * sx);
-    l.height = float(r.Typed<float>(HdLightTokens->height, 1.0f) * sy);
-    l.radius = float(r.Typed<float>(HdLightTokens->radius, 0.5f) * std::max({sx, sy, sz}));
+    l.own = GfVec3f(r.Typed<float>(HdLightTokens->width, 1.0f), r.Typed<float>(HdLightTokens->height, 1.0f),
+                    r.Typed<float>(HdLightTokens->radius, 0.5f));
+    RtPlaceLight(l, place ? place->GetTypedValue(0.0f) : GfMatrix4d(1.0));
     l.angleDeg = r.Typed<float>(HdLightTokens->angle, 0.53f);
 
     if (_type == HdPrimTypeTokens->sphereLight) {
@@ -319,10 +318,15 @@ void HdRostrumRTLight::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *b
     if (_type == HdPrimTypeTokens->domeLight) {
         SdfAssetPath tex = r.Typed<SdfAssetPath>(HdLightTokens->textureFile, SdfAssetPath());
         l.domeFile = tex.GetResolvedPath().empty() ? tex.GetAssetPath() : tex.GetResolvedPath();
+        l.backdropFile = r.Asset(TfToken("rostrumBackdrop"));
+        l.backdropGain = std::max(r.Typed<float>("rostrumBackdropGain", 1.0f), 0.0f);
     }
     // Camera visibility (the core's light filter hands visibleInPrimaryRay = false for seen_by_camera=False, true for
     // a panel with a card): a dome's background, any other light's shape. Glossy visibility follows it unless given.
-    l.seenByCamera = r.Typed<bool>("visibleInPrimaryRay", true);
+    // A sun has no disc in the sky unless it says so (the physical sky's does).
+    bool const sun = _type == HdPrimTypeTokens->distantLight;
+    l.seenByCamera = r.Typed<bool>("visibleInPrimaryRay", !sun);
+    if (sun) l.limb = std::clamp(r.Typed<float>("rostrumLimbDarkening", 0.0f), 0.0f, 1.0f);
     l.seenInGlossy = l.seenByCamera;
     for (char const *k : {"visibleGlossy", "rostrumVisibleGlossy", "rostrum:visibleGlossy"}) {
         VtValue const v = r.Get(k);

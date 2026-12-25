@@ -15,7 +15,16 @@ Grid: roughness r = i / (NR - 1) (alpha = r^2, as EvalMaterial.alpha), mu = NoV 
 Estimator: Heitz 2018 VNDF sampling, weight = G2 / G1(V), 128 x 128 stratified samples per cell.
 
 Run:  python gen_ggx_albedo_lut.py  > table.txt   and paste the two arrays into bsdf.slang.
+
+Glass (bsdf.slang glassAlbedo): what one bounce on rough glass keeps, reflection and refraction together, from its
+thin side (into the glass) and from its dense side (out of it).
+Grid: z = 0.75 (k / 11)^2 = (n - 1) / (n + 1) for 12 IOR ratios n, x 16 roughnesses i / 15, x 16 cosines (j / 15)^2.
+
+Run:  python gen_ggx_albedo_lut.py glass   writes shaders/glass_albedo.txt (pairs of whole numbers, 65535 = 1).
 """
+
+import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -69,6 +78,53 @@ def cell(mu, r):
     return float(np.mean(w * (1.0 - fc))), float(np.mean(w * fc))
 
 
+def smith_lambda(c2, a2):
+    return (np.sqrt(1.0 + a2 * np.maximum(1.0 - c2, 0.0) / np.maximum(c2, 1e-12)) - 1.0) / 2.0
+
+
+def glass_cell(mu, r, eta_i, eta_t, u1, u2):
+    a = max(r * r, 1e-4)
+    a2 = a * a
+    v = np.array([np.sqrt(max(1.0 - mu * mu, 0.0)), 0.0, mu])
+    vh = np.array([a * v[0], 0.0, v[2]])
+    vh /= np.linalg.norm(vh)
+    # visible normals by spherical caps (Dupuy & Benyoub 2023)
+    phi = 2.0 * np.pi * u1
+    z = (1.0 - u2) * (1.0 + vh[2]) - vh[2]
+    st = np.sqrt(np.clip(1.0 - z * z, 0.0, 1.0))
+    h = np.stack([a * (st * np.cos(phi) + vh[0]), a * st * np.sin(phi), np.maximum(z + vh[2], 0.0)])
+    h /= np.linalg.norm(h, axis=0)
+    c = np.maximum(v @ h, 1e-7)
+    e = eta_i / eta_t
+    sin2 = np.maximum(1.0 - c * c, 0.0) * e * e
+    ct = np.sqrt(np.maximum(1.0 - sin2, 0.0))
+    rs = (eta_i * c - eta_t * ct) / (eta_i * c + eta_t * ct)
+    rp = (eta_t * c - eta_i * ct) / (eta_t * c + eta_i * ct)
+    fr = np.where(sin2 >= 1.0, 1.0, 0.5 * (rs * rs + rp * rp))
+    lv = 1.0 + smith_lambda(mu * mu, a2)
+    lz = 2.0 * c * h[2] - v[2]
+    tz = (e * c - ct) * h[2] - e * v[2]
+    refl = np.where(lz > 1e-6, lv / (lv + smith_lambda(lz * lz, a2)), 0.0) * fr
+    trans = np.where(tz < -1e-6, lv / (lv + smith_lambda(tz * tz, a2)), 0.0) * (1.0 - fr)
+    return float(np.mean(refl + trans))
+
+
+def glass():
+    g = (np.arange(SQ // 2) + 0.5) / (SQ // 2)
+    u1, u2 = (u.ravel() for u in np.meshgrid(g, g))
+    out = []
+    for k in range(12):
+        z = 0.75 * (k / 11) ** 2
+        n = max((1.0 + z) / (1.0 - z), 1.0001)
+        for i in range(16):
+            for j in range(16):
+                mu = max((j / 15) ** 2, 1e-3)
+                out += [glass_cell(mu, i / 15, 1.0, n, u1, u2), glass_cell(mu, i / 15, n, 1.0, u1, u2)]
+    table = np.round(np.clip(np.array(out), 0.0, 1.0) * 65535.0).astype(int)
+    rows = (" ".join(map(str, table[i:i + 32])) for i in range(0, len(table), 32))
+    (Path(__file__).parent.parent / "shaders" / "glass_albedo.txt").write_text("\n".join(rows) + "\n", newline="\n")
+
+
 def main():
     a = np.zeros((NR, NM))
     b = np.zeros((NR, NM))
@@ -87,4 +143,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    glass() if sys.argv[1:] == ["glass"] else main()

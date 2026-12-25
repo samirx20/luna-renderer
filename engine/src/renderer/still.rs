@@ -8,13 +8,13 @@
 //! other ask draws nothing (`RtRenderer::refining`): the window keeps the picture it has.
 //!
 //! What is shown: the live view's last picture until the first clean one (`IDLE_DN_START` samples), then a cleaner one each
-//! time the samples have doubled, to `STILL_SPP`. With no live picture before (its kernels still compile) or no denoiser,
+//! time the samples have doubled, to `still_spp`. With no live picture before (its kernels still compile) or no denoiser,
 //! the mean itself as it grows.
 
 use super::*;
 use std::time::Instant;
 
-/// Samples a pixel of a still view: then it is done.
+/// Samples a pixel of a still view, where the host says no other number (set_still): then it is done.
 pub(super) const STILL_SPP: u32 = 128;
 
 /// The denoiser at work: it is on its thread, and comes back with it.
@@ -59,30 +59,23 @@ enum Denoise {
 }
 
 /// Where the next clean picture is due, with `have` samples.
-fn next_clean(have: u32) -> u32 {
+fn next_clean(have: u32, of: u32) -> u32 {
     let mut at = IDLE_DN_START;
-    while at <= have && at < STILL_SPP {
+    while at <= have && at < of {
         at *= 2;
     }
-    at.min(STILL_SPP)
+    at.min(of)
 }
 
 /// From `IDLE_DN_START` on, each time the samples have doubled, and at the end.
-fn clean_due(have: u32, clean: u32) -> bool {
-    have >= IDLE_DN_START && (clean == 0 || have >= clean.saturating_mul(2) || (have >= STILL_SPP && clean < have))
+fn clean_due(have: u32, clean: u32, of: u32) -> bool {
+    (have >= IDLE_DN_START || have >= of) && (clean == 0 || have >= clean.saturating_mul(2) || (have >= of && clean < have))
 }
 
 /// Samples of the next piece: up to the next clean picture, four at a time before the first one and sixteen after it.
-/// `whole`: a piece can't stop part way (motion blur's slices of time), so it is small.
-fn next_piece(have: u32, whole: bool) -> u32 {
-    let most = if whole {
-        2
-    } else if have < IDLE_DN_START {
-        4
-    } else {
-        16
-    };
-    (next_clean(have).max(have + 1) - have).min(most)
+fn next_piece(have: u32, of: u32) -> u32 {
+    let most = if have < IDLE_DN_START { 4 } else { 16 };
+    (next_clean(have, of).max(have + 1) - have).min(most)
 }
 
 impl RtRenderer {
@@ -99,15 +92,31 @@ impl RtRenderer {
         }
     }
 
+    /// What a still view is traced to: samples a pixel, scatters of a path in all, and whether its noise is cleaned up.
+    /// Another answer starts it over.
+    pub fn set_still(&mut self, samples: u32, bounces: u32, clean: bool) {
+        let asked = (samples.max(1), bounces.max(1), clean);
+        if asked != (self.still_spp, self.still_bounces, self.still_clean) {
+            (self.still_spp, self.still_bounces, self.still_clean) = asked;
+            self.leave_still();
+        }
+    }
+
+    /// The still view shows its mean as it is.
+    pub(super) fn still_raw(&self) -> bool {
+        self.idle_dn_off || !self.still_clean
+    }
+
     /// How far a still view is: (samples, of how many), None while it isn't one. All of them only once the last clean
     /// picture was drawn.
     pub fn still_progress(&self) -> Option<(u32, u32)> {
-        let done = self.accum_index >= STILL_SPP && self.wf_paused.is_none() && self.still_shown();
-        self.still.begun.then(|| (if done { STILL_SPP } else { self.accum_index.min(STILL_SPP - 1) }, STILL_SPP))
+        let of = self.still_spp;
+        let done = self.accum_index >= of && self.wf_paused.is_none() && self.still_shown();
+        self.still.begun.then(|| (if done { of } else { self.accum_index.min(of - 1) }, of))
     }
 
     fn still_shown(&self) -> bool {
-        self.idle_dn_off || !clean_due(self.accum_index, self.still.clean)
+        self.still_raw() || !clean_due(self.accum_index, self.still.clean, self.still_spp)
     }
 
     /// One ask of the still view. `live_before`: the live view's pictures came before it.
@@ -144,7 +153,7 @@ impl RtRenderer {
         }
         let ms = from.elapsed().as_secs_f64() * 1000.0;
         self.still.said.longest_ms = self.still.said.longest_ms.max(ms);
-        if better && (self.still.clean == self.accum_index || self.idle_dn_off) {
+        if better && (self.still.clean == self.accum_index || self.still_raw()) {
             self.say_still();
         }
         Ok(())
@@ -164,7 +173,7 @@ impl RtRenderer {
                 self.idle_dn_samples = 1;
             }
         } else if self.wf_paused.is_none() {
-            if !self.idle_dn_off && clean_due(self.accum_index, self.still.clean) {
+            if !self.still_raw() && clean_due(self.accum_index, self.still.clean, self.still_spp) {
                 match self.denoise_aside(w, h)? {
                     Denoise::Aside => return Ok(false),
                     Denoise::Here => {
@@ -179,7 +188,7 @@ impl RtRenderer {
                     Denoise::Later => {}
                 }
             }
-            if self.accum_index >= STILL_SPP {
+            if self.accum_index >= self.still_spp {
                 return Ok(false);
             }
         }
@@ -195,7 +204,7 @@ impl RtRenderer {
         }
         self.end_frame_motion();
         self.still.there = true;
-        if self.idle_dn_off {
+        if self.still_raw() {
             self.idle_dn_samples = 0;
         }
         Ok(self.idle_dn_samples == 0)
@@ -216,7 +225,7 @@ impl RtRenderer {
         // the still view's samples train path guiding (and use it after the first fit); a moving view's never do
         self.idle_guide_frame = true;
         self.wf_aside = true;
-        self.render_pathtrace_impl(w, h, view, proj, next_piece(have, self.motion_slices > 1), 4, false, first, false)
+        self.render_pathtrace_impl(w, h, view, proj, next_piece(have, self.still_spp), self.still_bounces, false, first, false)
     }
 
     /// The picture packed for the denoiser, and it set to work on a thread of its own.
@@ -358,7 +367,7 @@ impl RtRenderer {
         let ready = self.ready_sem_for_signal()?;
         self.ctx.submit_async(None, ready, |cmd| self.record_outline_traced(cmd))?;
         self.sem_ready_out = ready.is_some();
-        self.finish_outline(true, true);
+        self.finish_outline_traced(true, true);
         Ok(())
     }
 
@@ -366,9 +375,10 @@ impl RtRenderer {
         let s = &self.still.said;
         if let Some(since) = s.since.filter(|_| perf_info_on()) {
             eprintln!(
-                "perf-info 3d rt.still {:.0} ms samples={} of={STILL_SPP} asks={} longest={:.1} trace={:.0} denoise={:.0}",
+                "perf-info 3d rt.still {:.0} ms samples={} of={} asks={} longest={:.1} trace={:.0} denoise={:.0}",
                 since.elapsed().as_secs_f64() * 1000.0,
                 self.accum_index,
+                self.still_spp,
                 s.asks,
                 s.longest_ms,
                 s.trace_ms,

@@ -257,7 +257,9 @@ pub struct Outline {
     render_pass: vk::RenderPass,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
-    set: vk::DescriptorSet,
+    /// Two, used in turn: the frame before may still read the one it drew the mask with.
+    sets: [vk::DescriptorSet; 2],
+    turn: usize,
     layout: vk::PipelineLayout,
     /// [meshes, strands], depth-tested then X-ray
     pipes: [vk::Pipeline; 4],
@@ -298,7 +300,8 @@ impl Outline {
             render_pass: vk::RenderPass::null(),
             set_layout: vk::DescriptorSetLayout::null(),
             pool: vk::DescriptorPool::null(),
-            set: vk::DescriptorSet::null(),
+            sets: [vk::DescriptorSet::null(); 2],
+            turn: 0,
             layout: vk::PipelineLayout::null(),
             pipes: [vk::Pipeline::null(); 4],
             target: None,
@@ -393,7 +396,7 @@ impl Outline {
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
         let sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::SAMPLED_IMAGE,
-            descriptor_count: 2,
+            descriptor_count: 4,
         }];
         let push = [vk::PushConstantRange {
             stage_flags: vk::ShaderStageFlags::VERTEX,
@@ -412,16 +415,17 @@ impl Outline {
             self.set_layout = d.create_descriptor_set_layout(&ci, None)?;
             self.pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
-                    .max_sets(1)
+                    .max_sets(2)
                     .pool_sizes(&sizes),
                 None,
             )?;
-            let one = [self.set_layout];
-            self.set = d.allocate_descriptor_sets(
+            let two = [self.set_layout; 2];
+            let sets = d.allocate_descriptor_sets(
                 &vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(self.pool)
-                    .set_layouts(&one),
-            )?[0];
+                    .set_layouts(&two),
+            )?;
+            self.sets = [sets[0], sets[1]];
             let both = [scene, self.set_layout];
             let ci = vk::PipelineLayoutCreateInfo::default()
                 .set_layouts(&both)
@@ -468,9 +472,11 @@ impl Outline {
         Ok(())
     }
 
-    /// The one every first pick draws with, made with the view (RtRenderer::prepare_raster) and not at the click.
+    /// Those a first click on a mesh and on hair draw with, made with the view (RtRenderer::prepare_raster) and not at the
+    /// click (the hair's took 183 ms there).
     pub fn ahead(&mut self) -> Result<(), String> {
-        self.pipe(false, false)
+        self.pipe(false, false)?;
+        self.pipe(true, false)
     }
 
     fn sized(&mut self, ctx: &VkContext, w: u32, h: u32, export: bool) -> Result<(), String> {
@@ -508,10 +514,11 @@ impl Outline {
             depth,
             framebuffer: framebuffer.unwrap_or_default(),
         });
-        // a shared image is handed out in GENERAL at the end of every submission from its first on
+        // A shared image is handed out in GENERAL at the end of every submission from its first on: so this is the very next
+        // one, queued ahead of the frame that draws the mask, and nobody waits for it.
         let made = match bad {
             Some(e) => Err(e),
-            None => ctx.submit_one_shot(|cmd| {
+            None => ctx.submit_ahead(None, |cmd| {
                 GpuImage::transition(
                     ctx,
                     cmd,
@@ -528,6 +535,7 @@ impl Outline {
     }
 
     fn let_go(&self, ctx: &VkContext, t: Target) {
+        let _ = ctx.wait_in_flight();
         unsafe {
             self.device.destroy_framebuffer(t.framebuffer, None);
             self.device.destroy_image_view(t.depth.2, None);
@@ -537,7 +545,7 @@ impl Outline {
         t.mask.destroy(ctx);
     }
 
-    /// The view's own size (None: no second size is kept); no frame in flight.
+    /// The view's own size (None: no second size is kept).
     pub fn set_view_size(&mut self, ctx: &VkContext, full: Option<(u32, u32)>) {
         if let Some(t) = self.sizes.set_full(full) {
             self.let_go(ctx, t);
@@ -566,6 +574,7 @@ impl Outline {
             self.let_go(ctx, t);
         }
         if let Some(b) = self.host.take() {
+            let _ = ctx.wait_in_flight();
             b.destroy(ctx);
         }
     }
@@ -593,7 +602,7 @@ impl Outline {
         self.drawn.as_ref() == Some(key)
     }
 
-    /// Makes ready what `record` draws in the frame about to be recorded: no frame in flight (the last one read the set).
+    /// Makes ready what `record` draws in the frame about to be recorded; one frame before it may still be drawn.
     /// A frame that goes on to the card, or fails, says so to `finish`. A card that can't draw the mask draws none (said
     /// once), never a failed picture.
     pub fn prepare(&mut self, ctx: &VkContext, ask: OutlineAsk, shown: Shown) {
@@ -638,7 +647,7 @@ impl Outline {
             };
             let write = |binding: u32| {
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.set)
+                    .dst_set(self.sets[self.turn])
                     .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             };
@@ -652,6 +661,7 @@ impl Outline {
         let size = w as u64 * h as u64 * 2;
         if copy && self.host.as_ref().map_or(true, |b| b.size < size) {
             if let Some(b) = self.host.take() {
+                ctx.wait_in_flight()?;
                 b.destroy(ctx);
             }
             let plain =
@@ -807,7 +817,7 @@ impl Outline {
             vk::PipelineBindPoint::GRAPHICS,
             self.layout,
             0,
-            &[scene, self.set],
+            &[scene, self.sets[self.turn]],
             &[],
         );
         // meshes, then strands, as the frame draws them (X-ray: the last drawn is what is seen)
@@ -864,6 +874,7 @@ impl Outline {
             return false;
         };
         if submitted {
+            self.turn ^= usize::from(job.redraw);
             self.drawn = Some(job.key);
             self.copied |= job.copy;
         } else if job.redraw {

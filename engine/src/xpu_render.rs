@@ -215,10 +215,12 @@ struct FrameExtras {
     side_errors: Vec<String>,
 }
 
-/// The AOV ids a renderer fills on a final frame: the enabled slots 0..21 and, with the built-in bit (22), the
+/// The AOV ids a renderer fills on a final frame: the fixed passes asked for, the light
+/// groups and material passes, and with the built-in bit (22), the
 /// diffuse / glossy / albedo / normal passes 100..103.
 fn rendered_aov_ids(r: &RtRenderer) -> Vec<u32> {
-    let mut ids: Vec<u32> = (0..r.aov_slots.len() as u32).filter(|&i| r.aov_slots[i as usize] != u32::MAX).collect();
+    let extra = crate::xpu::AOV_EXTRA..crate::xpu::AOV_EXTRA + r.aov_groups + r.aov_named;
+    let mut ids: Vec<u32> = (0..crate::xpu::AOV_COUNT).chain(extra).filter(|&i| r.aov_slot(i).is_some()).collect();
     if (r.aov_mask & (1u32 << 22)) != 0 {
         ids.extend(100..=103);
     }

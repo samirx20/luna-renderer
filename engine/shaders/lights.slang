@@ -9,10 +9,9 @@ float powerHeuristic(float pdfA, float pdfB) {
     return a2 / max(a2 + b2, 1e-12);
 }
 
-// 0 = ungrouped/rest, 1..8 = light group slot 0..7
-uint getLightGroupOneBased(uint lightIdx) {
-    uint lflags = uint(gLights[lightIdx].extra.z + 0.5);
-    return (lflags >> 2u) & 15u;
+// The light's group among the ones the render writes, counted from 1 (0 = none of them: the rest)
+uint lightGroupOf(uint lightIdx) {
+    return uint(gLights[lightIdx].extra.z + 0.5) >> 2u;
 }
 
 // Direction -> equirectangular UV (+Y up, matching physical_sky.cpp / Cycles USD dome orientation)
@@ -134,13 +133,34 @@ void sampleDome(float2 u, out float3 dir, out float3 radiance, out float pdf) {
 // Luna v3 M3 production lighting: light linking, textured area lights / gobos, IES profiles, light portals
 // =====================================================================
 
+// How bright a sun's disc is at `f2`, the square of the distance from its centre (1 = the rim), over its mean: darker
+// toward the rim by its u (iesParams.w), 1 - u (1 - sqrt(1 - f^2)), as the physical sky draws it.
+float sunLimb(GpuLight l, float f2) {
+    float u = l.iesParams.w;
+    return (1.0 - u * (1.0 - sqrt(saturate(1.0 - f2)))) / (1.0 - u * (1.0 / 3.0));
+}
+
 // Light linking (Cycles light sets): a linked light (link.xy != 0) lights an instance only when the instance's
-// lightMask shares a bit with it; an unlinked light lights everything.
+// lightMask shares a bit with it; an unlinked light lights everything. An instance no linked light names has no bit; bit 63
+// is a linked light's that names nothing: no instance has it.
 bool lightReachesInstance(GpuLight l, uint instIdx) {
     uint2 lm = l.link.xy;
     if ((lm.x | lm.y) == 0u) return true;
     uint4 im = gInstances[instIdx].linkMasks;
     return ((im.x & lm.x) | (im.y & lm.y)) != 0u;
+}
+
+// The same of a volume by its receiver set (GpuVolume.heat.z); one no linked light names (0) is lit by the unlinked alone.
+bool lightReachesVolume(GpuLight l, uint set) {
+    uint2 lm = l.link.xy;
+    if ((lm.x | lm.y) == 0u) return true;
+    return set != 0u && (((set < 32u ? lm.x : lm.y) >> (set & 31u)) & 1u) != 0u;
+}
+
+// The same of the world's fog, which has no name: lit by the unlinked lights and by those that only leave some things out
+// (bit 0: core light_extras.cpp kTheRest).
+bool lightReachesFog(GpuLight l) {
+    return (l.link.x | l.link.y) == 0u || (l.link.x & 1u) != 0u;
 }
 
 // Shadow linking: the value a shadow ray toward light `lightIdx` carries (WfShadowRay.radAB.w, traceVisibilityEx):
@@ -592,13 +612,13 @@ bool emissiveMeshSamplePoint(GpuLight l, float2 u, out float3 sampleP, out float
     return emissiveMeshSamplePointUv(l, u, sampleP, lNorm, uv, matId);
 }
 
-// An emissive mesh light's radiance at a sampled point: the material's emission texture REPLACES the emission
-// colour (bsdf.slang evalMaterial: emitColor = texture rgb), so the light sample matches what a BSDF ray that hits
+// An emissive mesh light's radiance at a sampled point: the material's emission colour times its emission texture
+// (bsdf.slang evalMaterial), so the light sample matches what a BSDF ray that hits
 // the same point adds (exact MIS, no double count). Untextured: the stored colour (GpuLight.colorArea.rgb).
 float3 emissiveMeshRadiance(GpuLight l, float2 uv, uint matId) {
     GpuMaterial mat = gMaterials[matId];
     if (mat.texIds1.x != TEX_NONE) {
-        return max(sampleSparseTex(mat.texIds1.x, uv, 0.0).rgb, float3(0.0)) * l.dirIntensity.w;
+        return max(sampleSparseTex(mat.texIds1.x, uv, 0.0).rgb * mat.emissionStrength.rgb, float3(0.0)) * l.dirIntensity.w;
     }
     return l.colorArea.rgb * l.dirIntensity.w;
 }
@@ -628,7 +648,8 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
             ls.dir = normalize(t * (sinTheta * cos(phi)) + b * (sinTheta * sin(phi)) + toSun * cosTheta);
             float omega = TWO_PI * (1.0 - cosMax);
             // UsdLux DistantLight: intensity = irradiance on facing surface -> radiance = intensity / omega
-            ls.radiance = Lcol * (intensity / max(omega, 1e-8));
+            // (u.x is the share of the disc's area within this direction's ring: the square of its distance from the centre)
+            ls.radiance = Lcol * (intensity / max(omega, 1e-8) * sunLimb(l, u.x));
             ls.pdf = 1.0 / max(omega, 1e-8);
             ls.isDelta = false;
         } else {
@@ -837,8 +858,8 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
 }
 
 // GpuLight.texIes.w (types.rs LIGHTF_*): bit 0 = gobo; bits 1..2 = the light's shape is not seen by a ray kind.
-// Luna's camera rays never hit analytic lights (NEE + first-surface emission only), so LIGHTF_HIDE_CAMERA is the
-// recorded intent; LIGHTF_HIDE_GLOSSY drops the light from BSDF-sampled rays that left a glossy / mirror-like lobe
+// Luna's camera rays never hit a panel or a bulb (a panel's card is a mesh only they see, light_filter.cpp); for a sun
+// LIGHTF_HIDE_CAMERA says whether its disc is drawn in the sky (seenSuns). LIGHTF_HIDE_GLOSSY drops the light from BSDF-sampled rays that left a glossy / mirror-like lobe
 // (wavefront `lastWasSpecular`: roughness < 0.25 reflections and refractions), so a panel the camera doesn't see is
 // not a flat card in a puddle or chrome either. The light still lights every surface through NEE (its MIS share of
 // a glossy highlight included); only the visible card in sharp reflections goes. Diffuse-bounce hits stay (MIS).
@@ -982,9 +1003,36 @@ bool evalDistantLightHit(uint lightIdx, float3 dir, uint hideFlags, out float3 r
     float3 toSun = normalize(-l.dirIntensity.xyz);
     if (dot(dir, toSun) < cosMax) return false;
     float omega = max(TWO_PI * (1.0 - cosMax), 1e-8);
-    radiance = l.colorArea.rgb * (l.dirIntensity.w / omega);
+    float3 off = dir - toSun;  // (the cosine has too few digits for so small a disc)
+    float edge = 2.0 * sin(0.5 * halfAngle);
+    radiance = l.colorArea.rgb * (l.dirIntensity.w / omega * sunLimb(l, saturate(dot(off, off) / (edge * edge))));
     solidAnglePdf = 1.0 / omega;
     return any(radiance > 0.0);
+}
+
+// The discs of the suns the camera sees along `dir` (the physical sky's: its picture has none), to go over evalDome.
+// The suns are the first lights of all (renderer.rs).
+float3 seenSuns(float3 dir) {
+    float3 sum = float3(0.0);
+    for (uint i = 0u; i < gCam.sceneParams.x; ++i) {
+        if (asuint(gLights[i].posType.w) != LIGHT_DISTANT) break;
+        float3 rad;
+        float pdf;
+        if (evalDistantLightHit(i, dir, LIGHTF_HIDE_CAMERA, rad, pdf)) sum += rad;
+    }
+    return sum;
+}
+
+// What the camera sees along `dir` where nothing stands: the dome with its suns, or the backdrop shown in their place
+float3 seenSky(float3 dir) {
+    uint tex = gCam.aovSlots3.z;
+    if (tex == TEX_NONE || (gCam.sceneParams.z & 1u) != 0u) return evalDome(dir) + seenSuns(dir);
+    float2 uv = dirToDomeUv(dir);
+    // (its first row is the bottom one, and the sampler repeats up and down too: no pole blends with the other)
+    uint w, h;
+    gTextures[NonUniformResourceIndex(tex)].GetDimensions(w, h);
+    float v = clamp(1.0 - uv.y, 0.5 / float(max(h, 1u)), 1.0 - 0.5 / float(max(h, 1u)));
+    return max(gTextures[NonUniformResourceIndex(tex)].SampleLevel(float2(uv.x, v), 0.0).rgb * asfloat(gCam.aovSlots3.w), float3(0.0));
 }
 
 // Intersect a ray against analytic area lights (for MIS when BSDF ray hits a light)

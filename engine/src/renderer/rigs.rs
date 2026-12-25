@@ -254,13 +254,13 @@ impl RtRenderer {
             if g.sent.is_some() {
                 continue;
             }
-            let at = At { base, segs: g.facts.segs, points: g.facts.points };
+            let at = At::new(base, &g.facts);
             let stamp = self.stamps.of(id).curves;
             // kept by nobody and not at rest: nothing may be taken for their rest
             let ready = if self.card_posed.contains(&id) && !rider.keeps(id, stamp) {
                 Err("it has lost its rest".to_string())
             } else {
-                rider.ready_on(ctx, segments.buffer, at, id, stamp, &self.mesh_rides[&id], points, || {
+                rider.ready(ctx, segments.buffer, at, id, stamp, &self.mesh_rides[&id], Some(points), || {
                     ctx.wait_in_flight()?;
                     rigs.wait(ctx)
                 })

@@ -18,6 +18,8 @@
 
 #include <vector>
 
+#include "clay_pool.h"
+#include "heights.h"
 #include "material_table.h"
 #include "rostrum_rt_ffi.h"
 #include "sent_volumes.h"
@@ -51,6 +53,8 @@ struct MeshRowsSync {
     bool displaced = false;  // ... and displaced: another look may be another surface
     // ... by vectors of the world's: the object's turn and size then, for turned it is another surface too
     std::optional<GfMatrix3d> worldMove;
+    // ... by heights that go by the place in the world: it moved, and they are others
+    std::optional<GfMatrix4d> worldHeights;
 };
 // A clay as the engine holds it (clay_pool.h): the pool and its version, and all else it was sent with. The same but
 // for the version: only the pool's changed runs go (rt_patch_mesh).
@@ -79,6 +83,8 @@ struct MeshSync {
     uint64_t id = 0;
     std::optional<uint32_t> geom, xform;
     bool look = false;   // its material's slot or class changed, and nothing else: rt_set_mesh_look
+    bool islands = false;  // its islands' numbers went with it (RtMaterialData::readsIslands)
+    uint32_t islandsOf = 0;  // and a clay's: the version of its surface they were counted on
     uint32_t diced = 0;  // M5-B §3: RtSubdivDiced::version (0 = its plain triangulation)
     std::optional<MeshRowsSync> rows;
     std::optional<ClaySync> clay;
@@ -122,6 +128,9 @@ public:
     // core's rostrum:rt:rest: nobody looks at the view, so Luna's working pictures go (rt_rest) with the shared one no
     // view took. False: no engine yet, or Luna couldn't.
     bool Rest();
+    // core's rostrum:rt:rendered_left, by the clock: what only Rendered needs goes a while after the view left it
+    // (rt_rendered_left). True: ask again.
+    bool RenderedLeft();
     // core's rostrum:rt:moving_ready: whether a moving Rendered view can be drawn as itself now (rt_moving_ready). True
     // with no engine yet: the picture finds out.
     bool MovingReady();
@@ -134,11 +143,23 @@ public:
 
 protected:
     // Before the prims are synced: those whose strands or triangles the engine hasn't got and nobody holds here any more
-    // (RtMeshData::curveSegments, gone) are synced again.
+    // (RtMeshData::packedStrands, gone) are synced again.
     void _Sync() override;
     void _Execute(HdRenderPassStateSharedPtr const &state, TfTokenVector const &tags) override;
 
 private:
+    // One picture of a render: the whole of it, or one time of an open shutter (_Execute draws those one after the other
+    // into one accumulation).
+    struct Slice {
+        GfMatrix4d toView{1.0};  // the camera then
+        int samples = 0;         // 0: the render's own (rostrum:rt:samples)
+        bool first = true, last = true;
+        float at = -1.0f;  // 0..1 of the shutter; < 0: none
+        float from = 0.0f, share = 1.0f;  // what of the render it is, for who watches
+    };
+    // False: the engine drew nothing.
+    bool _Draw(HdRenderPassStateSharedPtr const &state, TfTokenVector const &tags, Slice const &slice);
+    RtWatch const *_Watch() const;  // the core's, while it draws a render
     void _EnsureEngine();
     // rostrum:rt:direct_rhi (core hydra.cpp, the window's native Vulkan / Metal view): the live picture rendered into
     // Luna's exported images, no OpenGL, no read back, and published for the window (delegate SetRhiFrame); a copy
@@ -167,6 +188,7 @@ private:
 
     HdRostrumRTDelegate *_delegate = nullptr;
     RtRenderer *_rt = nullptr;
+    rostrum_clay::Surfaces *_clays = nullptr;  // told of _rt (the process's: never freed)
     // _ExecuteRhi: the processor copy (when Luna's images can't be shared: no export, another GPU), and
     // the published pictures' count
     std::vector<float> _rhiColor, _rhiDepth;
@@ -220,12 +242,7 @@ private:
     std::map<SdfPath, MatSlot> _matSlots;
     rostrum_mat::Table _matTable;
     void _LowerMaterial(SdfPath const &path, RtMaterialData const &m, rostrum_mat::Lowered &out);
-    struct FloatHeightImage {
-        int width = 0;
-        int height = 0;
-        std::vector<float> pixels;  // a height a pixel; a vector displacement's: all its reds, greens, then blues
-    };
-    std::map<std::string, FloatHeightImage> _heightCache;
+    HeightPictures _heights;
     // Texture caches: (path, sRGB) / path -> the bindless id and the file stamp it was loaded from (RtFileStamp; a
     // changed stamp loads the picture again). Ids nothing references any more are released (_ReleaseUnusedTextures).
     struct TexEntry {
@@ -256,6 +273,9 @@ private:
     };
     std::map<uint32_t, ObjMeta> _objMeta;
     uint64_t _objMetaVersion = 0;  // one more when an object's path or places change (_SendOutline)
+    // What this render's outputs ask for by name: light groups (each one's number in the engine) and the passes the
+    // materials' AOV output blocks write
+    std::vector<std::string> _askedGroups, _askedPasses;
     std::map<std::string, uint32_t> _lightGroupSlots;
     uint64_t _nextMeshId = 1;
     uint32_t _syncedMatVer = 0;
@@ -274,13 +294,16 @@ private:
     VtArray<unsigned char> _sentNvdbMaps;  // ... and where the grids lie in the world (rostrum:rt:nanovdb_maps)
     // rostrum:decals:* as last sent to Luna (rt_set_raster_decals: Raster and the path tracer), and the mesh count
     // their targets saw
-    std::array<VtValue, 6> _decalSettings;
+    std::array<VtValue, 8> _decalSettings;
     size_t _decalMeshCount = size_t(-1);
-    // Shutter & velocity-blur settings last synced to meshes (forces velocity-slice re-sync when they change)
+    // Shutter & velocity-blur settings last synced to meshes (those that change shape are sent again when they change)
+    std::vector<float> _liveOptics;  // the lens and light paths of the last live picture: with others a still view starts over
     float _syncedShutterOpen = 0.0f;
     float _syncedShutterClose = 0.0f;
     float _syncedFps = 24.0f;
-    float _syncedSliceT = -1.0f;
+    bool _syncedEach = false;    // the scene is synced for each time of the shutter (rostrum:rt:slice_t)
+    bool _midShutter = false;    // not the first time of a render's shutter: nothing but places is new
+    std::array<double, 6> _sliceTimes{};  // what the times of the shutter drawn so far took (RtTimings, in its order)
     double _lastDicingMs = 0.0;
     bool _anyVolumeMaterial = false;
     std::map<SdfPath, std::pair<uint32_t, std::pair<GfVec3d, GfVec3d>>> _volMeshBounds;

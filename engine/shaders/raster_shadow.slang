@@ -30,7 +30,7 @@ struct GpuShadowLight {
     float4 axisF;
 };
 
-// raster_shadow.rs GpuShadowLayer (std430, 144 bytes): one map's matrices, rows.
+// raster_shadow.rs GpuShadowLayer (std430, 160 bytes): one map's matrices, rows.
 struct GpuShadowLayer {
     float4 vp0;      // world -> clip (Vulkan [0, 1] depth)
     float4 vp1;
@@ -40,7 +40,9 @@ struct GpuShadowLayer {
     float4 view1;
     float4 view2;
     float4 proj;     // x = 1 orthographic, y = near, z = far, w = orthographic half-extent r | perspective 1 / tan(fov / 2)
-    float4 texel;    // x = a texel's world size (orthographic) or its size per metre of distance (perspective)
+    float4 texel;    // x = a texel's world size (orthographic) or its size per metre of distance (perspective); a sky's
+                     // map (raster_sky.slang): y = 1 once it is drawn, z = its side (texels), w = 1 / side
+    float4 sky;      // a sky's map: rgb = the light its direction stands for, w = the tangent of its half-angle
 };
 
 static const uint SHADOW_KIND_NONE = 0u;
@@ -75,6 +77,7 @@ struct ShadowVsOut {
 // bit 2 = normalRow0.w) and the light's shadow linking (shadowLinkBlocks).
 bool shadowCasts(GpuInstance inst) {
     if (inst.normalRow0.w <= 0.5) return false;
+    if (gPush.shadowLight == 0xFFFFFFFFu) return true;  // the sky (raster_sky.rs SKY_LIGHT)
     uint2 sm = gLights[gPush.shadowLight].link.zw;
     if ((sm.x | sm.y) == 0u) return true;
     return ((inst.linkMasks.z & sm.x) | (inst.linkMasks.w & sm.y)) != 0u;
@@ -89,7 +92,7 @@ ShadowVsOut vsShadow(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceI
     o.material = inst.materialIndex;
     o.uv = float2(0.0, 0.0);
     if (!shadowCasts(inst)) {
-        o.pos = float4(0.0, 0.0, -2.0, 1.0); // behind the near plane: the triangle is clipped away
+        o.pos = float4(0.0, 0.0, -2.0, 1.0); // all three at one point: nothing is drawn
         return o;
     }
     uint vi = gIndices[inst.indexOffset + vid];
@@ -142,11 +145,56 @@ ShadowVsOut vsShadowRibbon(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanIns
     return o;
 }
 
-// Depth only; cut-outs cut the shadow as they cut the surface (traceClosest's alpha test).
+// Depth only; cut-outs cut the shadow as they cut the surface (traceClosest's alpha test). A see-through thing (rain, a
+// veil) covers its share of the texels: the filter's taps take them for a fainter shadow.
 [shader("fragment")]
 void fsShadow(ShadowVsOut i) {
-    if (alphaCut(gMaterials[i.material], i.uv)) discard;
+    GpuMaterial mat = gMaterials[i.material];
+    if (alphaCut(mat, i.uv)) discard;
+    float a = mat.baseColorAlpha.a;
+    if (mat.sheenParams.z <= 0.0 && a < 0.999 && a <= ign(i.pos.xy)) discard;
 }
+
+#if LUNA_SHADOW_CUT
+// The meshes whose material's own program says what light goes through it (MAT_CUT), by that program, as Luna Path's
+// shadow rays run it: a hole is a hole in the shadow too, and what lets some light through covers its share of the texels.
+struct ShadowCutVsOut {
+    float4 pos : SV_Position;
+    float2 bary : TEXCOORD0;      // the second and third corner's weights (reconstructHit)
+    float3 toLight : TEXCOORD1;
+    nointerpolation uint2 at : TEXCOORD2;  // the place in gInstances, the triangle
+};
+
+[shader("vertex")]
+ShadowCutVsOut vsShadowCut(uint vid : SV_VulkanVertexID, uint iid : SV_VulkanInstanceID) {
+    uint instIdx = gPush.firstInstance + iid;
+    GpuInstance inst = gInstances[instIdx];
+    ShadowCutVsOut o;
+    uint corner = vid % 3u;
+    o.bary = float2(corner == 1u ? 1.0 : 0.0, corner == 2u ? 1.0 : 0.0);
+    o.toLight = float3(0.0, 1.0, 0.0);
+    o.at = uint2(instIdx, vid / 3u);
+    if (!shadowCasts(inst)) {
+        o.pos = float4(0.0, 0.0, -2.0, 1.0);
+        return o;
+    }
+    GpuVertex v = gVertices[inst.vertexOffset + gIndices[inst.indexOffset + vid]];
+    float4 wp = float4(xformPoint(inst.modelRow0, inst.modelRow1, inst.modelRow2, v.pos), 1.0);
+    GpuShadowLayer L = gShadowLayers[gPush.shadowLayer];
+    o.pos = float4(dot(L.vp0, wp), dot(L.vp1, wp), dot(L.vp2, wp), dot(L.vp3, wp));
+    // (vsShadowRibbon: a sun's and the sky's own axis, or the lamp's place)
+    o.toLight = L.view2.xyz;
+    if (L.proj.x < 0.5) o.toLight = gLights[gPush.shadowLight].posType.xyz - wp.xyz;
+    return o;
+}
+
+[shader("fragment")]
+void fsShadowCut(ShadowCutVsOut i) {
+    uint hitKind = 1u;
+    float3 through = cutTransmit(i.at.x, i.at.y, i.bary, normalize(i.toLight), 0.0, hitKind);
+    if (dot(through, float3(1.0 / 3.0)) > ign(i.pos.xy)) discard;
+}
+#endif
 
 // Raw [0, 1] map depth from distance s along the light's view, and back (raster_shadow.rs raw_depth / linear_depth).
 float shadowRawDepth(GpuShadowLayer L, float s) {
@@ -314,5 +362,5 @@ float shadowVisibility(uint li, float3 P, float3 Ng, float3 Ns, float3 Ldir, flo
 
 // The frame draws shadows (Material with the maps prepared, the scene's cast-shadows on: raster.rs line.z).
 bool shadowsOn() {
-    return gRU.line.z != 0u;
+    return (gRU.line.z & 1u) != 0u;
 }

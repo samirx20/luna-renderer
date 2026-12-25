@@ -1,7 +1,7 @@
 // A prim's curves as the segments Luna draws (mesh.cpp HdRostrumRTCurves::Sync): cut from its points and widths, what is
-// kept of them once the engine has them, and its primvars laid along them. Its own header: a core test
-// (core/tests/first_draw_test.cpp) holds it to the plain loops it was.
-// Curves are independent: they are cut on every thread, a chunk of them at a time, each at the place it was counted to.
+// kept of them once the engine has them, and its primvars laid along them.
+// Curves are independent: they are cut on every thread, a chunk of them at a time, and each chunk is packed as the engine
+// keeps it before the thread cuts its next (rt_pack_curves), so a coat's segments never lie in memory together.
 #pragma once
 
 #include "mesh_weld.h"
@@ -123,13 +123,12 @@ struct CurveShape {
 
 constexpr size_t kCurveChunk = 512;
 
-// Where a chunk of kCurveChunk curves begins: its first point, varying value, segment and strand.
+// Where a chunk of kCurveChunk curves begins: its first point, varying value and segment.
 struct CurveStart {
     size_t point = 0, varying = 0, segment = 0;
-    uint32_t strand = 0;
 };
 
-// Each chunk's start, and after the last what there is in all. (Every segment counted as drawn: ExtractCurveSegments.)
+// Each chunk's start, and after the last what there is in all. (Every segment counted as drawn: CutCurveChunk.)
 inline std::vector<CurveStart> CurveStarts(CurveShape const &shape, VtIntArray const &counts, size_t pointCount)
 {
     std::vector<CurveStart> starts;
@@ -139,10 +138,7 @@ inline std::vector<CurveStart> CurveStarts(CurveShape const &shape, VtIntArray c
         if (c % kCurveChunk == 0) starts.push_back(at);
         int const n = counts.cdata()[c];
         CurvePlan const plan = shape.Plan(n);
-        if (n >= 2 && at.point + size_t(n) <= pointCount) {
-            at.segment += size_t(plan.segments);
-            ++at.strand;
-        }
+        if (n >= 2 && at.point + size_t(n) <= pointCount) at.segment += size_t(plan.segments);
         at.point += size_t(std::max(n, 0));
         at.varying += size_t(plan.varying);
     }
@@ -168,129 +164,109 @@ void EachCurve(CurveShape const &shape, VtIntArray const &counts, std::vector<Cu
 // What a segment was cut from, for the curves' own primvars.
 struct CurveSegSrc {
     uint32_t curve = 0;
+    uint32_t strand = 0;  // which of the curves with a segment
     uint32_t p0 = 0, p1 = 0;
     uint32_t v0 = 0, v1 = 0;
 };
 using CurveSources = std::vector<CurveSegSrc, RtNoInit<CurveSegSrc>>;
 static_assert(std::is_trivially_copyable_v<CurveSegSrc>);
 
-// The analytic segments of every curve in `topo` (object space, radius in w), each with the strand parameter at its ends
-// and, with `pointColours` (one per point of `points`), the strand's colour there. Optionally each one's source.
-inline void ExtractCurveSegments(HdBasisCurvesTopology const &topo, VtVec3fArray const &pointArray, Primvar const &widthsPv,
-                                 bool ribbon, std::vector<GfVec3f> const *pointColours, RtCurveSegments &out,
-                                 CurveSources *outSrc = nullptr)
+// A thread's own lists, for the chunk it cuts now.
+struct CurveRoom {
+    RtCurveSegments segments;
+    std::vector<float> radii;
+    std::vector<GfVec4f> points;    // a curve's control points, radius in w (pinned phantoms included)
+    std::vector<uint32_t> colours;  // theirs (RtPackVertexColor; the phantoms take their end's)
+};
+
+// The analytic segments of the curves of a chunk (object space, radius in w), each with the strand parameter at its ends and
+// the strand's colour there: `colour(curve, its first point, points, which of them, its first varying value, how many)`.
+// Their strands are numbered from the chunk's first. `sources`: each one's, its strand numbered so too. `missed`: the curves
+// that have no segment.
+template <class Colour>
+void CutCurveChunk(CurveShape const &shape, VtIntArray const &counts, std::vector<CurveStart> const &starts, size_t chunk,
+                   VtVec3fArray const &pointArray, Primvar const &widthsPv, bool ribbon, Colour const &colour, CurveRoom &room,
+                   CurveSources *sources, std::vector<uint32_t> &missed)
 {
-    VtIntArray const &counts = topo.GetCurveVertexCounts();
-    CurveShape const shape(topo);
     GfVec3f const *const points = pointArray.cdata();
     size_t const pointCount = pointArray.size();
     bool const periodic = shape.periodic, pinned = shape.pinned;
     uint32_t const flags = ribbon ? RT_CURVE_SHAPE_RIBBON : RT_CURVE_SHAPE_ROUND;
-    bool const coloured = pointColours && pointColours->size() == pointCount;
-    auto packed = [&](size_t i) -> uint32_t {
-        if (!coloured) return 0xFFFFFFFFu;
-        GfVec3f const &c = (*pointColours)[i];
-        float const rgba[4] = {c[0], c[1], c[2], 1.0f};
-        return RtPackVertexColor(rgba);
-    };
-    std::vector<CurveStart> const starts = CurveStarts(shape, counts, pointCount);
-    size_t const chunks = starts.size() - 1;
-    out.resize(starts.back().segment);
-    if (outSrc) outSrc->resize(starts.back().segment);
-    // what each chunk drew: fewer than counted where a segment has no length
-    std::vector<CurveStart> drew(chunks);
-    auto cut = [&](size_t chunk, std::vector<float> &radii, std::vector<GfVec4f> &cv, std::vector<uint32_t> &cc) {
-        size_t to = starts[chunk].segment;
-        uint32_t strand = starts[chunk].strand;  // the curves with a segment so far
-        EachCurve(shape, counts, starts, chunk, [&](size_t c, int n, CurvePlan const &plan, size_t pIdx, size_t vIdx) {
-            if (n < 2 || pIdx + size_t(n) > pointCount) return;
-            size_t const before = to;
-            int const segs = plan.segments, nVarying = plan.varying;
-            bool const bezier = shape.bezier && !plan.lines;
-            bool const window = shape.window && !plan.lines;
-            uint32_t const basisType = plan.lines ? uint32_t(RT_CURVE_BASIS_LINEAR) : shape.basis;
-            CurveRadii(widthsPv, int(c), pIdx, n, vIdx, nVarying, bezier, window, periodic, radii);
-            cv.clear();  // this curve's control points, radius in w (pinned phantoms included)
-            cc.clear();  // their colours (RtPackVertexColor; the phantoms take their end's)
-            auto push = [&](GfVec3f const &p, float r, uint32_t col) {
-                cv.emplace_back(p[0], p[1], p[2], r);
-                cc.push_back(col);
-            };
-            if (window && pinned) push(points[pIdx] * 2.0f - points[pIdx + 1], radii[0] * 2.0f - radii[1], packed(pIdx));
-            for (int j = 0; j < n; ++j) push(points[pIdx + size_t(j)], radii[size_t(j)], packed(pIdx + size_t(j)));
-            if (window && pinned) {
-                size_t const last = pIdx + size_t(n) - 1;
-                push(points[last] * 2.0f - points[last - 1], radii[size_t(n) - 1] * 2.0f - radii[size_t(n) - 2], packed(last));
-            }
-            int const m = int(cv.size());
-
-            for (int s = 0; s < segs; ++s) {
-                RtCurveSegment g;
-                g.basisStrand = basisType | (strand << 2);
-                g.flags = RtPackCurveFlags(flags, float(s) / float(segs), float(s + 1) / float(segs));
-                int const start = bezier ? s * 3 : s;
-                // the segment's ends among the control points: a Bezier span's first and last, a B-spline / Catmull-Rom
-                // window's middle two, a linear span's two
-                int const e0 = window ? start + 1 : start;
-                int const e1 = bezier ? start + 3 : start + 1 + (window ? 1 : 0);
-                g.color0 = cc[size_t(e0 % m)];
-                g.color1 = cc[size_t(e1 % m)];
-                int const nCtl = basisType == RT_CURVE_BASIS_LINEAR ? 2 : 4;
-                bool degenerate = true;
-                for (int k = 0; k < 4; ++k) {
-                    int const ki = std::min(k, nCtl - 1);  // linear: p[2] = p[3] = p[1]
-                    GfVec4f const &q = cv[size_t((start + ki) % m)];
-                    g.p[k][0] = q[0];
-                    g.p[k][1] = q[1];
-                    g.p[k][2] = q[2];
-                    g.p[k][3] = q[3];
-                    GfVec3f const d0(g.p[0][0], g.p[0][1], g.p[0][2]);
-                    if (k > 0 && (GfVec3f(q[0], q[1], q[2]) - d0).GetLength() >= 1e-6f) degenerate = false;
-                }
-                if (degenerate) continue;  // every control point on one spot: nothing to draw or hit
-                out[to] = g;
-                if (outSrc) {
-                    auto mapPt = [&](int ce) -> uint32_t {
-                        int ci = ce % m;
-                        if (window && pinned) ci = std::clamp(ci - 1, 0, n - 1);
-                        else ci = std::clamp(ci, 0, n - 1);
-                        return uint32_t(pIdx + size_t(ci));
-                    };
-                    uint32_t const sv0 = nVarying > 0 ? uint32_t(vIdx + size_t(s % nVarying)) : uint32_t(vIdx);
-                    uint32_t const sv1 =
-                        nVarying > 0 ? uint32_t(vIdx + size_t(periodic ? ((s + 1) % nVarying) : std::min(s + 1, nVarying - 1)))
-                                     : uint32_t(vIdx);
-                    (*outSrc)[to] = {uint32_t(c), mapPt(e0), mapPt(e1), sv0, sv1};
-                }
-                ++to;
-            }
-            if (to > before) ++strand;
-        });
-        drew[chunk].segment = to - starts[chunk].segment;
-        drew[chunk].strand = strand - starts[chunk].strand;
-    };
-    InParts(chunks, 1, [&](size_t from, size_t to) {
-        std::vector<float> radii;
-        std::vector<GfVec4f> cv;
-        std::vector<uint32_t> cc;
-        for (size_t chunk = from; chunk < to; ++chunk) cut(chunk, radii, cv, cc);
-    });
-    // the gaps closed, and the strands after them numbered again
-    size_t segment = 0;
+    std::vector<float> &radii = room.radii;
+    std::vector<GfVec4f> &cv = room.points;
+    std::vector<uint32_t> &cc = room.colours;
+    RtCurveSegments &out = room.segments;
+    out.clear();
+    out.reserve(starts[chunk + 1].segment - starts[chunk].segment);
     uint32_t strand = 0;
-    for (size_t chunk = 0; chunk < chunks; ++chunk) {
-        size_t const at = starts[chunk].segment, count = drew[chunk].segment;
-        if (uint32_t const off = (strand - starts[chunk].strand) << 2)
-            for (size_t s = at; s < at + count; ++s) out[s].basisStrand += off;
-        if (at != segment) {
-            std::copy(out.begin() + at, out.begin() + at + count, out.begin() + segment);
-            if (outSrc) std::copy(outSrc->begin() + at, outSrc->begin() + at + count, outSrc->begin() + segment);
+    EachCurve(shape, counts, starts, chunk, [&](size_t c, int n, CurvePlan const &plan, size_t pIdx, size_t vIdx) {
+        size_t const before = out.size();
+        if (n < 2 || pIdx + size_t(n) > pointCount) {
+            missed.push_back(uint32_t(c));
+            return;
         }
-        segment += count;
-        strand += drew[chunk].strand;
-    }
-    out.resize(segment);
-    if (outSrc) outSrc->resize(segment);
+        int const segs = plan.segments, nVarying = plan.varying;
+        bool const bezier = shape.bezier && !plan.lines;
+        bool const window = shape.window && !plan.lines;
+        uint32_t const basisType = plan.lines ? uint32_t(RT_CURVE_BASIS_LINEAR) : shape.basis;
+        CurveRadii(widthsPv, int(c), pIdx, n, vIdx, nVarying, bezier, window, periodic, radii);
+        cv.clear();
+        cc.clear();
+        auto push = [&](GfVec3f const &p, float r, uint32_t col) {
+            cv.emplace_back(p[0], p[1], p[2], r);
+            cc.push_back(col);
+        };
+        auto at = [&](int j) { return colour(c, pIdx, n, j, vIdx, nVarying); };
+        if (window && pinned) push(points[pIdx] * 2.0f - points[pIdx + 1], radii[0] * 2.0f - radii[1], at(0));
+        for (int j = 0; j < n; ++j) push(points[pIdx + size_t(j)], radii[size_t(j)], at(j));
+        if (window && pinned) {
+            size_t const last = pIdx + size_t(n) - 1;
+            push(points[last] * 2.0f - points[last - 1], radii[size_t(n) - 1] * 2.0f - radii[size_t(n) - 2], at(n - 1));
+        }
+        int const m = int(cv.size());
+
+        for (int s = 0; s < segs; ++s) {
+            RtCurveSegment g;
+            g.basisStrand = basisType | (strand << 2);
+            g.flags = RtPackCurveFlags(flags, float(s) / float(segs), float(s + 1) / float(segs));
+            int const start = bezier ? s * 3 : s;
+            // the segment's ends among the control points: a Bezier span's first and last, a B-spline / Catmull-Rom
+            // window's middle two, a linear span's two
+            int const e0 = window ? start + 1 : start;
+            int const e1 = bezier ? start + 3 : start + 1 + (window ? 1 : 0);
+            g.color0 = cc[size_t(e0 % m)];
+            g.color1 = cc[size_t(e1 % m)];
+            int const nCtl = basisType == RT_CURVE_BASIS_LINEAR ? 2 : 4;
+            bool degenerate = true;
+            for (int k = 0; k < 4; ++k) {
+                int const ki = std::min(k, nCtl - 1);  // linear: p[2] = p[3] = p[1]
+                GfVec4f const &q = cv[size_t((start + ki) % m)];
+                g.p[k][0] = q[0];
+                g.p[k][1] = q[1];
+                g.p[k][2] = q[2];
+                g.p[k][3] = q[3];
+                GfVec3f const d0(g.p[0][0], g.p[0][1], g.p[0][2]);
+                if (k > 0 && (GfVec3f(q[0], q[1], q[2]) - d0).GetLength() >= 1e-6f) degenerate = false;
+            }
+            if (degenerate) continue;  // every control point on one spot: nothing to draw or hit
+            out.push_back(g);
+            if (sources) {
+                auto mapPt = [&](int ce) -> uint32_t {
+                    int ci = ce % m;
+                    if (window && pinned) ci = std::clamp(ci - 1, 0, n - 1);
+                    else ci = std::clamp(ci, 0, n - 1);
+                    return uint32_t(pIdx + size_t(ci));
+                };
+                uint32_t const sv0 = nVarying > 0 ? uint32_t(vIdx + size_t(s % nVarying)) : uint32_t(vIdx);
+                uint32_t const sv1 =
+                    nVarying > 0 ? uint32_t(vIdx + size_t(periodic ? ((s + 1) % nVarying) : std::min(s + 1, nVarying - 1)))
+                                 : uint32_t(vIdx);
+                sources->push_back({uint32_t(c), strand, mapPt(e0), mapPt(e1), sv0, sv1});
+            }
+        }
+        if (out.size() > before) ++strand;
+        else missed.push_back(uint32_t(c));
+    });
 }
 
 inline uint64_t StrandsMix(uint64_t h, void const *data, size_t bytes)
@@ -305,81 +281,76 @@ inline uint64_t StrandsMix(uint64_t h, void const *data, size_t bytes)
     return h;
 }
 
-// What stays of the strands once their segments are gone (all but `version` and `colours`). The hashes are of the
-// segments in blocks, one size whatever the threads: the same segments, the same hashes.
-inline RtStrands StrandsOf(RtCurveSegments const &segs)
-{
-    static_assert(offsetof(RtCurveSegment, flags) == offsetof(RtCurveSegment, basisStrand) + 4);
-    constexpr size_t kBlock = 4096;
-    RtStrands s;
-    s.count = uint32_t(segs.size());
-    if (segs.empty()) return s;
-    s.ribbon = (segs.front().flags & 1u) == RT_CURVE_SHAPE_RIBBON;
-    struct Block {
-        uint64_t order = 0, all = 0;
-        bool white = true;
-        float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
-    };
-    std::vector<Block> blocks((segs.size() + kBlock - 1) / kBlock);
-    InParts(blocks.size(), 4, [&](size_t from, size_t to) {
-        for (size_t b = from; b < to; ++b) {
-            Block k;
-            size_t const end = std::min(segs.size(), (b + 1) * kBlock);
-            for (size_t i = b * kBlock; i < end; ++i) {
-                RtCurveSegment const &g = segs[i];
-                k.order = StrandsMix(k.order, &g.basisStrand, 8);
-                k.all = StrandsMix(k.all, &g, sizeof(g));
-                k.white = k.white && g.color0 == 0xFFFFFFFFu && g.color1 == 0xFFFFFFFFu;
-                // the control points with their radii (a B-spline's or Catmull-Rom's span is its middle two)
-                uint32_t const basis = g.basisStrand & 3u;
-                bool const spline = basis == RT_CURVE_BASIS_BSPLINE || basis == RT_CURVE_BASIS_CATMULL_ROM;
-                for (int p = spline ? 1 : 0; p < (spline ? 3 : 4); ++p) {
-                    for (int c = 0; c < 3; ++c) {
-                        k.lo[c] = std::min(k.lo[c], g.p[p][c] - g.p[p][3]);
-                        k.hi[c] = std::max(k.hi[c], g.p[p][c] + g.p[p][3]);
-                    }
+// What stays of a chunk's strands once their segments are gone.
+struct CurveChunkFacts {
+    uint32_t count = 0, strands = 0;
+    uint64_t order = 0, all = 0;
+    float lo[3] = {FLT_MAX, FLT_MAX, FLT_MAX}, hi[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+
+    CurveChunkFacts() = default;
+    explicit CurveChunkFacts(RtCurveSegments const &segs) : count(uint32_t(segs.size()))
+    {
+        static_assert(offsetof(RtCurveSegment, flags) == offsetof(RtCurveSegment, basisStrand) + 4);
+        if (segs.empty()) return;
+        strands = (segs.back().basisStrand >> 2) + 1;
+        for (RtCurveSegment const &g : segs) {
+            order = StrandsMix(order, &g.basisStrand, 8);
+            all = StrandsMix(all, &g, sizeof(g));
+            // the control points with their radii (a B-spline's or Catmull-Rom's span is its middle two)
+            uint32_t const basis = g.basisStrand & 3u;
+            bool const spline = basis == RT_CURVE_BASIS_BSPLINE || basis == RT_CURVE_BASIS_CATMULL_ROM;
+            for (int p = spline ? 1 : 0; p < (spline ? 3 : 4); ++p) {
+                for (int c = 0; c < 3; ++c) {
+                    lo[c] = std::min(lo[c], g.p[p][c] - g.p[p][3]);
+                    hi[c] = std::max(hi[c], g.p[p][c] + g.p[p][3]);
                 }
             }
-            blocks[b] = k;
         }
-    });
-    s.order = s.all = segs.size();
-    Block sum;
-    for (Block const &k : blocks) {
-        s.order = StrandsMix(s.order, &k.order, 8);
-        s.all = StrandsMix(s.all, &k.all, 8);
-        s.white = s.white && k.white;
+    }
+};
+
+// Those of all the chunks (all of RtStrands but `version`). A chunk is as many curves whatever the threads: the same
+// segments, the same hashes.
+inline RtStrands StrandsOf(std::vector<CurveChunkFacts> const &chunks)
+{
+    RtStrands s;
+    CurveChunkFacts sum;
+    for (CurveChunkFacts const &k : chunks) {
+        s.count += k.count;
+        uint64_t const drew[2] = {k.count, k.strands};
+        s.order = StrandsMix(StrandsMix(s.order, drew, 16), &k.order, 8);
+        s.all = StrandsMix(StrandsMix(s.all, drew, 16), &k.all, 8);
         for (int c = 0; c < 3; ++c) {
             sum.lo[c] = std::min(sum.lo[c], k.lo[c]);
             sum.hi[c] = std::max(sum.hi[c], k.hi[c]);
         }
     }
-    for (int c = 0; c < 3; ++c) s.box[c] = sum.lo[c], s.box[3 + c] = sum.hi[c];
+    if (s.count > 0)
+        for (int c = 0; c < 3; ++c) s.box[c] = sum.lo[c], s.box[3 + c] = sum.hi[c];
     return s;
 }
 
 // A primvar of the curves, laid along their segments (RT_PRIMVAR_CURVE_*): a uniform one a value a strand; the others
 // one at each segment's start and the strand's end. Only the floats it has, filled up with 0 to a whole float4.
-inline std::vector<float> LayCurvePrimvar(RtCurveSegments const &segs, CurveSources const &sources, size_t strands,
-                                          rt_weld::RawCustomPrimvar const &rp)
+inline std::vector<float> LayCurvePrimvar(CurveSources const &sources, size_t strands, rt_weld::RawCustomPrimvar const &rp)
 {
     bool const uniform = rp.interp == HdInterpolationUniform, varying = rp.interp == HdInterpolationVarying;
     size_t const comps = rp.components, rawCount = rp.rawF4.size() / 4;
-    std::vector<float> laid((((uniform ? 0 : segs.size()) + strands) * comps + 3) & ~size_t(3), 0.0f);
+    std::vector<float> laid((((uniform ? 0 : sources.size()) + strands) * comps + 3) & ~size_t(3), 0.0f);
     auto put = [&](size_t to, uint32_t i) {
         float const *const from = rp.rawF4.data() + (i < rawCount ? size_t(i) : 0) * 4;
         std::copy(from, from + comps, laid.data() + to * comps);
     };
-    InParts(segs.size(), 16384, [&](size_t from, size_t to) {
+    InParts(sources.size(), 16384, [&](size_t from, size_t to) {
         for (size_t s = from; s < to; ++s) {
             CurveSegSrc const &ss = sources[s];
-            size_t const strand = segs[s].basisStrand >> 2;
+            size_t const strand = ss.strand;
             if (uniform) {
                 if (s == 0 || sources[s - 1].curve != ss.curve) put(strand, ss.curve);
                 continue;
             }
             put(s + strand, varying ? ss.v0 : ss.p0);
-            if (s + 1 == segs.size() || sources[s + 1].curve != ss.curve) put(s + strand + 1, varying ? ss.v1 : ss.p1);
+            if (s + 1 == sources.size() || sources[s + 1].curve != ss.curve) put(s + strand + 1, varying ? ss.v1 : ss.p1);
         }
     });
     return laid;

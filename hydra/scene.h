@@ -34,7 +34,7 @@
 
 PXR_NAMESPACE_OPEN_SCOPE
 
-// Authored rostrumRayVisibility (Blender's ray visibility, core/src/cycles_lights.cpp: 1 camera, 2 diffuse, 4 glossy,
+// Authored rostrumRayVisibility (Blender's ray visibility, core/src/light_filter.cpp: 1 camera, 2 diffuse, 4 glossy,
 // 8 transmission, 16 shadow, 32 volume) -> the 8-bit TLAS instance mask (RT_RAY_*). A holdout keeps camera rays.
 inline uint8_t RtRayMaskFromAuthored(int rays, bool holdout)
 {
@@ -56,6 +56,14 @@ inline uint8_t RtRayMaskFromAuthored(int rays, bool holdout)
 // outside (right-handed) and the diced triangles need no flip. Empty for scheme "none" / "bilinear" / "loop" meshes:
 // those keep the plain triangulation in RtMeshData::vertices.
 struct RtSubdivCage {
+    // One of the attributes the mesh's material may read: four floats a point, or (`corners`) a face-vertex; of a dicing
+    // (RtSubdivDiced::values), a vertex.
+    struct Values {
+        std::string name;
+        uint32_t components = 1;
+        bool corners = false;
+        std::vector<float> f4;
+    };
     std::vector<GfVec3f> points;
     std::vector<int> faceVertexCounts;       // authored face order: a diced triangle's face = this index (Hydra's)
     std::vector<int> faceVertexIndices;
@@ -65,13 +73,14 @@ struct RtSubdivCage {
     std::vector<float> creaseSharpnesses;    // one per crease or one per crease edge; >= 10 = infinitely sharp
     std::vector<int> cornerIndices;
     std::vector<float> cornerSharpnesses;
+    std::vector<Values> values;
     int refineLevel = 0;                     // HdDisplayStyle::refineLevel (Storm's uniform level; informative here)
 
     bool Empty() const { return faceVertexCounts.empty() || points.empty(); }
 };
 
-// The camera the dicing metric measures against. Units are the space the cage is given in (TessellateAdaptiveSubdiv:
-// the cage's object space; RtDiceMeshForCamera: world space, metres).
+// The camera the dicing metric measures against. Units are the space the cage is given in (mesh.cpp
+// TessellateAdaptiveSubdiv: the cage's object space; RtDiceMeshForCamera: world space, metres).
 struct RtSubdivCamera {
     GfVec3d eyePos{0.0, 0.0, 0.0};
     // space -> clip, USD row-vector convention (clip = (x, y, z, 1) * viewProj, i.e. GfFrustum view * projection).
@@ -132,6 +141,7 @@ struct RtSubdivDiced {
     // displacement welds by it (one normal, one height per point: watertight). Empty = displace on the CPU.
     std::vector<uint32_t> geoOfVertex;
     uint32_t geoCount = 0;
+    std::vector<RtSubdivCage::Values> values;  // the cage's, at each vertex
     bool onGpu = false;                // the GPU dicer made it (Luna rank 15), else DiceAdaptive
     RtSubdivStats stats;
     uint64_t key = 0;                  // 0 = nothing diced yet
@@ -147,6 +157,7 @@ struct RtSubdivDiced {
         std::vector<uint32_t>().swap(indices);
         std::vector<uint32_t>().swap(faceOfTri);
         std::vector<uint32_t>().swap(geoOfVertex);
+        std::vector<RtSubdivCage::Values>().swap(values);
         gone = true;
     }
 };
@@ -214,31 +225,16 @@ inline uint32_t RtPackCurveFlags(uint32_t shape, float v0, float v1)
     return (shape & 1u) | (q(v0) << 2) | (q(v1) << 17);
 }
 
-// A groom's strands, kept once their segments are gone (RtMeshData::curveSegments).
+// What stays of a groom's strands once the engine has them (RtMeshData::packedStrands).
 struct RtStrands {
     uint32_t version = 0;           // another for other segments; the same ones synced again keep it
     uint32_t count = 0;             // segments (0: no curves)
     uint64_t order = 0;             // hash of every segment's basisStrand and flags: the same, the same strands
     uint64_t all = 0;               // hash of every segment whole
     float box[6] = {0, 0, 0, 0, 0, 0};  // round what is drawn of them, radii and all: min, max
-    bool ribbon = false;
-    bool white = true;              // no segment has a colour
-    std::vector<uint32_t> colours;  // color0, color1 a segment, for a coloured groom whose points move by themselves
 };
 
 struct RtMeshData;
-
-// Dices `cage` (object space) for `cam` (the same object space) with rostrum_subdiv::DiceAdaptive: semi-sharp creases
-// and corners, watertight, T-junction free, UV seams split, smooth UVs inside each chart. Fills welded vertices
-// (position, limit normal, `st`, tangent from the UVs: xyz in the normal's plane, w = bitangent sign; white colour)
-// + triangle indices (counter-clockwise) + each triangle's authored face. Returns false, leaving the outputs empty,
-// when the cage is empty, the camera is not Valid() or DiceAdaptive rejects the input: the caller keeps the plain
-// triangulation.
-// outGeoOfVertex / outGeoCount (optional): each vertex's geometric point (RtSubdivDiced::geoOfVertex).
-bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtGpuVertex> &outVerts,
-                              std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri,
-                              RtSubdivStats *stats = nullptr, std::vector<uint32_t> *outGeoOfVertex = nullptr,
-                              uint32_t *outGeoCount = nullptr);
 
 // The refined cages kept for a mesh's next points (mesh.cpp GpuCageTemplate): the most RAM they may take, the oldest let
 // go down to it now, and what they hold.
@@ -249,7 +245,7 @@ size_t CagesHeld();
 // The camera is taken into the mesh's object space through the instance nearest the eye (all instances share one
 // BLAS, so the nearest one sets the density; with several instances the frustum test is off). Returns true when
 // m.subdivDiced holds a valid result for this camera; false = use m.vertices / m.indices (no cage, no camera, or a
-// mesh whose uv1 / vertex colour / clay mask the dicing does not carry). Call under RtScene::lock. With
+// mesh whose uv1 / vertex colour / clay mask the dicing does not carry; its attributes it does, RtSubdivDiced::values). Call under RtScene::lock. With
 // worldCam.gpu the engine's GPU dicer dices (the refined cage uploaded once per geometry version), the CPU path when
 // it fails. `arrays`: they are wanted here too; gone (RtSubdivDiced::gone), the same is diced again, its version kept.
 bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam, bool arrays = false);
@@ -270,6 +266,9 @@ bool RtWriteMeshRows(RtMeshData &m, size_t rows, uint32_t const *spans, size_t s
 // Caller holds RtScene::lock.
 void RtUnweldPoints(RtMeshData &m);
 
+// The tangents of the vertices held here, where their points moved since (RtMeshData::tangentsDue). Caller holds RtScene::lock.
+void RtSettleTangents(RtMeshData &m);
+
 // The arrays of a mesh the engine has now are let go (RtMeshData::gone); `keepPoints`: but for `vertexPoint`, which a rig
 // bends it by and an edit writes its points by. Caller holds RtScene::lock.
 // `to`: the vertices and triangles go there, where they lie, instead of being freed.
@@ -287,6 +286,8 @@ struct RtMeshData {
     // made in the engine's own 32 bytes and sent from here as they lie.
     std::vector<RtGpuVertex> vertices;
     std::vector<uint32_t> indices;
+    // The points of `vertices` moved since their tangents were worked out (MovePoints): RtSettleTangents before they are read
+    bool tangentsDue = false;
     // A clay (clay_pool.h): its mesh is the core's pool, and `vertices` / `indices` stay empty
     std::shared_ptr<rostrum_clay::Surface> clay;
     // The engine has them (renderPass.cpp), which holds them on the card, packed: they are not held here too.
@@ -367,12 +368,12 @@ struct RtMeshData {
     std::vector<uint32_t> faceOfTri;
     GfMatrix4d xform{1.0};
     std::vector<GfMatrix4d> instances;
+    std::vector<uint32_t> tints;  // the colour each instance is given (HdRostrumRTInstancer::InstanceTints), or empty
     SdfPathVector places;  // the scene prim each instance is (HdRostrumRTInstancer::InstancePlaces), or empty
-    // Luna M5 Slice E: the prim's transform at shutter open / close (the delegate's first / last transform sample)
-    // when they differ; in-engine motion blur (rt_set_mesh_motion_transforms) slices between them.
-    bool hasMotion = false;
-    GfMatrix4d xformT0{1.0};
-    GfMatrix4d xformT1{1.0};
+    // The Hydra prim, and whether it or its copies are elsewhere at another time of the shot (-1: not asked since it was
+    // placed): a render with its shutter open places it for each time of the shutter (places.h).
+    SdfPath prim;
+    int8_t travels = -1;
     // LUNA-NEXT rank 6: the prim's points at shutter open / close (the delegate's first / last `points` sample) when
     // they differ, else empty: deformation blur (renderPass SyncMeshDeform -> rt_set_mesh_deform_motion, per uploaded
     // vertex through vertexPoint), alongside per-uploaded-vertex normals at shutter open / close (authored or computed
@@ -399,15 +400,15 @@ struct RtMeshData {
     bool isHoldout = false;
     int32_t hydraPrimId = -1;
     uint8_t rayMask = RT_RAY_ALL;  // 8-bit TLAS instance mask (RT_RAY_* in rostrum_rt_ffi.h)
-    // M3 §4 light & shadow linking (Cycles' model; core/src/cycles_lights.cpp publishes the sets on the prim):
+    // M3 §4 light & shadow linking (Cycles' model; core/src/light_filter.cpp publishes the sets on the prim):
     // lightMask = the lights that may light it: rostrumLightSet = receiver set 1..63 -> 1 << set; absent / 0 /
-    // out of range = ~0 (unlinked: every light). A light lights it when (light's rostrumLightSets & lightMask) != 0;
-    // an unlinked light carries every bit.
-    uint64_t lightMask = ~0ULL;
+    // out of range = 0 (the unlinked lights alone). A linked light lights it when (light's rostrumLightSets & lightMask)
+    // != 0; an unlinked light lights everything.
+    uint64_t lightMask = 0;
     // shadowLightMask = the shadow-linked lights it blocks: rostrumShadowBlocker = blocker set 1..63 -> 1 << set;
-    // absent / 0 / out of range = ~0 (blocks every light's shadow rays). A light's shadow ray is blocked by it when
-    // (light's rostrumShadowMembership & shadowLightMask) != 0.
-    uint64_t shadowLightMask = ~0ULL;
+    // absent / 0 / out of range = 0 (blocks the other lights' alone). A shadow-linked light's shadow ray is blocked by it
+    // when (light's rostrumShadowMembership & shadowLightMask) != 0.
+    uint64_t shadowLightMask = 0;
     uint32_t geomVersion = 0;
     uint32_t xformVersion = 0;
     // Catmull-Clark meshes that can be diced (mesh.cpp CanDice) only (M5-B §3): the control cage, and the last camera dicing of it (a cache, filled by
@@ -415,32 +416,20 @@ struct RtMeshData {
     // triangulation: the fallback when no camera is given.
     RtSubdivCage subdivCage;
     mutable RtSubdivDiced subdivDiced;
-    // Curves only (M5-B §4): the analytic segments of every strand, for the procedural curve BLAS (curves.slang).
-    // `vertices` / `indices` above are empty then: the engine draws and traces the segments, and makes tubes of them
-    // itself when it must (curves.rs). None for meshes. Gone once the engine has them (renderPass.cpp), which holds them
-    // on the card, packed: a groom of a million strands is half a gigabyte of them. `strands` says what they were;
-    // an engine that hasn't got them has the prim synced again (HdRostrumRTRenderPass::_Sync).
-    mutable std::shared_ptr<RtCurveSegments const> curveSegments;
-    // The same strands in the engine's own rows (rt_pack_curves), where they were made while the project opened; gone with them
+    // Curves only (M5-B §4): the strands as the engine keeps them (rt_pack_curves), for the procedural curve BLAS
+    // (curves.slang). `vertices` / `indices` above are empty then: the engine draws and traces the strands, and makes tubes
+    // of them itself when it must (curves.rs). None for meshes. Gone once the engine has them (renderPass.cpp), which holds
+    // them on the card. `strands` says what they were; an engine that hasn't got them has the prim synced again
+    // (HdRostrumRTRenderPass::_Sync).
     mutable std::shared_ptr<void const> packedStrands;
     RtStrands strands;
     // The geomVersion since which only the strands' points changed (0: none since the last full Sync): an engine that
-    // holds that version, or a later one, is sent `curveSegments` alone.
+    // holds that version, or a later one, is sent `packedStrands` alone.
     uint32_t strandsBase = 0;
     bool IsCurves() const { return strands.count > 0; }
 
     std::vector<GfMatrix4d> Matrices() const {
         return instances.empty() ? std::vector<GfMatrix4d>{xform} : instances;
-    }
-    // Slice E: every instance's matrix with the prim transform `xf` in place of `xform`. mesh.cpp stores instance
-    // i = xform * M_i (that GfMatrix4d product), so with xf it is xf * M_i = (xf * xform^-1) * instance i.
-    std::vector<GfMatrix4d> MatricesWith(GfMatrix4d const &xf) const {
-        if (instances.empty()) return {xf};
-        GfMatrix4d const rel = xf * xform.GetInverse();
-        std::vector<GfMatrix4d> out;
-        out.reserve(instances.size());
-        for (GfMatrix4d const &m : instances) out.push_back(rel * m);
-        return out;
     }
 };
 
@@ -459,8 +448,31 @@ struct SvmTexRef {
     bool isUdim = false;
 };
 
+// The i-th surface of a material mixed of several (Mix / Add Shader), a material of its own in RtScene::materials
+inline SdfPath RtLayerPath(SdfPath const &material, size_t i)
+{
+    return material.AppendChild(TfToken("rostrumLayer" + std::to_string(i)));
+}
+
+// The attribute a program reads an island's random number from (RtMaterialData::readsIslands)
+constexpr char const *kIslandPrimvar = "rostrumIsland";
+
 struct RtMaterialData {
     uint32_t version = 0;  // RtScene::materialsVersion when it last changed
+    // A surface mixed of several: how many there are; svmNodes then only shares it out (SVM_LAYER, op[3] = which), and
+    // what is below stands for all of them where no program runs. `layer`: which of its material's it is (-1: whole).
+    uint32_t layers = 0;
+    int layer = -1;
+    // No surface of its own: light goes through it times baseColor and its emission joins, or is taken away (Blender's
+    // Transparent BSDF, with an Emission added)
+    bool film = false;
+    bool filmTakes = false;
+    // Its program says what light goes through it (a pattern in Alpha, a mask over a Transparent BSDF): a shadow ray runs it
+    bool cut = false;
+    std::string lightGroup;            // the light group its glow is in ("" = none)
+    // The passes its AOV output blocks write (SVM_WRITE_PASS, op[3] = which) and the first node only they need
+    std::vector<std::string> passes;
+    uint32_t passesFrom = 0;
     GfVec3f baseColor{0.6f, 0.6f, 0.6f};
     float opacity = 1.0f;
     float roughness = 0.5f;
@@ -495,6 +507,10 @@ struct RtMaterialData {
     // True when base colour is explicitly driven by a texture, procedural pattern, SVM slot 0 wire, or hair
     // melanin / absorption parametrization (so strand / point colours only stand in for unwired materials).
     bool baseColorWired = false;
+    // The colour a copy is given lies over its base colour (the core's CopyTint: rt_set_mesh_tints)
+    bool copyTint = false;
+    // It reads Geometry's Random per Island: the mesh is sent with its islands' numbers (renderPass.cpp IslandOfTris, IslandOfClay)
+    bool readsIslands = false;
     float thinFilmThickness = 0.0f;  // nm (0 = disabled)
     float thinFilmIor = 1.33f;
     float dispersionScale = 0.0f;    // [0, 1] Cycles Principled v2 transmission_dispersion_scale
@@ -537,20 +553,29 @@ struct RtMaterialData {
     float displacementScale = 0.0f;
     float displacementMid = 0.5f;
     std::string displacementTex;
-    uint8_t displacementProcKind = 0; // 0=none, 1=noise, 2=voronoi, 3=wave, 4=checker
-    float displacementProcScale = 4.0f;
-    float displacementProcDetail = 4.0f;
-    float displacementProcRoughness = 0.5f;
-    // Blender's Vector Displacement: `displacementTex`'s R G B, or `displacementVector` where no picture is wired, less
-    // Midlevel and times Scale, is the point's own move
+    // What is wired to it when that is more than a picture by itself (`displacementTex` is then empty): the graph's program,
+    // whose last value is the height or the vector (svm_cpu.h works it out at every point)
+    struct DisplacementGraph {
+        std::vector<RtSvmNode> nodes;
+        std::vector<float> data;
+        std::vector<SvmTexRef> pictures;
+    } displacementGraph;
+    // Blender's Vector Displacement: `displacementTex`'s R G B, or the graph's, or `displacementVector` where nothing is
+    // wired, less Midlevel and times Scale, is the point's own move
     enum class Move : uint8_t { AlongNormal, Tangent, Object, World } displacementMove = Move::AlongNormal;
     GfVec3f displacementVector{0.0f, 0.0f, 0.0f};
     bool displacementSrgb = false;  // its picture's 8 and 16 bit values are sRGB
+    // Light may go through it: its triangles are asked, one by one, what they let through
+    bool LetsThrough() const
+    {
+        return cut || film || alphaThreshold > 0.0f || opacity < 0.999f || !opacityTex.empty() || transmission > 0.01f;
+    }
+
     // A true displacement (not a bump), with something to move by
     bool Displaces() const
     {
         if (displacementMethod < 2 || std::abs(displacementScale) <= 1e-6f) return false;
-        return !displacementTex.empty() || displacementProcKind != 0 || displacementMove != Move::AlongNormal;
+        return !displacementTex.empty() || !displacementGraph.nodes.empty() || displacementMove != Move::AlongNormal;
     }
 
     // Wave 8 (ATELIER #7): the material's volume terminal (cycles_principled_volume / cycles_volume_scatter /
@@ -574,7 +599,10 @@ struct RtLightData {
     float width = 1.0f;
     float height = 1.0f;
     float radius = 0.5f;
+    GfVec3f own{1.0f, 1.0f, 0.5f};  // width, height and radius before its transform's scale
+    bool travels = false;           // it is elsewhere at another time of the shot (places.h)
     float angleDeg = 0.53f;
+    float limb = 0.0f;  // a sun's disc: how much darker its rim is
     float coneAngleDeg = 180.0f;
     float coneSoftness = 0.0f;
     float spreadDeg = 90.0f;
@@ -588,8 +616,20 @@ struct RtLightData {
     // says otherwise (visibleGlossy / rostrum:visibleGlossy), so a panel hidden from the camera is no card in a puddle
     bool seenInGlossy = true;
     std::string domeFile;
+    std::string backdropFile;     // a dome's: seen behind the scene in place of domeFile, which still lights
+    float backdropGain = 1.0f;
     std::string lightGroup;
 };
+
+// A light where `xf` puts it, as large as that makes it.
+inline void RtPlaceLight(RtLightData &l, GfMatrix4d const &xf)
+{
+    l.xform = xf;
+    double const sx = xf.GetRow3(0).GetLength(), sy = xf.GetRow3(1).GetLength(), sz = xf.GetRow3(2).GetLength();
+    l.width = float(l.own[0] * sx);
+    l.height = float(l.own[1] * sy);
+    l.radius = float(l.own[2] * std::max({sx, sy, sz}));
+}
 
 // Strands the engine lays on their skin itself (rt_set_mesh_ride's arguments; delegate.cpp rostrum:rt:ride). On a mesh it
 // bends itself (`surface`, in RtScene::rigs) they go with its pose (rt_set_mesh_ride_on), and there are no turns.

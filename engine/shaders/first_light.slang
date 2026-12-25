@@ -113,15 +113,16 @@ bool flPasses(uint instIdx, uint prim, float2 bary, bool shadow) {
     return alpha < (m.sheenParams.z > 0.0 ? m.sheenParams.z : 0.5);
 }
 
-FlHit flTrace(float3 origin, float3 dir, float tMax, bool shadow) {
+FlHit flTrace(float3 origin, float3 dir, float tMax, bool shadow, uint seenBy) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
     ray.TMin = 0.0;
     ray.TMax = tMax;
+    uint strandSeg = 0u;
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(gScene, shadow ? uint(RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) : uint(RAY_FLAG_NONE),
-                     shadow ? 0x02u : 0x01u, ray);
+                     shadow ? RAY_SHADOW : seenBy, ray);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             if (!flPasses(q.CandidateInstanceID(), CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), shadow)) {
@@ -131,9 +132,18 @@ FlHit flTrace(float3 origin, float3 dir, float tMax, bool shadow) {
 #if FL_STRANDS
         else if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
             uint strands = instCurveBase(gInstances[q.CandidateInstanceID()]);
-            float t = flStrandHit(cvLoad(gCvSegments, strands, q.CandidatePrimitiveIndex()), q.CandidateObjectRayOrigin(), q.CandidateObjectRayDirection());
+            CvBox box = cvBoxOf(gCvSegments, strands, q.CandidatePrimitiveIndex());
             float top = q.CommittedStatus() != COMMITTED_NOTHING ? q.CommittedRayT() : tMax;
-            if (t > 0.0 && t < top) q.CommitProceduralPrimitiveHit(t);
+            bool closer = false;
+            for (uint k = 0u; k < box.count; ++k) {
+                float t = flStrandHit(cvBoxSegment(gCvSegments, strands, box, k), q.CandidateObjectRayOrigin(), q.CandidateObjectRayDirection());
+                if (t > 0.0 && t < top) {
+                    top = t;
+                    strandSeg = cvBoxFirst(box) + k;
+                    closer = true;
+                }
+            }
+            if (closer) q.CommitProceduralPrimitiveHit(top);
         }
 #endif
     }
@@ -144,6 +154,7 @@ FlHit flTrace(float3 origin, float3 dir, float tMax, bool shadow) {
         h.prim = COMMITTED_PRIM(q);
         h.t = q.CommittedRayT();
         if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) h.bary = q.CommittedTriangleBarycentrics();
+        else h.prim = strandSeg;
     }
     return h;
 }
@@ -318,7 +329,9 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
         bool middle = gPush.done + s == 0u;  // the first sample is the pixel's centre: its depth is the picture's
         float3 o, d;
         flCamera(px, middle ? float2(0.5, 0.5) : rand02(rng), o, d);
-        float tMax = cameraClipTMax(d);
+        float tNear;
+        float tMax = cameraClip(o, d, tNear) - tNear;
+        o += d * tNear;
         float3 through = float3(1.0);
         float3 waiting = float3(0.0);   // light that counts if the shadow ray meets nothing
         float3 nextO = o, nextD = d, nextThrough = float3(0.0);
@@ -327,13 +340,13 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
         if (middle) gOutDepth[px] = 1.0;
 
         for (uint k = 0u; k < FL_STEPS; ++k) {
-            FlHit h = flTrace(o, d, tMax, shadow);
+            FlHit h = flTrace(o, d, tMax, shadow, first ? RAY_CAMERA : (RAY_DIFFUSE | RAY_GLOSSY | RAY_TRANSMISSION));
             if (shadow) {
                 if (!h.hit) lit += bounces > 1u ? min(waiting, float3(most)) : waiting;
             } else if (!h.hit) {
                 if (first) {
                     if (domeSeen) {
-                        glow += evalDome(d);
+                        glow += seenSky(d);
                         covered += 1.0;
                     }
                 } else if (sky && domeLights) {
@@ -369,7 +382,7 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
                     ng = dot(ng, ng) > 1e-8 ? normalize(ng) : v;
                     f.n = ng;
                     float2 run = cvStrandRange(seg.flags);
-                    uv = float2(0.5, lerp(run.x, run.y, u));
+                    uv = strandRootUv(h.inst, cvSegStrand(seg), float2(0.5, lerp(run.x, run.y, u)));
                     tone = lerp(unpackVertexColor(seg.color0), unpackVertexColor(seg.color1), u);
                 } else
 #endif
@@ -418,6 +431,10 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
                 } else if (instHasPrimColor(inst) && ids[0] == TEX_NONE && (m.texIds2.z & 16u) == 0u) {
                     base = tone.rgb;
                 }
+                if (inst.materialIndex == 0u || (m.texIds2.z & MAT2_COPY_TINT) != 0u) {
+                    float4 given = copyTint(inst);  // the colour this copy is given
+                    base = lerp(base, given.rgb, given.a);
+                }
                 base = saturate(base);
                 f.rough = clamp(ids[1] != TEX_NONE ? seen[1].r : m.roughMetalIorSpec.x, 0.045, 1.0);
                 float metal = saturate(ids[2] != TEX_NONE ? seen[2].r : m.roughMetalIorSpec.y);
@@ -436,7 +453,7 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
                 f.f0 = lerp(float3(saturate(r0 * r0 * 2.0 * m.roughMetalIorSpec.w)), base, metal);
                 f.diffuse = base * (1.0 - metal);
 
-                float3 glows = max(ids[4] != TEX_NONE ? seen[4].rgb : m.emissionStrength.rgb, float3(0.0))
+                float3 glows = max((ids[4] != TEX_NONE ? seen[4].rgb : float3(1.0)) * m.emissionStrength.rgb, float3(0.0))
                     * m.emissionStrength.w;
                 if (first) {
                     glow += glows;

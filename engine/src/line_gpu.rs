@@ -212,8 +212,7 @@ impl LineGpu {
 
     /// Points the pass at `color` (RGBA32F), `depth` (R32F) and `pick` (RGBA32UI), storage images of `w` x `h`, and
     /// makes the scratch where there is none as large (a gesture's smaller picture works in the whole one's: made again at
-    /// its start and its end, each waited for the card). Rewrites the set only when they change; the caller has no frame using it in
-    /// flight then (raster.rs: after the renderer's wait_async).
+    /// its start and its end, each waited for the card). Rewrites the set only when they change, once no frame uses it.
     pub fn bind(
         &mut self,
         ctx: &VkContext,
@@ -227,6 +226,11 @@ impl LineGpu {
             .edge
             .as_ref()
             .map_or(true, |e| e.width < w || e.height < h);
+        let views = [color, depth, pick];
+        if !resized && self.bound == Some(views) {
+            return Ok(());
+        }
+        ctx.wait_in_flight()?;
         if resized {
             if let Some(old) = self.edge.take() {
                 old.destroy(ctx);
@@ -244,10 +248,6 @@ impl LineGpu {
             })?;
             self.edge = Some(edge);
             self.bound = None;
-        }
-        let views = [color, depth, pick];
-        if self.bound == Some(views) {
-            return Ok(());
         }
         let edge_view = self.edge.as_ref().unwrap().view;
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = [color, depth, pick, edge_view]

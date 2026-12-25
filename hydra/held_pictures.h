@@ -25,15 +25,17 @@ struct Box {
 struct Picture {
     static constexpr uint32_t kTile = 128;  // what a change is told in (the brush engine's own tiles)
 
-    Picture(uint32_t w_, uint32_t h_)
-        : w(w_), h(h_), across((w_ + kTile - 1) / kTile), rgba(size_t(w_) * h_ * 4, 0),
+    Picture(uint32_t w_, uint32_t h_, uint32_t texel_)
+        : w(w_), h(h_), texel(texel_), across((w_ + kTile - 1) / kTile), px(size_t(w_) * h_ * texel_, 0),
           tiles(size_t(across) * ((h_ + kTile - 1) / kTile), 1)
     {
     }
 
-    uint32_t const w, h, across;
-    std::mutex m;               // held to read or write anything below
-    std::vector<uint8_t> rgba;  // the bottom row first, as a texture's v goes
+    uint32_t const w, h;
+    uint32_t const texel;  // bytes: 4 (RGBA8) or 2 (one 16-bit number)
+    uint32_t const across;
+    std::mutex m;             // held to read or write anything below
+    std::vector<uint8_t> px;  // the bottom row first, as a texture's v goes
     uint64_t version = 1;
     std::vector<uint64_t> tiles;  // the version each tile last changed at
 
@@ -47,11 +49,11 @@ struct Picture {
         bool any = false;
         for (uint32_t y = y0; y < y1; ++y) {
             uint32_t const row = h - 1 - y;
-            uint8_t const *from = src + size_t(y - y0) * (x1 - x0) * 4;
+            uint8_t const *from = src + size_t(y - y0) * (x1 - x0) * texel;
             for (uint32_t x = x0; x < x1;) {
                 uint32_t const end = std::min(x1, (x / kTile + 1) * kTile);
-                uint8_t *to = rgba.data() + (size_t(row) * w + x) * 4;
-                size_t const bytes = size_t(end - x) * 4;
+                uint8_t *to = px.data() + (size_t(row) * w + x) * texel;
+                size_t const bytes = size_t(end - x) * texel;
                 if (std::memcmp(to, from, bytes) != 0) {
                     std::memcpy(to, from, bytes);
                     tiles[size_t(row / kTile) * across + x / kTile] = next;
@@ -98,12 +100,12 @@ public:
         return it == _all.end() ? nullptr : it->second;
     }
 
-    // The picture at `path`, made (all zero) when there is none of this size.
-    std::shared_ptr<Picture> Make(std::string const &path, uint32_t w, uint32_t h)
+    // The picture at `path`, made (all zero) when there is none of this size and these texels.
+    std::shared_ptr<Picture> Make(std::string const &path, uint32_t w, uint32_t h, uint32_t texel)
     {
         std::lock_guard<std::mutex> const lock(_m);
         std::shared_ptr<Picture> &p = _all[Name(path)];
-        if (!p || p->w != w || p->h != h) p = std::make_shared<Picture>(w, h);
+        if (!p || p->w != w || p->h != h || p->texel != texel) p = std::make_shared<Picture>(w, h, texel);
         _any.store(true, std::memory_order_release);
         return p;
     }

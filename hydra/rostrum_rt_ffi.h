@@ -61,7 +61,7 @@ struct RtGpuMaterial {
     float spec_tint_sss_g[4];  // rgb = specular tint (1 = none), w = subsurface anisotropy g [-0.9, 0.9] (0 default)
     float sigma_a[4];          // rgb = Beer-Lambert sigma_a per scene unit inside a solid dielectric (0 = off), w = 0
     float coat_bump[4];        // x = coat normal strength, y = coat bump distance, z = 1 inverted, w = diffuse roughness [0, 1]
-    uint32_t tex_ids2[4];      // x = specular tint tex, y = coat normal tex, z = RT_MAT2_* flags, w = fused bump reg + 1
+    uint32_t tex_ids2[4];      // x = specular tint tex, y = coat normal tex, z = RT_MAT2_* flags, bits 8..19 the glow's light group, w = fused bump reg + 1
     uint32_t udim_tables[4];   // UDIM tile tables (svm data float4 offset + 1, 0 = none): x opacity, y spec tint, z coat normal, w base colour
     float coat_extra[4];       // OpenPBR: x = coat_darkening [0, 1] (1 = full, the default), y = coat_roughness_anisotropy,
                                // z = translucency [0, 1] (Translucent BSDF's share of the diffuse lobe), w = its colour
@@ -73,6 +73,7 @@ static constexpr uint32_t RT_MAT2_FULL_INDIRECT_DETAIL = 1u;
 static constexpr uint32_t RT_MAT2_COAT_NORMAL_MAP = 2u;   // coat normal kind (bits 1..2): tangent-space normal map
 static constexpr uint32_t RT_MAT2_COAT_BUMP_HEIGHT = 4u;  // coat normal kind: height bump
 static constexpr uint32_t RT_MAT2_BASE_COLOR_WIRED = 16u; // base colour explicitly driven (texture/proc/SVM/melanin)
+static constexpr uint32_t RT_MAT2_COPY_TINT = 32u;        // a copy's own colour lies over the base colour (rt_set_mesh_tints)
 
 struct RtGpuVolume {
     float bbox_min_dens[4];
@@ -80,7 +81,8 @@ struct RtGpuVolume {
     float color_aniso[4];
     float emit_color_str[4];
     uint32_t dims_offset[4];
-    float heat[4];  // kK one unit of the light's grid is (1: kK, or no temperature), kK^4 a full flame adds (0: none), 0, 0
+    float heat[4];  // kK one unit of the light's grid is (1: kK, or no temperature), kK^4 a full flame adds (0: none), its
+                    // receiver set (light linking, 1..63; 0: named by no linked light), 0
 };
 static_assert(sizeof(RtGpuVolume) == 96, "RtGpuVolume must match the engine's GpuVolume");
 
@@ -108,11 +110,11 @@ struct RtGpuLight {
     uint32_t link[4];       // [0..1] light-link mask lo / hi (0 = lights every item), [2..3] shadow-link mask (0 = all block)
     uint32_t tex_ies[4];    // [0] texture (RT_TEX_NONE), [1] engine-owned (0), [2] IES profile texture, [3] RT_LIGHTF_*
     float ies_params[4];    // [0] IES multiplier (1 / mean when normalised, else 1), [1] IES angle scale, [2] colour
-                            // temperature in K (0 = none; the spectral kernels emit Planck's law), [3] 0
+                            // temperature in K (0 = none; the spectral kernels emit Planck's law), [3] a sun's limb darkening
 };
 static_assert(sizeof(RtGpuLight) == 144, "RtGpuLight must match the engine's GpuLight");
 static constexpr uint32_t RT_LIGHTF_GOBO = 1u;  // tex_ies[0] is a gobo projected through a spot's cone
-static constexpr uint32_t RT_LIGHTF_HIDE_CAMERA = 2u;  // shape not seen by camera rays (visibleInPrimaryRay false)
+static constexpr uint32_t RT_LIGHTF_HIDE_CAMERA = 2u;  // shape not seen by camera rays (visibleInPrimaryRay false; a sun: unless true)
 static constexpr uint32_t RT_LIGHTF_HIDE_GLOSSY = 4u;  // shape not seen in glossy / mirror reflections (no card)
 
 // One light portal (12 floats): centre, unit +X / +Y axes, width / height along them. The interior is the side the
@@ -230,9 +232,13 @@ enum RtClayOpKind : uint32_t {
     RT_CLAY_WRITE = 2,    // `bytes` of the data from `data` on, into `id` at `at` (words)
     RT_CLAY_READ = 3,     // parts of `id`, as the lines before leave them, for the host: the data's `bytes` from `data` on list
                           // them, two uint32 each (offset, length: words); `groups`: the ticket, one the process has once
-    RT_CLAY_DAB = 4,      // the kernels core/shaders/sculpt/brick_*.comp: `groups` workgroups over `bind`, push constants
+    RT_CLAY_DAB = 4,      // the kernels core/shaders/sculpt/*.comp: `groups` workgroups over `bind`, push constants
     RT_CLAY_COMMIT = 5,   // `bytes` of the data from `data` on
     RT_CLAY_EXTRACT = 6,
+    RT_CLAY_LEVEL = 7,
+    RT_CLAY_PLANE = 8,
+    RT_CLAY_PLANE_SUM = 9,
+    RT_CLAY_RISE = 10,
 };
 static constexpr uint32_t RT_CLAY_BINDINGS = 9u;
 struct RtClayOp {
@@ -264,6 +270,9 @@ int32_t rt_clay_run(
     uint64_t data_bytes,
     const RtClayDraw* draw
 );
+// The next lines run now, not ahead of the next frame: what they read back is waited for. What is drawn comes with the next
+// rt_clay_run. From the thread that draws. 1 = they run; 0 = they can't, and what they were to read is lost
+int32_t rt_clay_run_now(RtRenderer* ptr, uint64_t mesh_id, const RtClayOp* ops, uint32_t op_count, const uint8_t* data, uint64_t data_bytes);
 // 1 = the last stroke couldn't be shown whole (known a frame or two after it ran). `used`: the vertices and triangles its
 // bricks have (0, 0 till a picture of them is done); more than the range's: some weren't drawn, and it is to grow
 int32_t rt_clay_refused(RtRenderer* ptr, uint64_t mesh_id, uint32_t used[2]);
@@ -287,29 +296,27 @@ int32_t rt_clay_move(
     uint32_t trun_count
 );
 // What an RT_CLAY_READ line asked for: `bytes`, all its parts one after another. From any thread, whatever the engine does.
-// 1 = put in `out`; 0 = not yet, after `wait_ms` (its line runs ahead of the next frame drawn, a pick's too); -1 = never: the
+// 1 = put in `out`; 0 = not yet, after `wait_ms` (its line runs ahead of the next frame drawn, a pick's too, or by rt_clay_run_now); -1 = never: the
 // stroke was refused or over before the line ran, or the card was lost. The ticket is used up by 1 and by -1. A null `out`:
 // nobody asks for it any more. It holds past the stroke's end and the engine's
 int32_t rt_clay_read(uint32_t ticket, uint8_t* out, uint64_t bytes, uint32_t wait_ms);
+// Sculpt was left: what the card kept for the next stroke is let go, nothing waited for. 1: some is still read, the next
+// picture lets go of it. From the thread that draws
+int32_t rt_clay_rest(RtRenderer* ptr);
 // These lines are handed to no engine: what they were to read back is lost
 void rt_clay_lose(const RtClayOp* ops, uint32_t op_count);
-// Luna M5 Slice E: each instance's shutter-open (t0) / shutter-close (t1) transform, 16 column-major floats per
-// instance each; count = the mesh's instance count (0 / null clears). 1 = taken, 0 = no such mesh / wrong count.
-int32_t rt_set_mesh_motion_transforms(
-    RtRenderer* ptr,
-    uint64_t mesh_id,
-    const float* t0_col_major_f32,
-    const float* t1_col_major_f32,
-    uint32_t count
-);
-// Luna M5 Slice E: time slices per final render, 1..64 (1 = off, the default): samples split over that many
-// shutter times when a mesh's motion pair moves.
-void rt_set_motion_slices(RtRenderer* ptr, uint32_t slices);
+// The next picture is one time t (0..1) of an open shutter: the meshes that change shape (rt_set_mesh_deform_motion) are
+// drawn as they are then, and what its watch is told is the share `share` of the render from `from` on. The host places
+// everything else for that time. t < 0: no longer (0, 1: the whole render); the meshes lie as they were sent.
+void rt_set_slice(RtRenderer* ptr, float t, float from, float share);
 // LUNA-NEXT rank 6: the whole render's samples per pixel while the host renders it as accumulated slices (0 = none):
 // each slice chooses light split and path guiding as that render; the slices share one guide table.
 void rt_set_render_samples(RtRenderer* ptr, uint32_t spp);
+// The next path-traced picture read back is the last of its render (1): what it was traced with goes before it is denoised,
+// and the denoiser after it. 0: another follows at once, or it is the live view's.
+void rt_set_render_ends(RtRenderer* ptr, int32_t ends);
 // LUNA-NEXT rank 6: deformation blur. A mesh's vertex positions (and optional normals when non-null) (xyz, object
-// space, rt_set_mesh order, `count` = its vertex count) at shutter open and close; each motion slice lerps them (and
+// space, rt_set_mesh order, `count` = its vertex count) at shutter open and close; a picture at a time between (rt_set_slice) lerps them (and
 // normalises normals when given, else keeps current normals) and refits its BLAS. null / 0 clears.
 int32_t rt_set_mesh_deform_motion(
     RtRenderer* ptr,
@@ -355,15 +362,17 @@ int32_t rt_set_mesh_primvars(
 // count (rt_set_mesh order); null / 0 clears (a mesh without one costs no memory). Call after each rt_set_mesh.
 // 1 = taken.
 int32_t rt_set_mesh_uv1(RtRenderer* ptr, uint64_t mesh_id, const float* uv1, uint32_t count);
-// LUNA-NEXT rank 5: a hair mesh's strands as analytic segments (scene.h RtCurveSegment, 80 bytes each), after its
-// rt_set_mesh (which clears them, but with RT_MESH_KEEP_CURVES, and may then have 0 vertices and indices); the path
-// tracer traces them, the raster view draws them as ribbons. null / 0 clears. Also without a new rt_set_mesh, for strands
-// that only moved: the mesh's primvars, links and material stay. `segments` are read in this call alone.
-int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* segments, uint32_t count);
-// The same in two steps: the rows the engine keeps of `segments`, made on any thread and with no engine there yet, and those
-// given to a mesh, once or more. rt_drop_curves lets them go (what a mesh was given stays). Null: no segments.
-void* rt_pack_curves(const void* segments, uint32_t count);
-int32_t rt_set_mesh_packed_curves(RtRenderer* ptr, uint64_t mesh_id, const void* packed);
+// LUNA-NEXT rank 5: a hair mesh's strands, packed as the engine keeps them out of analytic segments (scene.h
+// RtCurveSegment, 80 bytes each). `cut` gives part `part` (0 .. parts - 1) of them: where they are and, returned, how many;
+// whole strands, numbered from the part's first, which stay there until the same thread asks for another part. Several
+// threads ask at once, each for a part at a time: a coat's segments are never there together. It must not throw. On any
+// thread, and with no engine there yet. Null: no segments. rt_drop_curves lets the strands go (what a mesh was given stays).
+typedef uint32_t (*RtCutCurves)(void* from, uint32_t part, const void** segments);
+void* rt_pack_curves(void* from, uint32_t parts, RtCutCurves cut);
+// Gives them to a mesh, once or more: after its rt_set_mesh (which clears them, but with RT_MESH_KEEP_CURVES, and may then
+// have 0 vertices and indices); the path tracer traces them, the raster view draws them as ribbons. Also without a new
+// rt_set_mesh, for strands that only moved: the mesh's primvars, links and material stay. 1 = taken.
+int32_t rt_set_mesh_curves(RtRenderer* ptr, uint64_t mesh_id, const void* packed);
 void rt_drop_curves(void* packed);
 // Hair on skin that moves: the strands of `mesh_id`, sent at rest (rt_set_mesh_curves), laid on their skin as it is now on
 // the card. `of` / `by`: each strand's three skin points and their weights; `rest`: each skin point at rest (3 floats);
@@ -454,9 +463,13 @@ void rt_remove_mesh(RtRenderer* ptr, uint64_t mesh_id);
 // material's): no mesh, tree or place is made again. An id the engine doesn't have is passed over. rt_set_mesh, _blank and
 // _look bring the mesh's own colour again.
 void rt_set_mesh_colors(RtRenderer* ptr, uint64_t const* mesh_ids, float const* rgba, uint32_t count);
-// Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; ~0 = unlinked).
-// rt_set_mesh resets both to ~0; call after each rt_set_mesh. 1 = taken.
+// Luna v3 M3 light / shadow linking of a mesh already set (RtMeshData::lightMask / shadowLightMask; 0 = unlinked).
+// rt_set_mesh resets both to 0; call after each rt_set_mesh. 1 = taken.
 int32_t rt_set_mesh_links(RtRenderer* ptr, uint64_t mesh_id, uint64_t light_mask, uint64_t shadow_mask);
+// The colour each copy of a mesh already set is given, in its transforms' order (instancer.cpp PackTint; 0: none), over the
+// base colour of a material with RT_MAT2_COPY_TINT and what an Object Info node gives. `count` 0: none has one.
+// rt_set_mesh starts every mesh without. 1 = taken.
+int32_t rt_set_mesh_tints(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* tints, uint32_t count);
 // A light's emission / gobo image (linear RGBA float): uploaded like rt_add_texture_rgbaf, and the engine keeps a
 // luminance copy (at most 256 px a side) to importance-sample textured rect / disk lights (Vose alias table, as the
 // dome). Returns the bindless index for RtGpuLight::tex_ies[0], or RT_TEX_NONE.
@@ -541,9 +554,18 @@ void rt_set_cinema_post(
     float vignette,
     float grain
 );
-void rt_set_bounce_limits(RtRenderer* ptr, uint32_t diffuse_bounces, uint32_t glossy_bounces);
-void rt_set_volume_bounces(RtRenderer* ptr, int32_t volume_bounces);
+// How often a path may scatter by kind (each < 0 = the engine's own); the total goes with the frame. `see_through`:
+// see-through layers a ray passes, which are no bounce.
+void rt_set_bounce_limits(RtRenderer* ptr, int32_t diffuse, int32_t glossy, int32_t transmission, int32_t see_through,
+                          int32_t volume);
 float rt_get_progress(const RtRenderer* ptr);
+// Told how far a render is (0..1), on its own thread, some times a second; an answer other than 0 ends the render there
+// (rt_render_frame answers 0). Null: nobody.
+typedef struct RtWatch {
+    int32_t (*tell)(void* user, float done);
+    void* user;
+} RtWatch;
+void rt_set_watch(RtRenderer* ptr, RtWatch const* watch);
 // Bytes of VRAM the renderer may still allocate now (the smallest of its GPUs; 0 = unknown): budgets per-mesh sizes
 // such as adaptive dicing's triangle cap.
 uint64_t rt_vram_free_headroom(const RtRenderer* ptr);
@@ -558,13 +580,17 @@ uint32_t rt_release_textures(RtRenderer* ptr, const uint32_t* ids, uint32_t coun
 // marks a tangent-space normal map (linear, renormalised mips). Returns the bindless index or RT_TEX_NONE.
 static constexpr int32_t RT_TEX_SRGB = 1;
 static constexpr int32_t RT_TEX_NORMAL_MAP = 2;
+// Of a float picture that is one 16-bit number a texel (a height): kept as those 16 bits (R16, read in all three colours),
+// never block-compressed. Not part of a file's stamp: rt_add_texture_cached finds such a picture without it.
+static constexpr int32_t RT_TEX_GREY16 = 4;
 uint32_t rt_add_texture_rgba8(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* rgba, int32_t srgb);
-// A picture that is painted on (held_pictures.h): RGBA8 with its mips, whole on the card whatever its size, never
-// compressed, streamed or kept on disk, so that a part of it can be written. rt_update_texture writes the boxes
-// ({x, y, w, h} each, apart from each other, in `rgba`, the whole picture's texels) and the mips under them ahead of the
-// next frame, waiting for nothing: 1, or 0 when `id` isn't such a texture of that size.
-uint32_t rt_add_texture_plain(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* rgba, int32_t srgb);
-int32_t rt_update_texture(RtRenderer* ptr, uint32_t id, uint32_t width, uint32_t height, const uint8_t* rgba,
+// A picture that is painted on (held_pictures.h): RGBA8 (or one 16-bit number a texel: RT_TEX_GREY16) with its mips, whole
+// on the card whatever its size, never compressed, streamed or kept on disk, so that a part of it can be written.
+// rt_update_texture writes the boxes ({x, y, w, h} each, apart from each other, in `px`, the whole picture's texels of
+// `texel` bytes: 4, or 2) and the mips under them ahead of the next frame, waiting for nothing: 1, or 0 when `id` isn't such
+// a texture of that size.
+uint32_t rt_add_texture_plain(RtRenderer* ptr, uint32_t width, uint32_t height, const uint8_t* px, int32_t flags);
+int32_t rt_update_texture(RtRenderer* ptr, uint32_t id, uint32_t width, uint32_t height, uint32_t texel, const uint8_t* px,
                           const uint32_t* boxes, uint32_t count);
 // High dynamic range (EXR / HDR / half / float images): 4 floats per pixel, linear. `flags` as rt_add_texture_rgba8
 // (RT_TEX_SRGB is ignored).
@@ -678,6 +704,11 @@ int32_t rt_shared_picture_copied(RtRenderer* ptr);
 int32_t rt_drop_shared_picture(RtRenderer* ptr);
 // Nobody looks at the view: what is only there to draw its next picture goes; the scene stays (RtRenderer::rest)
 int32_t rt_rest(RtRenderer* ptr);
+// 1 = the view left a look whose memory is still held (Rendered's images, denoiser, ray tracing structures, kernels and
+// DLSS network; Material's shadow maps): rt_rendered_left is to be asked by the clock, for no picture may come
+int32_t rt_holds_rendered(RtRenderer const* ptr);
+// By the clock: images and shadow maps go 5 s after the view left them, the rest after 20 s. 1 = not yet, ask again; 0 = nothing is left to let go
+int32_t rt_rendered_left(RtRenderer* ptr);
 // In the log: what the engine holds of the scene in the processor's memory, and on the card by what it is for. `at`: a word.
 void rt_say_memory(RtRenderer* ptr, const char* at);
 // The most RAM the streamed textures' finer levels may take; what is past it goes to a file, written aside.
@@ -685,9 +716,17 @@ void rt_say_memory(RtRenderer* ptr, const char* at);
 void rt_set_stream_ram(RtRenderer* ptr, uint64_t bytes);
 void rt_wait_idle(RtRenderer* ptr);
 void rt_set_idle_refine(RtRenderer* ptr, int32_t enable);
+// What a still view is traced to: samples a pixel, a path's scatters in all, its noise cleaned up or not (128, 4, 1
+// unless set). Another answer starts it over.
+void rt_set_still(RtRenderer* ptr, uint32_t samples, uint32_t bounces, int32_t denoise);
 void rt_set_render_flags(RtRenderer* ptr, int32_t cast_shadows, int32_t transparent_bg);
-void rt_set_aov_mask(RtRenderer* ptr, uint32_t mask);
+// `light_groups`: how many light groups are kept apart (a light's, a dome's and a material's number is 1 or more);
+// `material_passes`: how many passes the materials write of their own (svm.slang SVM_WRITE_PASS).
+void rt_set_aov_mask(RtRenderer* ptr, uint32_t mask, uint32_t light_groups, uint32_t material_passes);
 void rt_set_dome_light_group(RtRenderer* ptr, uint32_t lg_one_based);
+// The picture the camera sees in place of the dome's, times `gain` (RT_TEX_NONE: the dome's own): a lat-long texture whose
+// first row is its bottom one, turned with the dome.
+void rt_set_backdrop(RtRenderer* ptr, uint32_t texture, float gain);
 // rostrum:rt:path_guiding (default 1): 0 keeps final renders unguided. Guiding runs only for final renders of
 // >= 32 spp (the table is sized from free VRAM).
 void rt_set_path_guiding(RtRenderer* ptr, int32_t enable);
@@ -754,20 +793,14 @@ static constexpr uint32_t RT_AOV_MOTION = 9u;
 static constexpr uint32_t RT_AOV_CRYPTO0 = 10u;
 static constexpr uint32_t RT_AOV_CRYPTO1 = 11u;
 static constexpr uint32_t RT_AOV_CRYPTO2 = 12u;
-static constexpr uint32_t RT_AOV_LG0 = 13u;
-static constexpr uint32_t RT_AOV_LG1 = 14u;
-static constexpr uint32_t RT_AOV_LG2 = 15u;
-static constexpr uint32_t RT_AOV_LG3 = 16u;
-static constexpr uint32_t RT_AOV_LG4 = 17u;
-static constexpr uint32_t RT_AOV_LG5 = 18u;
-static constexpr uint32_t RT_AOV_LG6 = 19u;
-static constexpr uint32_t RT_AOV_LG7 = 20u;
-static constexpr uint32_t RT_AOV_LG_REST = 21u;
+static constexpr uint32_t RT_AOV_LG_REST = 13u;  // the light of no group asked for
 static constexpr uint32_t RT_AOV_BUILTIN_BIT = 22u;
 static constexpr uint32_t RT_AOV_BUILTIN_DIFFUSE = 100u;
 static constexpr uint32_t RT_AOV_BUILTIN_GLOSSY = 101u;
 static constexpr uint32_t RT_AOV_BUILTIN_ALBEDO = 102u;
 static constexpr uint32_t RT_AOV_BUILTIN_NORMAL = 103u;
+// the light groups rt_set_aov_mask counts, then the materials own passes
+static constexpr uint32_t RT_AOV_EXTRA = 200u;
 
 // --- Luna Raster viewport (engine/src/raster.rs): view modes, clay mask, pick ---
 // View modes (rostrum:rt:view_mode). Outside RENDERED, rt_render_interactive draws Luna Raster and the
@@ -811,7 +844,8 @@ static constexpr int32_t RT_VIEWPORT_DLSS_AUTO = 0;     // Quality's input size 
 static constexpr int32_t RT_VIEWPORT_DLSS_QUALITY = 1;  // always Quality's input size, upscaled
 static constexpr int32_t RT_VIEWPORT_DLSS_DLAA = 2;     // always the full size ("native")
 static constexpr int32_t RT_VIEWPORT_DLSS_OFF = 3;      // SVGF + OIDN
-// 1 when this engine's viewport can use DLSS-RR (makes NVIDIA NGX's state on the first call: render thread)
+// 1 when this engine's viewport can use DLSS-RR, 0 when not, 2 when this Luna was built without it (makes NVIDIA
+// NGX's state on the first call: render thread)
 int32_t rt_engine_supports_dlss_rr(RtRenderer* ptr);
 int32_t rt_viewport_dlss_from_str(const char* text);  // "auto" | "quality" | "dlaa" | "native" | "off"; -1 = none
 void rt_set_viewport_dlss(RtRenderer* ptr, int32_t mode);
@@ -837,11 +871,12 @@ void rt_set_raster_look(RtRenderer* ptr, float ibl_strength, float hair_width_sc
 void rt_set_raster_samples(RtRenderer* ptr, uint32_t samples, int32_t picture);
 // The clipping region (the view's Alt+B): `count` world planes (at most 6), 4 floats each [a, b, c, d]:
 // a*x + b*y + c*z + d >= 0 is drawn and picked. 0 = nothing cut. Kept until set again.
-void rt_set_raster_clip(RtRenderer* ptr, const float* planes, uint32_t count);
-// Projected decals: Luna Raster's material view (deferred, against its depth) and the path tracer (over each surface
-// hit's base colour, before lighting). Per decal: 16 floats world -> unit box (a GfMatrix4f's own memory), a texture
+void rt_set_clip_planes(RtRenderer* ptr, const float* planes, uint32_t count);
+// Projected decals: Luna Raster's material view (its colour deferred, against its depth) and every traced surface hit
+// (before lighting). Per decal: 16 floats world -> unit box (a GfMatrix4f's own memory), a texture
 // id (rt_add_texture_*), opacity 0..1, angle fade in degrees (180 = none), a target count (0 = every surface, at most
-// 4), 4 target object ids (rt_set_mesh object ids) and a blend (`multiply`: 1 = Multiply, 0 = Mix; null = all Mix).
+// 4: one with more is sent once for every four), 4 target object ids (rt_set_mesh object ids), a blend (`multiply`:
+// 1 = Multiply, 0 = Mix; null = all Mix) and its roughness and normal pictures (RT_TEX_NONE = none, null = none at all).
 // count 0 clears. The same set again changes nothing. 1 = applied.
 int32_t rt_set_raster_decals(
     RtRenderer* ptr,
@@ -852,7 +887,9 @@ int32_t rt_set_raster_decals(
     const float* fade_deg,
     const uint32_t* target_counts,
     const uint32_t* targets,
-    const uint32_t* multiply
+    const uint32_t* multiply,
+    const uint32_t* roughness_ids,
+    const uint32_t* normal_ids
 );
 // count = the mesh's vertex count (rt_set_mesh order), or 0 / null to clear. Call after each rt_set_mesh.
 int32_t rt_set_mesh_mask_shade(RtRenderer* ptr, uint64_t mesh_id, const float* shade, uint32_t count);
@@ -943,8 +980,8 @@ struct RtSubdivGpuDiceResult {
     uint32_t over_budget;
     float scale;
 };
-// renderPass.cpp DisplaceMeshCrackFree's inputs: the material's true displacement and its height image (or none:
-// the procedural kind). height_key names the image across calls (0 = re-upload it every call).
+// renderPass.cpp DisplaceMeshCrackFree's inputs: the material's true displacement and its height image, or a height for each
+// vertex (`per_vertex`: height_w of them). height_key names the image across calls (0 = re-upload it every call).
 struct RtSubdivGpuDisplaceDesc {
     uint64_t height_key;
     const float* height;
@@ -952,10 +989,7 @@ struct RtSubdivGpuDisplaceDesc {
     uint32_t height_h;
     float scale;
     float mid;
-    uint32_t proc_kind;
-    float proc_scale;
-    float proc_detail;
-    float proc_roughness;
+    uint32_t per_vertex;
 };
 static constexpr uint32_t RT_SUBDIV_GPU_VERTEX_FLOATS = 12u;  // position 3, normal 3, tangent xyz + sign, uv 2
 
@@ -969,9 +1003,10 @@ int32_t rt_subdiv_gpu_set_cage(RtRenderer* ptr, uint64_t key, const RtSubdivGpuC
 // Dices cage `key` for one camera; 1 = done, `out` holds the sizes for rt_subdiv_gpu_take.
 int32_t rt_subdiv_gpu_dice(RtRenderer* ptr, uint64_t key, const RtSubdivGpuDiceDesc* desc, RtSubdivGpuDiceResult* out);
 // The last dicing: RT_SUBDIV_GPU_VERTEX_FLOATS per vertex, 3 indices + 1 control face per triangle, 1 geometric point
-// per vertex (counts as rt_subdiv_gpu_dice gave them). 1 = copied.
+// and 3 words of place (a refined face it is on, u and v there as float bits) per vertex (counts as rt_subdiv_gpu_dice gave them). 1 = copied.
 int32_t rt_subdiv_gpu_take(RtRenderer* ptr, float* verts, uint32_t* indices, uint32_t* face_of_tri,
-                           uint32_t* geo_of_vertex, uint32_t vertex_count, uint32_t triangle_count);
+                           uint32_t* geo_of_vertex, uint32_t* place_of_vertex, uint32_t vertex_count,
+                           uint32_t triangle_count);
 // Displaces a dicing in place, welded by its geometric points (one normal, one height per point: watertight).
 // 1 = done; 0 = verts untouched.
 int32_t rt_subdiv_gpu_displace(RtRenderer* ptr, float* verts, uint32_t vertex_count, const uint32_t* indices,
@@ -1011,6 +1046,9 @@ int32_t rt_moving_ready(RtRenderer* ptr);
 // next, so one is drawn only when it is better; else rt_render_interactive returns 1 with rt_still_refining 1 and no
 // picture (nothing is signalled): ask again. rt_still_progress: its samples, of how many (equal: done); 0: not refined.
 void rt_set_picture_shown(RtRenderer* ptr, int32_t on);
+// The next picture is one pane of a split view with a Rendered pane, or one with shadow maps (Material), among its panes:
+// what those need is kept however long the others are drawn. 0, 0: a picture by itself.
+void rt_set_beside(RtRenderer* ptr, int32_t rendered, int32_t shadows);
 // The size of the window's own view, whose moving pictures may be asked for smaller: what both sizes are drawn into is kept,
 // so that a gesture's first picture and the one after it make nothing (engine two_sizes.rs). 0, 0: nothing is kept.
 void rt_set_view_size(RtRenderer* ptr, uint32_t width, uint32_t height);

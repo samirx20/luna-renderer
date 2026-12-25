@@ -232,9 +232,6 @@ pub struct VkContext {
     /// `sparseBinding` + `sparseResidencyImage2D` enabled at device creation and the queue family binds sparse
     /// memory (`textures::SparseFeatures::enabled` may offer Vulkan sparse residency).
     pub supports_sparse_residency: bool,
-    /// `VK_NV_ray_tracing_motion_blur` (+ its `VK_KHR_ray_tracing_pipeline` dependency) enabled with the
-    /// `rayTracingMotionBlur` feature: `accel::Tlas::build_motion` may run on this device.
-    pub supports_motion_blur: bool,
     /// LUNA-NEXT rank 5: `VK_NV_ray_tracing_linear_swept_spheres` enabled with `linearSweptSpheres` (hardware hair
     /// BLASes, curves.rs CurvePath::Lss).
     pub supports_lss: bool,
@@ -254,6 +251,8 @@ pub struct VkContext {
     pub texture_pool_held: std::sync::atomic::AtomicBool,
     /// `textureCompressionBC` is supported and enabled at device creation (BC1..BC7 / BC6H sampled formats).
     pub supports_bc: bool,
+    /// `depthClamp` is supported and enabled at device creation (the sky's finer shadow maps, raster_sky.rs).
+    pub supports_depth_clamp: bool,
     /// `samplerAnisotropy` is supported and enabled at device creation; `max_sampler_anisotropy` is the device's
     /// `limits.maxSamplerAnisotropy` (1.0 when the feature is off: create samplers with anisotropy disabled).
     pub supports_sampler_anisotropy: bool,
@@ -305,8 +304,13 @@ pub struct VkContext {
     pub timestamp_period_ns: f32,
     /// Meaningful bits of a timestamp on the chosen queue family (`timestampValidBits`; 0 = no timestamps).
     pub timestamp_valid_bits: u32,
-    pub async_cmd: vk::CommandBuffer,
-    pub async_fence: vk::Fence,
+    /// The frames nobody waits for, two of them, used in turn: Luna Raster records one while the last is still drawn
+    /// (`submit_frame`).
+    frames: [FrameSlot; 2],
+    /// The one the next frame goes in.
+    frame_next: std::sync::atomic::AtomicUsize,
+    /// How many image views have gone: one made since may have the handle of one a descriptor set still names.
+    pub views_gone: std::sync::atomic::AtomicU64,
     /// Driver pipeline cache used for every compute pipeline (null = none). Filled from / saved to
     /// disk by `pipeline_cache::PersistentPipelineCache`; destroyed with the device.
     pub pipeline_cache: vk::PipelineCache,
@@ -334,8 +338,6 @@ pub struct VkContext {
     pub lost: std::sync::atomic::AtomicBool,
     /// The longest a wait takes here now, in seconds (`set_wait_limit`): GPU_WAIT_TIMEOUT_SECS, or a final render's.
     pub wait_limit_secs: std::sync::atomic::AtomicU64,
-    /// `async_fence` belongs to a submission that was queued and not yet waited for (`wait_async`).
-    pub async_pending: std::sync::atomic::AtomicBool,
     /// The fence of a render's batch left running on the card (`CmdRing::leave_running`), null: none. Whoever waits for the
     /// last async frame waits for it too.
     aside: std::sync::Mutex<vk::Fence>,
@@ -352,6 +354,14 @@ pub struct VkContext {
     /// Signalled by the view's own device when its copy of the last shared picture has run, and not waited on yet: the
     /// next submission here waits on it, on the card (`after_the_view`).
     view_copy: std::sync::Mutex<Option<vk::Semaphore>>,
+}
+
+/// A frame's command buffer and its end.
+struct FrameSlot {
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    /// `fence` belongs to a submission that was queued and not yet waited for.
+    pending: std::sync::atomic::AtomicBool,
 }
 
 /// A deferred upload in flight: freed when `fence` signals.
@@ -599,6 +609,7 @@ impl VkContext {
         // enabled exactly when the device has them, reported on VkContext so texture code never asks twice.
         let supports_sampler_anisotropy = avail_f2.features.sampler_anisotropy != 0;
         let supports_bc = avail_f2.features.texture_compression_bc != 0;
+        let supports_depth_clamp = avail_f2.features.depth_clamp != 0;
         let avail_sparse_binding = avail_f2.features.sparse_binding != 0;
         let avail_sparse_image2d = avail_f2.features.sparse_residency_image2_d != 0;
         let dev_props = unsafe { instance.get_physical_device_properties(physical_device) };
@@ -723,29 +734,6 @@ impl VkContext {
                 .get(queue_family as usize)
                 .is_some_and(|q| q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING)),
         );
-        // Luna v3 M5-B §5: VK_NV_ray_tracing_motion_blur (requires VK_KHR_ray_tracing_pipeline enabled too). Probing
-        // the feature of an advertised extension needs no enabling; it is enabled below only when present.
-        let supports_motion_blur = {
-            let advertised = supports_rt
-                && has_dev_ext(ash::nv::ray_tracing_motion_blur::NAME)
-                && has_dev_ext(khr::ray_tracing_pipeline::NAME);
-            let mut mb = vk::PhysicalDeviceRayTracingMotionBlurFeaturesNV::default();
-            if advertised {
-                let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mb);
-                unsafe { instance.get_physical_device_features2(physical_device, &mut f2) };
-            }
-            advertised && mb.ray_tracing_motion_blur != 0
-        };
-        if supports_motion_blur {
-            let already = dev_exts
-                .iter()
-                .any(|&p| unsafe { CStr::from_ptr(p) } == khr::ray_tracing_pipeline::NAME);
-            if !already {
-                dev_exts.push(khr::ray_tracing_pipeline::NAME.as_ptr());
-            }
-            dev_exts.push(ash::nv::ray_tracing_motion_blur::NAME.as_ptr());
-        }
-
         // LUNA-NEXT rank 5: hardware linear swept spheres for hair (ash 0.38 predates the extension: curves.rs raw
         // structs). `ROSTRUM_RT_CURVES=analytic|tubes` keeps it off the device.
         let gpu_lss = {
@@ -802,13 +790,14 @@ impl VkContext {
             .shader_demote_to_helper_invocation(true);
 
         // Ray-tracing features only on an RT device (chaining them without their extensions is invalid). The raster
-        // viewport's fill-mode-non-solid is not used (wireframe is barycentric), so no core feature beyond int64.
+        // viewport's fill-mode-non-solid is not used (wireframe is barycentric).
         let mut feat2 = vk::PhysicalDeviceFeatures2::default()
             .features(
                 vk::PhysicalDeviceFeatures::default()
                     .shader_int64(avail_int64)
                     .sampler_anisotropy(supports_sampler_anisotropy)
                     .texture_compression_bc(supports_bc)
+                    .depth_clamp(supports_depth_clamp)
                     .sparse_binding(supports_sparse_residency)
                     .sparse_residency_image2_d(supports_sparse_residency),
             )
@@ -820,10 +809,6 @@ impl VkContext {
         let mut feat_af = vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT::default().shader_buffer_float32_atomic_add(true);
         if supports_atomic_float_add {
             feat2 = feat2.push_next(&mut feat_af);
-        }
-        let mut feat_mb = vk::PhysicalDeviceRayTracingMotionBlurFeaturesNV::default().ray_tracing_motion_blur(true);
-        if supports_motion_blur {
-            feat2 = feat2.push_next(&mut feat_mb);
         }
         let mut feat_pipe = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::default().ray_tracing_pipeline(true);
         let mut feat_ser = SerFeaturesExt { ray_tracing_invocation_reorder: vk::TRUE, ..Default::default() };
@@ -871,22 +856,21 @@ impl VkContext {
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         let cmd_pool = unsafe { device.create_command_pool(&pool_ci, None) }
             .map_err(|e| format!("vkCreateCommandPool failed: {e}"))?;
-        let async_cmd = unsafe {
+        let frame_cmds = unsafe {
             device.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::default()
                     .command_pool(cmd_pool)
                     .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
+                    .command_buffer_count(2),
             )
         }
-        .map_err(|e| format!("allocate async_cmd: {e}"))?[0];
-        let async_fence = unsafe {
-            device.create_fence(
-                &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
-                None,
-            )
-        }
-        .map_err(|e| format!("create async_fence: {e}"))?;
+        .map_err(|e| format!("allocate the frames' command buffers: {e}"))?;
+        let frame_slot = |i: usize| -> Result<FrameSlot, String> {
+            let ci = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
+            let fence = unsafe { device.create_fence(&ci, None) }.map_err(|e| format!("create a frame's fence: {e}"))?;
+            Ok(FrameSlot { cmd: frame_cmds[i], fence, pending: std::sync::atomic::AtomicBool::new(false) })
+        };
+        let frames = [frame_slot(0)?, frame_slot(1)?];
 
         let accel_struct = khr::acceleration_structure::Device::new(&instance, &device);
         let rt_pipeline = hw_ser.then(|| khr::ray_tracing_pipeline::Device::new(&instance, &device));
@@ -906,10 +890,6 @@ impl VkContext {
         } else {
             None
         };
-        // accel.rs gates Tlas::build_motion on this (plus its own physical-device check).
-        if supports_motion_blur {
-            crate::accel::set_motion_blur_device_enabled(true);
-        }
         let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let mut total_vram_bytes = 0u64;
         for i in 0..mem_props.memory_heap_count as usize {
@@ -947,7 +927,6 @@ impl VkContext {
             supports_win32_interop,
             supports_fd_interop,
             supports_sparse_residency,
-            supports_motion_blur,
             supports_lss,
             gpu_lss,
             supports_memory_budget,
@@ -957,6 +936,7 @@ impl VkContext {
             total_vram_bytes,
             texture_pool_held: std::sync::atomic::AtomicBool::new(false),
             supports_bc,
+            supports_depth_clamp,
             supports_sampler_anisotropy,
             max_sampler_anisotropy,
             supports_atomic_float_add,
@@ -977,8 +957,9 @@ impl VkContext {
             max_raster_textures,
             timestamp_period_ns,
             timestamp_valid_bits,
-            async_cmd,
-            async_fence,
+            frames,
+            frame_next: std::sync::atomic::AtomicUsize::new(0),
+            views_gone: std::sync::atomic::AtomicU64::new(0),
             aside: std::sync::Mutex::new(vk::Fence::null()),
             pipeline_cache: vk::PipelineCache::null(),
             pipeline_cache_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
@@ -990,7 +971,6 @@ impl VkContext {
             uploads: std::sync::atomic::AtomicU64::new(0),
             lost: std::sync::atomic::AtomicBool::new(false),
             wait_limit_secs: std::sync::atomic::AtomicU64::new(GPU_WAIT_TIMEOUT_SECS),
-            async_pending: std::sync::atomic::AtomicBool::new(false),
             ahead: std::sync::atomic::AtomicU64::new(0),
             one_shots: std::sync::atomic::AtomicU64::new(0),
             async_waited_ms: std::sync::atomic::AtomicU32::new(0),
@@ -1000,7 +980,7 @@ impl VkContext {
         };
         let (tot_b, usage_b, budget_b) = ctx.query_vram_budget();
         eprintln!(
-            "[rostrum-rt] GPU #{}: {} | VRAM total={} MB budget={} MB free={} MB (ext_memory_budget={}) rt={} graphics={} bc={} aniso={} atomic_f32_add={} hw_ser={}/{}{} sm={} sparse={} motion_blur={} fd_interop={}",
+            "[rostrum-rt] GPU #{}: {} | VRAM total={} MB budget={} MB free={} MB (ext_memory_budget={}) rt={} graphics={} bc={} aniso={} atomic_f32_add={} hw_ser={}/{}{} sm={} sparse={} fd_interop={}",
             ctx.device_index,
             ctx.device_name,
             tot_b / (1024 * 1024),
@@ -1017,7 +997,6 @@ impl VkContext {
             if ctx.ser_nv_only { " (NV only: software sort)" } else { "" },
             ctx.sm_count,
             ctx.supports_sparse_residency,
-            ctx.supports_motion_blur,
             ctx.supports_fd_interop
         );
         Ok(ctx)
@@ -1514,7 +1493,7 @@ impl VkContext {
         }
     }
 
-    /// What a buffer, image or descriptor about to be freed, rebound or rewritten may still be in use by: the last
+    /// What a buffer, image or descriptor about to be freed, rebound or rewritten may still be in use by: every
     /// async frame, a still view's batch left running (`CmdRing::leave_running`), and what was queued ahead of the next
     /// frame (`submit_ahead`: a refit, a row of vertices). Every other submission is waited for before its call returns
     /// (`submit_one_shot`, sparse binds, the wavefront `CmdRing` at any other render's end), and a deferred texture upload writes only its own new image
@@ -1546,9 +1525,9 @@ impl VkContext {
         Ok(())
     }
 
-    /// The last `submit_async` done: what a frame about to be recorded shares with it (its uniforms, its targets, its
+    /// Every async frame done: what a frame about to be recorded shares with them (its uniforms, its targets, its
     /// command buffer) is free. What was queued ahead of the frame is not waited for (`wait_in_flight`). Only a submission
-    /// that was queued is waited for (`async_pending`): a fence reset
+    /// that was queued is waited for (`FrameSlot::pending`): a fence reset
     /// whose submit then failed never signals, and waiting on it would only run into the time limit.
     #[track_caller]
     pub fn wait_async(&self) -> Result<(), String> {
@@ -1572,7 +1551,7 @@ impl VkContext {
         let runs = |fence: vk::Fence| unsafe { self.device.get_fence_status(fence) } == Ok(false);
         let aside = *self.aside.lock().unwrap_or_else(|p| p.into_inner());
         (aside != vk::Fence::null() && runs(aside))
-            || (self.async_pending.load(std::sync::atomic::Ordering::Acquire) && runs(self.async_fence))
+            || self.frames.iter().any(|f| f.pending.load(std::sync::atomic::Ordering::Acquire) && runs(f.fence))
     }
 
     fn wait_async_at(&self, site: &str) -> Result<(), String> {
@@ -1584,11 +1563,19 @@ impl VkContext {
                 *aside = vk::Fence::null();
             }
         }
-        if !self.async_pending.load(std::sync::atomic::Ordering::Acquire) {
+        self.wait_frames_at(&[0, 1], site)
+    }
+
+    /// The frames in `slots` done.
+    fn wait_frames_at(&self, slots: &[usize], site: &str) -> Result<(), String> {
+        let there: Vec<&FrameSlot> =
+            slots.iter().map(|&s| &self.frames[s]).filter(|f| f.pending.load(std::sync::atomic::Ordering::Acquire)).collect();
+        if there.is_empty() {
             return Ok(());
         }
         let from = std::time::Instant::now();
-        self.wait_fences_at(&[self.async_fence], &format!("{site} (the last async frame)"))?;
+        let fences: Vec<vk::Fence> = there.iter().map(|f| f.fence).collect();
+        self.wait_fences_at(&fences, &format!("{site} (an async frame)"))?;
         let waited = from.elapsed();
         self.async_waited_ms.store(waited.as_millis() as u32, std::sync::atomic::Ordering::Release);
         self.async_waited_us.fetch_add(waited.as_micros() as u64, std::sync::atomic::Ordering::AcqRel);
@@ -1596,10 +1583,27 @@ impl VkContext {
         if waited.as_millis() >= 30 && crate::renderer::perf_info_on() {
             eprintln!("perf-info 3d rt.wait {:.1} ms at={site}", waited.as_secs_f64() * 1000.0);
         }
-        self.async_pending.store(false, std::sync::atomic::Ordering::Release);
+        there.iter().for_each(|f| f.pending.store(false, std::sync::atomic::Ordering::Release));
         Ok(())
     }
 
+    /// A view a descriptor set may name goes.
+    pub fn drop_view(&self, view: vk::ImageView) {
+        unsafe { self.device.destroy_image_view(view, None) };
+        self.views_gone.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    /// The frame before the last one submitted done: what it used is the next one's to write. Asked right after a
+    /// `submit_frame`, so at most one frame is on the card when the host next reads the pointer: its answer comes no later
+    /// than with one frame at a time, and the card has work while the next is made ready.
+    #[track_caller]
+    pub fn wait_frame_before(&self) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.check_alive()?;
+        self.wait_frames_at(&[self.frame_next.load(std::sync::atomic::Ordering::Acquire)], &site)
+    }
+
+    /// A frame submitted once every earlier one is done.
     #[track_caller]
     pub fn submit_async<F: FnOnce(vk::CommandBuffer)>(
         &self,
@@ -1609,29 +1613,52 @@ impl VkContext {
     ) -> Result<(), String> {
         let site = site_of(std::panic::Location::caller());
         self.wait_async_at(&site)?;
+        self.send_frame(wait_sem, signal_sem, f, &site)
+    }
+
+    /// A frame queued behind the last one, which may still be drawn: `f` begins with a barrier against all it did, and
+    /// writes nothing it reads from the processor (raster.rs `RasterState::turn`).
+    #[track_caller]
+    pub fn submit_frame<F: FnOnce(vk::CommandBuffer)>(&self, signal_sem: Option<vk::Semaphore>, f: F) -> Result<(), String> {
+        let site = site_of(std::panic::Location::caller());
+        self.wait_frame_before()?;
+        self.send_frame(None, signal_sem, f, &site)
+    }
+
+    /// Into the next slot, which is free.
+    fn send_frame<F: FnOnce(vk::CommandBuffer)>(
+        &self,
+        wait_sem: Option<vk::Semaphore>,
+        signal_sem: Option<vk::Semaphore>,
+        f: F,
+        site: &str,
+    ) -> Result<(), String> {
+        let at = self.frame_next.load(std::sync::atomic::Ordering::Acquire);
+        let FrameSlot { cmd, fence, pending } = &self.frames[at];
+        let (cmd, fence) = (*cmd, *fence);
         unsafe {
             self.device
-                .reset_fences(&[self.async_fence])
-                .map_err(|e| format!("reset async_fence: {e}"))?;
+                .reset_fences(&[fence])
+                .map_err(|e| format!("reset a frame's fence: {e}"))?;
             self.device
-                .reset_command_buffer(self.async_cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset async_cmd: {e}"))?;
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset a frame's command buffer: {e}"))?;
 
             let begin_ci = vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             self.device
-                .begin_command_buffer(self.async_cmd, &begin_ci)
-                .map_err(|e| format!("begin async_cmd: {e}"))?;
+                .begin_command_buffer(cmd, &begin_ci)
+                .map_err(|e| format!("begin a frame's command buffer: {e}"))?;
 
-            let back = self.take_back_exported(self.async_cmd);
-            f(self.async_cmd);
-            let out = self.hand_out_exported(self.async_cmd);
+            let back = self.take_back_exported(cmd);
+            f(cmd);
+            let out = self.hand_out_exported(cmd);
 
             self.device
-                .end_command_buffer(self.async_cmd)
-                .map_err(|e| format!("end async_cmd: {e}"))?;
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("end a frame's command buffer: {e}"))?;
 
-            let cmds = [self.async_cmd];
+            let cmds = [cmd];
             let wait_sems: Vec<vk::Semaphore> = wait_sem.into_iter().collect();
             let wait_stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_sems.len()];
             let sig_sems: Vec<vk::Semaphore> = signal_sem.into_iter().collect();
@@ -1644,8 +1671,9 @@ impl VkContext {
             if !sig_sems.is_empty() {
                 submit = submit.signal_semaphores(&sig_sems);
             }
-            self.queue_submit_checked(&[submit], self.async_fence, &format!("{site} (async)"))?;
-            self.async_pending.store(true, std::sync::atomic::Ordering::Release);
+            self.queue_submit_checked(&[submit], fence, &format!("{site} (async)"))?;
+            pending.store(true, std::sync::atomic::Ordering::Release);
+            self.frame_next.store(1 - at, std::sync::atomic::Ordering::Release);
             // (its fence covers what was queued ahead of it)
             self.ahead.store(0, std::sync::atomic::Ordering::Release);
             if share_trace() {
@@ -1909,6 +1937,22 @@ impl VkContext {
             self.give_cmd(cmd, fence);
         }
         Ok(())
+    }
+
+    /// A command buffer another thread recorded, from a pool of its own, submitted and waited for.
+    pub fn submit_recorded(&self, cmd: vk::CommandBuffer, what: &str) -> Result<(), String> {
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        unsafe {
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("create_fence: {e}"))?;
+            let sent = self.queue_submit_checked(&submit, fence, what);
+            // (on a queue that stopped answering it stays, as the command buffer does)
+            if sent.is_ok() {
+                self.wait_fences_at(&[fence], what)?;
+            }
+            self.device.destroy_fence(fence, None);
+            sent
+        }
     }
 
     pub fn create_exportable_semaphore(&self) -> Result<(vk::Semaphore, isize), String> {
@@ -2318,11 +2362,6 @@ impl CmdRing {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
-        // The flag is process-wide: a second context (multi-GPU) that also enabled the extension sets it again
-        // at its own creation; a context without it never set it.
-        if self.supports_motion_blur {
-            crate::accel::set_motion_blur_device_enabled(false);
-        }
         // a context that stopped answering is left as it is: destroying a device with work still on its queue may
         // block in the driver for ever (the window, making its picture again or closing, would hang)
         if self.is_lost() || self.wait_idle().is_err() {
@@ -2335,7 +2374,9 @@ impl Drop for VkContext {
         self.reclaim_uploads(true);
         self.let_go.finish();
         unsafe {
-            self.device.destroy_fence(self.async_fence, None);
+            for f in &self.frames {
+                self.device.destroy_fence(f.fence, None);
+            }
             if self.pipeline_cache != vk::PipelineCache::null() {
                 self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             }

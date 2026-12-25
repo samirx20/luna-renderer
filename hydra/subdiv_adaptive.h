@@ -137,6 +137,14 @@ struct DiceStats {
     bool overBudget = false;          // even 1 segment per edge exceeds maxTriangles (base quads emitted anyway)
 };
 
+// Where a diced vertex lies: a face of the refined cage it is on (child i of face f is f * 4 + i after the first level,
+// whose faces are the control faces' corners in turn), and u, v there (corner 0 = 0,0; 1 = 1,0; 2 = 1,1; 3 = 0,1).
+struct DicePlace {
+    uint32_t face = 0;
+    float u = 0.0f, v = 0.0f;
+};
+static_assert(sizeof(DicePlace) == 12, "rt_subdiv_gpu_take's words");
+
 struct DicedMesh {
     std::vector<Vec3> positions;
     std::vector<Vec3> normals;
@@ -147,6 +155,7 @@ struct DicedMesh {
     // then each refined edge's inner points in edge order, then each quad's inner grid in emit order). Displacement
     // welds by it (one normal and one height per point: watertight); the GPU dicer numbers points the same way.
     std::vector<uint32_t> geoOfVertex;
+    std::vector<DicePlace> places;    // of each vertex
     uint32_t geoCount = 0;
     DiceStats stats;
 };
@@ -985,12 +994,13 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
     out.faceOfTri.reserve(tris);
     std::unordered_map<std::pair<uint64_t, uint64_t>, uint32_t, PairHash> shared;
     shared.reserve(size_t(topo.numVerts) + size_t(ne) * 2);
-    auto newVertex = [&](Vec3 p, Vec2 uv, uint32_t geo) -> uint32_t {
+    auto newVertex = [&](Vec3 p, Vec2 uv, uint32_t geo, DicePlace at) -> uint32_t {
         uint32_t id = uint32_t(out.positions.size());
         out.positions.push_back(p);
         out.normals.push_back(Vec3{});
         if (hasUv) out.uvs.push_back(uv);
         out.geoOfVertex.push_back(geo);
+        out.places.push_back(at);
         return id;
     };
     auto addNormal = [&](uint32_t id, uint32_t f, float u, float v) {
@@ -1025,15 +1035,15 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
             auto key = std::make_pair(CornerKey(v), uk);
             auto it = shared.find(key);
             uint32_t id;
+            float cu, cv;
+            CornerUV(k, cu, cv);
             if (it == shared.end()) {
                 Vec2 uv = hasUv ? U.corner[uvTopo.faceVerts[us + k]] : Vec2{};
-                id = newVertex(P.corner[v], uv, v);
+                id = newVertex(P.corner[v], uv, v, {f, cu, cv});
                 shared.emplace(key, id);
             } else {
                 id = it->second;
             }
-            float cu, cv;
-            CornerUV(k, cu, cv);
             addNormal(id, f, cu, cv);
             cornerId[k] = id;
         }
@@ -1053,16 +1063,16 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
                 auto key = std::make_pair(EdgePointKey(e, ci), hasUv ? EdgePointKey(ue, cui) : 0ull);
                 auto it = shared.find(key);
                 uint32_t id;
+                float eu, ev;
+                EdgeUV(k, float(i) / float(m), eu, ev);
                 if (it == shared.end()) {
                     Vec3 p = EvalCubic(edgeCurve[e], float(ci) / float(m));
                     Vec2 uv = hasUv ? EvalCubic(uvEdgeCurve[ue], float(cui) / float(m)) : Vec2{};
-                    id = newVertex(p, uv, edgeGeoBase[e] + ci - 1);
+                    id = newVertex(p, uv, edgeGeoBase[e] + ci - 1, {f, eu, ev});
                     shared.emplace(key, id);
                 } else {
                     id = it->second;
                 }
-                float eu, ev;
-                EdgeUV(k, float(i) / float(m), eu, ev);
                 addNormal(id, f, eu, ev);
                 o.push_back(id);
             }
@@ -1081,7 +1091,7 @@ inline bool DiceAdaptive(ControlMesh const &in, DiceCamera const &cam, DiceSetti
                 float u = float(i) / float(q.nu), v = float(j) / float(q.nv);
                 Vec3 p = EvalPatch(P.patch[f], u, v);
                 Vec2 uv = hasUv ? EvalPatch(U.patch[f], u, v) : Vec2{};
-                uint32_t id = newVertex(p, uv, geoNext++);
+                uint32_t id = newVertex(p, uv, geoNext++, {f, u, v});
                 addNormal(id, f, u, v);
                 grid[size_t(i - 1) + size_t(j - 1) * gw] = id;
             }

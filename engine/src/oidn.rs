@@ -13,7 +13,7 @@
 //!
 //! Shared-guide AOV denoising (M4 §4): [`OidnDenoiser::prefilter_guides`] runs the OIDN 2 `RT`
 //! filter on albedo and normal alone (the documented "prefilter auxiliary images" recipe), then
-//! [`OidnDenoiser::denoise_aov_batch`] denoises every active light group (`lg0..lg7`, `lgRest`) and
+//! [`OidnDenoiser::denoise_aov_batch`] denoises every active light group (and the light in none) and
 //! the `diffuse` / `glossy` passes with `cleanAux = true` against those same prefiltered guides, so
 //! the denoised passes still sum to the denoised beauty and relight without noise mismatch.
 //! Standard: OIDN's own docs + Cycles/Karma per-pass denoising do exactly this; we do the same.
@@ -1154,7 +1154,7 @@ impl OidnDenoiser {
     }
 
     /// Shared-guide AOV / light-group denoising (M4 §4): denoises every pass in `passes` in place
-    /// (`lg0..lg7`, `lgRest`, `diffuse`, `glossy`, any order) with the `RT` filter, `hdr = true`,
+    /// (light groups, `diffuse`, `glossy`, any order) with the `RT` filter, `hdr = true`,
     /// `cleanAux = true`, against the SAME `prefiltered_albedo` / `prefiltered_normal` (output of
     /// [`Self::prefilter_guides`]). The guides are uploaded once per call.
     ///

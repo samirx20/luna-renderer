@@ -16,6 +16,7 @@ use std::ffi::CString;
 use crate::kernel_bank::{KernelBank, Maker, Wait};
 use crate::pipeline_cache::KernelFiles;
 use crate::raster::{plan_passes, PassPlan, SurfacePipe, ViewMode, FLAG_CAVITY, FLAG_REFLECT};
+use crate::raster_shadow::shadow_pipeline;
 
 macro_rules! spv {
     ($file:literal) => {
@@ -45,13 +46,15 @@ const VOLUME_FS: Stage = Stage { spv: spv!("raster_volume_fs.spv"), entry: "fsVo
 const GTAO_FS: Stage = Stage { spv: spv!("raster_gtao_fs.spv"), entry: "fsGtao" };
 const CAVITY_FS: Stage = Stage { spv: spv!("raster_cavity_fs.spv"), entry: "fsCavity" };
 const REFLECT_FS: Stage = Stage { spv: spv!("raster_reflect_fs.spv"), entry: "fsReflect" };
+const SHADOW_CUT_VS: Stage = Stage { spv: spv!("raster_shadow_cut_vs.spv"), entry: "vsShadowCut" };
+const SHADOW_CUT_FS: Stage = Stage { spv: spv!("raster_shadow_cut_fs.spv"), entry: "fsShadowCut" };
 const PREFILTER_CS: Stage = Stage { spv: spv!("raster_prefilter_cs.spv"), entry: "csPrefilterEnv" };
 
 /// Every shader here, for the driver cache's key (pipeline_cache.rs shader_set_hash).
-pub const SPVS: [&[u8]; 16] = [
+pub const SPVS: [&[u8]; 18] = [
     RASTER_VS.spv, RASTER_FS.spv, RIBBON_VS.spv, MATERIAL_FS.spv, MATERIAL_CORE_FS.spv, FULLSCREEN_VS.spv,
     BACKGROUND_FS.spv, DECAL_VS.spv, DECAL_FS.spv, VOLUME_VS.spv, VOLUME_FS.spv, GTAO_FS.spv, REFLECT_FS.spv,
-    PREFILTER_CS.spv, CAVITY_FS.spv, MATERIAL_RARE_FS.spv,
+    PREFILTER_CS.spv, CAVITY_FS.spv, MATERIAL_RARE_FS.spv, SHADOW_CUT_VS.spv, SHADOW_CUT_FS.spv,
 ];
 
 /// Luna Raster's pipelines, by what they draw.
@@ -83,6 +86,9 @@ pub enum RasterPipe {
     /// Material with svm_more.slang too.
     MeshRare,
     RibbonRare,
+    /// Into the lights' shadow maps and the sky's: the meshes whose material's own program cuts holes in them.
+    ShadowCut,
+    SkyCut,
 }
 
 /// How much of Material's shader draws a frame, the least first.
@@ -96,7 +102,7 @@ pub enum MatShader {
 }
 
 impl RasterPipe {
-    pub const ALL: [RasterPipe; 17] = [
+    pub const ALL: [RasterPipe; 19] = [
         RasterPipe::MeshSolid,
         RasterPipe::MeshXray,
         RasterPipe::MeshMaterial,
@@ -114,6 +120,8 @@ impl RasterPipe {
         RasterPipe::Cavity,
         RasterPipe::MeshRare,
         RasterPipe::RibbonRare,
+        RasterPipe::ShadowCut,
+        RasterPipe::SkyCut,
     ];
 
     /// Its name in the bank and on disk.
@@ -125,7 +133,7 @@ impl RasterPipe {
         Self::ALL.into_iter().find(|p| p.key() == key)
     }
 
-    /// What it is made of; None: the one compute pipeline.
+    /// What it is made of, where it draws a picture; None: the one compute pipeline, and those of the shadow maps.
     fn desc(self) -> Option<PipeDesc> {
         use {BlendMode as B, DepthMode as D};
         Some(match self {
@@ -145,7 +153,7 @@ impl RasterPipe {
             Self::Gtao => over(GTAO_FS, B::Multiply),
             Self::Cavity => over(CAVITY_FS, B::Multiply),
             Self::Reflect => over(REFLECT_FS, B::Add),
-            Self::Prefilter => return None,
+            Self::Prefilter | Self::ShadowCut | Self::SkyCut => return None,
         })
     }
 }
@@ -235,6 +243,10 @@ pub struct RasterMaker {
     /// the surfaces' and the deferred layers' pass, and the one over the finished colour
     pub surface_pass: vk::RenderPass,
     pub over_pass: vk::RenderPass,
+    /// the lights' shadow maps' and the sky's, and whether the sky's are drawn clamped (raster_shadow.rs shadow_pipeline)
+    pub shadow_pass: vk::RenderPass,
+    pub sky_pass: vk::RenderPass,
+    pub sky_clamped: bool,
     pub files: KernelFiles,
 }
 
@@ -252,6 +264,20 @@ impl Maker for RasterMaker {
                 let over = matches!(pipe, RasterPipe::Gtao | RasterPipe::Cavity | RasterPipe::Reflect);
                 let pass = if over { self.over_pass } else { self.surface_pass };
                 create_graphics_pipe(&self.device, cache, self.layout, pass, &d, key)
+            }
+            None if matches!(pipe, RasterPipe::ShadowCut | RasterPipe::SkyCut) => {
+                let (pass, clamped) = if pipe == RasterPipe::SkyCut { (self.sky_pass, self.sky_clamped) } else { (self.shadow_pass, false) };
+                let vs = Module::new(&self.device, SHADOW_CUT_VS)?;
+                let fs = Module::new(&self.device, SHADOW_CUT_FS)?;
+                shadow_pipeline(
+                    &self.device,
+                    cache,
+                    self.layout,
+                    pass,
+                    (vs.module, SHADOW_CUT_VS.entry),
+                    (fs.module, SHADOW_CUT_FS.entry),
+                    clamped,
+                )
             }
             None => create_compute_pipe(&self.device, cache, self.layout, PREFILTER_CS, key),
         })

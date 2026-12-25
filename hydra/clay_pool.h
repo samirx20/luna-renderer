@@ -65,6 +65,8 @@ struct Surface {
         RtClayDraw draw{};
         bool changed = false;             // the draw is to be told
         void const *by = nullptr;         // the engine that runs it: one alone has the bricks
+        void const *drawn = nullptr;      // the engine that drew the clay last, ...
+        uint64_t mesh = 0;                // ... and the clay's mesh there
         std::atomic<bool> refused{false};
         uint32_t used[2] = {0, 0};        // vertices and triangles its bricks have, as the card said last
     } card;
@@ -144,6 +146,12 @@ class Surfaces {
         std::atomic<uint32_t> groups{0};
         // rt_clay_read: what a stroke's RT_CLAY_READ lines read back, for any thread. Null until the first is there
         std::atomic<int32_t (*)(uint32_t ticket, uint8_t *out, uint64_t bytes, uint32_t wait_ms)> read{nullptr};
+        // rt_clay_run_now, rt_clay_lose and rt_clay_rest, for the thread that draws, and the engine that told of all this
+        // (null: it is gone)
+        std::atomic<int32_t (*)(RtRenderer *, uint64_t, RtClayOp const *, uint32_t, uint8_t const *, uint64_t)> run_now{nullptr};
+        std::atomic<void (*)(RtClayOp const *, uint32_t)> lose{nullptr};
+        std::atomic<int32_t (*)(RtRenderer *)> rest{nullptr};
+        std::atomic<RtRenderer *> engine{nullptr};
         // rt_clay_kernels: whether a stroke begun now can run there at once. Null until the first is there
         std::atomic<int32_t (*)()> kernels{nullptr};
     } card;

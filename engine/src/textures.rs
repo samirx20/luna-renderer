@@ -21,13 +21,20 @@ pub struct TexKind {
     pub srgb: bool,
     /// A tangent-space normal map: linear (never sRGB), mips renormalised so they don't shorten.
     pub normal_map: bool,
+    /// A float picture that is one 16-bit number a texel (a height): kept as R16, never block-compressed, which would make
+    /// terraces of a gentle slope. Its format says so where a kept chain is named (`kind_bits` leaves it out).
+    pub grey16: bool,
 }
 
+/// `TexKind::grey16`'s FFI flag (`RT_TEX_GREY16`).
+pub const FLAG_GREY16: i32 = 4;
+
 impl TexKind {
-    /// FFI flags: bit 0 = sRGB colour (`RT_TEX_SRGB`), bit 1 = normal map (`RT_TEX_NORMAL_MAP`, wins over sRGB).
+    /// FFI flags: bit 0 = sRGB colour (`RT_TEX_SRGB`), bit 1 = normal map (`RT_TEX_NORMAL_MAP`, wins over sRGB), bit 2 = a
+    /// grey of 16 bits (`RT_TEX_GREY16`).
     pub fn from_flags(flags: i32) -> Self {
         let normal_map = (flags & 2) != 0;
-        Self { srgb: (flags & 1) != 0 && !normal_map, normal_map }
+        Self { srgb: (flags & 1) != 0 && !normal_map, normal_map, grey16: (flags & FLAG_GREY16) != 0 && !normal_map }
     }
 }
 
@@ -43,7 +50,7 @@ impl GpuTexture {
         rgba: &[u8],
         srgb: bool,
     ) -> Result<Self, String> {
-        Self::from_rgba8_kind(ctx, width, height, rgba, TexKind { srgb, normal_map: false })
+        Self::from_rgba8_kind(ctx, width, height, rgba, TexKind { srgb, ..Default::default() })
     }
 
     /// An 8-bit sampled texture with its full mip chain: BC7 (sRGB for colour, UNORM for data / normal maps) when
@@ -135,7 +142,7 @@ impl GpuTexture {
     }
 
     /// A high-dynamic-range sampled texture (linear floats): BC6H (unsigned: negatives clamp to 0) when compression
-    /// applies, else RGBA16F; full mip chain either way.
+    /// applies, else RGBA16F, a grey of 16 bits R16; full mip chain either way.
     pub fn from_rgba32f_kind(
         ctx: &VkContext,
         width: u32,
@@ -179,10 +186,6 @@ impl GpuTexture {
     ) -> Result<Self, String> {
         let mips = full_mip_count(width, height);
         let src_bytes: &[u8] = bytemuck::cast_slice(rgba);
-        let to_half = |px: &[f32]| -> Vec<u8> {
-            let h: Vec<u16> = px.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
-            bytemuck::cast_slice(&h).to_vec()
-        };
         match route_f32(ctx, width, height, kind) {
             Route::Cpu(format) if is_bc(format) => {
                 let blocks = cached_chain(src_bytes, width, height, format, kind, stamp, || {
@@ -195,10 +198,10 @@ impl GpuTexture {
                 });
                 Self::upload_levels(ctx, width, height, format, &blocks)
             }
-            Route::GpuMips(format) => Self::upload_gpu_mips(ctx, width, height, format, &to_half(rgba), mips),
+            Route::GpuMips(format) => Self::upload_gpu_mips(ctx, width, height, format, &sixteen(rgba, format), mips),
             Route::Cpu(format) | Route::Single(format) => {
                 let levels = cached_chain(src_bytes, width, height, format, kind, stamp, || {
-                    mip_chain_f32(width, height, rgba, kind).iter().map(|l| to_half(&l.2)).collect()
+                    mip_chain_f32(width, height, rgba, kind).iter().map(|l| sixteen(&l.2, format)).collect()
                 });
                 Self::upload_levels(ctx, width, height, format, &levels)
             }
@@ -383,30 +386,39 @@ impl GpuTexture {
         Ok(Self { image })
     }
 
-    /// A picture that is painted on: RGBA8 whatever its size (`update` writes parts of it), its mips made on the card.
-    pub fn plain(ctx: &VkContext, width: u32, height: u32, rgba: &[u8], srgb: bool) -> Result<Self, String> {
-        let need = (width as usize) * (height as usize) * 4;
-        if width == 0 || height == 0 || width.max(height) > ctx.max_image_side || rgba.len() < need {
-            return Err(format!("plain texture {width}x{height}: {} bytes, need {need}, at most {} a side", rgba.len(), ctx.max_image_side));
+    /// A picture that is painted on: RGBA8 (R16 of a `grey16`) whatever its size (`update` writes parts of it), its mips
+    /// made on the card.
+    pub fn plain(ctx: &VkContext, width: u32, height: u32, px: &[u8], kind: TexKind) -> Result<Self, String> {
+        let format = match kind {
+            TexKind { grey16: true, .. } => vk::Format::R16_UNORM,
+            TexKind { srgb: true, .. } => vk::Format::R8G8B8A8_SRGB,
+            _ => vk::Format::R8G8B8A8_UNORM,
+        };
+        let need = level_bytes(format, width, height).unwrap_or(usize::MAX);
+        if width == 0 || height == 0 || width.max(height) > ctx.max_image_side || px.len() < need {
+            return Err(format!("plain texture {width}x{height}: {} bytes, need {need}, at most {} a side", px.len(), ctx.max_image_side));
         }
-        let format = if srgb { vk::Format::R8G8B8A8_SRGB } else { vk::Format::R8G8B8A8_UNORM };
         let mips = if can_blit_mips(ctx, format) { full_mip_count(width, height) } else { 1 };
-        Self::upload_gpu_mips(ctx, width, height, format, &rgba[..need], mips)
+        Self::upload_gpu_mips(ctx, width, height, format, &px[..need], mips)
     }
 
-    /// The boxes [x, y, w, h] of a `plain` texture given the picture's (`rgba`: all of it, the texture's size) texels, and
-    /// the mips under them, ahead of the next frame and after every one submitted; nobody waits.
-    pub fn update(&self, ctx: &VkContext, rgba: &[u8], boxes: &[[u32; 4]]) -> Result<(), String> {
+    /// The boxes [x, y, w, h] of a `plain` texture given the picture's (`px`: all of it, the texture's size) texels, `texel`
+    /// bytes each, and the mips under them, ahead of the next frame and after every one submitted; nobody waits.
+    pub fn update(&self, ctx: &VkContext, px: &[u8], texel: usize, boxes: &[[u32; 4]]) -> Result<(), String> {
         let image = &self.image;
         let (w, h) = (image.width, image.height);
-        let plain = matches!(image.format, vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM);
+        let plain = match image.format {
+            vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM => texel == 4,
+            vk::Format::R16_UNORM => texel == 2,
+            _ => false,
+        };
         let whole = image.mip_levels == full_mip_count(w, h) || image.mip_levels == 1;
         let inside = |b: &[u32; 4]| b[2] > 0 && b[3] > 0 && b[0].saturating_add(b[2]) <= w && b[1].saturating_add(b[3]) <= h;
-        if !plain || !whole || rgba.len() < w as usize * h as usize * 4 || !boxes.iter().all(inside) {
+        if !plain || !whole || px.len() < w as usize * h as usize * texel || !boxes.iter().all(inside) {
             return Err(format!("texture update: {} boxes that don't fit a {w}x{h} {:?}", boxes.len(), image.format));
         }
         let Some(round) = box_round(boxes) else { return Ok(()) };
-        let mut data = Vec::with_capacity(boxes.iter().map(|b| b[2] as usize * b[3] as usize * 4).sum());
+        let mut data = Vec::with_capacity(boxes.iter().map(|b| b[2] as usize * b[3] as usize * texel).sum());
         let mut regions = Vec::with_capacity(boxes.len());
         for &[x, y, bw, bh] in boxes {
             regions.push(
@@ -417,8 +429,8 @@ impl GpuTexture {
                     .image_extent(vk::Extent3D { width: bw, height: bh, depth: 1 }),
             );
             for row in y..y + bh {
-                let at = (row as usize * w as usize + x as usize) * 4;
-                data.extend_from_slice(&rgba[at..at + bw as usize * 4]);
+                let at = (row as usize * w as usize + x as usize) * texel;
+                data.extend_from_slice(&px[at..at + bw as usize * texel]);
             }
         }
         let staging = GpuBuffer::new(
@@ -570,6 +582,7 @@ pub fn level_bytes(format: vk::Format, w: u32, h: u32) -> Option<usize> {
         }
         vk::Format::R8G8B8A8_SRGB | vk::Format::R8G8B8A8_UNORM => Some(w * h * 4),
         vk::Format::R16G16B16A16_SFLOAT => Some(w * h * 8),
+        vk::Format::R16_UNORM => Some(w * h * 2),
         _ => None,
     }
 }
@@ -625,8 +638,26 @@ fn route_rgba8(ctx: &VkContext, width: u32, height: u32, kind: TexKind) -> Route
     Route::GpuMips(format)
 }
 
+/// A `grey16` is kept as R16 on this device (every desktop card's; else as any float picture).
+fn keeps_grey16(ctx: &VkContext, kind: TexKind) -> bool {
+    kind.grey16 && can_blit_mips(ctx, vk::Format::R16_UNORM)
+}
+
+/// RGBA float texels as `format` holds them: RGBA16F, or R16 (the first number alone).
+fn sixteen(px: &[f32], format: vk::Format) -> Vec<u8> {
+    let v: Vec<u16> = if format == vk::Format::R16_UNORM {
+        px.iter().step_by(4).map(|v| (v.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect()
+    } else {
+        px.iter().map(|&v| f16::from_f32(v).to_bits()).collect()
+    };
+    bytemuck::cast_slice(&v).to_vec()
+}
+
 /// The route of a float picture ([`GpuTexture::from_rgba32f_kind`] follows it).
 fn route_f32(ctx: &VkContext, width: u32, height: u32, kind: TexKind) -> Route {
+    if keeps_grey16(ctx, kind) {
+        return Route::Cpu(vk::Format::R16_UNORM);
+    }
     if use_bc(ctx, width, height) && !kind.normal_map {
         return Route::Cpu(vk::Format::BC6H_UFLOAT_BLOCK);
     }
@@ -669,8 +700,8 @@ pub fn cached_key_fits(ctx: &VkContext, key: &crate::tex_cache::TexKey, flags: i
             }
             route_rgba8(ctx, w, h, kind)
         }
-        vk::Format::BC6H_UFLOAT_BLOCK | vk::Format::R16G16B16A16_SFLOAT => {
-            let kind = TexKind::from_flags(flags & !1);
+        vk::Format::BC6H_UFLOAT_BLOCK | vk::Format::R16G16B16A16_SFLOAT | vk::Format::R16_UNORM => {
+            let kind = TexKind { grey16: format == vk::Format::R16_UNORM, ..TexKind::from_flags(flags & !1) };
             if kind_bits(kind) != key.kind {
                 return false;
             }
@@ -867,6 +898,7 @@ pub fn vk_format_of(format: TexFormat, srgb: bool) -> vk::Format {
         (TexFormat::R8, _) => vk::Format::R8_UNORM,
         (TexFormat::Rg8, _) => vk::Format::R8G8_UNORM,
         (TexFormat::R16f, _) => vk::Format::R16_SFLOAT,
+        (TexFormat::R16, _) => vk::Format::R16_UNORM,
         (TexFormat::Rgba8, true) => vk::Format::R8G8B8A8_SRGB,
         (TexFormat::Rgba8, false) => vk::Format::R8G8B8A8_UNORM,
         (TexFormat::R32f, _) => vk::Format::R32_SFLOAT,
@@ -888,6 +920,7 @@ pub fn tex_format_of(format: vk::Format) -> Option<(TexFormat, bool)> {
         vk::Format::R8_UNORM => (TexFormat::R8, false),
         vk::Format::R8G8_UNORM => (TexFormat::Rg8, false),
         vk::Format::R16_SFLOAT => (TexFormat::R16f, false),
+        vk::Format::R16_UNORM => (TexFormat::R16, false),
         vk::Format::R8G8B8A8_SRGB => (TexFormat::Rgba8, true),
         vk::Format::R8G8B8A8_UNORM => (TexFormat::Rgba8, false),
         vk::Format::R32_SFLOAT => (TexFormat::R32f, false),
@@ -1154,7 +1187,7 @@ impl SparseTexturePool {
         if let Some(img) = self.images.remove(&id.slot) {
             unsafe {
                 let _ = ctx.wait_in_flight();
-                ctx.device.destroy_image_view(img.view, None);
+                ctx.drop_view(img.view);
                 ctx.device.destroy_image(img.image, None);
             }
         }
@@ -1249,6 +1282,7 @@ impl SparseTexturePool {
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
+            .components(crate::mem::read_as(format))
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -1272,7 +1306,7 @@ impl SparseTexturePool {
             );
         });
         if let Err(e) = res {
-            unsafe { ctx.device.destroy_image_view(view, None) };
+            ctx.drop_view(view);
             return fail(e);
         }
         self.images.insert(
@@ -1350,7 +1384,7 @@ impl SparseTexturePool {
         unsafe {
             let _ = ctx.wait_idle();
             for (_, img) in self.images.drain() {
-                ctx.device.destroy_image_view(img.view, None);
+                ctx.drop_view(img.view);
                 ctx.device.destroy_image(img.image, None);
             }
             if self.memory != vk::DeviceMemory::null() {
@@ -1516,7 +1550,7 @@ pub fn streamed_texture(
                 return Err(format!("float texture {width}x{height}: {} floats, need {need}", rgba.len()));
             }
             let rgba = &rgba[..need];
-            let format = stream_format(use_bc(ctx, width, height), true, kind.normal_map);
+            let format = if keeps_grey16(ctx, kind) { TexFormat::R16 } else { stream_format(use_bc(ctx, width, height), true, kind.normal_map) };
             let vkf = vk_format_of(format, false);
             let build = || -> Vec<Vec<u8>> {
                 let chain = mip_chain_f32(width, height, rgba, kind);
@@ -1526,13 +1560,7 @@ pub fn streamed_texture(
                         .map(|(w, h, px)| encode_blocks(*w, *h, |bx, by| bc6h_mode11_block(&gather_rgbf(px, *w, *h, bx, by))))
                         .collect()
                 } else {
-                    chain
-                        .iter()
-                        .map(|l| {
-                            let h: Vec<u16> = l.2.iter().map(|&v| f16::from_f32(v).to_bits()).collect();
-                            bytemuck::cast_slice(&h).to_vec()
-                        })
-                        .collect()
+                    chain.iter().map(|l| sixteen(&l.2, vkf)).collect()
                 }
             };
             let levels = if route_f32(ctx, width, height, kind) == Route::Cpu(vkf) {

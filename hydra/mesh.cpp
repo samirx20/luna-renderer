@@ -1,6 +1,7 @@
 #include "instancer.h"
 #include "mesh_parts.h"
 #include "mesh_source.h"
+#include "places.h"
 #include "prims.h"
 #include "subdiv_adaptive.h"
 
@@ -94,22 +95,6 @@ void CollectCustomPrimvars(HdSceneDelegate *sd, SdfPath const &id, std::vector<R
 }
 
 static std::atomic<uint32_t> gMeshCounter{1};
-
-// Luna M5 Slice E: the prim's transform at shutter open / close = the delegate's first / last transform sample over
-// its sampling interval (the camera shutter); hasMotion only when they span time and differ.
-static void SampleShutterXforms(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &d)
-{
-    constexpr size_t kMax = 16;
-    float times[kMax];
-    GfMatrix4d vals[kMax];
-    size_t n = std::min(sd->SampleTransform(id, kMax, times, vals), kMax);
-    d.hasMotion = false;
-    if (n >= 2 && times[n - 1] > times[0] && vals[0] != vals[n - 1]) {
-        d.xformT0 = vals[0];
-        d.xformT1 = vals[n - 1];
-        d.hasMotion = true;
-    }
-}
 
 // LUNA-NEXT rank 6: the prim's points at the first and last of their samples over the shutter (deformation blur),
 // when those span time and differ; else none.
@@ -241,7 +226,8 @@ RtMeshData::Moves::Step &NextMove(RtMeshData &m)
 
 // The next frame of a bent or animated mesh, or an edit let go (CanMovePoints): each vertex's place and normal go to the
 // engine, which writes them where the mesh lies and works out the tangents (rt_move_mesh_verts); the triangles, weld, UVs and
-// other values stay. Arrays that are held here take them too. Standard: a game engine's skinned mesh.
+// other values stay. Arrays that are held here take them too, their tangents once something reads them
+// (RtSettleTangents): an engine that has the mesh never does. Standard: a game engine's skinned mesh.
 void MovePoints(RtMeshData &m, VtVec3fArray const &points, VtVec3fArray const &normals)
 {
     GfVec3f const *const P = points.cdata();
@@ -253,7 +239,6 @@ void MovePoints(RtMeshData &m, VtVec3fArray const &points, VtVec3fArray const &n
     steps.erase(std::remove_if(steps.begin(), steps.end(), [](auto const &s) { return !s.uvs; }), steps.end());
     RtMeshData::Moves::Step &now = NextMove(m);
     now.words.resize(nv * 4);
-    std::vector<GfVec3f> normal(held), sum(held, GfVec3f(0.0f));
     for (size_t i = 0; i < nv; ++i) {
         uint32_t const p = m.vertexPoint[i];
         GfVec3f n = N[p] * sign;
@@ -262,23 +247,10 @@ void MovePoints(RtMeshData &m, VtVec3fArray const &points, VtVec3fArray const &n
         std::memcpy(&now.words[i * 4], P[p].data(), 3 * sizeof(float));
         now.words[i * 4 + 3] = RtOctEncodeSnorm16(n[0], n[1], n[2]);
         if (i >= held) continue;
-        normal[i] = n;
+        m.vertices[i].normalOct = now.words[i * 4 + 3];
         for (int k = 0; k < 3; ++k) m.vertices[i].pos[k] = P[p][k];
     }
-    for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
-        GfVec3f p[3], n[3], share[3];
-        GfVec2f uv[3];
-        for (int c = 0; c < 3; ++c) {
-            uint32_t const at = m.indices[t + c];
-            RtGpuVertex const &v = m.vertices[at];
-            p[c] = GfVec3f(v.pos[0], v.pos[1], v.pos[2]);
-            n[c] = normal[at];
-            uv[c] = GfVec2f(v.uv0[0], v.uv0[1]);
-        }
-        TriangleTangents(p, n, uv, share);
-        for (int c = 0; c < 3; ++c) sum[m.indices[t + c]] += share[c];
-    }
-    for (size_t i = 0; i < held; ++i) SetFrame(m.vertices[i], normal[i], sum[i]);
+    m.tangentsDue = held > 0;
     if (m.gone && nv) {
         GfRange3f box;
         for (uint32_t p : m.vertexPoint) box.UnionWith(P[p]);
@@ -294,16 +266,16 @@ void MovePoints(RtMeshData &m, VtVec3fArray const &points, VtVec3fArray const &n
     m.geomVersion = ++gMeshCounter;
 }
 
-// A light / shadow linking set index (1..63, core/src/cycles_lights.cpp) -> its 64-bit mask; 0 (Cycles' "not
-// linked"), negative or > 63 = ~0 (matches every light).
+// A light / shadow linking set index (1..63, core/src/light_filter.cpp) -> its 64-bit mask; 0 (named by no
+// linked light), negative or > 63 = 0 (matches the unlinked lights alone).
 uint64_t LinkSetMask(int set)
 {
-    return set >= 1 && set <= 63 ? (1ULL << set) : ~0ULL;
+    return set >= 1 && set <= 63 ? (1ULL << set) : 0;
 }
 
 // Rostrum ray visibility & matte flags (rostrumRayVisibility, rostrumMatte: 1 = holdout, 2 = shadow catcher) ->
 // the 8-bit TLAS instance mask. No rostrumRayVisibility = every ray. Also the M3 §4 linking sets (rostrumLightSet,
-// rostrumShadowBlocker) -> RtMeshData::lightMask / shadowLightMask; absent = ~0 (every light).
+// rostrumShadowBlocker) -> RtMeshData::lightMask / shadowLightMask; absent = 0 (the unlinked lights alone).
 void ReadRayFlags(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &d, bool readMatte)
 {
     static TfToken const kRayVisibility("rostrumRayVisibility");
@@ -311,8 +283,8 @@ void ReadRayFlags(HdSceneDelegate *sd, SdfPath const &id, RtMeshData &d, bool re
     static TfToken const kShadowBlocker("rostrumShadowBlocker");
     int rays = 0x3F;
     bool holdout = false;
-    d.lightMask = ~0ULL;
-    d.shadowLightMask = ~0ULL;
+    d.lightMask = 0;
+    d.shadowLightMask = 0;
     d.origin = id;
     if (auto si = sd->GetRenderIndex().GetTerminalSceneIndex()) {
         HdSceneIndexPrim prim = si->GetPrim(id);
@@ -345,6 +317,7 @@ void MoveGeom(RtMeshData &from, RtMeshData &to)
     to.vertices = std::move(from.vertices);
     to.indices = std::move(from.indices);
     to.clay = std::move(from.clay);
+    to.tangentsDue = from.tangentsDue;
     to.gone = from.gone;
     to.goneVertices = from.goneVertices;
     std::copy(std::begin(from.goneBox), std::end(from.goneBox), std::begin(to.goneBox));
@@ -425,7 +398,7 @@ uint64_t GeomNumber(RtMeshData const &m)
     list(cage.creaseLengths);
     list(cage.creaseSharpnesses);
     list(cage.cornerIndices);
-    list(cage.cornerSharpnesses);
+    list(cage.cornerSharpnesses);  // (its attributes are customPrimvars', above)
     list(m.material.GetString());
     add(m.displayColor.data(), 3 * sizeof(float));
     uint32_t const flags = uint32_t(m.hasUv1) | uint32_t(m.hasVertexColor) << 1 | uint32_t(m.hasPrimColor) << 2 |
@@ -437,14 +410,11 @@ uint64_t GeomNumber(RtMeshData const &m)
     return h;
 }
 
-// Whether a camera's dicing can stand for the mesh: it carries position, normal, `st` and tangents only, so one whose uv1,
-// vertex colour, clay mask or custom vertex / triangle primvars the shaders read keeps its plain triangulation.
+// Whether a camera's dicing can stand for the mesh: it carries position, normal, `st`, tangents and attributes
+// (LayCageValues), so one with a uv1, vertex colour or clay mask keeps its plain triangulation.
 bool CanDice(RtMeshData const &m)
 {
-    return !m.isHair && !m.hasUv1 && !m.hasVertexColor && m.maskShade.empty() &&
-           std::none_of(m.customPrimvars.begin(), m.customPrimvars.end(), [](RtMeshData::CustomPrimvar const &p) {
-               return p.domain == RT_PRIMVAR_VERTEX || p.domain == RT_PRIMVAR_TRIANGLE;
-           });
+    return !m.isHair && !m.hasUv1 && !m.hasVertexColor && m.maskShade.empty();
 }
 
 // `m`, just made, takes the place of `was`. `moved`: its points alone changed.
@@ -533,12 +503,16 @@ void PlaceCopies(HdSceneDelegate *sd, SdfPath const &id, SdfPath const &instance
 {
     m.instances.clear();
     m.places.clear();
+    m.tints.clear();
+    m.prim = id;
+    m.travels = -1;
     if (instancer.IsEmpty()) return;
     auto *inst = static_cast<HdRostrumRTInstancer *>(sd->GetRenderIndex().GetInstancer(instancer));
     if (!inst) return;
     for (GfMatrix4d const &at : inst->ComputeInstanceTransforms(id)) m.instances.push_back(m.xform * at);
     if (m.instances.empty()) m.visible = false;
     m.places = inst->InstancePlaces(id);
+    m.tints = inst->InstanceTints(id);
 }
 
 // Whether a prim moved, or its copies did, and nothing else of it changed.
@@ -560,12 +534,70 @@ bool PlaceAgain(HdSceneDelegate *sd, SdfPath const &id, SdfPath const &instancer
     m.xform = to.xform;
     m.instances = std::move(to.instances);
     m.places = std::move(to.places);
-    SampleShutterXforms(sd, id, m);
+    m.tints = std::move(to.tints);
+    m.travels = -1;
     m.xformVersion = ++gMeshCounter;
     return true;
 }
 
 }  // namespace
+
+RtPlaces::RtPlaces(HdRenderIndex &index, RtScene &scene) : _scene(scene)
+{
+    std::lock_guard<std::mutex> g(scene.lock);
+    for (auto &[path, m] : scene.meshes) {
+        if (m.travels == 0 || !m.visible) continue;
+        HdMatrixDataSourceHandle const place = RtPlaceOf(index, m.prim);
+        HdRprim const *prim = m.instances.empty() ? nullptr : index.GetRprim(m.prim);
+        auto *copies = prim ? static_cast<HdRostrumRTInstancer *>(index.GetInstancer(prim->GetInstancerId())) : nullptr;
+        if (m.travels < 0) m.travels = place && (RtVaries(place) || (copies && copies->Travels())) ? 1 : 0;
+        if (m.travels == 1 && (copies || m.instances.empty())) _meshes.push_back({&m, place, copies, m.xform, m.instances});
+    }
+    for (auto &[path, l] : scene.lights)
+        if (l.travels && l.enabled && l.type != HdPrimTypeTokens->domeLight)
+            if (HdMatrixDataSourceHandle const place = RtPlaceOf(index, path)) _lights.push_back({&l, place, l.xform});
+}
+
+void RtPlaces::At(float frames)
+{
+    std::lock_guard<std::mutex> g(_scene.lock);
+    for (Mesh &t : _meshes) {
+        GfMatrix4d const to = t.place->GetTypedValue(frames);
+        if (!t.copies && to == t.mesh->xform) continue;  // (it moves in another part of the shot)
+        t.mesh->xform = to;
+        t.mesh->xformVersion = ++gMeshCounter;
+        if (!t.copies) continue;
+        t.mesh->instances.clear();
+        for (GfMatrix4d const &at : t.copies->ComputeInstanceTransforms(t.mesh->prim, frames))
+            t.mesh->instances.push_back(t.mesh->xform * at);
+    }
+    bool moved = false;
+    for (Light &t : _lights) {
+        GfMatrix4d const to = t.place->GetTypedValue(frames);
+        if (to == t.light->xform) continue;
+        RtPlaceLight(*t.light, to);
+        moved = true;
+    }
+    if (moved) ++_scene.lightsVersion;
+}
+
+RtPlaces::~RtPlaces()
+{
+    std::lock_guard<std::mutex> g(_scene.lock);
+    for (Mesh &t : _meshes) {
+        if (!t.copies && t.xform == t.mesh->xform) continue;
+        t.mesh->xform = t.xform;
+        t.mesh->instances = std::move(t.instances);
+        t.mesh->xformVersion = ++gMeshCounter;
+    }
+    bool moved = false;
+    for (Light &t : _lights) {
+        if (t.xform == t.light->xform) continue;
+        RtPlaceLight(*t.light, t.xform);
+        moved = true;
+    }
+    if (moved) ++_scene.lightsVersion;
+}
 
 HdRostrumRTMesh::~HdRostrumRTMesh()
 {
@@ -745,6 +777,20 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
             cage.faceVertexCounts.assign(counts.begin(), counts.end());
             cage.faceVertexIndices.reserve(idxCount);
             if (cageUv) cage.faceVaryingUv.reserve(idxCount);
+            std::vector<std::vector<float>> raws;  // the attributes' own, those of a corner laid as the cage has its corners
+            for (NamedPrimvar const &p : src.custom) {
+                bool const corners = p.pv.interp == HdInterpolationFaceVarying;
+                if (!corners && p.pv.interp != HdInterpolationVertex && p.pv.interp != HdInterpolationVarying) continue;
+                RtSubdivCage::Values v;
+                std::vector<float> raw;
+                if (!ReadPrimvarAsFloat4(p.pv.value, v.components, raw) || raw.size() < 4) continue;
+                v.name = p.name;
+                v.corners = corners;
+                raw.resize((corners ? idxCount : points.size()) * 4);
+                if (!corners) v.f4 = std::move(raw), raw.clear();
+                cage.values.push_back(std::move(v));
+                raws.push_back(std::move(raw));
+            }
             bool overrun = false;
             for (size_t f = 0, k = 0; f < counts.size(); ++f) {
                 size_t const n = size_t(std::max(counts[f], 0));
@@ -762,6 +808,8 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
                         Fetch(st, int(f), v, int(corner), &uv);
                         cage.faceVaryingUv.push_back(uv);
                     }
+                    for (size_t i = 0; i < raws.size(); ++i)
+                        if (cage.values[i].corners) cage.values[i].f4.insert(cage.values[i].f4.end(), &raws[i][corner * 4], &raws[i][corner * 4] + 4);
                 }
                 k += n;
             }
@@ -822,7 +870,6 @@ void HdRostrumRTMesh::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bi
     }
 
     d.xform = sd->GetTransform(id);
-    SampleShutterXforms(sd, id, d);
     d.visible = sd->GetVisible(id);
     d.isGuide = sd->GetRenderTag(id) == HdRenderTagTokens->guide;  // T-21: the render pass draws it only with guides on
     d.material = mainMaterial.IsEmpty() ? GetMaterialId() : mainMaterial;
@@ -912,8 +959,34 @@ void RtUnweldPoints(RtMeshData &m)
     m.unwelded = true;
 }
 
+void RtSettleTangents(RtMeshData &m)
+{
+    if (!m.tangentsDue) return;
+    m.tangentsDue = false;
+    std::vector<GfVec3f> normal(m.vertices.size()), sum(m.vertices.size(), GfVec3f(0.0f));
+    for (size_t i = 0; i < normal.size(); ++i) RtOctDecodeSnorm16(m.vertices[i].normalOct, normal[i].data());
+    for (size_t t = 0; t + 2 < m.indices.size(); t += 3) {
+        GfVec3f p[3], n[3], share[3];
+        GfVec2f uv[3];
+        for (int c = 0; c < 3; ++c) {
+            uint32_t const at = m.indices[t + c];
+            RtGpuVertex const &v = m.vertices[at];
+            p[c] = GfVec3f(v.pos[0], v.pos[1], v.pos[2]);
+            n[c] = normal[at];
+            uv[c] = GfVec2f(v.uv0[0], v.uv0[1]);
+        }
+        TriangleTangents(p, n, uv, share);
+        for (int c = 0; c < 3; ++c) sum[m.indices[t + c]] += share[c];
+    }
+    for (size_t i = 0; i < normal.size(); ++i) {
+        GfVec3f const T = TangentFrom(normal[i], sum[i]);
+        m.vertices[i].tangentOctSign = (RtOctEncodeSnorm16(T[0], T[1], T[2]) & ~1u) | (m.vertices[i].tangentOctSign & 1u);
+    }
+}
+
 void RtLetGoTriangles(RtMeshData &m, bool keepPoints, RtGivenMesh *to)
 {
+    m.tangentsDue = false;
     if (!m.unwelded) m.goneNumber = GeomNumber(m);
     m.gone = true;
     m.goneVertices = m.vertices.size();
@@ -1137,6 +1210,127 @@ void DicedVertices(rs::DicedMesh const &dm, std::vector<RtGpuVertex> &outVerts)
     }
 }
 
+// The cage's attributes (RtSubdivCage::values) at the vertices of its dicing `d`, whose cage was refined `levels` times:
+// straight across a face, one of more than four sides by way of its middle (Cycles interpolates a diced mesh's attributes
+// so). A vertex the faces round it say different things of is as many (the same geometric point: displacing keeps it whole).
+void LayCageValues(RtSubdivCage const &cage, std::vector<rs::DicePlace> const &places, int levels, RtSubdivDiced &d)
+{
+    constexpr uint32_t kNone = UINT32_MAX;
+    size_t const nv = d.vertices.size(), points = cage.points.size();
+    if (cage.values.empty() || levels < 1 || places.size() != nv) return;
+    std::vector<int> const &counts = cage.faceVertexCounts, &index = cage.faceVertexIndices;
+    std::vector<uint32_t> start(counts.size(), 0u), corner, faceAt;  // (the corners the refining kept, and their faces: RefineForDicing)
+    for (size_t f = 0, k = 0; f < counts.size(); k += size_t(std::max(counts[f], 0)), ++f) {
+        start[f] = uint32_t(k);
+        size_t const n = size_t(std::max(counts[f], 0));
+        if (n < 3 || k + n > index.size() ||
+            std::any_of(index.begin() + k, index.begin() + k + n, [&](int p) { return p < 0 || size_t(p) >= points; }))
+            continue;
+        for (size_t j = 0; j < n; ++j) corner.push_back(uint32_t(k + j)), faceAt.push_back(uint32_t(f));
+    }
+    // the face `at` is on, `w` = how much of each of its corners
+    auto weigh = [&](rs::DicePlace const &at, std::vector<float> &w) -> uint32_t {
+        float u = at.u, v = at.v;
+        uint32_t q = at.face;
+        for (int l = 1; l < levels; ++l, q >>= 2) {
+            float const a = 0.5f * u, b = 0.5f * v;
+            switch (q & 3u) {
+            case 0: u = a, v = b; break;
+            case 1: u = 1.0f - b, v = a; break;
+            case 2: u = 1.0f - a, v = 1.0f - b; break;
+            default: u = b, v = 1.0f - a; break;
+            }
+        }
+        if (q >= corner.size()) return kNone;
+        uint32_t const f = faceAt[q], n = uint32_t(counts[f]), k = corner[q] - start[f];
+        w.assign(n, u * v / float(n));
+        float const next = 0.5f * u * (1.0f - v), last = 0.5f * (1.0f - u) * v;
+        w[k] += (1.0f - u) * (1.0f - v) + next + last;
+        w[(k + 1) % n] += next;
+        w[(k + n - 1) % n] += last;
+        return f;
+    };
+    auto valueAt = [&](RtSubdivCage::Values const &c, uint32_t f, std::vector<float> const &w, float *to) {
+        std::fill_n(to, 4, 0.0f);
+        for (size_t k = 0; k < w.size(); ++k) {
+            if (w[k] == 0.0f) continue;
+            size_t const from = c.corners ? size_t(start[f]) + k : size_t(index[start[f] + k]);
+            for (int i = 0; i < 4; ++i) to[i] += w[k] * c.f4[from * 4 + i];
+        }
+    };
+
+    std::vector<size_t> apart;  // those that say more than one thing at some point
+    for (RtSubdivCage::Values const &c : cage.values) {
+        if (c.f4.size() != (c.corners ? index.size() : points) * 4) continue;
+        d.values.push_back({c.name, c.components, c.corners, {}});
+        d.values.back().f4.resize(nv * 4);
+    }
+    std::vector<RtSubdivCage::Values const *> from;
+    for (RtSubdivCage::Values const &own : d.values)
+        from.push_back(&*std::find_if(cage.values.begin(), cage.values.end(), [&](RtSubdivCage::Values const &c) { return c.name == own.name; }));
+    for (size_t i = 0; i < from.size(); ++i) {
+        if (!from[i]->corners) continue;
+        std::vector<uint32_t> first(points, kNone);
+        for (uint32_t c : corner) {
+            uint32_t &f = first[size_t(index[c])];
+            if (f == kNone) f = c;
+            if (std::equal(&from[i]->f4[size_t(c) * 4], &from[i]->f4[size_t(c) * 4] + 4, &from[i]->f4[size_t(f) * 4])) continue;
+            apart.push_back(i);
+            break;
+        }
+    }
+    std::vector<uint32_t> own(nv, kNone);  // the face each vertex's values are read on
+    InParts(nv, 16384, [&](size_t begin, size_t end) {
+        std::vector<float> w;
+        for (size_t v = begin; v < end; ++v) {
+            if ((own[v] = weigh(places[v], w)) == kNone) continue;
+            for (size_t i = 0; i < from.size(); ++i) valueAt(*from[i], own[v], w, &d.values[i].f4[v * 4]);
+        }
+    });
+    if (apart.empty()) return;
+    std::vector<uint32_t> next(nv, kNone);  // a vertex's next copy
+    std::vector<float> w, there, here(apart.size() * 4);
+    for (size_t i = 0; i < d.indices.size(); ++i) {
+        uint32_t const v = d.indices[i], g = d.faceOfTri[i / 3];
+        if (own[v] == g || own[v] == kNone) continue;
+        // (on the edge or the point both faces have: the same share of its ends)
+        uint32_t const f = weigh(places[v], w);
+        there.assign(size_t(counts[g]), 0.0f);
+        bool met = true;
+        for (size_t k = 0; met && k < w.size(); ++k) {
+            if (w[k] == 0.0f) continue;
+            auto const begin = index.begin() + start[g], end = begin + counts[g];
+            auto const at = std::find(begin, end, index[start[f] + k]);
+            met = at != end;
+            if (met) there[size_t(at - begin)] += w[k];
+        }
+        if (!met) continue;
+        for (size_t a = 0; a < apart.size(); ++a) valueAt(*from[apart[a]], g, there, &here[a * 4]);
+        uint32_t at = v, last = v;
+        for (; at != kNone; last = at, at = next[at]) {
+            bool same = true;
+            for (size_t a = 0; same && a < apart.size(); ++a)
+                same = std::equal(&here[a * 4], &here[a * 4] + 4, &d.values[apart[a]].f4[size_t(at) * 4]);
+            if (same) break;
+        }
+        if (at == kNone) {
+            at = uint32_t(d.vertices.size());
+            next[last] = at;
+            next.push_back(kNone);
+            d.vertices.push_back(RtGpuVertex(d.vertices[v]));
+            if (v < d.geoOfVertex.size()) d.geoOfVertex.push_back(uint32_t(d.geoOfVertex[v]));
+            for (RtSubdivCage::Values &c : d.values) {
+                float const as[4] = {c.f4[size_t(v) * 4], c.f4[size_t(v) * 4 + 1], c.f4[size_t(v) * 4 + 2], c.f4[size_t(v) * 4 + 3]};
+                c.f4.insert(c.f4.end(), as, as + 4);
+            }
+            for (size_t a = 0; a < apart.size(); ++a)
+                std::copy_n(&here[a * 4], 4, &d.values[apart[a]].f4[size_t(at) * 4]);
+        }
+        d.indices[i] = at;
+    }
+    d.stats.vertices = d.vertices.size();
+}
+
 // Luna rank 15: step 1's topology work once per topology. An animated subdivision mesh changes only its points (a
 // new geomVersion, so a new cage key, every frame). The packed cage of a topology is kept here; the second time the
 // topology comes with other points (it animates) its base levels' weights are recorded (rs::RefineOps), and from
@@ -1319,8 +1513,9 @@ bool TessellateAdaptiveSubdivGpu(RtSubdivCage const &cage, RtSubdivCamera const 
     out.indices.resize(nt * 3);
     out.faceOfTri.resize(nt);
     out.geoOfVertex.resize(nv);
+    std::vector<rs::DicePlace> places(nv);
     if (!rt_subdiv_gpu_take(cam.gpu, packed.data(), out.indices.data(), out.faceOfTri.data(), out.geoOfVertex.data(),
-                            res.vertex_count, res.triangle_count))
+                            reinterpret_cast<uint32_t *>(places.data()), res.vertex_count, res.triangle_count))
         return false;
     out.vertices.resize(nv);
     for (size_t i = 0; i < nv; ++i) {
@@ -1344,6 +1539,32 @@ bool TessellateAdaptiveSubdivGpu(RtSubdivCage const &cage, RtSubdivCamera const 
     out.stats.scale = res.scale;
     out.stats.capped = res.capped != 0;
     out.stats.overBudget = res.over_budget != 0;
+    LayCageValues(cage, places, out.stats.baseLevels, out);
+    return true;
+}
+
+// Dices `cage` for `cam` (both in the object's space) with rostrum_subdiv::DiceAdaptive: welded vertices (position, limit
+// normal, `st`, tangent), counter-clockwise triangles, each one's authored face. False when the input is refused (`out`
+// untouched): the plain triangulation stays.
+bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, RtSubdivDiced &out)
+{
+    if (cage.Empty() || !cam.Valid()) return false;
+    rs::DicedMesh dm;
+    std::string err;
+    if (!rs::DiceAdaptive(MakeControlMesh(cage), MakeDiceCamera(cam), MakeDiceSettings(cam), dm, &err) || dm.indices.empty()) return false;
+    DicedVertices(dm, out.vertices);
+    out.indices = std::move(dm.indices);
+    out.faceOfTri = std::move(dm.faceOfTri);
+    out.geoOfVertex = std::move(dm.geoOfVertex);
+    out.geoCount = dm.geoCount;
+    out.stats.baseLevels = dm.stats.baseLevels;
+    out.stats.baseQuads = dm.stats.baseQuads;
+    out.stats.triangles = dm.stats.triangles;
+    out.stats.vertices = dm.stats.vertices;
+    out.stats.scale = dm.stats.scale;
+    out.stats.capped = dm.stats.capped;
+    out.stats.overBudget = dm.stats.overBudget;
+    LayCageValues(cage, dm.places, out.stats.baseLevels, out);
     return true;
 }
 
@@ -1360,45 +1581,6 @@ size_t CagesHeld()
 {
     std::lock_guard<std::mutex> lock(gCageTplMutex);
     return gCageTplBytes;
-}
-
-bool TessellateAdaptiveSubdiv(RtSubdivCage const &cage, RtSubdivCamera const &cam, std::vector<RtGpuVertex> &outVerts,
-                              std::vector<uint32_t> &outIndices, std::vector<uint32_t> &outFaceOfTri,
-                              RtSubdivStats *stats, std::vector<uint32_t> *outGeoOfVertex, uint32_t *outGeoCount)
-{
-    outVerts.clear();
-    outIndices.clear();
-    outFaceOfTri.clear();
-    if (outGeoOfVertex) outGeoOfVertex->clear();
-    if (outGeoCount) *outGeoCount = 0;
-    if (stats) *stats = RtSubdivStats{};
-    if (cage.Empty() || !cam.Valid()) return false;
-
-    rs::ControlMesh const cm = MakeControlMesh(cage);
-    rs::DiceCamera const dc = MakeDiceCamera(cam);
-    rs::DiceSettings const ds = MakeDiceSettings(cam);
-
-    rs::DicedMesh dm;
-    std::string err;
-    if (!rs::DiceAdaptive(cm, dc, ds, dm, &err) || dm.indices.empty()) return false;
-
-    size_t const nv = dm.positions.size();
-    DicedVertices(dm, outVerts);
-
-    outIndices = std::move(dm.indices);
-    outFaceOfTri = std::move(dm.faceOfTri);
-    if (outGeoOfVertex && dm.geoOfVertex.size() == nv) *outGeoOfVertex = std::move(dm.geoOfVertex);
-    if (outGeoCount && outGeoOfVertex && outGeoOfVertex->size() == nv) *outGeoCount = dm.geoCount;
-    if (stats) {
-        stats->baseLevels = dm.stats.baseLevels;
-        stats->baseQuads = dm.stats.baseQuads;
-        stats->triangles = dm.stats.triangles;
-        stats->vertices = dm.stats.vertices;
-        stats->scale = dm.stats.scale;
-        stats->capped = dm.stats.capped;
-        stats->overBudget = dm.stats.overBudget;
-    }
-    return true;
 }
 
 bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam, bool arrays)
@@ -1478,9 +1660,7 @@ bool RtDiceMeshForCamera(RtMeshData const &m, RtSubdivCamera const &worldCam, bo
         diced = TessellateAdaptiveSubdivGpu(m.subdivCage, oc, ck, next);
         if (!diced) next = RtSubdivDiced{};  // the CPU path below (DiceAdaptive)
     }
-    if (!diced && !TessellateAdaptiveSubdiv(m.subdivCage, oc, next.vertices, next.indices, next.faceOfTri,
-                                            &next.stats, &next.geoOfVertex, &next.geoCount))
-        return false;
+    if (!diced && !TessellateAdaptiveSubdiv(m.subdivCage, oc, next)) return false;
     next.key = h;
     next.geomVersion = m.geomVersion;
     next.version = version != 0 ? version : ++gMeshCounter;
@@ -1518,13 +1698,16 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
         }
     }
 
-    HdBasisCurvesTopology topo = GetBasisCurvesTopology(sd);
-    VtVec3fArray points = sd->Get(id, HdTokens->points).GetWithDefault<VtVec3fArray>();
-    Primvar widthsPv = FindPrimvar(sd, id, HdTokens->widths);
-    VtIntArray const &counts = topo.GetCurveVertexCounts();
+    CurveSource src;
+    src.topo = GetBasisCurvesTopology(sd);
+    src.points = sd->Get(id, HdTokens->points).GetWithDefault<VtVec3fArray>();
+    src.widths = FindPrimvar(sd, id, HdTokens->widths);
+    src.ribbon = !FindPrimvar(sd, id, HdTokens->normals).value.IsEmpty();
+    src.Colour(FindPrimvar(sd, id, TfToken("rostrumColor")), FindPrimvar(sd, id, HdTokens->displayColor));
+    bool const strandColors = !src.color.value.IsEmpty();
 
-    // Only the points changed (hair on a body that is posed or plays): the strands' colours and custom primvars stay as
-    // they are, here and in the engine. Reading, laying out and sending them again was most of a posed groom's sync.
+    // Only the points changed (hair on a body that is posed or plays): the strands' custom primvars stay as they are, here
+    // and in the engine. Reading, laying out and sending them again was most of a posed groom's sync.
     // Standard: Hydra's own dirty bits; Storm sends the points' buffer alone.
     HdDirtyBits const pointsOnly = HdChangeTracker::DirtyPoints | HdChangeTracker::DirtyExtent | HdChangeTracker::Varying;
     if ((*bits & HdChangeTracker::DirtyPoints) && !(*bits & ~pointsOnly)) {
@@ -1532,33 +1715,22 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
         {
             std::lock_guard<std::mutex> g(_scene->lock);
             auto const held = _scene->meshes.find(id);
-            if (held != _scene->meshes.end() && !held->second.hasMotion) was = held->second.strands;
+            if (held != _scene->meshes.end()) was = held->second.strands;
         }
-        _pointsMove = true;
-        // (the first time a coloured groom's points move by themselves its colours are read once more, and kept)
-        if (was.count > 0 && (was.white || was.colours.size() == size_t(was.count) * 2)) {
-            auto now = std::make_shared<RtCurveSegments>();
-            ExtractCurveSegments(topo, points, widthsPv, was.ribbon, nullptr, *now);
-            if (now->size() == was.count && !was.colours.empty())
-                InParts(now->size(), 16384, [&](size_t from, size_t to) {
-                    for (size_t i = from; i < to; ++i) {
-                        (*now)[i].color0 = was.colours[i * 2];
-                        (*now)[i].color1 = was.colours[i * 2 + 1];
-                    }
-                });
-            RtStrands is = StrandsOf(*now);
+        if (was.count > 0) {
+            CurvesMade now;
+            CutCurves(src, &rt_pack_curves, &rt_drop_curves, now);
+            RtStrands is = now.facts;
             // the same strands (else a segment came or went, and nothing can be taken over)
             if (is.count == was.count && is.order == was.order) {
                 std::lock_guard<std::mutex> g(_scene->lock);
                 RtMeshData &m = _scene->meshes[id];
                 if (is.all != was.all) {
                     if (m.strandsBase == 0) m.strandsBase = m.geomVersion;
-                    is.colours = std::move(was.colours);
-                    m.curveSegments = std::move(now);
-                    m.packedStrands.reset();
+                    m.packedStrands = std::move(now.packed);
                     m.geomVersion = ++gMeshCounter;
                     is.version = m.geomVersion;
-                    m.strands = std::move(is);
+                    m.strands = is;
                 }
                 *bits = HdChangeTracker::Clean;
                 return;
@@ -1566,41 +1738,22 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
         }
     }
 
-    CurveSource src;
-    src.topo = topo;
-    src.points = points;
-    src.widths = widthsPv;
-    src.ribbon = !FindPrimvar(sd, id, HdTokens->normals).value.IsEmpty();
-    src.Colour(FindPrimvar(sd, id, TfToken("rostrumColor")), FindPrimvar(sd, id, HdTokens->displayColor));
     src.custom = OwnPrimvars(sd, id);
-    bool const strandColors = !src.color.value.IsEmpty();
-    // the segments, and what is laid along them (mesh_source.h): made while the project opened, or now
+    src.RootUvs(FindPrimvar(sd, id, TfToken("st"), true));
+    // the strands, and what is laid along them (mesh_source.h): made while the project opened, or now
     std::unique_ptr<CurvesMade> made;
     if (Pool *const ahead = Told<Pool>(sd, kAheadSetting)) made = ahead->curves.Take(src, "coat");
-    if (!made) {
+    if (!made || !made->packed || (made->sources.empty() && AlongStrands(src.custom, src.groomColor))) {
         made = std::make_unique<CurvesMade>();
-        CutCurves(src, *made);
+        CutCurves(src, &rt_pack_curves, &rt_drop_curves, *made);
     }
-    CurveSources const &segSrcs = made->sources;
-    size_t const strands = made->strands;
     RtMeshData d;
     d.customPrimvars = Customs(src.custom, made->laid, [&](NamedPrimvar const &p) { return LayStrandPrimvar(p, src.groomColor, *made); });
-    d.strands = std::move(made->facts);
-    if (_pointsMove && !d.strands.white) {
-        RtCurveSegments const &segments = *made->segments;
-        d.strands.colours.resize(segments.size() * 2);
-        InParts(segments.size(), 16384, [&](size_t from, size_t to) {
-            for (size_t s = from; s < to; ++s) {
-                d.strands.colours[s * 2] = segments[s].color0;
-                d.strands.colours[s * 2 + 1] = segments[s].color1;
-            }
-        });
-    }
-    d.curveSegments = std::move(made->segments);
+    d.strands = made->facts;
     d.packedStrands = std::move(made->packed);
     // A groom's random numbers go by its curves (core stage_items.cpp strand_info); svm.slang works them out from the seed
     // by the strands counted here. A curve all on one spot has no strand: then they are sent.
-    if (strands > 0 && size_t(segSrcs.back().curve) + 1 != strands) {
+    if (made->strands > 0 && !made->missed.empty()) {
         auto const seeded = std::find_if(d.customPrimvars.begin(), d.customPrimvars.end(), [](RtMeshData::CustomPrimvar const &p) {
             return p.name == "rostrumStrandSeed" && p.dataF4.size() >= 4;
         });
@@ -1611,10 +1764,15 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
             random.name = "rostrumRandom";
             random.components = 1;
             random.domain = RT_PRIMVAR_CURVE_UNIFORM;
-            for (size_t s = 0; s < segSrcs.size(); ++s) {
-                if (s > 0 && segSrcs[s].curve == segSrcs[s - 1].curve) continue;
+            std::sort(made->missed.begin(), made->missed.end());
+            size_t const curves = src.topo.GetCurveVertexCounts().size();
+            for (size_t c = 0, gap = 0; c < curves; ++c) {
+                if (gap < made->missed.size() && made->missed[gap] == c) {
+                    ++gap;
+                    continue;
+                }
                 uint64_t h = seed;
-                for (int b = 0; b < 8; ++b) h = (h ^ ((uint64_t(segSrcs[s].curve) >> (8 * b)) & 0xffu)) * 1099511628211ull;
+                for (int b = 0; b < 8; ++b) h = (h ^ ((uint64_t(c) >> (8 * b)) & 0xffu)) * 1099511628211ull;
                 h ^= h >> 33;
                 random.dataF4.push_back(float(double(h >> 11) / double(1ull << 53)));
             }
@@ -1624,13 +1782,12 @@ void HdRostrumRTCurves::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     }
 
     d.xform = sd->GetTransform(id);
-    SampleShutterXforms(sd, id, d);
     d.visible = sd->GetVisible(id);
     d.isGuide = sd->GetRenderTag(id) == HdRenderTagTokens->guide;  // T-21: the render pass draws it only with guides on
     d.isHair = true;
     d.material = GetMaterialId();
     d.hydraPrimId = GetPrimId();
-    // per-strand colours live in the segments (above): the constant is white, as a mesh with vertex colours
+    // per-strand colours live in the strands (CutCurves): the constant is white, as a mesh with vertex colours
     d.hasVertexColor = strandColors;
     d.hasPrimColor = strandColors;
     d.displayColor = strandColors ? GfVec3f(1.0f, 1.0f, 1.0f) : Constant<GfVec3f>(sd, id, "displayColor", GfVec3f(0.6f, 0.6f, 0.6f));
@@ -1731,7 +1888,9 @@ void HdRostrumRTPoints::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
     Primvar opacityPv = FindPrimvar(sd, id, HdTokens->displayOpacity);
     bool const colorVaries = Varies<GfVec3f>(colorPv);
     bool const opacityVaries = Varies<float>(opacityPv);
-    bool const hasVertexColor = colorVaries || opacityVaries;
+    // (one opacity for all of them, a mist's, goes on their points too: Solid draws by it)
+    float const constOpacity = Constant<float>(sd, id, "displayOpacity", 1.0f);
+    bool const hasVertexColor = colorVaries || opacityVaries || constOpacity < 0.999f;
     GfVec3f const constColor = Constant<GfVec3f>(sd, id, "displayColor", GfVec3f(0.8f, 0.8f, 0.8f));
 
     VtVec3fArray velArr = sd->Get(id, TfToken("velocities")).GetWithDefault<VtVec3fArray>();
@@ -1774,7 +1933,7 @@ void HdRostrumRTPoints::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
         if (!(r > 0.0f)) continue;
         GfVec3f const &c = points[i];
         GfVec3f col = constColor;
-        float alpha = 1.0f;
+        float alpha = constOpacity;
         if (colorVaries) Fetch(colorPv, int(i), int(i), int(i), &col);
         if (opacityVaries) Fetch(opacityPv, int(i), int(i), int(i), &alpha);
         uint32_t const baseV = uint32_t(d.vertices.size());
@@ -1840,7 +1999,6 @@ void HdRostrumRTPoints::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *
 
     d.pointCount = points.size();
     d.xform = sd->GetTransform(id);
-    SampleShutterXforms(sd, id, d);
     d.visible = sd->GetVisible(id);
     d.isGuide = sd->GetRenderTag(id) == HdRenderTagTokens->guide;
     d.isHair = false;

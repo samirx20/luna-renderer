@@ -4,6 +4,19 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The Vulkan headers folder (the one holding vulkan/vulkan.h), found as the window's build.rs finds it.
+fn vulkan_headers(home: &Path) -> Option<PathBuf> {
+    println!("cargo:rerun-if-env-changed=ROSTRUM_VULKAN_HEADERS");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
+    let named = env::var_os("ROSTRUM_VULKAN_HEADERS").map(PathBuf::from);
+    let sdk = env::var_os("VULKAN_SDK").map(|p| PathBuf::from(p).join("Include"));
+    named
+        .into_iter()
+        .chain(sdk)
+        .chain([home.join(".rostrum/libs/vulkan-headers/include")])
+        .find(|p| p.join("vulkan/vulkan.h").is_file())
+}
+
 fn find_slangc() -> PathBuf {
     if let Ok(p) = env::var("SLANGC") {
         let pb = PathBuf::from(p);
@@ -44,21 +57,25 @@ fn job(shader_dir: &Path, file: &str, entry: &str, stage: &str, out_name: &str, 
     Job { src, include: shader_dir.to_path_buf(), args, out_name: out_name.to_string() }
 }
 
-/// Every job, several slangc runs side by side (the soft kernels doubled the count): the cores, at most 6 (a wavefront
-/// kernel's compile is large; a 16 GB machine builds other crates beside it), or LUNA_SLANG_JOBS.
+/// Every job, several slangc runs side by side: the cores, at most 6, or LUNA_SLANG_JOBS. A kernel with caustics and
+/// media in one takes about 4 GB and minutes: of those only as many at once as the memory has 7 GB for (16 GB: two; six
+/// at once took 20 GB and swapped for good), begun first, the small ones beside them.
 fn run_jobs(slangc: &Path, out_dir: &Path, jobs: Vec<Job>) {
     println!("cargo:rerun-if-env-changed=LUNA_SLANG_JOBS");
     let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let width = env::var("LUNA_SLANG_JOBS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(cores.min(6)).max(1);
+    let wide = ((memory_bytes().unwrap_or(16 << 30) as f64 / (7u64 << 30) as f64).round() as usize).clamp(1, width);
     let compiler = compiler_mark(slangc);
     let (all, made) = (jobs.len(), std::sync::atomic::AtomicUsize::new(0));
-    let queue = std::sync::Mutex::new(jobs.into_iter());
+    let (large, small): (Vec<Job>, Vec<Job>) = jobs.into_iter().partition(|j| j.args.iter().any(|a| a == "-DWF_ENABLE_MNEE=1"));
+    let (large, small) = (std::sync::Mutex::new(large.into_iter()), std::sync::Mutex::new(small.into_iter()));
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..width)
-            .map(|_| {
-                s.spawn(|| loop {
-                    let next = queue.lock().unwrap().next();
-                    let Some(j) = next else { break };
+            .map(|n| {
+                let (large, small, made) = (&large, &small, &made);
+                s.spawn(move || loop {
+                    let first = if n < wide { large.lock().unwrap().next() } else { None };
+                    let Some(j) = first.or_else(|| small.lock().unwrap().next()) else { break };
                     if compile(slangc, compiler, out_dir, &j) {
                         made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -72,6 +89,38 @@ fn run_jobs(slangc: &Path, out_dir: &Path, jobs: Vec<Job>) {
         }
     });
     eprintln!("shaders: {} of {all} compiled, the rest as they were", made.into_inner());
+}
+
+/// The machine's memory, where it can be asked.
+#[cfg(windows)]
+fn memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Status {
+        length: u32,
+        load: u32,
+        sizes: [u64; 7], // all of the memory first
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+    }
+    let mut s = Status { length: std::mem::size_of::<Status>() as u32, ..Default::default() };
+    // SAFETY: a struct of the length it is told
+    (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.sizes[0])
+}
+
+#[cfg(target_os = "macos")]
+fn memory_bytes() -> Option<u64> {
+    let o = Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok()?;
+    String::from_utf8(o.stdout).ok()?.trim().parse().ok()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn memory_bytes() -> Option<u64> {
+    let all = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = all.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches("kB").trim().parse::<u64>().ok()?;
+    Some(kb * 1024)
 }
 
 /// Makes the job's file, unless the one in OUT_DIR was made of the same (`key_of`, kept beside it). True: slangc ran.
@@ -141,7 +190,7 @@ fn key_of(compiler: Option<u64>, j: &Job) -> Option<String> {
 /// A clay's sculpt kernels, the core's own files (core/shaders/sculpt, GLSL): one source for both.
 fn clay_jobs(manifest: &Path) -> Vec<Job> {
     let dir = manifest.join("../../core/shaders/sculpt");
-    for shared in ["clay_common.glsl", "clay_field.glsl"] {
+    for shared in ["clay_common.glsl", "clay_field.glsl", "clay_dab.glsl"] {
         println!("cargo:rerun-if-changed={}", dir.join(shared).display());
     }
     let one = |name: &str| {
@@ -150,7 +199,7 @@ fn clay_jobs(manifest: &Path) -> Vec<Job> {
         let args = ["-lang", "glsl", "-target", "spirv", "-profile", "spirv_1_3", "-stage", "compute", "-entry", "main"].map(String::from).to_vec();
         Job { src, include: dir.clone(), args, out_name: format!("clay_{name}.spv") }
     };
-    ["brick_dab", "brick_commit", "brick_extract", "brick_draw", "surface_move"].map(one).into_iter().collect()
+    ["brick_dab", "brick_commit", "brick_extract", "brick_level", "brick_plane", "plane_sum", "brick_rise", "brick_draw", "surface_move"].map(one).into_iter().collect()
 }
 
 /// The shade kernels built a second time as SER raygen kernels (ser.rs SER_SHADE_SPV lists the same).
@@ -179,7 +228,7 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=SLANGC");
     println!("cargo:rerun-if-changed={}", shader_dir.display());
-    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "lights.slang", "svm.slang", "svm_more.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decal_pt.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang", "raster_shadow.slang"] {
+    for shared in ["common.slang", "soft_rt.slang", "bsdf.slang", "cut.slang", "lights.slang", "svm.slang", "svm_more.slang", "guide.slang", "ray_cones.slang", "pixel_filter.slang", "nanovdb_hdda.slang", "caustics_vcm.slang", "curves.slang", "decals.slang", "spectral.slang", "gbuf_material.slang", "line_pick.slang", "raster_shadow.slang", "raster_sky.slang"] {
         let p = shader_dir.join(shared);
         if p.exists() {
             println!("cargo:rerun-if-changed={}", p.display());
@@ -195,7 +244,7 @@ fn main() {
         "GUIDE_BIND_SAMPLES=47",
         "GUIDE_BIND_SAMPLE_COUNT=48",
     ];
-    let shaders: [(&str, &str, &str, &[&str]); 113] = [
+    let shaders: [(&str, &str, &str, &[&str]); 117] = [
         // the first Rendered pictures of a new machine, while its driver compiles the rest (first_light.rs)
         ("first_light.slang", "csFirstLight", "first_light.spv", &[]),
         ("first_light.slang", "csFirstLight", "first_light_strands.spv", &["FL_STRANDS=1"]),
@@ -408,6 +457,31 @@ fn main() {
             "wf_shadow_aov_spectral.spv",
             &["WF_STAGE=4", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "WF_ENABLE_AOVS=1", "WF_SPECTRAL=1"],
         ),
+        // a scene whose materials' programs say what light goes through them (MAT_CUT): one general build for each
+        (
+            "wavefront.slang",
+            "csWfShadow",
+            "wf_shadow_cut.spv",
+            &["WF_STAGE=4", "WF_SHADOW_CUT=1", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=1", "RT_ENABLE_HAIR=0", "RT_ENABLE_BEVEL=0"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShadow",
+            "wf_shadow_aov_cut.spv",
+            &["WF_STAGE=4", "WF_SHADOW_CUT=1", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=1", "RT_ENABLE_HAIR=0", "RT_ENABLE_BEVEL=0", "WF_ENABLE_AOVS=1"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShadow",
+            "wf_shadow_cut_spectral.spv",
+            &["WF_STAGE=4", "WF_SHADOW_CUT=1", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=1", "RT_ENABLE_HAIR=0", "RT_ENABLE_BEVEL=0", "WF_SPECTRAL=1"],
+        ),
+        (
+            "wavefront.slang",
+            "csWfShadow",
+            "wf_shadow_aov_cut_spectral.spv",
+            &["WF_STAGE=4", "WF_SHADOW_CUT=1", "WF_ENABLE_MNEE=1", "WF_ENABLE_MEDIA=1", "WF_SHADOW_MEDIA=1", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=1", "RT_ENABLE_HAIR=0", "RT_ENABLE_BEVEL=0", "WF_ENABLE_AOVS=1", "WF_SPECTRAL=1"],
+        ),
         ("wavefront.slang", "csWfShadow", "wf_shadow.spv", &["WF_STAGE=4", "WF_ENABLE_MNEE=0", "WF_ENABLE_MEDIA=0"]),
         // Wave 24: the fused shadow queue of an AOV render without 3D volumes (MNEE stays on wf_shadow_aov's own queue)
         ("wavefront.slang", "csWfShadow", "wf_shadow_aov_lean.spv", &["WF_STAGE=4", "WF_ENABLE_MNEE=0", "WF_ENABLE_MEDIA=0", "WF_ENABLE_AOVS=1"]),
@@ -478,10 +552,9 @@ fn main() {
         // (bindings 43..48, as wavefront.slang includes it)
         ("guide.slang", "csWfGuideRecord", "wf_guide_record.spv", &GUIDE_BINDINGS),
         ("guide.slang", "csWfGuideFit", "wf_guide_fit.spv", &GUIDE_BINDINGS),
-        // Luna M5 Slice D: caustic photon map clear + trace (caustics_vcm.slang part B) on the path tracer's layout;
-        // no standalone G-buffer gather pass (its gCvOut would sit on gNvdbBuf's binding 80)
-        ("caustics_vcm.slang", "csCausticPhotonClear", "caustic_photon_clear.spv", &["CV_ENABLE_GATHER_PASS=0"]),
-        ("caustics_vcm.slang", "csCausticPhotonTrace", "caustic_photon_trace.spv", &["CV_ENABLE_GATHER_PASS=0"]),
+        // Luna M5 Slice D: caustic photon map clear + trace (caustics_vcm.slang part B) on the path tracer's layout
+        ("caustics_vcm.slang", "csCausticPhotonClear", "caustic_photon_clear.spv", &[]),
+        ("caustics_vcm.slang", "csCausticPhotonTrace", "caustic_photon_trace.spv", &[]),
         // Luna rank 15: GPU adaptive Catmull-Clark dicing + watertight displacement (subdiv_gpu.rs, its own set)
         ("subdiv_dice.slang", "csSdCorner", "sd_corner.spv", &[]),
         ("subdiv_dice.slang", "csSdInterior", "sd_interior.spv", &[]),
@@ -564,6 +637,10 @@ fn main() {
     ] {
         jobs.push(job(&shader_dir, "raster.slang", entry, stage, out_name, &[], false));
     }
+    // and of the materials whose own programs cut holes: the switches of the path tracer's `_cut` shadow kernels
+    let cut = ["LUNA_SHADOW_CUT=1", "RT_ENABLE_SVM=1", "RT_ENABLE_BUMP=0", "RT_ENABLE_EXT_BSDF=1", "RT_ENABLE_HAIR=0", "RT_ENABLE_BEVEL=0"];
+    jobs.push(job(&shader_dir, "raster.slang", "vsShadowCut", "vertex", "raster_shadow_cut_vs.spv", &cut, false));
+    jobs.push(job(&shader_dir, "raster.slang", "fsShadowCut", "fragment", "raster_shadow_cut_fs.spv", &cut, false));
     // Material's everyday shader; its small one (raster_pipes.rs MeshCore): the core shade kernels' switches, no node graphs. It is all a scene
     // of plain materials needs, and what a new machine shows while the whole one compiles.
     jobs.push(job(&shader_dir, "raster.slang", "fsMaterial", "fragment", "raster_material_fs.spv", &["SVM_MORE=0"], false));
@@ -626,59 +703,53 @@ fn main() {
     // Optional native Vulkan NVIDIA DLSS 4.5 Ray Reconstruction C++ bridge
     println!("cargo::rustc-check-cfg=cfg(have_dlss_rr)");
     println!("cargo:rerun-if-changed=src/dlss_rr_bridge.cpp");
-    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
-        let home_p = PathBuf::from(home);
-        let dlss_sdk = home_p.join(".rostrum/tools/dlss-sdk");
-        let dlss_inc = dlss_sdk.join("include");
-        let dlss_lib_dir = dlss_sdk.join("lib/Windows_x86_64/x64");
-        let dlss_lib = dlss_lib_dir.join("nvsdk_ngx_d.lib");
-        let vk_inc = home_p.join(".rostrum/src/cycles/lib/windows_x64/vulkan/include");
-        let bridge_cpp = manifest.join("src/dlss_rr_bridge.cpp");
-        if dlss_lib.is_file() && dlss_inc.is_dir() && vk_inc.is_dir() && bridge_cpp.is_file() {
-            let obj = out_dir.join("dlss_rr_bridge.obj");
-            let lib = out_dir.join("dlss_rr_bridge.lib");
-            let cl_out = Command::new("cl.exe")
-                .args([
-                    "/nologo",
-                    "/c",
-                    "/O2",
-                    "/MD",
-                    "/EHsc",
-                    "/std:c++17",
-                    &format!("/I{}", dlss_inc.display()),
-                    &format!("/I{}", vk_inc.display()),
-                    &format!("/Fo{}", obj.display()),
-                    &bridge_cpp.display().to_string(),
-                ])
-                .output();
-            let cl_ok = match cl_out {
-                Ok(ref o) if o.status.success() => true,
-                Ok(ref o) => {
-                    println!("cargo:warning=dlss_rr_bridge cl.exe failed: {} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-                    false
-                }
-                Err(ref e) => {
-                    println!("cargo:warning=dlss_rr_bridge cl.exe spawn failed: {e}");
-                    false
-                }
-            };
-            let lib_ok = cl_ok
-                && Command::new("lib.exe")
-                    .args(["/nologo", &format!("/OUT:{}", lib.display()), &obj.display().to_string()])
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-            if lib_ok {
-                println!("cargo:rustc-cfg=have_dlss_rr");
-                println!("cargo:rustc-link-search=native={}", out_dir.display());
-                println!("cargo:rustc-link-search=native={}", dlss_lib_dir.display());
-                println!("cargo:rustc-link-lib=static=dlss_rr_bridge");
-                println!("cargo:rustc-link-lib=static=nvsdk_ngx_d");
-                println!("cargo:rustc-link-lib=dylib=user32");
-                println!("cargo:rustc-link-lib=dylib=advapi32");
-                println!("cargo:rustc-link-lib=dylib=ole32");
-                println!("cargo:rustc-link-lib=dylib=shell32");
-            }
+    // left out for any reason, the build says so (and Luna's status does: dlss_rr.rs BUILT)
+    if let Err(why) = build_dlss_rr(&manifest, &out_dir) {
+        println!("cargo:warning=this Luna is built WITHOUT DLSS Ray Reconstruction: {why}");
+    }
+}
+
+/// dlss_rr_bridge.cpp compiled and linked with NVIDIA's library, `have_dlss_rr` set; or why it can't be.
+fn build_dlss_rr(manifest: &Path, out_dir: &Path) -> Result<(), String> {
+    let home = env::var("USERPROFILE").or_else(|_| env::var("HOME")).map_err(|_| "no home folder is named".to_string())?;
+    let home = PathBuf::from(home);
+    let dlss_sdk = home.join(".rostrum/tools/dlss-sdk");
+    let dlss_inc = dlss_sdk.join("include");
+    let dlss_lib_dir = dlss_sdk.join("lib/Windows_x86_64/x64");
+    // asked for before the SDK, so that the build runs again when either comes
+    let vk_inc = vulkan_headers(&home);
+    for part in [&dlss_inc, &dlss_lib_dir.join("nvsdk_ngx_d.lib")] {
+        println!("cargo:rerun-if-changed={}", part.display());
+        if !part.exists() {
+            return Err(format!("the DLSS SDK's {} is not there", part.display()));
         }
     }
+    let vk_inc = vk_inc.ok_or("no Vulkan headers (ROSTRUM_VULKAN_HEADERS, VULKAN_SDK or ~/.rostrum/libs/vulkan-headers/include)")?;
+    let obj = out_dir.join("dlss_rr_bridge.obj");
+    let lib = out_dir.join("dlss_rr_bridge.lib");
+    let run = |tool: &str, args: &[String]| -> Result<(), String> {
+        let o = Command::new(tool).args(args).output().map_err(|e| format!("{tool} didn't start: {e}"))?;
+        if o.status.success() {
+            return Ok(());
+        }
+        // on one line: a warning's second line is not shown as part of it
+        let said = format!("{} {}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        Err(format!("{tool} failed: {}", said.split_whitespace().collect::<Vec<_>>().join(" ")))
+    };
+    let mut cl: Vec<String> = ["/nologo", "/c", "/O2", "/MD", "/EHsc", "/std:c++17"].map(String::from).to_vec();
+    cl.push(format!("/I{}", dlss_inc.display()));
+    cl.push(format!("/I{}", vk_inc.display()));
+    cl.push(format!("/Fo{}", obj.display()));
+    cl.push(manifest.join("src/dlss_rr_bridge.cpp").display().to_string());
+    run("cl.exe", &cl)?;
+    run("lib.exe", &["/nologo".into(), format!("/OUT:{}", lib.display()), obj.display().to_string()])?;
+    println!("cargo:rustc-cfg=have_dlss_rr");
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-search=native={}", dlss_lib_dir.display());
+    println!("cargo:rustc-link-lib=static=dlss_rr_bridge");
+    println!("cargo:rustc-link-lib=static=nvsdk_ngx_d");
+    for sys in ["user32", "advapi32", "ole32", "shell32"] {
+        println!("cargo:rustc-link-lib=dylib={sys}");
+    }
+    Ok(())
 }

@@ -972,6 +972,11 @@ pub const AOV_PRIM_DEPTH_SC: u32 = 8;
 /// wavefront.slang WF_AOV_CRYPTO0: the first of the three cryptomatte slots (two ranks each).
 pub const AOV_CRYPTO0: u32 = 10;
 pub const AOV_CRYPTO_SLOTS: u32 = 3;
+/// wavefront.slang WF_AOV_LG_REST: the light in none of the asked light groups; and how many such fixed passes there are.
+pub const AOV_LG_REST: u32 = 13;
+pub const AOV_COUNT: u32 = 14;
+/// The first of the passes counted by what was asked for: each light group, then each material pass (AOV output blocks).
+pub const AOV_EXTRA: u32 = 200;
 
 /// How one AOV pass merges across slices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,8 +1,8 @@
 //! A clay's stroke on the card. The host (core/src/clay_card.h) sends what the stroke does as a list: buffers made and
 //! let go, bytes written, the sculpt kernels run (core/shaders/sculpt/brick_*.comp) over the clay's bricks. The list goes
 //! into one command buffer the queue runs ahead of the frame, and its end lays the bricks' meshes in the clay's own range
-//! of gVertices and gIndices (brick_draw.comp), so the frame draws them as the one mesh the clay is. Nothing is read back
-//! and nothing waits; whether a brick didn't fit comes a frame or two later (`refused`), and the host then shows the
+//! of gVertices and gIndices (brick_draw.comp), so the frame draws them as the one mesh the clay is. What the
+//! host asks to have back it is given when it is done (`clay_answers`), and nothing here waits; whether a brick didn't fit comes a frame or two later (`refused`), and the host then shows the
 //! stroke its own way.
 //!
 //! And the clay's free part while it is dragged (`carry`, surface_move.comp): the card keeps the vertices that may move as
@@ -11,7 +11,7 @@
 //! Standard: Blender sculpts on the processor and sends the changed nodes. Ours are volume brushes, whose bricks are the
 //! same work each, so they run on the card that draws them; the clay stays one mesh for everything else.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
@@ -87,18 +87,32 @@ pub struct ClayMove {
 const _: () = assert!(std::mem::size_of::<ClayMove>() == 88);
 
 const BINDINGS: usize = 9;
-const PIPES: usize = 5;
+const PIPES: usize = 9;
 pub const KERNELS: [&[u8]; PIPES] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_dab.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_commit.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_extract.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_level.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_plane.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/clay_plane_sum.spv")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_rise.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_brick_draw.spv")),
     include_bytes!(concat!(env!("OUT_DIR"), "/clay_surface_move.spv")),
 ];
 /// Their files' names in the driver cache folder.
-const NAMES: [&str; PIPES] = ["clay_brick_dab", "clay_brick_commit", "clay_brick_extract", "clay_brick_draw", "clay_surface_move"];
-const DRAW: usize = 3;
-const MOVE: usize = 4;
+const NAMES: [&str; PIPES] = [
+    "clay_brick_dab",
+    "clay_brick_commit",
+    "clay_brick_extract",
+    "clay_brick_level",
+    "clay_brick_plane",
+    "clay_plane_sum",
+    "clay_brick_rise",
+    "clay_brick_draw",
+    "clay_surface_move",
+];
+const DRAW: usize = 7;
+const MOVE: usize = 8;
 const PUSH_BYTES: u32 = 80;
 /// What every device takes in a dispatch (maxComputeWorkGroupCount is at least 65535).
 pub const MOST_GROUPS: u32 = 65535;
@@ -123,6 +137,10 @@ const VERTEX: u64 = std::mem::size_of::<crate::types::GpuVertex>() as u64;
 const MOST_DATA: u64 = 256 << 20;
 /// Buffers let go are kept this long for the next stroke's, which are as big.
 const KEPT_S: f32 = 10.0;
+/// The least a buffer of the processor's is made for.
+const LEAST_SPARE: u64 = 1 << 20;
+/// ... and a pool of descriptor sets.
+const LEAST_SETS: u64 = 16;
 
 /// The parts of its buffer a READ line asks for: (first byte, bytes). Its list lies inside `data`.
 fn parts_of<'a>(op: &ClayOp, data: &'a [u8]) -> impl Iterator<Item = (u64, u64)> + 'a {
@@ -173,11 +191,12 @@ pub fn sound(ops: &[ClayOp], data: &[u8], held: &HashMap<u32, u64>, most: u64) -
     })
 }
 
-/// Which lines of a list wait for the ones before them. Kernels of one kind in a row don't: a dab's runs of bricks are
-/// apart, and it writes where it doesn't read. Bytes written wait for a kernel, and for bytes into the same buffer.
+/// Which lines of a list wait for the ones before them. Kernels of one kind in a row don't: a dab's runs of bricks
+/// are apart, and so are its symmetric copies laid together, and none reads what another writes. Bytes written wait for a
+/// kernel, and for bytes into the same buffer that may lie where they go (a buffer written from its beginning on, part after part, has none).
 pub fn waits(ops: &[ClayOp]) -> Vec<bool> {
     let mut last: Option<u32> = None;
-    let mut wrote: HashSet<u32> = HashSet::new();
+    let mut wrote: HashMap<u32, u64> = HashMap::new(); // how far, by buffer
     ops.iter()
         .map(|op| {
             if op.kind == MAKE || op.kind == FREE {
@@ -185,13 +204,13 @@ pub fn waits(ops: &[ClayOp]) -> Vec<bool> {
             }
             let wait = match last {
                 None => false,
-                Some(k) => k != op.kind || (k == WRITE && wrote.contains(&op.id)),
+                Some(k) => k != op.kind || (k == WRITE && wrote.get(&op.id).is_some_and(|end| op.at < *end)),
             };
             if wait {
                 wrote.clear();
             }
             if op.kind == WRITE {
-                wrote.insert(op.id);
+                wrote.insert(op.id, op.at + op.bytes);
             }
             last = Some(op.kind);
             wait
@@ -223,6 +242,33 @@ struct Card {
     told: std::cell::Cell<bool>,
 }
 
+impl Card {
+    /// Its buffers' sizes: those of the lines not run yet count as there.
+    fn held(&self) -> HashMap<u32, u64> {
+        let mut held: HashMap<u32, u64> = self.bufs.iter().map(|(k, b)| (*k, b.size)).collect();
+        held.extend(self.ops.iter().filter(|o| o.kind == MAKE).map(|o| (o.id, o.bytes)));
+        held
+    }
+
+    fn queue(&mut self, ops: &[ClayOp], data: &[u8]) {
+        let from = self.data.len() as u64;
+        self.data.extend_from_slice(data);
+        self.ops.extend(ops.iter().map(|o| ClayOp { data: o.data + from, ..*o }));
+    }
+
+    /// Nothing more of the stroke runs here, and whoever waits for it is told.
+    fn refuse(&mut self) {
+        self.refused = true;
+        lose(&self.ops);
+        self.ops.clear();
+        self.data.clear();
+        self.draw = ClayDraw::default();
+    }
+}
+
+/// Where a clay's bricks are drawn: gVertices, gIndices, and the clay's first of each there.
+type Meshes = (vk::Buffer, vk::Buffer, (u32, u32));
+
 /// One clay's free part, dragged.
 struct Carried {
     key: u64,
@@ -248,7 +294,83 @@ const SLOT_OVER: u32 = 1;
 /// What a command buffer still reads.
 enum Old {
     Buffer(GpuBuffer),
-    Sets(vk::DescriptorPool),
+    Bytes(GpuBuffer),
+    Sets(Sets),
+}
+
+/// A pool of descriptors, and how many sets it has room for.
+type Sets = (vk::DescriptorPool, u32);
+
+/// What each list needs once and the next one again: asked for anew they are most of a small list's time (60 a second).
+#[derive(Default)]
+struct Spare {
+    /// The processor's, that a list's bytes go over in.
+    bytes: Vec<(std::time::Instant, GpuBuffer)>,
+    /// The processor's, that what a list reads back comes in.
+    pages: Vec<(std::time::Instant, GpuBuffer)>,
+    sets: Vec<(std::time::Instant, Sets)>,
+}
+
+/// The smallest of them with room for `need` taken out; none is made for less than `least`. One many times larger stays: in
+/// use for every small list it would never be let go.
+fn fitting<T>(spare: &mut Vec<(std::time::Instant, T)>, need: u64, least: u64, room: impl Fn(&T) -> u64) -> Option<T> {
+    let most = need.max(least).next_power_of_two().saturating_mul(4);
+    let at = (0..spare.len()).filter(|i| (need..=most).contains(&room(&spare[*i].1))).min_by_key(|i| room(&spare[*i].1))?;
+    Some(spare.swap_remove(at).1)
+}
+
+/// Those not used for a while.
+fn stale<T>(spare: &mut Vec<(std::time::Instant, T)>, after: f32) -> Vec<T> {
+    let (stay, go): (Vec<_>, Vec<_>) = std::mem::take(spare).into_iter().partition(|s| s.0.elapsed().as_secs_f32() < after);
+    *spare = stay;
+    go.into_iter().map(|s| s.1).collect()
+}
+
+impl Spare {
+    fn bytes(&mut self, ctx: &VkContext, need: u64) -> Result<GpuBuffer, String> {
+        if let Some(b) = fitting(&mut self.bytes, need, LEAST_SPARE, |b| b.size) {
+            return Ok(b);
+        }
+        let plain = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        GpuBuffer::new(ctx, need.max(LEAST_SPARE).next_power_of_two(), vk::BufferUsageFlags::TRANSFER_SRC, plain, false)
+    }
+
+    fn page(&mut self, ctx: &VkContext, need: u64) -> Result<GpuBuffer, String> {
+        fitting(&mut self.pages, need, LEAST_SPARE, |b| b.size).map_or_else(|| readable(ctx, need.max(LEAST_SPARE).next_power_of_two()), Ok)
+    }
+
+    fn sets(&mut self, ctx: &VkContext, need: u32) -> Result<Sets, String> {
+        if let Some(s) = fitting(&mut self.sets, u64::from(need), LEAST_SETS, |s| u64::from(s.1)) {
+            return Ok(s);
+        }
+        let n = need.max(LEAST_SETS as u32).next_power_of_two();
+        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(n * BINDINGS as u32)];
+        unsafe { ctx.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(n).pool_sizes(&sizes), None) }
+            .map(|p| (p, n))
+            .map_err(|e| format!("clay's buffers bound: {e}"))
+    }
+
+    /// The card is done with it.
+    fn back(&mut self, ctx: &VkContext, sets: Sets) {
+        match unsafe { ctx.device.reset_descriptor_pool(sets.0, vk::DescriptorPoolResetFlags::empty()) } {
+            Ok(()) => self.sets.push((std::time::Instant::now(), sets)),
+            Err(_) => unsafe { ctx.device.destroy_descriptor_pool(sets.0, None) },
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.bytes.is_empty() && self.pages.is_empty() && self.sets.is_empty()
+    }
+
+    /// What wasn't used for `after` seconds is let go.
+    fn trim(&mut self, ctx: &VkContext, after: f32) {
+        for b in stale(&mut self.bytes, after).into_iter().chain(stale(&mut self.pages, after)) {
+            b.destroy(ctx);
+        }
+        for (pool, _) in stale(&mut self.sets, after) {
+            unsafe { ctx.device.destroy_descriptor_pool(pool, None) };
+        }
+    }
 }
 
 pub struct ClayCards {
@@ -269,6 +391,9 @@ pub struct ClayCards {
     carried: HashMap<u64, Carried>,
     old: Vec<(u64, Old)>,
     kept: Vec<(std::time::Instant, GpuBuffer)>,
+    spare: Spare,
+    /// No stroke is expected (`rest`): what one lets go of is kept for none.
+    resting: bool,
     /// What the lists read back, until it was asked for: also past the stroke's end.
     pages: Vec<(GpuBuffer, std::sync::Arc<Page>)>,
 }
@@ -375,6 +500,8 @@ impl ClayCards {
             carried: HashMap::new(),
             old: Vec::new(),
             kept: Vec::new(),
+            spare: Spare::default(),
+            resting: false,
             pages: Vec::new(),
         };
         let made = (|| -> Result<(), String> {
@@ -462,6 +589,7 @@ impl ClayCards {
             clay_answers::settle(&page);
             b.destroy(ctx);
         }
+        self.spare.trim(ctx, 0.0);
         for b in [self.none, self.counts, self.said] {
             b.destroy(ctx);
         }
@@ -476,8 +604,8 @@ impl ClayCards {
 
     fn drop_old(ctx: &VkContext, o: Old) {
         match o {
-            Old::Buffer(b) => b.destroy(ctx),
-            Old::Sets(p) => unsafe { ctx.device.destroy_descriptor_pool(p, None) },
+            Old::Buffer(b) | Old::Bytes(b) => b.destroy(ctx),
+            Old::Sets((p, _)) => unsafe { ctx.device.destroy_descriptor_pool(p, None) },
         }
     }
 
@@ -496,19 +624,16 @@ impl ClayCards {
             self.stroke_over(ctx, id); // the range is the processor's again: its triangles come as a patch
             return true;
         }
+        self.resting = false;
         if !self.clays.contains_key(&id) {
             let Some(row) = (0..MOST_CLAYS).find(|r| self.clays.values().all(|c| c.row != *r)) else {
                 lose(ops);
                 return false;
             };
-            let card = Card { row, bufs: HashMap::new(), ops: Vec::new(), data: Vec::new(), draw: ClayDraw::default(), laid: None, due: false, refused: false, told: std::cell::Cell::new(false) };
-            self.clays.insert(id, card);
-            self.hush(row);
+            self.begin(id, row);
         }
         let Some(c) = self.clays.get_mut(&id) else { return false };
-        // buffers and lines not run yet both count as there
-        let mut held: HashMap<u32, u64> = c.bufs.iter().map(|(k, b)| (*k, b.size)).collect();
-        held.extend(c.ops.iter().filter(|o| o.kind == MAKE).map(|o| (o.id, o.bytes)));
+        let mut held = c.held();
         let fits = c.data.len() + data.len() <= MOST_DATA as usize && sound(ops, data, &held, ctx.max_storage_buffer_range);
         held.extend(ops.iter().filter(|o| o.kind == MAKE).map(|o| (o.id, o.bytes)));
         let shown = draw.bricks <= MOST_GROUPS
@@ -520,23 +645,56 @@ impl ClayCards {
                 "[rostrum-rt] a clay's stroke isn't the card's: {}",
                 if fits { format!("{} bricks in a range of {} vertices, {} triangles", draw.bricks, draw.v_room, draw.t_room) } else { "its list can't be run".into() }
             );
-            c.refused = true;
             lose(ops);
-            lose(&c.ops);
-            c.ops.clear();
-            c.data.clear();
-            c.draw = ClayDraw::default();
+            c.refuse();
             return false;
         }
-        let from = c.data.len() as u64;
-        c.data.extend_from_slice(data);
-        c.ops.extend(ops.iter().map(|o| ClayOp { data: o.data + from, ..*o }));
+        c.queue(ops, data);
         c.due |= c.draw != *draw || !ops.is_empty();
         if (c.draw.t_first, c.draw.t_room) != (draw.t_first, draw.t_room) {
             c.laid = None; // the host's triangles come over the range they were in
         }
         c.draw = *draw;
         true
+    }
+
+    fn begin(&mut self, id: u64, row: usize) {
+        let card = Card { row, bufs: HashMap::new(), ops: Vec::new(), data: Vec::new(), draw: ClayDraw::default(), laid: None, due: false, refused: false, told: std::cell::Cell::new(false) };
+        self.clays.insert(id, card);
+        self.hush(row);
+    }
+
+    /// The clay's next lines run now, with those that waited for a picture: someone waits for what they read back, and no
+    /// picture may come. What is drawn after them is told as ever (`take`). False: they can't be run.
+    pub fn run_now(&mut self, ctx: &VkContext, id: u64, ops: &[ClayOp], data: &[u8]) -> bool {
+        self.sweep(ctx);
+        if !self.clays.contains_key(&id) {
+            let Some(row) = (0..MOST_CLAYS).find(|r| self.clays.values().all(|c| c.row != *r)) else {
+                lose(ops);
+                return false;
+            };
+            self.begin(id, row);
+        }
+        let Some(c) = self.clays.get_mut(&id) else { return false };
+        if c.refused || c.data.len() + data.len() > MOST_DATA as usize || !sound(ops, data, &c.held(), ctx.max_storage_buffer_range) {
+            lose(ops);
+            c.refuse();
+            return false;
+        }
+        c.queue(ops, data);
+        let (ops, data) = (std::mem::take(&mut c.ops), std::mem::take(&mut c.data));
+        c.due |= c.draw.bricks > 0;
+        match self.run_list(ctx, id, &ops, &data, None) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("[rostrum-rt] a clay's stroke read back from the card: {e}");
+                lose(&ops);
+                if let Some(c) = self.clays.get_mut(&id) {
+                    c.refuse();
+                }
+                false
+            }
+        }
     }
 
     /// What the card said of an earlier stroke in this row is forgotten.
@@ -604,6 +762,7 @@ impl ClayCards {
             };
             let c = Carried { key: m.key, first: m.first, count: m.count, rest, weight, begun, tris: tris.to_vec(), by: m.by, due: true, lost: false };
             self.carried.insert(id, c);
+            self.resting = false;
             return true;
         }
         let Some(c) = self.carried.get_mut(&id) else { return false };
@@ -676,6 +835,13 @@ impl ClayCards {
         self.clays.values().any(|c| c.due || !c.ops.is_empty()) || self.carried.values().any(|c| c.due)
     }
 
+    /// Asked at every frame, with a stroke or without: what the last ones left goes when its time is over.
+    pub fn tidy(&mut self, ctx: &VkContext) {
+        if !(self.old.is_empty() && self.kept.is_empty() && self.pages.is_empty() && self.spare.empty()) {
+            self.sweep(ctx);
+        }
+    }
+
     /// What is no longer read is let go.
     fn sweep(&mut self, ctx: &VkContext) {
         if !self.old.is_empty() {
@@ -688,33 +854,51 @@ impl ClayCards {
                 }
                 match o {
                     Old::Buffer(b) if b.size >= 1 << 20 => self.kept.push((std::time::Instant::now(), b)),
+                    Old::Bytes(b) => self.spare.bytes.push((std::time::Instant::now(), b)),
+                    Old::Sets(s) => self.spare.back(ctx, s),
                     o => Self::drop_old(ctx, o),
                 }
             }
         }
         let (go, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pages).into_iter().partition(|p| clay_answers::done_with(&p.1));
         self.pages = stay;
-        for (b, _) in go {
+        self.spare.pages.extend(go.into_iter().map(|(b, _)| (std::time::Instant::now(), b)));
+        let after = if self.resting { 0.0 } else { KEPT_S };
+        for b in stale(&mut self.kept, after) {
             b.destroy(ctx);
         }
-        let (stay, go): (Vec<_>, Vec<_>) = std::mem::take(&mut self.kept).into_iter().partition(|k| k.0.elapsed().as_secs_f32() < KEPT_S);
-        self.kept = stay;
-        for (_, b) in go {
-            b.destroy(ctx);
-        }
+        self.spare.trim(ctx, after);
     }
 
-    /// Every buffer kept for the next stroke is let go: the card is wanted for something else.
-    pub fn rest(&mut self, ctx: &VkContext) {
-        self.sweep(ctx);
-        for (_, b) in self.kept.drain(..) {
-            b.destroy(ctx);
+    /// Every buffer kept for the next stroke is let go, and until that one begins those still read as soon as they aren't:
+    /// nobody sculpts, or (`now`) the card's memory is wanted for something else, and the lists already sent are waited for.
+    /// Whether something is left that they read: the next frame lets go of it (`tidy`).
+    pub fn rest(&mut self, ctx: &VkContext, now: bool) -> bool {
+        self.resting = true;
+        if now && !self.old.is_empty() {
+            ctx.reclaim_uploads(true);
         }
+        self.sweep(ctx);
+        !(self.old.is_empty() && self.pages.is_empty())
     }
 
     fn make(&mut self, ctx: &VkContext, size: u64) -> Result<GpuBuffer, String> {
         if let Some(i) = self.kept.iter().position(|k| k.1.size == size.max(16)) {
             return Ok(self.kept.swap_remove(i).1);
+        }
+        if size > ctx.vram_free_headroom() {
+            for (_, b) in self.kept.drain(..) {
+                b.destroy(ctx);
+            }
+        }
+        if size > ctx.vram_free_headroom() && !self.old.is_empty() {
+            // what was given back stands there till the lists that read it have run: waited for, a few ms, before the stroke
+            // is lost for want of it
+            ctx.reclaim_uploads(true);
+            self.sweep(ctx);
+            for (_, b) in self.kept.drain(..) {
+                b.destroy(ctx);
+            }
         }
         if size > ctx.vram_free_headroom() {
             return Err(format!("no room on the card for {size} bytes"));
@@ -782,7 +966,7 @@ impl ClayCards {
             s.write_mapped(words);
             Some(s)
         };
-        let (pool, sets) = match self.sets(ctx, &[row]) {
+        let (pool, sets) = match Self::bind(&mut self.spare, self.dsl, ctx, &[row]) {
             Ok(b) => b,
             Err(e) => {
                 staging.into_iter().for_each(|s| s.destroy(ctx));
@@ -816,7 +1000,7 @@ impl ClayCards {
                 Ok(())
             }
             Err(e) => {
-                unsafe { d.destroy_descriptor_pool(pool, None) };
+                Self::drop_old(ctx, Old::Sets(pool));
                 Err(e)
             }
         }
@@ -826,7 +1010,7 @@ impl ClayCards {
         let Some(c) = self.clays.get_mut(&id) else { return Ok(false) };
         let (ops, data) = (std::mem::take(&mut c.ops), std::mem::take(&mut c.data));
         c.due = false;
-        let ran = if c.refused { Err(None) } else { self.run_list(ctx, id, &ops, &data, (vertices, indices, at)).map_err(Some) };
+        let ran = if c.refused { Err(None) } else { self.run_list(ctx, id, &ops, &data, Some((vertices, indices, at))).map_err(Some) };
         match ran {
             Ok(draws) => Ok(draws),
             Err(why) => {
@@ -836,11 +1020,22 @@ impl ClayCards {
         }
     }
 
-    fn run_list(&mut self, ctx: &VkContext, id: u64, ops: &[ClayOp], data: &[u8], to: (vk::Buffer, vk::Buffer, (u32, u32))) -> Result<bool, String> {
+    /// The list run, and the bricks drawn into `to` (None: no picture is made).
+    fn run_list(&mut self, ctx: &VkContext, id: u64, ops: &[ClayOp], data: &[u8], to: Option<Meshes>) -> Result<bool, String> {
         let Some(c) = self.clays.get(&id) else { return Ok(false) };
         let (draw, row) = (c.draw, c.row);
-        let draws = draw.bricks > 0;
+        // (`run_now` may have let go of the list last drawn: the next `take` names the new one)
+        let there = |b: u32| c.bufs.contains_key(&b) || ops.iter().any(|o| o.kind == MAKE && o.id == b);
+        let to = to.filter(|_| draw.bricks > 0 && there(draw.mesh) && there(draw.list));
+        let draws = to.is_some();
         let runs = ops.iter().any(|o| o.kind >= WRITE);
+        // what the list gives back before it does anything is no line's of its own: gone before the new ones are made
+        let last = ctx.last_upload();
+        if let Some(c) = self.clays.get_mut(&id) {
+            for o in ops.iter().take_while(|o| o.kind == FREE) {
+                self.old.extend(c.bufs.remove(&o.id).map(|b| (last, Old::Buffer(b))));
+            }
+        }
         for o in ops.iter().filter(|o| o.kind == MAKE) {
             let b = self.make(ctx, o.bytes)?;
             if let Some(c) = self.clays.get_mut(&id) {
@@ -848,7 +1043,7 @@ impl ClayCards {
             }
         }
         if runs || draws {
-            self.submit(ctx, id, ops, data, &draw, row, to, draws)?;
+            self.submit(ctx, id, ops, data, &draw, row, to)?;
         }
         let last = ctx.last_upload();
         if let Some(c) = self.clays.get_mut(&id) {
@@ -871,8 +1066,7 @@ impl ClayCards {
         data: &[u8],
         draw: &ClayDraw,
         row: usize,
-        to: (vk::Buffer, vk::Buffer, (u32, u32)),
-        draws: bool,
+        to: Option<Meshes>,
     ) -> Result<(), String> {
         let Some(c) = self.clays.get(&id) else { return Ok(()) };
         let buffer = |b: u32| if b == 0 { Some(self.none.buffer) } else { c.bufs.get(&b).map(|b| b.buffer) };
@@ -893,7 +1087,7 @@ impl ClayCards {
             set_of[i] = at_bind(row);
         }
         let mut draw_set = 0;
-        if draws {
+        if let Some(to) = to {
             let mut row = [self.none.buffer; BINDINGS];
             row[0] = buffer(draw.mesh).ok_or("the bricks' meshes aren't there")?;
             row[1] = buffer(draw.list).ok_or("the bricks' list isn't there")?;
@@ -918,29 +1112,20 @@ impl ClayCards {
             reads[i] = Some((buffer(o.id).ok_or("a buffer read back isn't there")?, copies.collect()));
             parts.push((o.groups, from, asked - from));
         }
-        let answer = if asked > 0 { Some(readable(ctx, asked + 4)?) } else { None };
+        let answer = if asked > 0 { Some(self.spare.page(ctx, asked + 4)?) } else { None };
         let page = answer.as_ref().map(|b| Page::new(b, asked));
         let into = answer.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
-        let bound = if binds.is_empty() { Ok((vk::DescriptorPool::null(), Vec::new())) } else { self.sets(ctx, &binds) };
-        let (pool, sets) = match bound {
-            Ok(b) => b,
+        let got = Self::bind(&mut self.spare, self.dsl, ctx, &binds).and_then(|bound| match self.spare.bytes(ctx, data.len() as u64) {
+            Ok(s) => Ok((bound, s)),
             Err(e) => {
-                answer.into_iter().for_each(|b| b.destroy(ctx));
-                return Err(e);
+                Self::drop_old(ctx, Old::Sets(bound.0));
+                Err(e)
             }
-        };
-        let staging = GpuBuffer::new(
-            ctx,
-            data.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            false,
-        );
-        let staging = match staging {
-            Ok(s) => s,
+        });
+        let ((pool, sets), staging) = match got {
+            Ok(g) => g,
             Err(e) => {
                 answer.into_iter().for_each(|b| b.destroy(ctx));
-                unsafe { ctx.device.destroy_descriptor_pool(pool, None) };
                 return Err(e);
             }
         };
@@ -953,7 +1138,8 @@ impl ClayCards {
             d.cmd_dispatch(cmd, groups, 1, 1);
         };
         let counts_at = row as u64 * ROW;
-        let queued = ctx.submit_upload_deferred(staging.buffer, staging.memory, true, data.len() as u64, |cmd| unsafe {
+        // (the bytes' buffer stays here: the context has none to free, and counts them all the same)
+        let queued = ctx.submit_upload_deferred(vk::Buffer::null(), vk::DeviceMemory::null(), false, data.len() as u64, |cmd| unsafe {
             barrier(ctx, cmd); // the frames before are done with what is written
             for (i, o) in ops.iter().enumerate() {
                 if wait[i] {
@@ -968,7 +1154,7 @@ impl ClayCards {
                     run(cmd, (o.kind - RUN) as usize, set_of[i], push, o.groups);
                 }
             }
-            if draws {
+            if let Some(to) = to {
                 d.cmd_fill_buffer(cmd, self.counts.buffer, counts_at, ROW, 0);
                 barrier(ctx, cmd);
                 let push = |phase: u32| -> [u32; 8] {
@@ -990,8 +1176,7 @@ impl ClayCards {
         });
         match queued {
             Ok(()) => {
-                std::mem::forget(staging); // the context's now
-                self.old.push((ctx.last_upload(), Old::Sets(pool)));
+                self.old.extend([(ctx.last_upload(), Old::Bytes(staging)), (ctx.last_upload(), Old::Sets(pool))]);
                 if let (Some(b), Some(page)) = (answer, page) {
                     clay_answers::sent(&page, &parts);
                     self.pages.push((b, page));
@@ -1001,25 +1186,25 @@ impl ClayCards {
             Err(e) => {
                 staging.destroy(ctx);
                 answer.into_iter().for_each(|b| b.destroy(ctx));
-                unsafe { d.destroy_descriptor_pool(pool, None) };
+                Self::drop_old(ctx, Old::Sets(pool));
                 Err(e)
             }
         }
     }
 
-    fn sets(&self, ctx: &VkContext, binds: &[[vk::Buffer; BINDINGS]]) -> Result<(vk::DescriptorPool, Vec<vk::DescriptorSet>), String> {
-        let n = binds.len() as u32;
-        let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(n * BINDINGS as u32)];
-        let said = |e: vk::Result| format!("clay's buffers bound: {e}");
-        let pool = unsafe { ctx.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(n).pool_sizes(&sizes), None) }
-            .map_err(said)?;
-        let layouts = vec![self.dsl; binds.len()];
-        let ask = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+    /// A set for each row of buffers.
+    fn bind(spare: &mut Spare, dsl: vk::DescriptorSetLayout, ctx: &VkContext, binds: &[[vk::Buffer; BINDINGS]]) -> Result<(Sets, Vec<vk::DescriptorSet>), String> {
+        let pool = spare.sets(ctx, binds.len() as u32)?;
+        if binds.is_empty() {
+            return Ok((pool, Vec::new()));
+        }
+        let layouts = vec![dsl; binds.len()];
+        let ask = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool.0).set_layouts(&layouts);
         let sets = match unsafe { ctx.device.allocate_descriptor_sets(&ask) } {
             Ok(s) => s,
             Err(e) => {
-                unsafe { ctx.device.destroy_descriptor_pool(pool, None) };
-                return Err(said(e));
+                Self::drop_old(ctx, Old::Sets(pool));
+                return Err(format!("clay's buffers bound: {e}"));
             }
         };
         for (set, row) in sets.iter().zip(binds) {

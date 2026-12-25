@@ -1106,9 +1106,6 @@ pub struct Tlas {
     room: u32,
     /// What inst_buf holds (empty: unknown, the next build writes all of it).
     held: Vec<InstanceBytes>,
-    /// True for a `VK_NV_ray_tracing_motion_blur` TLAS from [`Tlas::build_motion`]: its instance buffer holds
-    /// 160-byte motion instances, so the plain [`Tlas::refit`] (64-byte instances) refuses it.
-    pub motion: bool,
 }
 
 impl Tlas {
@@ -1133,7 +1130,7 @@ impl Tlas {
                 Self::with_room(ctx, tlas_room(count)).or_else(|_| Self::with_room(ctx, count))?
             }
         };
-        match t.write_and_build(ctx, instances, vk::BuildAccelerationStructureModeKHR::BUILD, false) {
+        match t.bring(ctx, instances, vk::BuildAccelerationStructureModeKHR::BUILD, false) {
             Ok(()) => Ok(t),
             Err(e) => {
                 t.destroy(ctx);
@@ -1144,7 +1141,7 @@ impl Tlas {
 
     /// Whether a build of `count` instances goes into the buffers it has, its handle kept.
     pub fn takes(&self, count: u32) -> bool {
-        !self.motion && count <= self.room && (self.room <= 4096 || count >= self.room / 4)
+        count <= self.room && (self.room <= 4096 || count >= self.room / 4)
     }
 
     /// The buffers for `room` instances, nothing built in them.
@@ -1183,7 +1180,7 @@ impl Tlas {
             .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL);
         match structure_in(ctx, buffer, &as_ci, "TLAS") {
             Ok((handle, buffer)) => {
-                Ok(Self { handle, buffer, inst_buf, scratch_buf, capacity: 0, room, held: Vec::new(), motion: false })
+                Ok(Self { handle, buffer, inst_buf, scratch_buf, capacity: 0, room, held: Vec::new() })
             }
             Err(e) => {
                 scratch_buf.destroy(ctx);
@@ -1198,31 +1195,72 @@ impl Tlas {
     /// structure by the barrier in front, so there is never a second one to keep.
     /// Standard: Unreal and Falcor build the TLAS on the frame's own queue, before the frame's rays.
     pub fn refit(&mut self, ctx: &VkContext, instances: &[vk::AccelerationStructureInstanceKHR]) -> Result<(), String> {
-        if self.motion {
-            return Err("TLAS refit: motion TLAS needs Tlas::build_motion, not a static refit".into());
-        }
         if instances.len() as u32 != self.capacity {
             return Err("TLAS capacity mismatch for refit".into());
         }
-        self.write_and_build(ctx, instances, vk::BuildAccelerationStructureModeKHR::UPDATE, true)
+        self.bring(ctx, instances, vk::BuildAccelerationStructureModeKHR::UPDATE, true)
     }
 
-    /// Brings inst_buf to `instances`, writing the ones that differ, and builds (or updates) the structure from it: one
-    /// submit, `queued` ahead of the next frame or waited for.
-    fn write_and_build(
+    /// Whether what inst_buf holds is known (`refit_at` goes by it).
+    pub fn known(&self) -> bool {
+        self.held.len() == self.capacity as usize
+    }
+
+    /// `refit` to the instances that may have changed alone, each list at its first index; `count`: of all there are.
+    pub fn refit_at(
+        &mut self,
+        ctx: &VkContext,
+        some: &[(u32, Vec<vk::AccelerationStructureInstanceKHR>)],
+        count: u32,
+    ) -> Result<(), String> {
+        if count != self.capacity || !self.known() || some.iter().any(|(at, l)| *at as usize + l.len() > self.held.len()) {
+            return Err("TLAS capacity mismatch for refit".into());
+        }
+        let mut held = std::mem::take(&mut self.held);
+        let mut runs: Vec<(usize, &[InstanceBytes])> = Vec::new();
+        for (first, l) in some {
+            let (first, now) = (*first as usize, instance_bytes(l));
+            let differ = crate::mem::changed_runs(&held[first..first + now.len()], now);
+            runs.extend(differ.into_iter().map(|(at, n)| (first + at, &now[at..at + n])));
+        }
+        self.write_and_build(ctx, &runs, count, vk::BuildAccelerationStructureModeKHR::UPDATE, true)?;
+        for (at, l) in runs {
+            held[at..at + l.len()].copy_from_slice(l);
+        }
+        self.held = held;
+        Ok(())
+    }
+
+    /// Brings inst_buf to `instances`, writing the ones that differ, and builds (or updates) the structure from it.
+    fn bring(
         &mut self,
         ctx: &VkContext,
         instances: &[vk::AccelerationStructureInstanceKHR],
         mode: vk::BuildAccelerationStructureModeKHR,
         queued: bool,
     ) -> Result<(), String> {
-        let count = instances.len() as u32;
         let now = instance_bytes(instances);
+        let runs: Vec<_> = crate::mem::changed_runs(&self.held, now).into_iter().map(|(at, n)| (at, &now[at..at + n])).collect();
+        self.write_and_build(ctx, &runs, instances.len() as u32, mode, queued)?;
+        self.held = now.to_vec();
+        Ok(())
+    }
+
+    /// Writes `runs` (each at its first instance) into inst_buf and builds, or updates, the structure of its first `count`:
+    /// one submit, `queued` ahead of the next frame or waited for. What inst_buf holds is for the caller to say after it.
+    fn write_and_build(
+        &mut self,
+        ctx: &VkContext,
+        runs: &[(usize, &[InstanceBytes])],
+        count: u32,
+        mode: vk::BuildAccelerationStructureModeKHR,
+        queued: bool,
+    ) -> Result<(), String> {
         let mut bytes: Vec<u8> = Vec::new();
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
-        for (at, n) in crate::mem::changed_runs(&self.held, now) {
-            let run: &[u8] = bytemuck::cast_slice(&now[at..at + n]);
-            regions.push(vk::BufferCopy { src_offset: bytes.len() as u64, dst_offset: at as u64 * 64, size: run.len() as u64 });
+        for (at, run) in runs {
+            let run: &[u8] = bytemuck::cast_slice(run);
+            regions.push(vk::BufferCopy { src_offset: bytes.len() as u64, dst_offset: *at as u64 * 64, size: run.len() as u64 });
             bytes.extend_from_slice(run);
         }
         let staging = if regions.is_empty() {
@@ -1301,7 +1339,6 @@ impl Tlas {
             }
             done?;
         }
-        self.held = now.to_vec();
         self.capacity = count;
         Ok(())
     }
@@ -1313,465 +1350,5 @@ impl Tlas {
         self.buffer.destroy(ctx);
         self.inst_buf.destroy(ctx);
         self.scratch_buf.destroy(ctx);
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// M5-B §5 Continuous BVH motion blur (VK_NV_ray_tracing_motion_blur + software time-slice fallback)
-//
-// Standard: Cycles / Embree / OptiX interpolate instance motion per ray time by decomposing each key transform into
-// scale, rotation quaternion and translation, slerping the rotation along the shortest arc and lerping scale and
-// translation (Cycles `transform_motion_decompose`, Embree `RTC_GEOMETRY_TYPE_INSTANCE` quaternion motion,
-// `VkSRTDataNV`). A plain matrix lerp shrinks a rotating object (a 90-degree turn is scaled by cos 45 = 0.707 at
-// mid-shutter), so it is only used where it is exact: pure translation / scale motion (`MATRIX_MOTION`) or as the
-// fallback for degenerate / sheared matrices that have no clean SRT form. Static instances stay ordinary `STATIC`
-// instances so the motion BVH only pays for what actually moves.
-//
-// Conventions (all functions below):
-// - A transform is a row-major 3x4 affine matrix, `m[row * 4 + col]`, object -> world, exactly the layout of
-//   `VkTransformMatrixKHR` (rows 0..3 of the 4x4, last row implied (0, 0, 0, 1)).
-// - Shutter time is normalised: `0.0` = shutter open (`t0`), `1.0` = shutter close (`t1`); values outside are clamped.
-//   This matches the `time` argument of `traceRayMotionNV` / `TraceMotionRay`, which the hardware clamps to [0, 1].
-// ---------------------------------------------------------------------------------------------------------------
-
-use std::sync::atomic::{AtomicBool, Ordering};
-
-/// One instance's object -> world transforms at shutter open (`t0`, time 0.0) and shutter close (`t1`, time 1.0),
-/// each a row-major 3x4 matrix (`m[row * 4 + col]`, the `VkTransformMatrixKHR` layout).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MotionTransformPair {
-    pub t0: [f32; 12],
-    pub t1: [f32; 12],
-}
-
-impl MotionTransformPair {
-    /// A non-moving pair (`t0 == t1 == m`).
-    pub fn fixed(m: [f32; 12]) -> Self {
-        Self { t0: m, t1: m }
-    }
-}
-
-/// Default element tolerance for [`is_moving_transform`] when callers have no better scale: world units for the
-/// translation column, unitless for the 3x3 part. 1e-6 is below f32 noise of a round-tripped transform near the
-/// origin, so anything flagged as moving really moves.
-pub const MOTION_EPS: f32 = 1e-6;
-
-/// Rotation between `t0` and `t1` (radians, shortest arc) above which a moving instance is packed as `SRT_MOTION`
-/// instead of `MATRIX_MOTION`. At 2 degrees a matrix lerp shrinks the object by at most 1 - cos(1 deg) = 0.015 %,
-/// below one pixel on any realistic frame; beyond it the shrink becomes visible, so the quaternion form is used.
-pub const SRT_ROTATION_THRESHOLD_RAD: f32 = 2.0 * std::f32::consts::PI / 180.0;
-
-/// `VkAccelerationStructureMotionInstanceNV` is 152 bytes (8-byte header + 144-byte union) ...
-const _: () = assert!(std::mem::size_of::<vk::AccelerationStructureMotionInstanceNV>() == 152);
-const _: () = assert!(std::mem::size_of::<vk::AccelerationStructureMatrixMotionInstanceNV>() == 112);
-const _: () = assert!(std::mem::size_of::<vk::AccelerationStructureSRTMotionInstanceNV>() == 144);
-const _: () = assert!(std::mem::size_of::<vk::SRTDataNV>() == 64);
-
-/// ... but the VK_NV_ray_tracing_motion_blur instance array stride is fixed at 160 bytes (spec + NVIDIA's
-/// vk_raytracing_tutorial `VkAccelerationStructureMotionInstanceNVPad`), 16-byte aligned. One element of the
-/// instance buffer [`Tlas::build_motion`] uploads.
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-pub struct MotionInstancePadded {
-    pub inst: vk::AccelerationStructureMotionInstanceNV,
-    pub _pad: u64,
-}
-const _: () = assert!(std::mem::size_of::<MotionInstancePadded>() == 160);
-const _: () = assert!(std::mem::align_of::<MotionInstancePadded>() == 16);
-
-impl MotionInstancePadded {
-    pub fn new(inst: vk::AccelerationStructureMotionInstanceNV) -> Self {
-        Self { inst, _pad: 0 }
-    }
-}
-
-/// One TLAS instance with shutter motion, the input of [`pack_motion_instance`] / [`Tlas::build_motion`].
-#[derive(Clone, Copy, Debug)]
-pub struct MotionInstance {
-    pub pair: MotionTransformPair,
-    /// Low 24 bits used (`InstanceCustomIndex()` in shaders); higher bits are dropped like `Packed24_8::new`.
-    pub custom_index: u32,
-    /// 8-bit visibility mask ANDed with the ray's cull mask.
-    pub mask: u8,
-    /// Low 24 bits used: hit-group offset into the SBT.
-    pub sbt_offset: u32,
-    /// `VkGeometryInstanceFlagsKHR` (only the low 8 bits exist in the packed field).
-    pub flags: vk::GeometryInstanceFlagsKHR,
-    /// BLAS device address (`vkGetAccelerationStructureDeviceAddressKHR`).
-    pub blas_address: vk::DeviceAddress,
-}
-
-/// True when any of the 12 elements differs by more than `eps` between `t0` and `t1`: the instance moves inside
-/// the shutter interval. Static instances (false) keep the fast non-motion path (`STATIC` / ordinary instance).
-/// Non-finite elements count as moving only if they differ bitwise (a NaN never compares equal, but the same NaN
-/// pattern at both keys is no motion).
-pub fn is_moving_transform(pair: &MotionTransformPair, eps: f32) -> bool {
-    let eps = eps.max(0.0);
-    pair.t0.iter().zip(pair.t1.iter()).any(|(a, b)| {
-        if a.to_bits() == b.to_bits() {
-            return false;
-        }
-        let d = (a - b).abs();
-        !(d <= eps)
-    })
-}
-
-/// Row-major 3x4 -> glam (column-major) affine Mat4 with last row (0, 0, 0, 1).
-pub fn rows_to_mat4(m: &[f32; 12]) -> glam::Mat4 {
-    glam::Mat4::from_cols_array(&[
-        m[0], m[4], m[8], 0.0, //
-        m[1], m[5], m[9], 0.0, //
-        m[2], m[6], m[10], 0.0, //
-        m[3], m[7], m[11], 1.0,
-    ])
-}
-
-/// glam Mat4 -> row-major 3x4 (the 4x4's last row is dropped).
-pub fn mat4_to_rows(m: &glam::Mat4) -> [f32; 12] {
-    let c = m.to_cols_array_2d(); // c[col][row]
-    [
-        c[0][0], c[1][0], c[2][0], c[3][0], //
-        c[0][1], c[1][1], c[2][1], c[3][1], //
-        c[0][2], c[1][2], c[2][2], c[3][2],
-    ]
-}
-
-/// Element-wise linear lerp of two row-major 3x4 matrices (exact for pure translation / scale motion).
-pub fn lerp_rows(a: &[f32; 12], b: &[f32; 12], time: f32) -> [f32; 12] {
-    let mut out = [0.0f32; 12];
-    for i in 0..12 {
-        out[i] = a[i] + (b[i] - a[i]) * time;
-    }
-    out
-}
-
-/// Clean scale / rotation / translation decomposition of an affine matrix, or None when the matrix is degenerate
-/// (non-finite, zero / near-zero determinant or scale), not affine, or sheared (its SRT recomposition differs from
-/// it by more than 1e-4 of its largest element) -- those matrices have no exact SRT form and must be lerped as
-/// matrices. A negative determinant (mirror) is kept: glam folds it into a negative x scale.
-pub fn try_decompose_srt(m: &glam::Mat4) -> Option<(glam::Vec3, glam::Quat, glam::Vec3)> {
-    let arr = m.to_cols_array();
-    if arr.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    // Affine only: last row (0, 0, 0, 1).
-    if arr[3] != 0.0 || arr[7] != 0.0 || arr[11] != 0.0 || arr[15] != 1.0 {
-        return None;
-    }
-    let max_abs = arr.iter().fold(0.0f32, |acc, v| acc.max(v.abs())).max(1.0);
-    let det = m.determinant();
-    if !det.is_finite() || det.abs() <= 1e-12 * max_abs * max_abs * max_abs {
-        return None;
-    }
-    let (s, r, t) = m.to_scale_rotation_translation();
-    if !s.is_finite() || !r.is_finite() || !t.is_finite() {
-        return None;
-    }
-    if s.abs().min_element() <= 1e-8 * max_abs {
-        return None;
-    }
-    let r = r.normalize();
-    let back = glam::Mat4::from_scale_rotation_translation(s, r, t);
-    if !back.abs_diff_eq(*m, 1e-4 * max_abs) {
-        return None; // shear / skew: no exact SRT form
-    }
-    Some((s, r, t))
-}
-
-/// Shortest-arc slerp: flips `q1` into `q0`'s hemisphere first (`q` and `-q` are the same rotation; slerping
-/// across hemispheres would take the long way round), then normalises the result.
-pub fn slerp_shortest(q0: glam::Quat, q1: glam::Quat, time: f32) -> glam::Quat {
-    let q0 = q0.normalize();
-    let mut q1 = q1.normalize();
-    let mut d = q0.dot(q1);
-    if d < 0.0 {
-        q1 = -q1;
-        d = -d;
-    }
-    // Exact std acos / sin (glam's slerp uses a polynomial acos); near-identical keys lerp to avoid 0 / 0.
-    if d > 1.0 - 1e-6 {
-        return q0.lerp(q1, time).normalize();
-    }
-    let theta = d.min(1.0).acos();
-    let sin_theta = theta.sin();
-    let w0 = ((1.0 - time) * theta).sin() / sin_theta;
-    let w1 = (time * theta).sin() / sin_theta;
-    (q0 * w0 + q1 * w1).normalize()
-}
-
-/// Shortest-arc rotation angle (radians, 0..=pi) between two unit quaternions.
-pub fn quat_angle_between(q0: glam::Quat, q1: glam::Quat) -> f32 {
-    let d = q0.dot(q1).abs().min(1.0);
-    2.0 * d.acos()
-}
-
-/// Interpolates an instance transform at shutter time `time` (clamped to [0, 1]) the way `VkSRTDataNV`, Cycles and
-/// Embree do: decompose both keys into scale / rotation quaternion / translation, slerp the rotation along the
-/// shortest arc (hemisphere check), lerp scale and translation, recompose T * R * S. If either key is degenerate or
-/// sheared ([`try_decompose_srt`] is None) it falls back to the element-wise matrix lerp. Returns row-major 3x4.
-pub fn decompose_srt_lerp(t0: &glam::Mat4, t1: &glam::Mat4, time: f32) -> [f32; 12] {
-    let time = if time.is_finite() { time.clamp(0.0, 1.0) } else { 0.0 };
-    match (try_decompose_srt(t0), try_decompose_srt(t1)) {
-        (Some((s0, r0, p0)), Some((s1, r1, p1))) => {
-            let s = s0.lerp(s1, time);
-            let r = slerp_shortest(r0, r1, time);
-            let p = p0.lerp(p1, time);
-            mat4_to_rows(&glam::Mat4::from_scale_rotation_translation(s, r, p))
-        }
-        _ => lerp_rows(&mat4_to_rows(t0), &mat4_to_rows(t1), time),
-    }
-}
-
-/// `VkSRTDataNV` for a clean decomposition: no shear (`a = b = c = 0`), no pivot (`pv = 0`); the hardware applies
-/// S, then R, then T, i.e. the same T * R * S as [`decompose_srt_lerp`].
-pub fn srt_data(s: glam::Vec3, r: glam::Quat, t: glam::Vec3) -> vk::SRTDataNV {
-    vk::SRTDataNV {
-        sx: s.x,
-        a: 0.0,
-        b: 0.0,
-        pvx: 0.0,
-        sy: s.y,
-        c: 0.0,
-        pvy: 0.0,
-        sz: s.z,
-        pvz: 0.0,
-        qx: r.x,
-        qy: r.y,
-        qz: r.z,
-        qw: r.w,
-        tx: t.x,
-        ty: t.y,
-        tz: t.z,
-    }
-}
-
-/// Packs one instance into the 152-byte `VkAccelerationStructureMotionInstanceNV`:
-/// - `STATIC` when `t0` and `t1` agree within [`MOTION_EPS`] (no motion cost for still objects; `t0` is used);
-/// - `SRT_MOTION` when it rotates by more than [`SRT_ROTATION_THRESHOLD_RAD`] and both keys decompose cleanly
-///   (rotation stays rigid through the shutter); the second quaternion is flipped into the first's hemisphere so
-///   the hardware's interpolation takes the shortest arc;
-/// - `MATRIX_MOTION` otherwise (translation / scale motion, small rotation, or sheared / degenerate keys).
-pub fn pack_motion_instance(inst: &MotionInstance) -> vk::AccelerationStructureMotionInstanceNV {
-    let index_mask = vk::Packed24_8::new(inst.custom_index & 0x00FF_FFFF, inst.mask);
-    let sbt_flags = vk::Packed24_8::new(inst.sbt_offset & 0x00FF_FFFF, inst.flags.as_raw() as u8);
-    let reference = vk::AccelerationStructureReferenceKHR { device_handle: inst.blas_address };
-    let pair = &inst.pair;
-
-    if !is_moving_transform(pair, MOTION_EPS) {
-        return vk::AccelerationStructureMotionInstanceNV {
-            ty: vk::AccelerationStructureMotionInstanceTypeNV::STATIC,
-            flags: vk::AccelerationStructureMotionInstanceFlagsNV::empty(),
-            data: vk::AccelerationStructureMotionInstanceDataNV {
-                static_instance: vk::AccelerationStructureInstanceKHR {
-                    transform: vk::TransformMatrixKHR { matrix: pair.t0 },
-                    instance_custom_index_and_mask: index_mask,
-                    instance_shader_binding_table_record_offset_and_flags: sbt_flags,
-                    acceleration_structure_reference: reference,
-                },
-            },
-        };
-    }
-
-    let m0 = rows_to_mat4(&pair.t0);
-    let m1 = rows_to_mat4(&pair.t1);
-    if let (Some((s0, r0, p0)), Some((s1, r1, p1))) = (try_decompose_srt(&m0), try_decompose_srt(&m1)) {
-        if quat_angle_between(r0, r1) > SRT_ROTATION_THRESHOLD_RAD {
-            let r1 = if r0.dot(r1) < 0.0 { -r1 } else { r1 };
-            return vk::AccelerationStructureMotionInstanceNV {
-                ty: vk::AccelerationStructureMotionInstanceTypeNV::SRT_MOTION,
-                flags: vk::AccelerationStructureMotionInstanceFlagsNV::empty(),
-                data: vk::AccelerationStructureMotionInstanceDataNV {
-                    srt_motion_instance: vk::AccelerationStructureSRTMotionInstanceNV {
-                        transform_t0: srt_data(s0, r0, p0),
-                        transform_t1: srt_data(s1, r1, p1),
-                        instance_custom_index_and_mask: index_mask,
-                        instance_shader_binding_table_record_offset_and_flags: sbt_flags,
-                        acceleration_structure_reference: reference,
-                    },
-                },
-            };
-        }
-    }
-
-    vk::AccelerationStructureMotionInstanceNV {
-        ty: vk::AccelerationStructureMotionInstanceTypeNV::MATRIX_MOTION,
-        flags: vk::AccelerationStructureMotionInstanceFlagsNV::empty(),
-        data: vk::AccelerationStructureMotionInstanceDataNV {
-            matrix_motion_instance: vk::AccelerationStructureMatrixMotionInstanceNV {
-                transform_t0: vk::TransformMatrixKHR { matrix: pair.t0 },
-                transform_t1: vk::TransformMatrixKHR { matrix: pair.t1 },
-                instance_custom_index_and_mask: index_mask,
-                instance_shader_binding_table_record_offset_and_flags: sbt_flags,
-                acceleration_structure_reference: reference,
-            },
-        },
-    }
-}
-
-/// Software time-slice fallback for GPUs without VK_NV_ray_tracing_motion_blur (AMD / Intel / pre-Ampere NVIDIA):
-/// ordinary instances with every transform evaluated at shutter time `time` (clamped to [0, 1]), ready for
-/// [`Tlas::build`] / [`Tlas::refit`] per slice. Each tuple is `(pair, custom_index, mask, flags, blas_address)`;
-/// `flags` is the raw `VkGeometryInstanceFlagsKHR` byte, the SBT offset is 0 (as `renderer.rs` builds instances).
-/// Exact keys at the ends: `time <= 0` returns `t0` bit-for-bit, `time >= 1` returns `t1`; static instances always
-/// return `t0`; in between moving instances use [`decompose_srt_lerp`].
-pub fn build_motion_tlas_instances_at_time(
-    pairs: &[(MotionTransformPair, u32, u8, u8, vk::DeviceAddress)],
-    time: f32,
-) -> Vec<vk::AccelerationStructureInstanceKHR> {
-    let time = if time.is_finite() { time.clamp(0.0, 1.0) } else { 0.0 };
-    pairs
-        .iter()
-        .map(|&(ref pair, custom_index, mask, flags, blas_address)| {
-            let matrix = if time <= 0.0 || !is_moving_transform(pair, MOTION_EPS) {
-                pair.t0
-            } else if time >= 1.0 {
-                pair.t1
-            } else {
-                decompose_srt_lerp(&rows_to_mat4(&pair.t0), &rows_to_mat4(&pair.t1), time)
-            };
-            vk::AccelerationStructureInstanceKHR {
-                transform: vk::TransformMatrixKHR { matrix },
-                instance_custom_index_and_mask: vk::Packed24_8::new(custom_index & 0x00FF_FFFF, mask),
-                instance_shader_binding_table_record_offset_and_flags: vk::Packed24_8::new(0, flags),
-                acceleration_structure_reference: vk::AccelerationStructureReferenceKHR {
-                    device_handle: blas_address,
-                },
-            }
-        })
-        .collect()
-}
-
-/// Set by device creation once `VK_NV_ray_tracing_motion_blur` is in the enabled device extensions AND the
-/// `rayTracingMotionBlur` feature is chained into `VkDeviceCreateInfo` (an extension that is merely available may
-/// not be used). Until then [`Tlas::build_motion`] refuses and callers use the time-slice / refit fallback.
-static MOTION_BLUR_DEVICE_ENABLED: AtomicBool = AtomicBool::new(false);
-
-/// Called by the device-creation code after it enabled `VK_NV_ray_tracing_motion_blur` + `rayTracingMotionBlur`
-/// (true), or when that device is destroyed (false).
-pub fn set_motion_blur_device_enabled(enabled: bool) {
-    MOTION_BLUR_DEVICE_ENABLED.store(enabled, Ordering::Release);
-}
-
-/// The physical device offers `VK_NV_ray_tracing_motion_blur` with the `rayTracingMotionBlur` feature (what the
-/// device-creation code checks before enabling it).
-pub fn device_supports_motion_blur(ctx: &VkContext) -> bool {
-    let exts = unsafe { ctx.instance.enumerate_device_extension_properties(ctx.physical_device) }.unwrap_or_default();
-    let has_ext = exts.iter().any(|e| {
-        let name = unsafe { std::ffi::CStr::from_ptr(e.extension_name.as_ptr()) };
-        name == vk::NV_RAY_TRACING_MOTION_BLUR_NAME
-    });
-    if !has_ext {
-        return false;
-    }
-    let mut mb = vk::PhysicalDeviceRayTracingMotionBlurFeaturesNV::default();
-    let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut mb);
-    unsafe { ctx.instance.get_physical_device_features2(ctx.physical_device, &mut f2) };
-    mb.ray_tracing_motion_blur != 0
-}
-
-/// Motion TLAS builds may be used on this context: hardware RT, the extension enabled at device creation, and the
-/// physical device really supports it.
-pub fn motion_blur_enabled(ctx: &VkContext) -> bool {
-    ctx.supports_rt && MOTION_BLUR_DEVICE_ENABLED.load(Ordering::Acquire) && device_supports_motion_blur(ctx)
-}
-
-impl Tlas {
-    /// Builds a `VK_NV_ray_tracing_motion_blur` TLAS (one pass renders the whole shutter: rays carry a time and the
-    /// hardware interpolates each moving instance). Instances are packed with [`pack_motion_instance`] (static ones
-    /// as `STATIC`) into the 160-byte-stride array; `flags` is OR-ed with `MOTION_NV` (pass e.g.
-    /// `PREFER_FAST_TRACE`). Returns `Err("VK_NV_ray_tracing_motion_blur not enabled")` when the context cannot use
-    /// the extension, so callers fall back to [`build_motion_tlas_instances_at_time`] slices or [`Tlas::refit`].
-    /// The returned TLAS has `motion = true`; rebuild it (not [`Tlas::refit`]) when transforms change.
-    /// Not used by the renderer: its kernels trace with ray queries, which take no ray time under this extension
-    /// (only traceRayMotionNV in a ray-tracing pipeline does), so renderer.rs renders motion blur as time slices.
-    pub fn build_motion(
-        ctx: &VkContext,
-        motion_instances: &[MotionInstance],
-        flags: vk::BuildAccelerationStructureFlagsKHR,
-    ) -> Result<Self, String> {
-        if !motion_blur_enabled(ctx) {
-            return Err("VK_NV_ray_tracing_motion_blur not enabled".into());
-        }
-        if motion_instances.is_empty() {
-            return Err("Tlas::build_motion: no instances".into());
-        }
-        let packed: Vec<MotionInstancePadded> = motion_instances
-            .iter()
-            .map(|i| MotionInstancePadded::new(pack_motion_instance(i)))
-            .collect();
-        let count = packed.len() as u32;
-        let bytes = unsafe {
-            std::slice::from_raw_parts(packed.as_ptr() as *const u8, std::mem::size_of_val(packed.as_slice()))
-        };
-        let inst_buf = GpuBuffer::new_device_from_bytes(
-            ctx,
-            bytes,
-            vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR,
-            true,
-        )?;
-
-        let inst_data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
-            .array_of_pointers(false)
-            .data(vk::DeviceOrHostAddressConstKHR {
-                device_address: inst_buf.device_address,
-            });
-        let geoms = [vk::AccelerationStructureGeometryKHR::default()
-            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
-            .geometry(vk::AccelerationStructureGeometryDataKHR { instances: inst_data })];
-
-        let build_flags = flags | vk::BuildAccelerationStructureFlagsKHR::MOTION_NV;
-        let build_info = vk::AccelerationStructureBuildGeometryInfoKHR::default()
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .flags(build_flags)
-            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
-            .geometries(&geoms);
-
-        let prim_counts = [count];
-        let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
-        unsafe {
-            ctx.accel_struct.get_acceleration_structure_build_sizes(
-                vk::AccelerationStructureBuildTypeKHR::DEVICE,
-                &build_info,
-                &prim_counts,
-                &mut sizes,
-            );
-        }
-
-        let (buffer, scratch_buf, inst_buf) = tlas_buffers(ctx, &sizes, inst_buf)?;
-
-        let mut motion_info = vk::AccelerationStructureMotionInfoNV::default().max_instances(count);
-        let as_ci = vk::AccelerationStructureCreateInfoKHR::default()
-            .create_flags(vk::AccelerationStructureCreateFlagsKHR::MOTION_NV)
-            .buffer(buffer.buffer)
-            .size(sizes.acceleration_structure_size)
-            .ty(vk::AccelerationStructureTypeKHR::TOP_LEVEL)
-            .push_next(&mut motion_info);
-        let (handle, buffer) = match structure_in(ctx, buffer, &as_ci, "motion TLAS") {
-            Ok(b) => b,
-            Err(e) => {
-                scratch_buf.destroy(ctx);
-                inst_buf.destroy(ctx);
-                return Err(e);
-            }
-        };
-
-        let scratch_addr = (scratch_buf.device_address + 255) & !255;
-        let build_info_exec = build_info
-            .dst_acceleration_structure(handle)
-            .scratch_data(vk::DeviceOrHostAddressKHR { device_address: scratch_addr });
-        let range = [vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(count)];
-
-        let built = ctx.submit_one_shot(|cmd| unsafe {
-            ctx.accel_struct
-                .cmd_build_acceleration_structures(cmd, &[build_info_exec], &[&range]);
-        });
-        let made = Self { handle, buffer, inst_buf, scratch_buf, capacity: count, room: count, held: Vec::new(), motion: true };
-        match built {
-            Ok(()) => Ok(made),
-            Err(e) => {
-                made.destroy(ctx);
-                Err(e)
-            }
-        }
     }
 }

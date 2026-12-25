@@ -1,6 +1,7 @@
 //! Meshes that change shape while the shutter is open (LUNA-NEXT rank 6): each vertex's place, and its normal where it is
 //! known, as the shutter opens and as it closes. They are sent to the card once a picture, and shaders/shutter.slang makes
-//! each time's vertices of them where the mesh lies: nothing of the mesh is kept here, and a time sends five words.
+//! each time's vertices of them where the mesh lies: nothing of the mesh is kept here, and a time sends five words. The host
+//! cuts the shutter into times and draws a share of the samples at each (rt_set_slice).
 //!
 //! Every command buffer these run in is waited for (renderer.rs `apply_deform_slice`), so what a mesh had can be freed at
 //! once.
@@ -25,9 +26,9 @@ const HELD: usize = 16;
 const MOST: u32 = 65535;
 const PASS: (&str, &[u8]) = ("csShutter", include_bytes!(concat!(env!("OUT_DIR"), "/shutter.spv")) as &[u8]);
 
-/// True when some vertex moves more than `eps` between shutter open and close.
-pub fn is_moving(p0: &[[f32; 3]], p1: &[[f32; 3]], eps: f32) -> bool {
-    p0.iter().zip(p1.iter()).any(|(a, b)| (0..3).any(|k| (a[k] - b[k]).abs() > eps))
+/// True when some vertex moves between shutter open and close, by more than a transform's rounding.
+pub fn is_moving(p0: &[[f32; 3]], p1: &[[f32; 3]]) -> bool {
+    p0.iter().zip(p1.iter()).any(|(a, b)| (0..3).any(|k| (a[k] - b[k]).abs() > 1e-6))
 }
 
 struct Moving {

@@ -26,8 +26,7 @@
 // N_p expects it (the same convention hairOffsetH() uses, so v can be fed straight into hairChiangSetup).
 //
 // Wiring (build.rs targets, accel.rs procedural curve BLAS, mesh.cpp curve ingest, swapping evalHairBsdf in
-// bsdf.slang) is the M5-B integration step; this file only adds the kernels csCurveIntersect / csHairFurnace and the
-// inline-RayQuery helper cvTraceCurvesInline for the procedural-AABB curve BLAS.
+// bsdf.slang) is the M5-B integration step; this file only adds the kernels csCurveIntersect / csHairFurnace.
 
 #ifndef LUNA_CURVES_SLANG
 #define LUNA_CURVES_SLANG
@@ -623,6 +622,12 @@ struct HairChiangParams {
     float s;              // azimuthal logistic scale
     float3 sin2kAlpha;    // sin(2^k alpha), k = 0..2
     float3 cos2kAlpha;
+    float3 lobes;         // R, TT and TRT times these (Huang's R, TT, TRT; 1 = physical)
+    float aspect;         // the cross-section's minor / major axis (1 = round)
+    float2 major;         // its major axis in the hair frame's y, z (aspect < 1)
+    // Blender's Hair BSDF: one plain lobe that gives back `plain` of the light (1 its reflection, 2 its transmission)
+    uint only;
+    float3 plain;
 };
 
 struct HairChiangEval {
@@ -659,6 +664,11 @@ HairChiangParams hairChiangSetup(float3 sigmaA, float eta, float h, float betaM,
     float c2 = c1 * c1 - s1 * s1;
     p.sin2kAlpha = float3(s0, s1, s2);
     p.cos2kAlpha = float3(c0, c1, c2);
+    p.lobes = float3(1.0);
+    p.aspect = 1.0;
+    p.major = float2(1.0, 0.0);
+    p.only = 0u;
+    p.plain = float3(0.0);
     return p;
 }
 
@@ -767,8 +777,9 @@ float hcWrapPi(float x) {
     return clamp(x, -CV_PI, CV_PI);
 }
 
-float hcNp(float phi, int p, float s, float gammaO, float gammaT) {
-    float dphi = hcWrapPi(phi - hcPhi(p, gammaO, gammaT));
+// `centre`: where lobe p leaves the fibre, about it, from the way it is seen (HcOutgoing.phi)
+float hcNp(float phi, float centre, float s) {
+    float dphi = hcWrapPi(phi - centre);
     return hcTrimmedLogistic(dphi, s, -CV_PI, CV_PI);
 }
 
@@ -799,10 +810,53 @@ struct HcOutgoing {
     float sinThetaO;
     float cosThetaO;
     float phiO;
-    float gammaT;
+    float3 phi;      // the azimuths R, TT and TRT leave at, less phiO
     float3 ap[4];
     float apPdf[4];
 };
+
+// A flat fibre (Huang et al. 2022: hair is an ellipse across, minor / major axis `b`): where a ray seen along +z and hp.h
+// across what the fibre shows of itself comes in, crosses it, is turned back and leaves, each at the ellipse's own normal.
+// Returns the cosine it comes in at; `phi`: R, TT and TRT's azimuths less phiO; `chords`: the two ways through, in major
+// radii (2 cos gammaT where it is round).
+float hcFlat(HairChiangParams hp, float etap, out float3 phi, out float2 chords) {
+    float2 u = hp.major, v = float2(-u.y, u.x);
+    float b = clamp(hp.aspect, 0.01, 1.0);
+    float2 inv = float2(1.0, 1.0 / (b * b));  // the ellipse is q.x² inv.x + q.y² inv.y = 1, in its own axes
+    float2 sight = float2(u.y, v.y);          // the frame's z, towards the eye
+    float2 side = float2(u.x, v.x);           // its y
+    float wide = sqrt(side.x * side.x + b * b * side.y * side.y);  // half the width it shows
+    float2 q0 = side * (hp.h * wide * 0.9999);
+    float A = dot(sight * inv, sight), B = dot(q0 * inv, sight), C = dot(q0 * inv, q0) - 1.0;
+    float2 p1 = q0 + sight * ((-B + cvSafeSqrt(B * B - A * C)) / A);
+    float2 n1 = normalize(p1 * inv);
+    float cosIn = saturate(dot(n1, sight));
+    float k = 1.0 / max(etap, 1.0001);
+    // in: Snell in the plane across the fibre
+    float2 t1 = -sight * k + n1 * (k * cosIn - cvSafeSqrt(1.0 - k * k * (1.0 - cosIn * cosIn)));
+    t1 = normalize(t1);
+    float c1 = -2.0 * dot(p1 * inv, t1) / dot(t1 * inv, t1);
+    float2 p2 = p1 + t1 * c1;
+    float2 n2 = normalize(p2 * inv);
+    float2 t2 = t1 - 2.0 * dot(t1, n2) * n2;
+    float c2 = -2.0 * dot(p2 * inv, t2) / dot(t2 * inv, t2);
+    float2 p3 = p2 + t2 * c2;
+    float2 n3 = normalize(p3 * inv);
+    float2 r = 2.0 * cosIn * n1 - sight;
+    // out again: past the angle of total reflection it leaves along the surface
+    float ci2 = saturate(dot(t1, n2)), ci3 = saturate(dot(t2, n3));
+    float2 o1 = etap * (t1 - n2 * ci2) + n2 * cvSafeSqrt(1.0 - etap * etap * (1.0 - ci2 * ci2));
+    float2 o2 = etap * (t2 - n3 * ci3) + n3 * cvSafeSqrt(1.0 - etap * etap * (1.0 - ci3 * ci3));
+    // back from the ellipse's axes to the frame's y, z; the eye is at pi / 2 there
+    float2 back[3] = { r, o1, o2 };
+    [unroll]
+    for (int i = 0; i < 3; ++i) {
+        float2 w = u * back[i].x + v * back[i].y;
+        phi[i] = atan2(w.y, w.x) - 0.5 * CV_PI;
+    }
+    chords = float2(abs(c1), abs(c2));
+    return cosIn;
+}
 
 HcOutgoing hcOutgoing(HairChiangParams hp, float3 wo) {
     HcOutgoing o;
@@ -814,9 +868,27 @@ HcOutgoing hcOutgoing(HairChiangParams hp, float3 wo) {
     float etap = cvSafeSqrt(hp.eta * hp.eta - o.sinThetaO * o.sinThetaO) / o.cosThetaO;
     float sinGammaT = clamp(hp.h / max(etap, 1e-5), -1.0, 1.0);
     float cosGammaT = cvSafeSqrt(1.0 - sinGammaT * sinGammaT);
-    o.gammaT = asin(sinGammaT);
-    float3 T = exp(-hp.sigmaA * (2.0 * cosGammaT / cosThetaT));
-    hcAp(o.cosThetaO, hp.eta, hp.h, T, o.ap);
+    float gammaT = asin(sinGammaT);
+    if (hp.only != 0u) {
+        o.phi = float3(hcPhi(0, hp.gammaO, gammaT), hcPhi(1, hp.gammaO, gammaT), 0.0);
+        for (uint p = 0u; p < 4u; ++p) o.ap[p] = p + 1u == hp.only ? hp.plain : float3(0.0);
+    } else if (hp.aspect < 0.999) {
+        float2 chords;
+        float f = hcFrDielectric(o.cosThetaO * hcFlat(hp, etap, o.phi, chords), hp.eta);
+        float3 T1 = exp(-hp.sigmaA * (chords.x / cosThetaT)), T2 = exp(-hp.sigmaA * (chords.y / cosThetaT));
+        o.ap[0] = float3(f);
+        o.ap[1] = cvSq(1.0 - f) * T1;
+        o.ap[2] = o.ap[1] * T2 * f;
+        o.ap[3] = o.ap[2] * f * T2 / max(float3(1.0) - T2 * f, float3(1e-7));
+    } else {
+        o.phi = float3(hcPhi(0, hp.gammaO, gammaT), hcPhi(1, hp.gammaO, gammaT), hcPhi(2, hp.gammaO, gammaT));
+        float3 T = exp(-hp.sigmaA * (2.0 * cosGammaT / cosThetaT));
+        hcAp(o.cosThetaO, hp.eta, hp.h, T, o.ap);
+    }
+    o.ap[0] *= hp.lobes.x;
+    o.ap[1] *= hp.lobes.y;
+    o.ap[2] *= hp.lobes.z;
+    o.ap[3] *= hp.lobes.z;
     float sum = 0.0;
     float lum[4];
     [unroll]
@@ -849,7 +921,7 @@ HairChiangEval evalHairChiang(HairChiangParams hp, float3 wo, float3 wi) {
         float sOp, cOp;
         hcTilt(hp, p, o.sinThetaO, o.cosThetaO, sOp, cOp);
         float mp = hcMp(cosThetaI, cOp, sinThetaI, sOp, hcVariance(hp, p));
-        float np = hcNp(phi, p, hp.s, hp.gammaO, o.gammaT);
+        float np = hcNp(phi, o.phi[p], hp.s);
         fsum += mp * o.ap[p] * np;
         pdf += mp * o.apPdf[p] * np;
     }
@@ -873,7 +945,7 @@ float pdfHairChiang(HairChiangParams hp, float3 wo, float3 wi) {
     for (int p = 0; p < HC_PMAX; ++p) {
         float sOp, cOp;
         hcTilt(hp, p, o.sinThetaO, o.cosThetaO, sOp, cOp);
-        pdf += hcMp(cosThetaI, cOp, sinThetaI, sOp, hcVariance(hp, p)) * o.apPdf[p] * hcNp(phi, p, hp.s, hp.gammaO, o.gammaT);
+        pdf += hcMp(cosThetaI, cOp, sinThetaI, sOp, hcVariance(hp, p)) * o.apPdf[p] * hcNp(phi, o.phi[p], hp.s);
     }
     pdf += hcMp(cosThetaI, o.cosThetaO, sinThetaI, o.sinThetaO, hp.v.w) * o.apPdf[3] * CV_INV_TWO_PI;
     return pdf;
@@ -916,7 +988,7 @@ HairChiangSample sampleHairChiang(HairChiangParams hp, float3 wo, float4 u) {
 
     // 3. azimuthal
     float dphi = (p < HC_PMAX)
-        ? hcPhi(p, hp.gammaO, o.gammaT) + hcSampleTrimmedLogistic(u.w, hp.s, -CV_PI, CV_PI)
+        ? o.phi[p] + hcSampleTrimmedLogistic(u.w, hp.s, -CV_PI, CV_PI)
         : CV_TWO_PI * u.w;
     float phiI = o.phiO + dphi;
     r.wi = float3(sinThetaI, cosThetaI * cos(phiI), cosThetaI * sin(phiI));
@@ -962,35 +1034,172 @@ uint cvSegBasis(GpuCurveSegment s) { return s.basisStrand & 3u; }
 // Which of its mesh's strands the segment is of, counting those with a segment (scene.h RtCurveSegment::basisStrand).
 uint cvSegStrand(GpuCurveSegment s) { return s.basisStrand >> 2u; }
 
-// gCvSegments holds rows of 16 bytes (engine strand_rows.rs): a mesh's segments (first control point's row, basisStrand,
-// flags, colour), then its control points, each once, then its colours, all counted from the mesh's first row, `base`.
+// gCvSegments holds rows of 16 bytes (engine strand_rows.rs, which says how they lie): a mesh's first three are its CvSheet,
+// every place in them counted from the first of all, `base`.
 static const uint CV_FLAG_COLOURS_VARY = 2u;  // the colour word is the place of two colours, not one
+static const uint CV_EVEN = 1u;               // each strand made alike: no row a segment
+static const uint CV_SMALL = 2u;              // its points take 8 bytes, a stretch's 16 more
+static const uint CV_RIBBON = 4u;             // even: its strands are ribbons (cvLoad gives each segment's own flags)
+static const uint CV_HEAD = 3u;
+static const uint CV_BOX_SHIFT = 8u;
+
+struct CvSheet {
+    uint kind;         // CV_EVEN, CV_SMALL, CV_RIBBON; above them (CV_BOX_SHIFT) how many segments a BLAS box holds
+    uint basis;
+    uint perStrand;    // even: stretches, segments and points a strand
+    uint segsStrand;
+    uint pointsStrand;
+    uint segs;
+    uint shift;        // point >> shift: its stretch
+    uint points;       // rows
+    uint stretches;
+    uint colours;      // words
+    uint coloursStrand;
+    uint flags;
+    float radiusUnit;
+};
+
+CvSheet cvSheet(StructuredBuffer<uint4> rows, uint base) {
+    uint4 a = rows[base], b = rows[base + 1u], c = rows[base + 2u];
+    CvSheet h;
+    h.kind = a.x;
+    h.basis = a.y & 3u;
+    h.perStrand = a.y >> 2u;
+    h.segsStrand = a.z;
+    h.segs = a.w;
+    h.pointsStrand = b.x;
+    h.shift = b.y;
+    h.points = b.z;
+    h.stretches = b.w;
+    h.colours = c.x;
+    h.coloursStrand = c.y;
+    h.flags = c.z;
+    h.radiusUnit = asfloat(c.w);
+    return h;
+}
+
+// A mesh's segments.
+uint cvSegments(StructuredBuffer<uint4> rows, uint base) { return rows[base].w; }
+
+// The three signed 16-bit numbers of a small point's two words.
+int3 cvSmallPoint(uint2 q) {
+    return int3(int(q.x << 16u) >> 16, int(q.x) >> 16, int(q.y << 16u) >> 16);
+}
+
+// A small point: its stretch's middle and count, its two words, what a radius counts in.
+float4 cvPlace(float4 mid, uint2 q, float radiusUnit) {
+    return float4(mid.xyz + mid.w * float3(cvSmallPoint(q)), float(int(q.y) >> 16) * radiusUnit);
+}
+
+// The first control point of an even strand's segment `k`, from the strand's first; its last is `cvLast` past it.
+uint cvFirstPoint(uint basis, uint k) { return basis == CV_BASIS_BEZIER ? 3u * k : k; }
+uint cvLast(uint basis) { return basis == CV_BASIS_LINEAR ? 1u : 3u; }
+
+uint cvWord(StructuredBuffer<uint4> rows, uint base, uint at) { return rows[base + (at >> 2u)][at & 3u]; }
 
 // A segment's basis and strand (GpuCurveSegment.basisStrand) alone.
-uint cvLoadBasisStrand(StructuredBuffer<uint4> rows, uint base, uint i) { return rows[base + i].y; }
+uint cvLoadBasisStrand(StructuredBuffer<uint4> rows, uint base, uint i) {
+    uint4 a = rows[base];
+    if ((a.x & CV_EVEN) == 0u) return rows[base + CV_HEAD + i].y;
+    return (a.y & 3u) | ((i / a.z) << 2u);
+}
+
+// Four control points of strand `strand` of an even sheet, from its segment `k` on (the last one again where the basis has
+// fewer): each row of them read once. `held`, `mid`: the stretch read last, for who goes on along the strand.
+void cvStrandPoints(StructuredBuffer<uint4> rows, uint base, CvSheet h, uint strand, uint k, inout uint held, inout float4 mid, out float4 p[4]) {
+    uint from = cvFirstPoint(h.basis, k);
+    uint last = cvLast(h.basis);
+    uint w = strand * h.pointsStrand + from;
+    if ((h.kind & CV_SMALL) == 0u) {
+        uint at = base + h.points + w;
+        p[0] = asfloat(rows[at]);
+        p[1] = asfloat(rows[at + 1u]);
+        p[2] = p[1];
+        p[3] = p[1];
+        if (last == 3u) {
+            p[2] = asfloat(rows[at + 2u]);
+            p[3] = asfloat(rows[at + 3u]);
+        }
+        return;
+    }
+    // two points a row: a first one in the second half of its row takes a row more
+    uint row = base + h.points + (w >> 1u);
+    bool half_ = (w & 1u) != 0u;
+    uint4 a = rows[row];
+    uint2 q[4];
+    q[0] = half_ ? a.zw : a.xy;
+    if (last == 3u) {
+        uint4 b = rows[row + 1u];
+        if (half_) {
+            q[1] = b.xy;
+            q[2] = b.zw;
+            q[3] = rows[row + 2u].xy;
+        } else {
+            q[1] = a.zw;
+            q[2] = b.xy;
+            q[3] = b.zw;
+        }
+    } else {
+        q[1] = a.zw;
+        if (half_) q[1] = rows[row + 1u].xy;
+        q[2] = q[1];
+        q[3] = q[1];
+    }
+    uint middles = base + h.stretches + strand * h.perStrand;
+    if (h.perStrand == 1u) {
+        if (held != 0u) {
+            held = 0u;
+            mid = asfloat(rows[middles]);
+        }
+        [unroll] for (uint c = 0u; c < 4u; ++c) p[c] = cvPlace(mid, q[c], h.radiusUnit);
+        return;
+    }
+    [unroll] for (uint c = 0u; c < 4u; ++c) {
+        uint in_ = (from + min(c, last)) >> h.shift;
+        if (in_ != held) {
+            held = in_;
+            mid = asfloat(rows[middles + held]);
+        }
+        p[c] = cvPlace(mid, q[c], h.radiusUnit);
+    }
+}
+
+// The control points of a segment with a row `r` of its own.
+void cvRowPoints(StructuredBuffer<uint4> rows, uint base, uint4 r, out float4 p[4]) {
+    uint at = base + r.x;
+    p[0] = asfloat(rows[at]);
+    p[1] = asfloat(rows[at + 1u]);
+    p[2] = p[1];
+    p[3] = p[1];
+    if (cvLast(r.y & 3u) == 3u) {
+        p[2] = asfloat(rows[at + 2u]);
+        p[3] = asfloat(rows[at + 3u]);
+    }
+}
 
 GpuCurveSegment cvLoad(StructuredBuffer<uint4> rows, uint base, uint i) {
-    uint4 r = rows[base + i];
+    CvSheet h = cvSheet(rows, base);
     GpuCurveSegment s;
-    s.basisStrand = r.y;
-    s.flags = r.z & ~CV_FLAG_COLOURS_VARY;
-    uint at = base + r.x;
-    s.p[0] = asfloat(rows[at]);
-    s.p[1] = asfloat(rows[at + 1u]);
-    if ((r.y & 3u) == CV_BASIS_LINEAR) {
-        s.p[2] = s.p[1];
-        s.p[3] = s.p[1];
-    } else {
-        s.p[2] = asfloat(rows[at + 2u]);
-        s.p[3] = asfloat(rows[at + 3u]);
+    if ((h.kind & CV_EVEN) == 0u) {
+        uint4 r = rows[base + CV_HEAD + i];
+        s.basisStrand = r.y;
+        s.flags = r.z & ~CV_FLAG_COLOURS_VARY;
+        cvRowPoints(rows, base, r, s.p);
+        bool vary = (r.z & CV_FLAG_COLOURS_VARY) != 0u;
+        s.color0 = vary ? cvWord(rows, base, r.w) : r.w;
+        s.color1 = vary ? cvWord(rows, base, r.w + 1u) : r.w;
+        return s;
     }
-    s.color0 = r.w;
-    s.color1 = r.w;
-    if ((r.z & CV_FLAG_COLOURS_VARY) != 0u) {
-        uint c = r.w + 1u;
-        s.color0 = rows[base + (r.w >> 2u)][r.w & 3u];
-        s.color1 = rows[base + (c >> 2u)][c & 3u];
-    }
+    uint strand = i / h.segsStrand;
+    uint k = i - strand * h.segsStrand;
+    s.basisStrand = h.basis | (strand << 2u);
+    s.flags = cvWord(rows, base, h.flags + k);
+    uint held = 0xffffffffu;
+    float4 mid = float4(0.0, 0.0, 0.0, 0.0);
+    cvStrandPoints(rows, base, h, strand, k, held, mid, s.p);
+    uint colour = h.colours + strand * h.coloursStrand + (h.coloursStrand > 1u ? k : 0u);
+    s.color0 = cvWord(rows, base, colour);
+    s.color1 = h.coloursStrand > 1u ? cvWord(rows, base, colour + 1u) : s.color0;
     return s;
 }
 
@@ -1002,6 +1211,84 @@ CurveHit intersectCurveSegment(GpuCurveSegment sgm, float3 ro, float3 rd, float 
         return intersectLinearCurve(ro, rd, tMin, tMax, sgm.p[0].xyz, sgm.p[0].w, sgm.p[1].xyz, sgm.p[1].w);
     }
     return intersectCubicCurveBasis(ro, rd, tMin, tMax, sgm.p[0], sgm.p[1], sgm.p[2], sgm.p[3], cvSegBasis(sgm));
+}
+
+// The segments in box `box` of a mesh's BLAS: the first of them, and how many follow each other there. One each, unless its
+// even strands were packed with more (curves.rs segments_a_box); a box never holds two strands'.
+uint2 cvBoxRun(StructuredBuffer<uint4> rows, uint base, uint box) {
+    uint4 a = rows[base];
+    uint each = a.x >> CV_BOX_SHIFT;
+    if (each < 2u) return uint2(box, 1u);
+    uint boxes = (a.z + each - 1u) / each;
+    uint strand = box / boxes;
+    uint k = (box - strand * boxes) * each;
+    return uint2(strand * a.z + k, min(each, a.z - k));
+}
+
+// A box being read: the sheet once, which strand and which of its segments come first, and the stretch read last.
+struct CvBox {
+    CvSheet h;
+    uint strand;  // (0 where each segment has a row of its own)
+    uint k;
+    uint count;
+    uint held;
+    float4 mid;
+};
+
+CvBox cvBoxOf(StructuredBuffer<uint4> rows, uint base, uint box) {
+    CvBox b;
+    b.h = cvSheet(rows, base);
+    b.strand = 0u;
+    b.k = box;
+    b.count = 1u;
+    if ((b.h.kind & CV_EVEN) != 0u) {
+        uint each = max(b.h.kind >> CV_BOX_SHIFT, 1u);
+        uint boxes = (b.h.segsStrand + each - 1u) / each;
+        b.strand = box / boxes;
+        b.k = (box - b.strand * boxes) * each;
+        b.count = min(each, b.h.segsStrand - b.k);
+    }
+    b.held = 0xffffffffu;
+    b.mid = float4(0.0, 0.0, 0.0, 0.0);
+    return b;
+}
+
+// The mesh's number of the box's first segment.
+uint cvBoxFirst(CvBox b) { return b.strand * b.h.segsStrand + b.k; }
+
+// Segment `j` of the box as far as its shape goes: control points, basis, strand and round or ribbon. Most boxes a ray
+// meets are missed: its colours and where it is along the strand are read of the hit alone (cvLoad).
+GpuCurveSegment cvBoxSegment(StructuredBuffer<uint4> rows, uint base, inout CvBox b, uint j) {
+    GpuCurveSegment s;
+    s.color0 = 0u;
+    s.color1 = 0u;
+    if ((b.h.kind & CV_EVEN) == 0u) {
+        uint4 r = rows[base + CV_HEAD + b.k + j];
+        s.basisStrand = r.y;
+        s.flags = r.z & CV_FLAG_SHAPE_MASK;
+        cvRowPoints(rows, base, r, s.p);
+        return s;
+    }
+    s.basisStrand = b.h.basis | (b.strand << 2u);
+    s.flags = (b.h.kind & CV_RIBBON) != 0u ? CV_SHAPE_RIBBON : CV_SHAPE_ROUND;
+    cvStrandPoints(rows, base, b.h, b.strand, b.k + j, b.held, b.mid, s.p);
+    return s;
+}
+
+// The closest hit in box `box`, and which of its segments has it.
+CurveHit cvIntersectBox(StructuredBuffer<uint4> rows, uint base, uint box, float3 ro, float3 rd, float tMin, float tMax, out uint which) {
+    CvBox b = cvBoxOf(rows, base, box);
+    CurveHit best = cvMiss();
+    which = 0u;
+    for (uint k = 0u; k < b.count; ++k) {
+        CurveHit h = intersectCurveSegment(cvBoxSegment(rows, base, b, k), ro, rd, tMin, tMax);
+        if (h.hit && h.t < tMax) {
+            tMax = h.t;
+            best = h;
+            which = k;
+        }
+    }
+    return best;
 }
 
 // Conservative world AABB of a segment (what accel.rs should feed the procedural BLAS).
@@ -1020,55 +1307,11 @@ void curveSegmentBounds(GpuCurveSegment sgm, out float3 lo, out float3 hi) {
 }
 
 #ifndef CV_ENABLE_TRACE
-#define CV_ENABLE_TRACE 1 // 0: no gCvSegments binding and no cvTraceCurvesInline (BSDF-only users, e.g. bsdf.slang)
+#define CV_ENABLE_TRACE 1 // 0: no gCvSegments binding (BSDF-only users, e.g. bsdf.slang)
 #endif
 #if CV_ENABLE_TRACE
 [[vk::binding(CV_BIND_SEGMENTS, CV_SET)]] StructuredBuffer<uint4> gCvSegments;  // rows: cvLoad
 
-// Inline RayQuery over a TLAS whose curve instances point at a procedural-AABB BLAS (one AABB per segment, built
-// from curveSegmentBounds). The instance's custom index (InstanceID) is its first row in gCvSegments; segmentIndex counts
-// from there.
-// Triangles are committed as opaque. Returns the closest curve hit (hit.hit false if the closest is not a curve).
-CurveHit cvTraceCurvesInline(RaytracingAccelerationStructure scene, float3 ro, float3 rd, float tMin, float tMax,
-                             uint mask, out uint segmentIndex) {
-    segmentIndex = 0xffffffffu;
-    RayDesc ray;
-    ray.Origin = ro;
-    ray.Direction = rd;
-    ray.TMin = tMin;
-    ray.TMax = tMax;
-    CurveHit best = cvMiss();
-    RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(scene, RAY_FLAG_NONE, mask, ray);
-    while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
-            uint si = q.CandidatePrimitiveIndex();
-            // object-space ray, so instanced fur grooms work
-            float3 oro = q.CandidateObjectRayOrigin();
-            float3 ord = q.CandidateObjectRayDirection();
-            float tCur = (q.CommittedStatus() != COMMITTED_NOTHING) ? q.CommittedRayT() : tMax;
-            CurveHit h = intersectCurveSegment(cvLoad(gCvSegments, q.CandidateInstanceID(), si), oro, ord, tMin, tCur);
-            if (h.hit && h.t < tCur) {
-                float3x4 o2w = q.CandidateObjectToWorld3x4();
-                h.position = ro + rd * h.t;
-                h.tangent = normalize(mul((float3x3)o2w, h.tangent));
-                // normals transform by the inverse transpose
-                float3x4 w2o = q.CandidateWorldToObject3x4();
-                h.normal = normalize(mul(transpose((float3x3)w2o), h.normal));
-                best = h;
-                segmentIndex = si;
-                q.CommitProceduralPrimitiveHit(h.t);
-            }
-        } else {
-            q.CommitNonOpaqueTriangleHit();
-        }
-    }
-    if (q.CommittedStatus() != COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
-        segmentIndex = 0xffffffffu;
-        return cvMiss();
-    }
-    return best;
-}
 #endif // CV_ENABLE_TRACE
 
 // ---------------------------------------------------------------------------------------------------------------

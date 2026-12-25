@@ -109,8 +109,8 @@ struct RtLightLookDev {
     // --- Light linking (Blender / Cycles light sets, as core/src/light_extras.cpp builds them) ---
     // rostrumLightSets: bit i set = this light lights the items of receiver set i (1..63). An unlinked light has
     // lightLinked = false and lights everything. GPU form (M3 §4): GpuLight.linkMask = lightLinked ? lightSetMembership
-    // : 0 (0 = global), GpuInstance.lightMask = 1 << receiverSet (bit 0 for an unlinked item); a linked light skips an
-    // instance when (lightMask & linkMask) == 0.
+    // : 0 (0 = global), GpuInstance.lightMask = 1 << receiverSet (0 for an unlinked item); a linked light skips an
+    // instance when (lightMask & linkMask) == 0. A linked light of no set gets bit 63, which no item has.
     bool lightLinked = false;
     uint64_t lightSetMembership = ~uint64_t(0);
     // rostrumShadowMembership: bit j set = items of blocker set j (1..63; 0 = named by no shadow-linked light) cast
@@ -192,7 +192,6 @@ public:
 
 private:
     RtScene *_scene;
-    bool _pointsMove = false;  // its points came alone once: its colours are kept from then on (RtStrands::colours)
 };
 
 // UsdGeomPoints / HdPoints (snow, dust, sparks, particle emitters): tessellated into smooth-normal spheres
@@ -213,6 +212,10 @@ private:
     RtScene *_scene;
 };
 
+// The graph wired to the colour of a network whose surface is an Emission (none wired: `graph` stays empty and `plain` is the
+// colour); false: it can't be read. `srgb`: a picture that doesn't say what it holds is a colour.
+bool RtEmissionGraph(HdMaterialNetwork const &net, bool srgb, RtMaterialData::DisplacementGraph &graph, GfVec3f &plain);
+
 class HdRostrumRTMaterial final : public HdMaterial {
 public:
     HdRostrumRTMaterial(SdfPath const &id, RtScene *scene) : HdMaterial(id), _scene(scene) {}
@@ -222,11 +225,16 @@ public:
     void Sync(HdSceneDelegate *sd, HdRenderParam *rp, HdDirtyBits *bits) override;
 
     // M3 look-dev values (see RtMaterialLookDev), current after Sync.
-    RtMaterialLookDev const &LookDev() const { return _lookDev; }
+    // `layer`: of which of its surfaces, where it is mixed of several (RtMaterialData::layer)
+    RtMaterialLookDev const &LookDev(int layer = -1) const
+    {
+        return layer >= 0 && size_t(layer) < _layerLookDev.size() ? _layerLookDev[size_t(layer)] : _lookDev;
+    }
 
 private:
     RtScene *_scene;
     RtMaterialLookDev _lookDev;
+    std::vector<RtMaterialLookDev> _layerLookDev;
 };
 
 class HdRostrumRTLight final : public HdLight {

@@ -111,13 +111,6 @@ pub const HELD_STILL: &[Img] = &[
 /// Bytes a pixel of what every view shows: RGBA32F colour and R32F depth.
 pub const SHOWN_BYTES: u64 = 20;
 
-/// Pictures in a row without shadow maps (Solid, Wireframe, Rendered) after which Material's are given back.
-pub const UNSHADOWED_PICTURES_LET_GO: u32 = 8;
-
-/// Pictures of a still Solid, Wireframe or Material view in a row after which Rendered's memory is given back. More
-/// than one, so that a split view with a Rendered pane, or one look, does not make it again for each picture.
-pub const RASTER_PICTURES_LET_GO: u32 = 8;
-
 impl Img {
     pub fn format(self) -> vk::Format {
         match self {

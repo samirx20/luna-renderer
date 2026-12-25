@@ -7,10 +7,15 @@
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec4f.h>
 #include <pxr/imaging/hd/instancerTopologySchema.h>
+#include <pxr/imaging/hd/primvarsSchema.h>
 #include <pxr/imaging/hd/renderIndex.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 #include <pxr/imaging/hd/sceneIndex.h>
 #include <pxr/imaging/hd/tokens.h>
+#include <pxr/imaging/hd/xformSchema.h>
+
+#include <algorithm>
+#include <cmath>
 
 PXR_NAMESPACE_OPEN_SCOPE
 
@@ -53,7 +58,64 @@ bool Vec3(VtValue const *v, size_t i, GfVec3d *out)
     return false;
 }
 
+// A copy's colour in 32 bits: R, G, B sRGB-encoded in the low 24, its share's 6 in bits 24..28 and 31; bit 29 always and bit 30
+// never, so that as a float's bits they are a plain number (common.slang copyTint). 0: no colour.
+uint32_t PackTint(GfVec4f const &t)
+{
+    if (!(t[3] > 0.0f)) return 0u;
+    uint32_t bits = 1u << 29;
+    for (int c = 0; c < 3; ++c) {
+        float const x = std::clamp(t[c], 0.0f, 1.0f);
+        float const e = x <= 0.0031308f ? 12.92f * x : 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f;
+        bits |= uint32_t(e * 255.0f + 0.5f) << (8 * c);
+    }
+    uint32_t const share = std::max(1u, uint32_t(std::min(t[3], 1.0f) * 63.0f + 0.5f));
+    return bits | (share & 31u) << 24 | (share >> 5) << 31;
+}
+
+// What places the copies: each primvar's name in Hydra now, and before
+constexpr char const *kPlacedBy[4][2] = {{"hydra:instanceTranslations", "translate"},
+                                         {"hydra:instanceRotations", "rotate"},
+                                         {"hydra:instanceScales", "scale"},
+                                         {"hydra:instanceTransforms", "instanceTransform"}};
+
 }  // namespace
+
+HdMatrixDataSourceHandle RtPlaceOf(HdRenderIndex const &index, SdfPath const &id)
+{
+    HdSceneIndexBaseRefPtr const scene = index.GetTerminalSceneIndex();
+    HdXformSchema const xform = scene ? HdXformSchema::GetFromParent(scene->GetPrim(id).dataSource) : HdXformSchema(nullptr);
+    return xform ? xform.GetMatrix() : nullptr;
+}
+
+bool RtVaries(HdSampledDataSourceHandle const &value)
+{
+    std::vector<HdSampledDataSource::Time> times;
+    // (all of the shot, as far as whole frames are told apart: asked once, it holds for every frame)
+    return value && value->GetContributingSampleTimesForInterval(-1.0e7f, 1.0e7f, &times) && times.size() > 1;
+}
+
+HdSampledDataSourceHandle HdRostrumRTInstancer::_Value(char const *now, char const *before)
+{
+    HdSceneIndexBaseRefPtr const scene = GetDelegate()->GetRenderIndex().GetTerminalSceneIndex();
+    HdPrimvarsSchema const all = scene ? HdPrimvarsSchema::GetFromParent(scene->GetPrim(GetId()).dataSource) : HdPrimvarsSchema(nullptr);
+    if (!all) return nullptr;
+    for (char const *n : {now, before})
+        if (HdPrimvarSchema one = all.GetPrimvar(TfToken(n)))
+            if (HdSampledDataSourceHandle const v = one.GetPrimvarValue()) return v;
+    return nullptr;
+}
+
+bool HdRostrumRTInstancer::Travels()
+{
+    HdRenderIndex &index = GetDelegate()->GetRenderIndex();
+    if (RtVaries(RtPlaceOf(index, GetId()))) return true;
+    for (auto const &[now, before] : kPlacedBy)
+        if (RtVaries(_Value(now, before))) return true;
+    if (GetParentId().IsEmpty()) return false;
+    auto *parent = static_cast<HdRostrumRTInstancer *>(index.GetInstancer(GetParentId()));
+    return parent && parent->Travels();
+}
 
 void HdRostrumRTInstancer::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits *bits)
 {
@@ -80,18 +142,52 @@ SdfPathVector HdRostrumRTInstancer::InstancePlaces(SdfPath const &prototype)
     return out;
 }
 
-VtMatrix4dArray HdRostrumRTInstancer::ComputeInstanceTransforms(SdfPath const &prototype)
+std::vector<uint32_t> HdRostrumRTInstancer::InstanceTints(SdfPath const &prototype)
 {
     HdSceneDelegate *sd = GetDelegate();
-    GfMatrix4d const own = sd->GetInstancerTransform(GetId());
+    VtIntArray const indices = sd->GetInstanceIndices(GetId(), prototype);
+    std::vector<uint32_t> out(indices.size(), 0u);
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> g(_lock);
+        auto const at = _primvars.find(TfToken("rostrumTint"));
+        if (at != _primvars.end() && at->second.IsHolding<VtVec4fArray>()) {
+            VtVec4fArray const &tints = at->second.UncheckedGet<VtVec4fArray>();
+            for (size_t k = 0; k < indices.size(); ++k) {
+                if (indices[k] >= 0 && size_t(indices[k]) < tints.size()) out[k] = PackTint(tints[size_t(indices[k])]);
+                any = any || out[k] != 0u;
+            }
+        }
+    }
+    auto *parent = GetParentId().IsEmpty() ? nullptr : static_cast<HdRostrumRTInstancer *>(sd->GetRenderIndex().GetInstancer(GetParentId()));
+    std::vector<uint32_t> const up = parent ? parent->InstanceTints(GetId()) : std::vector<uint32_t>();
+    if (!parent || (up.empty() && !any)) return any ? out : std::vector<uint32_t>();
+    size_t const held = up.empty() ? parent->ComputeInstanceTransforms(GetId()).size() : up.size();
+    std::vector<uint32_t> all;
+    all.reserve(out.size() * held);
+    for (size_t p = 0; p < held; ++p)
+        for (uint32_t own : out) all.push_back(own != 0u || up.empty() ? own : up[p]);
+    return all;
+}
+
+VtMatrix4dArray HdRostrumRTInstancer::ComputeInstanceTransforms(SdfPath const &prototype, float at)
+{
+    HdSceneDelegate *sd = GetDelegate();
+    HdMatrixDataSourceHandle const place = at != 0.0f ? RtPlaceOf(sd->GetRenderIndex(), GetId()) : nullptr;
+    GfMatrix4d const own = place ? place->GetTypedValue(at) : sd->GetInstancerTransform(GetId());
     VtIntArray const indices = sd->GetInstanceIndices(GetId(), prototype);
     VtMatrix4dArray out(indices.size());
     {
         std::lock_guard<std::mutex> g(_lock);
-        VtValue const *T = Find(_primvars, "hydra:instanceTranslations", "translate");
-        VtValue const *R = Find(_primvars, "hydra:instanceRotations", "rotate");
-        VtValue const *S = Find(_primvars, "hydra:instanceScales", "scale");
-        VtValue const *M = Find(_primvars, "hydra:instanceTransforms", "instanceTransform");
+        VtValue then[4];
+        VtValue const *by[4];
+        for (int k = 0; k < 4; ++k) {
+            auto const [now, before] = kPlacedBy[k];
+            by[k] = Find(_primvars, now, before);
+            if (at == 0.0f || !by[k]) continue;
+            if (HdSampledDataSourceHandle const v = _Value(now, before)) then[k] = v->GetValue(at), by[k] = &then[k];
+        }
+        auto const [T, R, S, M] = by;
         for (size_t k = 0; k < indices.size(); ++k) {
             size_t const i = size_t(indices[k]);
             GfMatrix4d m(1.0);
@@ -111,7 +207,7 @@ VtMatrix4dArray HdRostrumRTInstancer::ComputeInstanceTransforms(SdfPath const &p
     if (GetParentId().IsEmpty()) return out;
     auto *parent = static_cast<HdRostrumRTInstancer *>(sd->GetRenderIndex().GetInstancer(GetParentId()));
     if (!parent) return out;
-    VtMatrix4dArray const up = parent->ComputeInstanceTransforms(GetId());
+    VtMatrix4dArray const up = parent->ComputeInstanceTransforms(GetId(), at);
     VtMatrix4dArray all;
     all.reserve(out.size() * up.size());
     for (GfMatrix4d const &p : up)

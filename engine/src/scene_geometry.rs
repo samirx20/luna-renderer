@@ -276,6 +276,8 @@ pub struct Stamps {
     /// the stamps left without a mesh since the last upload, their shapes still known (the host takes the mesh out before
     /// or after it sends the one that stands for it: two items of one shape become one mesh with two places)
     idle: Vec<u64>,
+    /// The meshes whose stamp was written since they were last asked for (the shadow maps': shadow_watch.rs).
+    changed: HashSet<u64>,
 }
 
 fn same_shape(a: &MeshCpu, b: &MeshCpu) -> bool {
@@ -335,6 +337,7 @@ impl Default for Stamps {
             hash_of: HashMap::new(),
             uv1_hash: HashMap::new(),
             idle: Vec::new(),
+            changed: HashSet::new(),
         }
     }
 }
@@ -352,6 +355,15 @@ impl Stamps {
 
     pub fn of(&self, id: u64) -> Stamp {
         self.of.get(&id).copied().unwrap_or_default()
+    }
+
+    fn change(&mut self, id: u64) -> &mut Stamp {
+        self.changed.insert(id);
+        self.of.entry(id).or_default()
+    }
+
+    pub fn take_changed(&mut self) -> HashSet<u64> {
+        std::mem::take(&mut self.changed)
     }
 
     /// Whether another mesh has the same triangles (and so the same place in the buffers).
@@ -428,6 +440,7 @@ impl Stamps {
             }
         }
         let (curves, pose) = if curves.is_some() { (0, 0) } else { (was.curves, was.pose) };
+        self.changed.insert(id);
         self.of.insert(id, Stamp { mesh, uv1: 0, curves, pose });
         same
     }
@@ -437,7 +450,7 @@ impl Stamps {
         self.leave(id);
         let s = self.fresh();
         self.join(id, s);
-        self.of.entry(id).or_default().mesh = s;
+        self.change(id).mesh = s;
     }
 
     /// The mesh's second UVs (empty: none).
@@ -453,14 +466,14 @@ impl Stamps {
         if s != 0 {
             self.uv1_hash.insert(id, hash);
         }
-        self.of.entry(id).or_default().uv1 = s;
+        self.change(id).uv1 = s;
     }
 
     /// The mesh's second UVs change where they lie from now on: no others are taken for them.
     pub fn uv1_moves(&mut self, id: u64) {
         self.uv1_hash.remove(&id);
         let s = self.fresh();
-        self.of.entry(id).or_default().uv1 = s;
+        self.change(id).uv1 = s;
     }
 
     /// The mesh's strands, by their number (None: none).
@@ -471,20 +484,21 @@ impl Stamps {
             Some((was, s)) if s != 0 && Some(was) == hash => s,
             _ => self.fresh(),
         };
-        let of = self.of.entry(id).or_default();
+        let of = self.change(id);
         (of.curves, of.pose) = (s, 0);
     }
 
     /// The mesh's strands are laid in a pose (`rides`), or lie as they were sent. The pose's number.
     pub fn posed(&mut self, id: u64, rides: bool) -> u64 {
         let pose = if rides { self.fresh() } else { 0 };
-        self.of.entry(id).or_default().pose = pose;
+        self.change(id).pose = pose;
         pose
     }
 
     /// The mesh is taken out.
     pub fn removed(&mut self, id: u64) {
         self.leave(id);
+        self.changed.insert(id);
         self.of.remove(&id);
         self.resent.remove(&id);
         self.uv1_hash.remove(&id);
@@ -581,12 +595,6 @@ pub fn number_ids<'a>(ranges: &[MeshRange], items: &HashSet<u32>, slots: u32, fi
 }
 
 impl MeshRange {
-    /// `GpuInstance::display_color[3]`: a curves instance's first row in gCvSegments (common.slang
-    /// instCurveBase), as bits; 1.0 for any other mesh.
-    pub fn strand_base(&self) -> f32 {
-        self.strands.map_or(1.0, |s| f32::from_bits(s.seg_off))
-    }
-
     /// Its triangles where they lie, as its tree is built from them.
     pub fn traced(&self, vertex_bda: u64, index_bda: u64) -> crate::accel::BlasInput {
         crate::accel::BlasInput::Triangles {
@@ -614,7 +622,7 @@ impl MeshRange {
 /// A curves mesh's segments in gCvSegments.
 #[derive(Clone, Copy, Debug)]
 pub struct StrandRange {
-    /// first row (the instance's displayColor.w), and how many: strand_rows.rs
+    /// first row (common.slang instCurveBase), and how many: strand_rows.rs
     pub seg_off: u32,
     pub rows: u32,
     pub seg_cnt: u32,
@@ -627,8 +635,8 @@ pub struct StrandRange {
 #[derive(Clone, Copy, Debug)]
 pub struct CurveRange {
     pub path: CurvePath,
-    /// how many segments (= BLAS primitives)
-    pub seg_cnt: u32,
+    /// how many BLAS primitives (strand_rows.rs `Facts::boxes`)
+    pub boxes: u32,
 }
 
 /// What a BLAS was built from: the same key, the same BLAS, one for all the meshes that have it (it holds the geometry
@@ -672,6 +680,7 @@ struct Strands {
     path: CurvePath,
     rows: u32,
     seg_cnt: u32,
+    boxes: u32,
     steps: u32,
     shape: crate::curves::StrandShape,
 }
@@ -796,7 +805,7 @@ impl SceneGeometry {
                         p => p,
                     };
                     let f = groom.sent.as_ref().map_or(groom.facts, |sent| laid(sent, path).facts);
-                    Strands { stamp: s.curves, path, rows: f.rows, seg_cnt: f.segs, steps: f.steps, shape: f.shape }
+                    Strands { stamp: s.curves, path, rows: f.rows, seg_cnt: f.segs, boxes: f.boxes, steps: f.steps, shape: f.shape }
                 });
                 self.strands.insert(id, h);
                 want(Stream::Segments, h.rows as usize, s.curves);
@@ -947,7 +956,7 @@ impl SceneGeometry {
                 }),
                 curve: h.filter(|h| h.path != CurvePath::Tubes).map(|h| CurveRange {
                     path: h.path,
-                    seg_cnt: h.seg_cnt,
+                    boxes: h.boxes,
                 }),
                 stamp: scene.stamps.of(id),
                 place,

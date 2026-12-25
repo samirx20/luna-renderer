@@ -1047,7 +1047,7 @@ float3 svmRaycast(HitSurface hit, float3 from, float3 way, float most, bool own,
     ray.TMin = 0.0;
     ray.TMax = most;
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x01, ray);
+    q.TraceRayInline(gScene, RAY_FLAG_NONE, own ? RAY_ALL : RAY_LIGHT, ray);
     float2 cvUhq = float2(0.0, 0.5);
     [loop]
     while (q.Proceed()) {

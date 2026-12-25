@@ -26,9 +26,12 @@ use crate::mem::{GpuBuffer, GpuImage};
 use crate::outline::{Outline, OutlineAsk, Shown};
 use crate::pipeline_cache::KernelFiles;
 use crate::raster_pipes::{surface_pipes, MatShader, RasterMaker, RasterPipe, RasterPipes};
-use crate::raster_shadow::{ShadowGpu, ShadowSetup};
+use crate::raster_shadow::{apart, split_pays, Caster, LayerWork, ShadowGpu, ShadowSetup};
+use crate::raster_sky::{SkyGpu, SkyInputs, SkyStep};
 use crate::scene_geometry::{mask_changes, MaskRun};
+use crate::shadow_watch::ShadowWatch;
 use crate::two_sizes::{Turn, TwoSizes};
+use crate::types::CameraUniforms;
 use crate::vk_ctx::VkContext;
 
 const SPV_RASTER_ACCUM_CS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/raster_accum_cs.spv"));
@@ -67,7 +70,9 @@ pub const FLAG_REFLECT: u32 = 64;
 pub const FLAG_FLIPPED: u32 = 128;
 /// Solid: every surface its own colour, unshaded (Blender's Solid › Lighting › Flat).
 pub const FLAG_FLAT: u32 = 256;
-/// The flags a host may set (rt_set_raster_options); HAS_MASK is the renderer's own.
+/// A pick's frame, read for its ids: nothing see-through is dithered out of it.
+pub const FLAG_PICK: u32 = 512;
+/// The flags a host may set (rt_set_raster_options); HAS_MASK and PICK are the renderer's own.
 pub const HOST_FLAGS: u32 =
     FLAG_XRAY | FLAG_CAVITY | FLAG_WIRE_OVERLAY | FLAG_TEXTURED | FLAG_SINGLE_COLOR | FLAG_REFLECT | FLAG_FLIPPED | FLAG_FLAT;
 
@@ -123,6 +128,10 @@ pub const B_SHADOW_MAP: u32 = 60;
 pub const B_SHADOW_CMP: u32 = 61;
 pub const B_SHADOW_LIGHTS: u32 = 62;
 pub const B_SHADOW_LAYERS: u32 = 63;
+/// The sky's depth maps (raster_sky.slang): the D16 array and its comparison sampler; their matrices are in the layers'
+/// buffer.
+pub const B_SKY_MAP: u32 = 64;
+pub const B_SKY_CMP: u32 = 65;
 /// gCvSegments, the strands vsRibbon draws: the path tracer's number too (renderer.rs CURVE_SEG_BIND).
 pub const B_CURVES: u32 = 81;
 pub const B_ATTR_TABLE: u32 = 82;
@@ -203,6 +212,8 @@ pub fn descriptor_layout(textures: u32) -> Vec<LayoutEntry> {
         e(B_SHADOW_CMP, vk::DescriptorType::SAMPLER, 1, frag),
         e(B_SHADOW_LIGHTS, sb, 1, all),
         e(B_SHADOW_LAYERS, sb, 1, all),
+        e(B_SKY_MAP, vk::DescriptorType::SAMPLED_IMAGE, 1, frag),
+        e(B_SKY_CMP, vk::DescriptorType::SAMPLER, 1, frag),
         e(B_CURVES, sb, 1, all),
         e(B_ATTR_TABLE, sb, 1, all),
         e(B_ATTR_DATA, sb, 1, all),
@@ -475,9 +486,10 @@ pub struct RasterUniforms {
     /// x = IBL strength, y = projection's y scale (P[1][1]), z = hair width scale, w = volume grid opacity.
     pub look: [f32; 4],
     /// x = 1 while the Line Style's pass runs on this frame: the pick target's z then carries the material + 1
-    /// instead of the triangle (line_pick.slang). y = the frame's index (the shadow filter's rotation), z = 1
-    /// while the lights' shadow maps are drawn for this frame (raster_shadow.slang). w = Solid's MatCap picture, its
-    /// texture id + 1 (0 = the studio light).
+    /// instead of the triangle (line_pick.slang). y = the frame's index (the shadow filter's rotation). z: bit 0 =
+    /// the lights' shadow maps are drawn for this frame (raster_shadow.slang), bit 1 = the sky's taps turn, a mean takes
+    /// the picture in, from bit 8 = the sets of the sky's maps, 0 = none (raster_sky.slang). w = Solid's MatCap picture,
+    /// its texture id + 1 (0 = the studio light).
     pub line: [u32; 4],
     /// The clipping region (RasterOptions.clip).
     pub clip: [[f32; 4]; MAX_CLIP_PLANES],
@@ -497,8 +509,8 @@ pub fn clip_planes(given: &[f32]) -> [[f32; 4]; MAX_CLIP_PLANES] {
     out
 }
 
-/// raster.slang GpuRasterDecal (std430, 112 bytes): one projected decal, as raster's deferred fsDecal and the path
-/// tracer's decal_pt.slang (GpuPtDecal, renderer.rs PT_DECALS_BIND) both read it.
+/// One decal (std430, 112 bytes): one projected decal (decals.slang GpuDecal), as raster's deferred fsDecal and
+/// every surface hit (renderer.rs PT_DECALS_BIND) read it.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuRasterDecal {
@@ -508,7 +520,8 @@ pub struct GpuRasterDecal {
     pub facing_cos_a: [f32; 4],
     /// x = opacity, y = fade k (0 = no angle fade), z = blend (0 = mix, 1 = multiply), w = 0.
     pub params: [f32; 4],
-    /// x = texture id (TEX_NONE: not drawn), y = target count (0 = every surface).
+    /// x = colour picture, y = target count (0 = every surface), z = roughness picture, w = normal picture (texture
+    /// ids, TEX_NONE = none).
     pub meta: [u32; 4],
     /// Target object ids (Luna mesh ids, tags removed).
     pub targets: [u32; 4],
@@ -531,12 +544,13 @@ pub fn decal_fade_terms(angle_deg: f32) -> (f32, f32) {
     }
 }
 
-/// One decal from its world -> box matrix (column-vector, as glam / USD's row-vector memory), picture, opacity,
+/// One decal from its world -> box matrix (column-vector, as glam / USD's row-vector memory), pictures (its colour,
+/// roughness and normal, TEX_NONE = none), opacity,
 /// angle fade (degrees), target object ids (at most MAX_DECAL_TARGETS; empty = every surface) and blend (`multiply`:
 /// core decal_stage.cpp decalBlend "Multiply", base x lerp(1, picture, cover); else lerp(base, picture, cover)).
 pub fn make_decal(
     world_to_box: Mat4,
-    texture: u32,
+    pictures: [u32; 3],
     opacity: f32,
     fade_deg: f32,
     targets: &[u32],
@@ -566,69 +580,20 @@ pub fn make_decal(
             if multiply { 1.0 } else { 0.0 },
             0.0,
         ],
-        meta: [texture, n as u32, 0, 0],
+        meta: [pictures[0], n as u32, pictures[1], pictures[2]],
         targets: t,
     }
 }
 
 /// The path tracer's decal buffer contents (renderer.rs PT_DECALS_BIND): the decals in order, or, with none, one
-/// placeholder whose picture is TEX_NONE (a storage buffer cannot be empty; the count 0 means it is never read).
+/// placeholder with no pictures (a storage buffer cannot be empty; the count 0 means it is never read).
 pub fn pt_decal_upload(decals: &[GpuRasterDecal]) -> Vec<GpuRasterDecal> {
     if decals.is_empty() {
         let mut none = GpuRasterDecal::default();
-        none.meta[0] = crate::types::TEX_NONE;
+        none.meta = [crate::types::TEX_NONE, 0, crate::types::TEX_NONE, crate::types::TEX_NONE];
         vec![none]
     } else {
         decals.to_vec()
-    }
-}
-
-/// Where one decal lands on a surface point, as decal_pt.slang ptDecalsOver and raster.slang fsDecal decide it
-/// (the CPU copy the tests hold the shaders to): `p` the world point, `n` the smooth shading normal (unit, on the
-/// viewer's side), `object_id` the surface's Luna mesh id (tags removed), `hair` a curve / hair hit. Some((u, v),
-/// fade) inside the box on a target surface: (u, v) = (bx + 0.5, by + 0.5) where the picture is read, fade in
-/// (0, 1] the angle fade; the cover is then picture alpha x opacity x fade. None: the decal leaves the point as is.
-pub fn decal_footprint(
-    d: &GpuRasterDecal,
-    p: Vec3,
-    n: Vec3,
-    object_id: u32,
-    hair: bool,
-) -> Option<([f32; 2], f32)> {
-    if hair || d.meta[0] == crate::types::TEX_NONE {
-        return None;
-    }
-    let row = |r: [f32; 4]| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3];
-    let b = Vec3::new(row(d.to_box[0]), row(d.to_box[1]), row(d.to_box[2]));
-    if !b.is_finite() || b.abs().max_element() > 0.5 {
-        return None;
-    }
-    let nt = (d.meta[1] as usize).min(MAX_DECAL_TARGETS);
-    if nt > 0 && !d.targets[..nt].contains(&(object_id & PICK_ID_MASK)) {
-        return None;
-    }
-    let k = d.params[1];
-    let facing = Vec3::new(d.facing_cos_a[0], d.facing_cos_a[1], d.facing_cos_a[2]);
-    let fade = if k == 0.0 {
-        1.0
-    } else {
-        ((n.dot(facing) - d.facing_cos_a[3]) * k).clamp(0.0, 1.0)
-    };
-    if fade <= 0.0 {
-        return None;
-    }
-    Some(([b.x + 0.5, b.y + 0.5], fade))
-}
-
-/// One decal's picture texel (linear rgb, alpha) laid over a base colour with cover `fade` x opacity x alpha, as
-/// decal_pt.slang: mix = lerp(base, picture, cover), multiply = base x lerp(1, picture, cover).
-pub fn decal_over(d: &GpuRasterDecal, base: Vec3, texel: Vec4, fade: f32) -> Vec3 {
-    let a = (texel.w * d.params[0].clamp(0.0, 1.0) * fade).clamp(0.0, 1.0);
-    let pic = texel.truncate();
-    if d.params[2] > 0.5 {
-        base * Vec3::ONE.lerp(pic, a)
-    } else {
-        base.lerp(pic, a)
     }
 }
 
@@ -656,7 +621,7 @@ pub struct RasterOptions {
     /// The host's count of the window's pictures of one still camera (Core::view: any change or move starts it over):
     /// 0 its first, k the (k + 1)-th; PICTURE_MOVING a moving camera's (one frame, the mean starts over).
     pub picture: i32,
-    /// The clipping region (rt_set_raster_clip): world planes [a, b, c, d], a*x + b*y + c*z + d >= 0 is drawn and picked.
+    /// The clipping region (rt_set_clip_planes): world planes [a, b, c, d], a*x + b*y + c*z + d >= 0 is drawn and picked.
     pub clip: [[f32; 4]; MAX_CLIP_PLANES],
     /// Solid's MatCap picture (rt_set_raster_matcap): its texture id + 1, 0 = the studio light.
     pub matcap: u32,
@@ -859,7 +824,6 @@ impl AccumGpu {
     }
 
     /// Points the pass at the targets' colour (RGBA32F with storage use) and their mean, made here (holding nothing).
-    /// The caller has no frame using it in flight (render_raster: after the renderer's wait_async).
     fn bind(&mut self, ctx: &VkContext, t: &mut RasterTargets) -> Result<(), String> {
         let color = t.color.view;
         if t.mean.is_none() {
@@ -877,6 +841,7 @@ impl AccumGpu {
         if self.bound == Some(color) {
             return Ok(());
         }
+        ctx.wait_in_flight()?; // (the last frame may read the set)
         let mean_view = t.mean.as_ref().ok_or("no mean")?.view;
         let infos: Vec<[vk::DescriptorImageInfo; 1]> = [color, mean_view]
             .iter()
@@ -917,6 +882,7 @@ impl AccumGpu {
     }
 
     fn destroy(self, ctx: &VkContext) {
+        let _ = ctx.wait_in_flight();
         unsafe {
             ctx.device.destroy_pipeline(self.pipe, None);
             ctx.device.destroy_pipeline_layout(self.layout, None);
@@ -1178,6 +1144,9 @@ pub struct RasterFrame<'a> {
     /// through a film of their own colour.
     /// None = all in one pass, a clear thing then shows the dome or the backdrop alone (a pick-only frame).
     pub clear: Option<&'a dyn Fn(u32) -> bool>,
+    /// Whether a material's own program cuts holes in it (types.rs material_is_cut), for the shadow maps; None: none does, or
+    /// the pipelines for it (RasterPipe::ShadowCut, SkyCut) aren't there yet.
+    pub cut: Option<&'a dyn Fn(u32) -> bool>,
     pub plan: PassPlan,
     /// Which of Material's shaders draws (raster_pipes.rs surface_pipes).
     pub shader: MatShader,
@@ -1193,13 +1162,37 @@ pub struct RasterFrame<'a> {
     pub accum: Option<AccumStep>,
     /// The shadow map layers to draw before the surfaces (`prepare_shadows`' list; None or empty: none changed).
     pub shadows: Option<ShadowDraw<'a>>,
+    /// The sky's maps to draw before the surfaces (`prepare_sky`'s list).
+    pub sky: &'a [u32],
+}
+
+/// What the shadow maps draw of `draws`; without the ones whose material `clear` names, those `cut` names by their program.
+fn casters(draws: &[RasterDraw], clear: Option<&dyn Fn(u32) -> bool>, cut: Option<&dyn Fn(u32) -> bool>) -> Vec<Caster> {
+    draws
+        .iter()
+        .filter(|d| d.vertex_count > 0 && d.instance_count > 0 && !clear.is_some_and(|c| c(d.material)))
+        .map(|d| Caster {
+            first_instance: d.first_instance + d.from,
+            instances: d.instance_count,
+            count: if d.kind == DrawKind::Ribbon { d.segments } else { d.vertex_count },
+            strands: d.kind == DrawKind::Ribbon,
+            cut: d.kind != DrawKind::Ribbon && cut.is_some_and(|c| c(d.material)),
+        })
+        .collect()
+}
+
+/// The triangles one sky map draws of `draws`.
+pub fn sky_triangles(draws: &[RasterDraw], clear: &dyn Fn(u32) -> bool) -> u64 {
+    casters(draws, Some(clear), None).iter().map(Caster::triangles).sum()
 }
 
 /// The shadow layers a frame draws again, and the light each layer of the atlas belongs to.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowDraw<'a> {
-    pub layers: &'a [u32],
+    pub layers: &'a [LayerWork],
     pub layer_light: &'a [u32],
+    /// What moves (places in gInstances): drawn over the still maps.
+    pub moving: &'a [u32],
 }
 
 struct RasterTargets {
@@ -1232,6 +1225,7 @@ impl RasterTargets {
     }
 
     fn destroy(self, ctx: &VkContext) {
+        let _ = ctx.wait_in_flight();
         unsafe {
             ctx.device.destroy_framebuffer(self.gtao_fb, None);
             ctx.device.destroy_framebuffer(self.framebuffer, None);
@@ -1257,10 +1251,17 @@ pub struct RasterState {
     desc_layout: vk::DescriptorSetLayout,
     pipe_layout: vk::PipelineLayout,
     desc_pool: vk::DescriptorPool,
-    desc_set: vk::DescriptorSet,
+    /// What the processor writes for a frame, two of each: the frame before may still be drawn (vk_ctx.rs
+    /// `submit_frame`). `turn` = the ones the next frame uses. The images are not doubled: a frame begins once the one
+    /// before is out of them (`record`).
+    turn: usize,
+    sets: [vk::DescriptorSet; 2],
+    ubos: [GpuBuffer; 2],
+    cams: [GpuBuffer; 2],
+    /// The textures each set names, and VkContext.views_gone as it named them.
+    textures: [(u64, Vec<vk::ImageView>); 2],
     /// Its pipelines, each made when a frame first draws with it (raster_pipes.rs).
     pub pipes: RasterPipes,
-    ubo: GpuBuffer,
     mask_buf: GpuBuffer,
     pub has_mask: bool,
     /// The shades mask_buf holds (set_mask).
@@ -1289,6 +1290,8 @@ pub struct RasterState {
     accum_failed: bool,
     /// The lights' shadow maps (raster_shadow.rs): always made (the set names its atlas); drawn only for Material.
     shadow: ShadowGpu,
+    /// The sky's (raster_sky.rs): its set of maps is a texel until Material shows a sky.
+    sky: SkyGpu,
     /// The selection's and the hover's mask (outline.rs), over this state's frames and the path tracer's.
     pub outline: Outline,
 }
@@ -1537,18 +1540,21 @@ impl RasterState {
         let pipe_layout = unsafe { dev.create_pipeline_layout(&pl_ci, None) }
             .map_err(|e| format!("raster create_pipeline_layout: {e}"))?;
         let shadow = ShadowGpu::new(ctx, pipe_layout)?;
+        let sky = SkyGpu::new(ctx, pipe_layout)?;
 
-        let sizes = pool_sizes(&entries);
+        let mut sizes = pool_sizes(&entries);
+        sizes.iter_mut().for_each(|s| s.descriptor_count *= 2);
         let pool_ci = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(2)
             .pool_sizes(&sizes);
         let desc_pool = unsafe { dev.create_descriptor_pool(&pool_ci, None) }
             .map_err(|e| format!("raster create_descriptor_pool: {e}"))?;
+        let two = [desc_layout; 2];
         let alloc_ci = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(desc_pool)
-            .set_layouts(&layouts);
-        let desc_set = unsafe { dev.allocate_descriptor_sets(&alloc_ci) }
-            .map_err(|e| format!("raster allocate_descriptor_sets: {e}"))?[0];
+            .set_layouts(&two);
+        let sets = unsafe { dev.allocate_descriptor_sets(&alloc_ci) }
+            .map_err(|e| format!("raster allocate_descriptor_sets: {e}"))?;
 
         let outline = Outline::new(ctx, desc_layout, files.clone())?;
         // No pipeline is made here: each when a frame first draws with it, or ahead (raster_pipes.rs).
@@ -1557,16 +1563,20 @@ impl RasterState {
             layout: pipe_layout,
             surface_pass: render_pass,
             over_pass: gtao_pass,
+            shadow_pass: shadow.pass(),
+            sky_pass: sky.pass(),
+            sky_clamped: ctx.supports_depth_clamp,
             files,
         });
 
-        let ubo = GpuBuffer::new(
-            ctx,
-            std::mem::size_of::<RasterUniforms>() as u64,
-            vk::BufferUsageFlags::UNIFORM_BUFFER,
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-            false,
-        )?;
+        let uniform = |bytes: usize| {
+            let here = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            GpuBuffer::new(ctx, bytes as u64, vk::BufferUsageFlags::UNIFORM_BUFFER, here, false)
+        };
+        let of_frame = || uniform(std::mem::size_of::<RasterUniforms>());
+        let ubos = [of_frame()?, of_frame()?];
+        let of_camera = || uniform(std::mem::size_of::<CameraUniforms>());
+        let cams = [of_camera()?, of_camera()?];
         let mask_buf = GpuBuffer::new_device_from_bytes(
             ctx,
             bytemuck::cast_slice(&[1.0f32; 4]),
@@ -1595,9 +1605,12 @@ impl RasterState {
             desc_layout,
             pipe_layout,
             desc_pool,
-            desc_set,
+            turn: 0,
+            sets: [sets[0], sets[1]],
+            ubos,
+            cams,
+            textures: [(0, Vec::new()), (0, Vec::new())],
             pipes,
-            ubo,
             mask_buf,
             has_mask: false,
             mask_held: Vec::new(),
@@ -1618,6 +1631,7 @@ impl RasterState {
             accum: None,
             accum_failed: false,
             shadow,
+            sky,
             outline,
         })
     }
@@ -1646,6 +1660,7 @@ impl RasterState {
         for t in [self.targets.take(), self.sizes.take_by()].into_iter().flatten() {
             t.destroy(ctx);
         }
+        let _ = ctx.wait_in_flight();
         if let Some(l) = self.line.take() {
             l.destroy(ctx);
         }
@@ -1668,7 +1683,7 @@ impl RasterState {
         }
     }
 
-    /// The view's own size (None: no second size is kept); no frame in flight.
+    /// The view's own size (None: no second size is kept).
     pub fn set_view_size(&mut self, ctx: &VkContext, full: Option<(u32, u32)>) {
         if let Some(t) = self.sizes.set_full(full) {
             t.destroy(ctx);
@@ -1676,7 +1691,7 @@ impl RasterState {
         self.outline.set_view_size(ctx, full);
     }
 
-    /// The other size's images go; no frame in flight.
+    /// The other size's images go.
     pub fn drop_size_by(&mut self, ctx: &VkContext) {
         if let Some(t) = self.sizes.take_by() {
             t.destroy(ctx);
@@ -1694,8 +1709,8 @@ impl RasterState {
     }
 
     /// (Re)makes the attachments at `width` x `height` (with storage use while `line`: the Line Style's pass reads
-    /// and writes them, or `accum`: the live view's smooth edges write the mean into colour) and points the input
-    /// attachments at them. The caller has the device idle for a resize.
+    /// and writes them, or `accum`: the live view's smooth edges write the mean into colour). What goes waits for the frames
+    /// that use it; `bind` points the set at what is there.
     pub fn ensure_targets(
         &mut self,
         ctx: &VkContext,
@@ -1724,16 +1739,13 @@ impl RasterState {
         }
         let gone = match self.sizes.turn(&mut self.targets, (width.max(1), height.max(1)), |t| (t.width, t.height)) {
             Turn::Same => return Ok(()),
-            Turn::Back => None,
-            Turn::Make(gone) => Some(gone),
+            Turn::Back => {
+                self.frame_valid = false;
+                return Ok(());
+            }
+            Turn::Make(gone) => gone,
         };
         self.frame_valid = false;
-        let Some(gone) = gone else {
-            if let Some(t) = self.targets.as_ref() {
-                self.point_at(ctx, t);
-            }
-            return Ok(());
-        };
         gone.into_iter().for_each(|t| t.destroy(ctx));
         // (a view made next may be given the handle of one just gone)
         if let Some(a) = self.accum.as_mut() {
@@ -1742,6 +1754,7 @@ impl RasterState {
         // the Line Style turned off: its pass and scratch go too (made again by the next frame that draws lines)
         if !line {
             if let Some(l) = self.line.take() {
+                ctx.wait_in_flight()?;
                 l.destroy(ctx);
             }
         }
@@ -1784,7 +1797,7 @@ impl RasterState {
             .layers(1);
         let gtao_fb = unsafe { ctx.device.create_framebuffer(&gtao_fb_ci, None) }
             .map_err(|e| format!("raster create_framebuffer(gtao): {e}"))?;
-        let made = RasterTargets {
+        self.targets = Some(RasterTargets {
             width: w,
             height: h,
             storage,
@@ -1799,13 +1812,21 @@ impl RasterState {
             depth_view,
             framebuffer,
             gtao_fb,
-        };
-        self.point_at(ctx, &made);
-        self.targets = Some(made);
+        });
         Ok(())
     }
 
-    /// The set names these targets' images. No frame in flight.
+    /// This frame's set, no longer read by any other's.
+    fn set(&self) -> vk::DescriptorSet {
+        self.sets[self.turn]
+    }
+
+    /// A frame that used this turn's set and buffers went to the card and nobody waited for it: the next uses the others.
+    pub fn next_turn(&mut self) {
+        self.turn ^= 1;
+    }
+
+    /// The set names these targets' images.
     fn point_at(&self, ctx: &VkContext, t: &RasterTargets) {
         let input = |view: vk::ImageView, layout: vk::ImageLayout| {
             [vk::DescriptorImageInfo::default()
@@ -1824,7 +1845,7 @@ impl RasterState {
         ] {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set)
+                    .dst_set(self.set())
                     .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
                     .image_info(info),
@@ -1833,7 +1854,7 @@ impl RasterState {
         for (binding, info) in [(B_SAMPLED_DEPTH, &i_depth), (B_SAMPLED_PICK, &i_pick), (B_SAMPLED_REFLECT, &i_reflect)] {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set)
+                    .dst_set(self.set())
                     .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(info),
@@ -1851,7 +1872,7 @@ impl RasterState {
             .image_view(copy.view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let write = [vk::WriteDescriptorSet::default()
-            .dst_set(self.desc_set)
+            .dst_set(self.set())
             .dst_binding(B_SAMPLED_COLOR)
             .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             .image_info(&info)];
@@ -1929,11 +1950,11 @@ impl RasterState {
         Ok(())
     }
 
-    /// Points the descriptor set at the renderer's current buffers / textures, every frame. The caller has waited for
-    /// the previous frame (the set is not in use). Never skipped when the handles equal the last frame's: a buffer or
+    /// Points this turn's descriptor set at the renderer's current buffers and at the targets, every frame. Never skipped when the handles equal the last frame's: a buffer or
     /// image destroyed and made again (a sculpt step's mask, gInstances, the lights, a texture slot) can be given the
     /// very handle value it had, and a set left as it was would point at the freed memory -- the GPU then reads
-    /// memory that is gone, and the frame never ends (the shared view's sculpt hang). ~20 descriptor writes a frame.
+    /// memory that is gone, and the frame never ends (the shared view's sculpt hang). ~25 descriptor writes a frame. The textures, thousands of
+    /// them, are written when a set names others, or a view has gone since it named them.
     pub fn bind(
         &mut self,
         ctx: &VkContext,
@@ -1965,10 +1986,10 @@ impl RasterState {
             (B_CURVES, sb(b.curves)),
             (B_ATTR_TABLE, sb(b.attr_table)),
             (B_ATTR_DATA, sb(b.attr_data)),
-            (B_SHADOW_LIGHTS, sb(self.shadow.lights_buffer())),
-            (B_SHADOW_LAYERS, sb(self.shadow.layers_buffer())),
+            (B_SHADOW_LIGHTS, sb(self.shadow.lights_buffer(self.turn))),
+            (B_SHADOW_LAYERS, sb(self.shadow.layers_buffer(self.turn).buffer)),
         ];
-        let uniform = [(B_CAMERA, sb(b.camera)), (B_UNIFORMS, sb(self.ubo.buffer))];
+        let uniform = [(B_CAMERA, sb(b.camera)), (B_UNIFORMS, sb(self.ubos[self.turn].buffer))];
         let sampled = |view: vk::ImageView, layout: vk::ImageLayout| {
             [vk::DescriptorImageInfo::default()
                 .sampler(sampler)
@@ -1992,9 +2013,13 @@ impl RasterState {
         } else {
             b.textures.clone()
         };
-        let tex_infos: Vec<vk::DescriptorImageInfo> = views
+        let names = (ctx.views_gone.load(std::sync::atomic::Ordering::Acquire), views);
+        let named = self.textures[self.turn] == names;
+        let most = if named { 0 } else { ctx.max_raster_textures.max(1) as usize };
+        let tex_infos: Vec<vk::DescriptorImageInfo> = names
+            .1
             .iter()
-            .take(ctx.max_raster_textures.max(1) as usize)
+            .take(most)
             .map(|&v| {
                 vk::DescriptorImageInfo::default()
                     .sampler(sampler)
@@ -2006,7 +2031,7 @@ impl RasterState {
         for (binding, info) in storage.iter() {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set)
+                    .dst_set(self.set())
                     .dst_binding(*binding)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .buffer_info(info),
@@ -2015,7 +2040,7 @@ impl RasterState {
         for (binding, info) in uniform.iter() {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set)
+                    .dst_set(self.set())
                     .dst_binding(*binding)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(info),
@@ -2024,7 +2049,7 @@ impl RasterState {
         for (binding, info) in [(B_DOME_TEX, &dome), (B_ENV_PRE, &env)] {
             writes.push(
                 vk::WriteDescriptorSet::default()
-                    .dst_set(self.desc_set)
+                    .dst_set(self.set())
                     .dst_binding(binding)
                     .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                     .image_info(info),
@@ -2032,37 +2057,47 @@ impl RasterState {
         }
         writes.push(
             vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
+                .dst_set(self.set())
                 .dst_binding(B_ENV_PRE_OUT)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .image_info(&env_out),
         );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(B_TEXTURES)
-                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .image_info(&tex_infos),
-        );
+        if !named {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set())
+                    .dst_binding(B_TEXTURES)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&tex_infos),
+            );
+        }
         let shadow_map = [vk::DescriptorImageInfo::default()
             .image_view(self.shadow.atlas_view())
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
         let shadow_cmp = [vk::DescriptorImageInfo::default().sampler(self.shadow.sampler)];
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(B_SHADOW_MAP)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&shadow_map),
-        );
-        writes.push(
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(B_SHADOW_CMP)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&shadow_cmp),
-        );
+        let sky_map = [vk::DescriptorImageInfo::default()
+            .image_view(self.sky.atlas_view())
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let sky_cmp = [vk::DescriptorImageInfo::default().sampler(self.sky.sampler)];
+        for (binding, ty, info) in [
+            (B_SHADOW_MAP, vk::DescriptorType::SAMPLED_IMAGE, &shadow_map),
+            (B_SHADOW_CMP, vk::DescriptorType::SAMPLER, &shadow_cmp),
+            (B_SKY_MAP, vk::DescriptorType::SAMPLED_IMAGE, &sky_map),
+            (B_SKY_CMP, vk::DescriptorType::SAMPLER, &sky_cmp),
+        ] {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.set())
+                    .dst_binding(binding)
+                    .descriptor_type(ty)
+                    .image_info(info),
+            );
+        }
         unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+        if let Some(t) = self.targets.as_ref() {
+            self.point_at(ctx, t);
+        }
+        self.textures[self.turn] = names;
         if crate::vk_ctx::share_trace() {
             eprintln!(
                 "[rostrum-rt-share] raster descriptors rewritten for this frame ({} writes): instances {:#x}, vertices \
@@ -2078,29 +2113,93 @@ impl RasterState {
     }
 
     pub fn write_uniforms(&self, u: &RasterUniforms) {
-        self.ubo.write_mapped(bytemuck::bytes_of(u));
+        self.ubos[self.turn].write_mapped(bytemuck::bytes_of(u));
+    }
+
+    /// This frame's camera as the shaders share it with the path tracer's (gCam): the buffer to bind.
+    pub fn write_camera(&self, cam: &CameraUniforms) -> vk::Buffer {
+        let b = &self.cams[self.turn];
+        b.write_mapped(bytemuck::bytes_of(cam));
+        b.buffer
     }
 
     /// This frame's shadow maps (raster_shadow.rs): writes the lights' and layers' buffers, (re)makes the atlas when
-    /// it is too small or of another side, and returns the layers to draw again. Before `bind` (a new atlas is a new
-    /// view), with no frame in flight.
-    pub fn prepare_shadows(&mut self, ctx: &VkContext, setup: &ShadowSetup, size: u32) -> Result<Vec<u32>, String> {
-        self.shadow.prepare(ctx, setup, size)
+    /// it is too small or of another side, and returns the layers to draw again, and what moves among `draws`. Before
+    /// `bind` (a new atlas is a new view).
+    pub fn prepare_shadows(
+        &mut self,
+        ctx: &VkContext,
+        setup: &ShadowSetup,
+        size: u32,
+        watch: &ShadowWatch,
+        draws: &[RasterDraw],
+    ) -> Result<(Vec<LayerWork>, Vec<u32>), String> {
+        let moving = watch.moving();
+        let split = !moving.is_empty() && {
+            let (still, go) = apart(&casters(draws, None, None), &moving);
+            let sum = |c: &[Caster]| c.iter().map(Caster::triangles).sum::<u64>();
+            split_pays(sum(&still), sum(&go))
+        };
+        Ok((self.shadow.prepare(ctx, setup, size, self.turn, watch, split)?, moving))
     }
 
-    /// The shadow maps' memory given back (raster_shadow.rs release).
+    /// Nothing moves any more: what was kept to draw movers over goes.
+    pub fn all_still(&mut self, ctx: &VkContext) -> Result<(), String> {
+        self.shadow.all_still(ctx)
+    }
+
+    /// This frame's sky maps (raster_sky.rs), as `prepare_shadows` and after it: which to draw before the surfaces.
+    pub fn prepare_sky(&mut self, ctx: &VkContext, inp: &SkyInputs) -> Result<SkyStep, String> {
+        self.sky.prepare(ctx, inp, self.shadow.shaders(), self.shadow.layers_buffer(self.turn))
+    }
+
+    /// A picture without a sky's shadow: after a few its maps are given back. Before `bind`.
+    pub fn without_sky(&mut self, ctx: &VkContext) -> Result<(), String> {
+        self.sky.without(ctx)
+    }
+
+    /// The sets of sky maps this frame reads.
+    pub fn sky_levels(&self) -> u32 {
+        self.sky.levels()
+    }
+
+    /// Whether the live view's mean takes in another picture of `n` (its camera still).
+    pub fn mean_takes_more(&self, n: u32) -> bool {
+        self.accum.as_ref().is_some_and(|a| a.filled < n)
+    }
+
+    /// Draws the sky's maps `maps`, all that casts but what lets light through (`clear`): a window's glass is no wall.
+    /// `cut`: as RasterFrame's.
+    ///
+    /// # Safety
+    /// `cmd` is recording, outside a render pass; the set is bound to this frame's buffers.
+    pub unsafe fn record_sky(
+        &self,
+        ctx: &VkContext,
+        cmd: vk::CommandBuffer,
+        draws: &[RasterDraw],
+        clear: Option<&dyn Fn(u32) -> bool>,
+        cut: Option<&dyn Fn(u32) -> bool>,
+        maps: &[u32],
+    ) {
+        self.sky.record(ctx, cmd, self.set(), &casters(draws, clear, cut), maps, self.pipes.get(RasterPipe::SkyCut));
+    }
+
+    /// The shadow maps' memory given back (raster_shadow.rs, raster_sky.rs release).
     pub fn release_shadows(&mut self, ctx: &VkContext) -> Result<(), String> {
+        self.sky.release(ctx)?;
         self.shadow.release(ctx)
     }
 
-    /// Bytes on the card: (the view's own images, the shadow maps).
+    /// Bytes on the card: (the view's own images, the shadow maps, the sky's among them).
     pub fn held_bytes(&self) -> (u64, u64) {
-        (self.targets.as_ref().map_or(0, |t| t.held_bytes()), self.shadow.bytes())
+        (self.targets.as_ref().map_or(0, |t| t.held_bytes()), self.shadow.bytes() + self.sky.bytes())
     }
 
     /// The shadow maps hold nothing trustworthy (a frame that was to draw them failed): all drawn again next time.
     pub fn invalidate_shadows(&mut self) {
         self.shadow.invalidate();
+        self.sky.invalidate();
     }
 
     /// The prefiltered dome atlas (csPrefilterEnv): GGX bands + cosine irradiance of the current dome, recorded
@@ -2157,7 +2256,7 @@ impl RasterState {
                 vk::PipelineBindPoint::COMPUTE,
                 self.pipe_layout,
                 0,
-                &[self.desc_set],
+                &[self.set()],
                 &[],
             );
             // the mean band, then the bands that read it
@@ -2176,7 +2275,7 @@ impl RasterState {
         self.env_layout_ready = true;
     }
 
-    /// Records the frame: the prefilter when the dome changed (material mode), subpass 0's surfaces, subpass 1's
+    /// Records the frame, behind all the one before it does: the prefilter when the dome changed (material mode), subpass 0's surfaces, subpass 1's
     /// deferred layers; with `present`, copies colour / depth into the renderer's presentation images
     /// (FrameTargets.out_color / out_depth, kept in GENERAL layout, same size).
     pub fn record(
@@ -2188,6 +2287,12 @@ impl RasterState {
         if self.targets.is_none() {
             return Err("raster: no targets".into());
         }
+        let behind = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+        unsafe { ctx.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&behind)) };
         let mut plan = frame.plan;
         // before anything is recorded: the set must not change once a command uses it
         if plan.reflect {
@@ -2217,20 +2322,14 @@ impl RasterState {
         }
         // the lights' shadow maps whose casters, light or matrix changed, before the surfaces read them
         if let Some(sd) = frame.shadows.filter(|s| !s.layers.is_empty()) {
-            let casters: Vec<crate::raster_shadow::Caster> = frame
-                .draws
-                .iter()
-                .filter(|d| d.vertex_count > 0 && d.instance_count > 0)
-                .map(|d| crate::raster_shadow::Caster {
-                    first_instance: d.first_instance + d.from,
-                    instances: d.instance_count,
-                    count: if d.kind == DrawKind::Ribbon { d.segments } else { d.vertex_count },
-                    strands: d.kind == DrawKind::Ribbon,
-                })
-                .collect();
+            let casters = casters(frame.draws, None, frame.cut);
+            let cut_pipe = self.pipes.get(RasterPipe::ShadowCut);
             unsafe {
-                self.shadow.record(ctx, cmd, self.pipe_layout, self.desc_set, &casters, sd.layers, sd.layer_light);
+                self.shadow.record(ctx, cmd, self.pipe_layout, self.set(), &casters, sd.layers, sd.layer_light, sd.moving, cut_pipe);
             }
+        }
+        if !frame.sky.is_empty() {
+            unsafe { self.record_sky(ctx, cmd, frame.draws, frame.clear, frame.cut, frame.sky) };
         }
         let t = self.targets.as_ref().unwrap();
         let dev = &ctx.device;
@@ -2325,7 +2424,7 @@ impl RasterState {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipe_layout,
                 0,
-                &[self.desc_set],
+                &[self.set()],
                 &[],
             );
 
@@ -2512,7 +2611,7 @@ impl RasterState {
         if draws {
             read(true);
         }
-        self.outline.record(ctx, cmd, self.desc_set);
+        self.outline.record(ctx, cmd, self.set());
         if draws {
             read(false);
         }
@@ -2520,7 +2619,7 @@ impl RasterState {
 
     /// The same over a frame of the path tracer's (`Shown::Traced`): nothing of this state's own targets is read.
     pub fn record_outline_traced(&self, ctx: &VkContext, cmd: vk::CommandBuffer) {
-        self.outline.record(ctx, cmd, self.desc_set);
+        self.outline.record(ctx, cmd, self.set());
     }
 
     /// This frame's outline over the picture `record` draws, before it is recorded.
@@ -2531,7 +2630,7 @@ impl RasterState {
     }
 
     /// Makes the Line Style's pass (the first time) and points it at the current targets, before a frame that draws
-    /// lines is recorded (it may submit its scratch's layout change; the caller has no frame in flight). A GPU that
+    /// lines is recorded (it may submit its scratch's layout change). A GPU that
     /// can't make it draws no lines (said once), never a failed frame.
     pub fn prepare_line(&mut self, ctx: &VkContext) {
         if self.line_failed || !self.targets.as_ref().map_or(false, |t| t.storage) {
@@ -2722,7 +2821,7 @@ impl RasterState {
                 vk::PipelineBindPoint::GRAPHICS,
                 self.pipe_layout,
                 0,
-                &[self.desc_set],
+                &[self.set()],
                 &[],
             );
             dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
@@ -2812,7 +2911,7 @@ impl RasterState {
 
     /// Makes the live view's smooth-edges pass (the first time) and points it at the current targets, then says this
     /// frame's part in the mean (`accum_step`) and counts it. None: the targets have no storage use, or the GPU can't
-    /// make the pass (said once; the picture is then one frame, as before). The caller has no frame in flight.
+    /// make the pass (said once; the picture is then one frame, as before).
     pub fn prepare_accum(&mut self, ctx: &VkContext, restart: bool, n: u32) -> Option<AccumStep> {
         if self.accum_failed || !self.targets.as_ref().map_or(false, |t| t.storage) {
             return None;
@@ -3055,6 +3154,7 @@ impl RasterState {
             t.destroy(ctx);
         }
         self.shadow.destroy(ctx);
+        self.sky.destroy(ctx);
         self.outline.destroy(ctx);
         if let Some(b) = self.pick_rb.take() {
             b.destroy(ctx);
@@ -3074,7 +3174,7 @@ impl RasterState {
             ctx.device.destroy_render_pass(self.render_pass_more, None);
             ctx.device.destroy_render_pass(self.render_pass, None);
         }
-        self.ubo.destroy(ctx);
+        self.ubos.into_iter().chain(self.cams).for_each(|b| b.destroy(ctx));
         self.mask_buf.destroy(ctx);
         self.decal_buf.destroy(ctx);
         self.env_image.destroy(ctx);

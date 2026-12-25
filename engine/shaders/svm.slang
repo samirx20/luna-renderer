@@ -32,6 +32,9 @@ static const uint SVM_MIX_CLOSURE       = 26u;
 static const uint SVM_BUMP_HEIGHT       = 27u;
 static const uint SVM_BEVEL             = 28u;
 static const uint SVM_ATTRIBUTE         = 29u;
+// (30 to 38: svm_more.slang)
+static const uint SVM_WRITE_PASS        = 39u;
+static const uint SVM_LAYER             = 40u;
 
 #ifndef RT_ENABLE_BEVEL
 #define RT_ENABLE_BEVEL 1
@@ -370,6 +373,16 @@ float3 svmRotateEuler(float3 v, float3 euler) {
 
 #include "svm_more.slang"
 
+// The share of light a smooth dielectric sends back, `eta` the index beyond the surface over the one before it.
+float svmFresnel(float cosI, float eta) {
+    float g = eta * eta - 1.0 + cosI * cosI;
+    if (g <= 0.0) return 1.0;  // all of it
+    g = sqrt(g);
+    float a = (g - cosI) / (g + cosI);
+    float b = (cosI * (g + cosI) - 1.0) / (cosI * (g - cosI) + 1.0);
+    return 0.5 * a * a * (1.0 + b * b);
+}
+
 float svmWave(float3 p, uint mode, float scale, float distortion, float detail, float detailScale, float detailRoughness, float phase) {
     uint waveType = mode & 3u;
     uint axis = (mode >> 2u) & 3u;
@@ -466,8 +479,7 @@ bool strandAttribute(HitSurface hit, uint hashLo, uint hashHi, out float4 val, o
                 val = float4(window ? s.p[1].xyz : s.p[0].xyz, 1.0);
                 return true;
             }
-            // (a mesh's first control point lies right after its last segment: strand_rows.rs)
-            uint end = min(gCvSegments[base].x, first + STRAND_MOST);
+            uint end = min(cvSegments(gCvSegments, base), first + STRAND_MOST);
             float before = 0.0, whole = 0.0;
             for (uint i = first; i < end; ++i) {
                 if ((cvLoadBasisStrand(gCvSegments, base, i) >> 2u) != hit.strand) break;
@@ -505,12 +517,32 @@ static float gSvmExportVal = 0.0;
 // surface program computed (world space), (0, 0, 0) = none authored (the coat follows the surface tangent). Reset by
 // evaluateMaterial before the surface program runs.
 static float3 gSvmCoatTangent = float3(0.0, 0.0, 0.0);
+// Blender's AOV Output (SVM_WRITE_PASS): the pixel whose passes this hit writes (none: 0xFFFFFFFF) and its sample's sign
+static uint gSvmPassPx = 0xFFFFFFFFu;
+static float gSvmPassSign = 1.0;
+// A surface of several (Mix / Add Shader: SVM_LAYER names each one's material and how much of the surface it is). One is
+// drawn by its share with the random number gSvmLayerU, or the gSvmLayerWant-th is told (0xFFFFFFFF: draw). Where all of
+// them are evaluated (SVM_LAYER_LIST), one run writes the first SVM_LAYERS_KEPT down (0xFFFFFFFE).
+#if !defined(WF_STAGE) || (defined(WF_SHADOW_CUT) && WF_SHADOW_CUT)
+#define SVM_LAYER_LIST 1
+static const uint SVM_LAYERS_KEPT = 8u;
+static uint gSvmLayerMats[8];
+static float gSvmLayerShares[8];
+#else
+#define SVM_LAYER_LIST 0
+#endif
+static uint gSvmLayerWant = 0xFFFFFFFFu;
+static uint gSvmLayerAt = 0u;
+static float gSvmLayerU = 0.0;
+static float gSvmLayerSum = 0.0;
+static uint gSvmLayerMat = 0xFFFFFFFFu;
 #if SVM_MORE
 // The Principled's inputs few graphs feed (SET_BSDF slots 24 to 27), w or y 1 where one does: Specular Tint, Anisotropic
 // Rotation (turns), Thin Film Thickness (nm) and Coat Normal (world space). Reset with the coat's tangent.
 static float4 gSvmSpecTint = float4(0.0, 0.0, 0.0, 0.0);
 static float2 gSvmAnisoTurn = float2(0.0, 0.0);
 static float2 gSvmThinFilm = float2(0.0, 0.0);
+static float2 gSvmHairRadial = float2(0.0, 0.0);   // a fibre's roughness about its axis
 static float4 gSvmCoatNormal = float4(0.0, 0.0, 0.0, 0.0);
 #endif
 #if SVM_RARE
@@ -529,7 +561,11 @@ void svmPortalRay(HitSurface hit, float3 rayDir, out float3 origin, out float3 d
 }
 #endif
 
-// Compute tangent-space/world-space hit normal & run SVM bytecode cleanly
+// Runs a program of SVM bytecode at a hit. The shadow kernels that run materials (WF_SHADOW_CUT) keep it one function that
+// is called: it is most of such a kernel, and was in it dozens of times over.
+#if defined(WF_SHADOW_CUT) && WF_SHADOW_CUT
+[noinline]
+#endif
 float4 svmRunGraph(
     HitSurface hit,
     float3 worldRayDir,
@@ -633,6 +669,16 @@ float4 svmRunGraph(
                 float det = (r2 < SVM_REG_COUNT) ? reg[r2].x : ins.p0.y;
                 float rgh = (r3 < SVM_REG_COUNT) ? reg[r3].x : ins.p0.z;
                 float dist = ins.p0.w;
+                // p1: x = lacunarity, y = normalize, z = 1 when the compiler wrote them (older programs: 2, on)
+                bool authored = ins.p1.z > 0.5;
+                float lac = authored ? ins.p1.x : 2.0;
+                bool nrm = authored ? (ins.p1.y > 0.5) : true;
+                if (subOp == 1u) {  // a distortion or lacunarity that varies: r1 = scale, detail, roughness; r2 = those two
+                    float3 first = reg[r1].xyz;
+                    float2 then = reg[r2].xy;
+                    scale = first.x; det = first.y; rgh = first.z;
+                    dist = then.x; lac = then.y;
+                }
                 float3 sp = p * scale;
                 if (!lowLod && abs(dist) > 1e-5) {
                     sp += float3(
@@ -641,10 +687,6 @@ float4 svmRunGraph(
                         svmCyclesSNoise3(sp + svmCyclesOffset3(2.0))
                     ) * dist;
                 }
-                // p1: x = lacunarity, y = normalize, z = 1 when the compiler wrote them (older programs: 2, on)
-                bool authored = ins.p1.z > 0.5;
-                float lac = authored ? ins.p1.x : 2.0;
-                bool nrm = authored ? (ins.p1.y > 0.5) : true;
                 // ray-cone footprint in noise units (the cone's world width x the node's scale)
                 float nFoot = gRcFootprint * abs(scale);
                 float fac = svmFbmRawEx(sp, det, rgh, lac, nrm, lowLod, nFoot);
@@ -698,6 +740,10 @@ float4 svmRunGraph(
                 float rowH = max(d1.w, 0.05);
                 float offset = d2.x;
                 float bias = clamp(d2.y, -1.0, 1.0);
+                if (r3 < SVM_REG_COUNT) {  // a scale or mortar size that varies
+                    sc = max(reg[r3].x, 0.05);
+                    mSize = max(reg[r3].y, 0.0);
+                }
                 float2 q = uv * sc;
                 float row = floor(q.y / rowH);
                 float xShift = (fmod(abs(row), max(d2.w, 2.0)) >= 1.0) ? (offset * brickW) : 0.0;
@@ -732,11 +778,17 @@ float4 svmRunGraph(
                 float3 p = (r0 < SVM_REG_COUNT) ? reg[r0].xyz : hit.pos;
                 float scale = (r1 < SVM_REG_COUNT) ? reg[r1].x : ins.p0.x;
                 float dist = (r2 < SVM_REG_COUNT) ? reg[r2].x : ins.p0.y;
-                float det = lowLod ? min(ins.p0.z, 1.0) : ins.p0.z;
+                float det = ins.p0.z;
                 float ph = (r3 < SVM_REG_COUNT) ? reg[r3].x : ins.p0.w;
-                float detScale = (ins.p1.x > 0.0) ? ins.p1.x : 1.0;
-                float detRough = (ins.p1.y > 0.0) ? ins.p1.y : 0.5;
-                float w = svmWave(p, subOp, scale, dist, det, detScale, detRough, ph);
+                float detScale = ins.p1.x;
+                float detRough = ins.p1.y;
+                if ((subOp & 64u) != 0u) {  // a detail that varies: r1 = scale, distortion, phase; r2 = the detail's three
+                    float3 first = reg[r1].xyz, then = reg[r2].xyz;
+                    scale = first.x; dist = first.y; ph = first.z;
+                    det = then.x; detScale = then.y; detRough = then.z;
+                }
+                if (lowLod) det = min(det, 1.0);
+                float w = svmWave(p, subOp & 63u, scale, dist, det, detScale, detRough, ph);
                 res0 = float4(w, w, w, 1.0);
                 break;
             }
@@ -859,7 +911,7 @@ float4 svmRunGraph(
                 if (subOp == 0u) ov = a + b;
                 else if (subOp == 1u) ov = a - b;
                 else if (subOp == 2u) ov = a * b;
-                else if (subOp == 3u) ov = a / max(abs(b), float3(1e-6)) * sign(b + 1e-12);
+                else if (subOp == 3u) ov = float3(b.x != 0.0 ? a.x / b.x : 0.0, b.y != 0.0 ? a.y / b.y : 0.0, b.z != 0.0 ? a.z / b.z : 0.0);
                 else if (subOp == 4u) ov = cross(a, b);
                 else if (subOp == 5u) os = dot(a, b);
                 else if (subOp == 6u) os = length(a - b);
@@ -876,7 +928,8 @@ float4 svmRunGraph(
                 else if (subOp == 17u) ov = cos(a);
                 else if (subOp == 18u) ov = tan(a);
                 else if (subOp == 19u) ov = ceil(a);
-                else if (subOp == 20u) ov = a - b * floor(a / max(abs(b), float3(1e-6)) * sign(b + 1e-12));
+                else if (subOp == 20u) ov = float3(b.x != 0.0 ? a.x - b.x * floor(a.x / b.x) : 0.0, b.y != 0.0 ? a.y - b.y * floor(a.y / b.y) : 0.0,
+                                                   b.z != 0.0 ? a.z - b.z * floor(a.z / b.z) : 0.0);
 #if SVM_MORE
                 else ov = svmVectorMathMore(subOp, a, b, (r3 < SVM_REG_COUNT) ? reg[r3].xyz : gSvmData[dataOff].xyz, s);
 #else
@@ -925,7 +978,7 @@ float4 svmRunGraph(
                     float3 scr = float3(1.0) - (float3(1.0) - a) * (float3(1.0) - b);
                     blended = (float3(1.0) - a) * a * b + a * scr;
                 } else if (subOp == 9u) blended = a - b;
-                else if (subOp == 10u) blended = a / max(b, float3(1e-4));
+                else if (subOp == 10u) blended = float3(b.r != 0.0 ? a.r / b.r : a.r, b.g != 0.0 ? a.g / b.g : a.g, b.b != 0.0 ? a.b / b.b : a.b);
                 else if (subOp == 11u) blended = abs(a - b);
                 else if (r0 < SVM_REG_COUNT) fac = saturate(reg[r0].xyz);  // 12: each axis by its own share
                 float3 o = lerp(a, blended, fac);
@@ -985,14 +1038,15 @@ float4 svmRunGraph(
                 if (subOp == 1u) {
                     res0 = float4(inst.modelRow0.w, inst.modelRow1.w, inst.modelRow2.w, 1.0);
                 } else if (subOp == 2u) {
-                    res0 = float4(hit.displayColor, 1.0);
+                    float4 given = copyTint(inst);  // the copy's own, else the item's
+                    res0 = float4(given.a > 0.0 ? given.rgb : hit.displayColor, 1.0);
                 } else if (subOp == 7u) {
                     // Attribute › Fac of a colour primvar (displayColor / rostrumColor): Cycles' average
                     float f = (hit.displayColor.r + hit.displayColor.g + hit.displayColor.b) * (1.0 / 3.0);
                     res0 = float4(f, f, f, 1.0);
                 } else if (subOp == 3u) {
-                    // Cycles Object Info.Alpha = 0 unless a copy tint alpha is authored
-                    res0 = float4(0.0, 0.0, 0.0, 0.0);
+                    // the share of the copy's own colour, 0 where it has none
+                    res0 = float4(copyTint(inst).a);
                 } else if (subOp == 4u) {
                     float v = float(hit.objectId);
                     res0 = float4(v, v, v, 1.0);
@@ -1024,7 +1078,7 @@ float4 svmRunGraph(
                     float a = found ? val.w : ins.p1.w;
                     res0 = float4(a, a, a, 1.0);
                 } else {
-                    res0 = float4(val.rgb, 1.0);
+                    res0 = float4((comps == 1u) ? val.xxx : val.rgb, 1.0);
                 }
                 break;
             }
@@ -1041,25 +1095,18 @@ float4 svmRunGraph(
                 break;
             }
             case SVM_FRESNEL_LAYER: {
-                float p = max((r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p0.x, 1e-4);
+                // Cycles' two nodes: the exact Fresnel of a dielectric, from inside where the face is seen from behind
+                float p = (r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p0.x;
                 float3 N = (r1 < SVM_REG_COUNT) ? normalize(reg[r1].xyz) : hit.shadeNormal;
-                float cosV = clamp(dot(N, -worldRayDir), 0.0, 1.0);
-                if (subOp == 0u) {
-                    float eta = max(p, 1.01);
-                    float f0 = ((eta - 1.0) / (eta + 1.0));
-                    f0 *= f0;
-                    float x = 1.0 - cosV;
-                    float fr = f0 + (1.0 - f0) * (x * x * x * x * x);
-                    res0 = float4(fr, fr, fr, 1.0);
-                    res1 = res0;
-                } else {
-                    float b = clamp(p, 0.0, 0.999);
-                    float facing = pow(1.0 - cosV, 1.0 / max(1.0 - b, 0.01));
-                    float eta = max(1.0 / max(1.0 - b, 1e-3), 1.01);
-                    float f0 = ((eta - 1.0) / (eta + 1.0));
-                    f0 *= f0;
-                    float fr = f0 + (1.0 - f0) * pow(1.0 - cosV, 5.0);
-                    res0 = float4(fr, fr, fr, 1.0);
+                float cosV = saturate(abs(dot(N, worldRayDir)));
+                float eta = max((subOp == 0u) ? p : (1.0 - p), 1e-5);
+                bool inverted = (subOp == 0u) != hit.frontFace;   // the layer weight's is the other way up
+                float fr = svmFresnel(cosV, inverted ? (1.0 / eta) : eta);
+                res0 = float4(fr, fr, fr, 1.0);
+                res1 = res0;
+                if (subOp != 0u) {
+                    float b = clamp(p, 0.0, 1.0 - 1e-5);
+                    float facing = 1.0 - pow(max(cosV, 1e-6), (b < 0.5) ? (2.0 * b) : (0.5 / (1.0 - b)));
                     res1 = float4(facing, facing, facing, 1.0);
                 }
                 break;
@@ -1068,6 +1115,7 @@ float4 svmRunGraph(
                 float dist = max((r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p0.x, 1e-3);
                 float3 c = (r1 < SVM_REG_COUNT) ? reg[r1].rgb : ins.p1.rgb;
                 float ao = 1.0;
+#if !WF_SHADOW_CUT  // (a shadow ray sends no others)
                 if (!interactive) {
                     float3 T, B;
                     buildOnb(hit.shadeNormal, T, B);
@@ -1081,6 +1129,7 @@ float4 svmRunGraph(
                     float3 d = normalize(T * ldir.x + B * ldir.y + hit.shadeNormal * ldir.z);
                     ao = traceVisibility(orig, d, 1e-3, dist) ? 1.0 : 0.0;
                 }
+#endif
                 res0 = float4(ao, ao, ao, 1.0);
                 res1 = float4(c * ao, 1.0);
                 break;
@@ -1109,12 +1158,7 @@ float4 svmRunGraph(
             case SVM_NORMAL_MAP: {
                 float3 nm = (r0 < SVM_REG_COUNT) ? reg[r0].xyz : float3(0.5, 0.5, 1.0);
                 float str = (r1 < SVM_REG_COUNT) ? reg[r1].x : ins.p0.x;
-                float3 v = nm * 2.0 - 1.0;
-                v.xy *= str;
-                float3 T = hit.tangent;
-                float3 Nn = hit.shadeNormal;
-                float3 B = normalize(cross(Nn, T));
-                float3 outN = normalize(T * v.x + B * v.y + Nn * max(v.z, 1e-3));
+                float3 outN = normalFromMap(hit, hit.shadeNormal, nm * 2.0 - 1.0, str);
                 if (dot(outN, hit.geomNormal) < 0.0) outN = hit.geomNormal;
                 res0 = float4(outN, 1.0);
                 break;
@@ -1153,6 +1197,7 @@ float4 svmRunGraph(
                         float l = length(val.xyz);
                         gSvmCoatNormal = l > 1e-4 ? float4(val.xyz / l, 1.0) : float4(0.0);
                     }
+                    else if (subOp == 28u) gSvmHairRadial = float2(val.x, 1.0);
 #endif
 #if SVM_RARE
                     else if (subOp == 21u) gSvmPortalPos = float4(val.xyz, 1.0);
@@ -1179,13 +1224,11 @@ float4 svmRunGraph(
                     if (subOp == 0u) {
                         // Mix/Add with Transparent BSDF
                         opacity *= (1.0 - fac);
-                    } else if (subOp == 1u) {
-                        // Mix with Glass BSDF
-                        transmission = lerp(transmission, 1.0, fac);
-                        roughness = lerp(roughness, clamp(ins.p1.x, 0.005, 1.0), fac);
-                        ior = lerp(ior, max(ins.p1.y, 1.01), fac);
+                    } else if (subOp == 3u) {
+                        // the surface mixed over a Transparent BSDF
+                        opacity *= fac;
                     } else if (subOp == 2u) {
-                        // Add/Mix Emission BSDF
+                        // an Emission added to the surface
                         float3 ec = (r1 < SVM_REG_COUNT) ? reg[r1].rgb : gSvmData[dataOff].rgb;
                         float es = (r2 < SVM_REG_COUNT) ? reg[r2].x : gSvmData[dataOff].w;
                         emitColor = emitColor * emitStrength + ec * es * fac;
@@ -1195,9 +1238,45 @@ float4 svmRunGraph(
                 res0 = float4(fac, fac, fac, 1.0);
                 break;
             }
+            case SVM_WRITE_PASS: {
+#if defined(WF_ENABLE_AOVS) && WF_ENABLE_AOVS && (WF_STAGE == 3)
+                if (applyBsdfWrites && gSvmPassPx != 0xFFFFFFFFu && ins.op.w < gCam.aovSlots4.w) {
+                    // what shows of the surface: the rays that go through it write what is behind
+                    float seen = (alphaThresh > 0.0) ? step(alphaThresh, opacity) : saturate(opacity);
+                    float3 v = (r0 < SVM_REG_COUNT) ? reg[r0].rgb : ins.p0.rgb;
+                    wfAovAddColorAt(gCam.aovSlots4.z + ins.op.w, gSvmPassPx, v * (seen * gSvmPassSign));
+                }
+#endif
+                break;
+            }
+            case SVM_LAYER: {
+                float w = max((r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p0.x, 0.0);
+#if SVM_LAYER_LIST
+                if (gSvmLayerWant == 0xFFFFFFFEu) {
+                    if (gSvmLayerAt < SVM_LAYERS_KEPT) {
+                        gSvmLayerMats[gSvmLayerAt] = ins.op.w;
+                        gSvmLayerShares[gSvmLayerAt] = w;
+                    }
+                } else
+#endif
+                if (gSvmLayerWant != 0xFFFFFFFFu) {
+                    if (gSvmLayerAt == gSvmLayerWant) {
+                        gSvmLayerSum = w;
+                        gSvmLayerMat = ins.op.w;
+                    }
+                } else if (w > 0.0) {
+                    gSvmLayerSum += w;
+                    float p = w / gSvmLayerSum;
+                    bool take = gSvmLayerU < p;
+                    gSvmLayerU = take ? (gSvmLayerU / p) : ((gSvmLayerU - p) / max(1.0 - p, 1e-6));
+                    if (take) gSvmLayerMat = ins.op.w;
+                }
+                ++gSvmLayerAt;
+                break;
+            }
             case SVM_BUMP_HEIGHT: {
                 float hVal = (r0 < SVM_REG_COUNT) ? reg[r0].x : ins.p0.x;
-                res0 = float4(hVal, ins.p0.y, ins.p0.z, 1.0);
+                res0 = float4(hVal, (r1 < SVM_REG_COUNT) ? reg[r1].x : ins.p0.y, (r2 < SVM_REG_COUNT) ? reg[r2].x : ins.p0.z, 1.0);
                 break;
             }
             case SVM_BEVEL: {
@@ -1251,7 +1330,7 @@ float4 svmRunGraph(
                         probe.TMax = 2.0 * halfChord + 2e-4;
 
                         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-                        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x01, probe);
+                        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, RAY_ALL, probe);
                         float2 cvUhq = float2(0.0, 0.5);
                         // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
                         while (q.Proceed()) {
@@ -1340,7 +1419,7 @@ float4 svmRunGraph(
 // =====================================================================
 // One run of the bump program carrying, next to every register's value, its directional derivatives along the
 // shading frame's T and B, with the same meaning as the finite-difference taps: moving the point by T * e moves
-// pos / localPos by T * e and uv by (e, 0) (B: by B * e and (0, e)); uv1, normals, the view and object data stay put.
+// pos / localPos by T * e and uv by (e, 0) (B: by B * e and (0, e)), uv1 by its own rate; normals, the view and object data stay put.
 // Derivatives of values that are not position-dependent (constants, scales, details) are 0. Returns false on the
 // first node it cannot differentiate (voronoi, brick, checker, gradient, white noise, distorted noise, stepped map
 // range, most colour ops ...): the caller then runs the 3-tap finite difference instead (the host's
@@ -1544,7 +1623,7 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 else if (subOp == 3u) v0 = float4(svmNormalToObject(gInstances[hit.instanceIdx], hit.shadeNormal), 0.0);
                 else if (subOp == 4u) { v0 = float4(hit.pos, 1.0); t0 = float4(T, 0.0); b0 = float4(B, 0.0); }
                 else if (subOp == 5u) v0 = float4(hit.incoming, 0.0);
-                else if (subOp == 7u) v0 = float4(hit.uv1, 0.0, 1.0);
+                else if (subOp == 7u) return false;  // (the second UV set's rate over the surface is not known here)
                 else v0 = float4(hit.tangent, 0.0);
                 break;
             }
@@ -1591,7 +1670,9 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 break;
             }
             case SVM_NOISE_TEX: {
-                if (abs(ins.p0.w) > 1e-5) return false;  // distortion: finite differences
+                if (abs(ins.p0.w) > 1e-5 || subOp == 1u) return false;  // distortion: finite differences
+                if ((in1 && (rt[r1].x != 0.0 || rb[r1].x != 0.0)) || (in2 && (rt[r2].x != 0.0 || rb[r2].x != 0.0))
+                    || (in3 && (rt[r3].x != 0.0 || rb[r3].x != 0.0))) return false;  // a scale, detail or roughness that varies
                 float3 p = in0 ? rv[r0].xyz : hit.pos;
                 float3 dpT = in0 ? rt[r0].xyz : T;
                 float3 dpB = in0 ? rb[r0].xyz : B;
@@ -1621,6 +1702,8 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 break;
             }
             case SVM_WAVE_TEX: {
+                if ((subOp & 64u) != 0u || (in1 && (rt[r1].x != 0.0 || rb[r1].x != 0.0)) || (in2 && (rt[r2].x != 0.0 || rb[r2].x != 0.0)))
+                    return false;  // a scale, distortion or detail that varies: finite differences
                 float3 p = in0 ? rv[r0].xyz : hit.pos;
                 float3 dpT = in0 ? rt[r0].xyz : T;
                 float3 dpB = in0 ? rb[r0].xyz : B;
@@ -1628,8 +1711,8 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 float dist = in2 ? rv[r2].x : ins.p0.y;
                 float ph = in3 ? rv[r3].x : ins.p0.w;
                 float dPhT = in3 ? rt[r3].x : 0.0, dPhB = in3 ? rb[r3].x : 0.0;
-                float detScale = (ins.p1.x > 0.0) ? ins.p1.x : 1.0;
-                float detRough = (ins.p1.y > 0.0) ? ins.p1.y : 0.5;
+                float detScale = ins.p1.x;
+                float detRough = ins.p1.y;
                 float3 g;
                 float w = svmWaveGrad(p, subOp, scale, dist, ins.p0.z, detScale, detRough, ph, g);
                 if (in3 && (dPhT != 0.0 || dPhB != 0.0)) return false;  // a position-dependent phase: finite differences
@@ -1815,10 +1898,10 @@ bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 
                 h = in0 ? rv[r0].x : ins.p0.x;
                 dhdT = in0 ? rt[r0].x : 0.0;
                 dhdB = in0 ? rb[r0].x : 0.0;
-                strength = ins.p0.y;
-                distance = ins.p0.z;
+                strength = in1 ? rv[r1].x : ins.p0.y;
+                distance = in2 ? rv[r2].x : ins.p0.z;
                 haveOut = true;
-                v0 = float4(h, ins.p0.y, ins.p0.z, 1.0);
+                v0 = float4(h, strength, distance, 1.0);
                 break;
             }
             default:

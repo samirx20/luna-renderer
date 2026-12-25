@@ -748,11 +748,6 @@ impl Rigs {
         self.cards.get(&rig).filter(|c| c.pose.is_some()).map(|c| c.bufs[POS].buffer)
     }
 
-    /// The box round the points of a rig's last pose.
-    pub fn pose_bounds(&self, rig: u64) -> Option<[f32; 6]> {
-        self.cards.get(&rig)?.pose.as_ref().map(|p| p.bounds)
-    }
-
     /// Queues what is due: each posed rig's stack once, then each of `meshes` ((mesh, its first vertex) in `vertices`)
     /// packed, then `also`, which reads the points of the rigs `under` (posed ones, drawn or not); `anyway`: `also` runs
     /// with no rig due too. Ahead of every later submission, waiting for none. The meshes laid.

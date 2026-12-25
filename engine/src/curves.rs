@@ -6,7 +6,7 @@
 //!   - `Lss`: hardware linear swept spheres (`VK_NV_ray_tracing_linear_swept_spheres`). Each segment is cut into
 //!     linear pieces (`linear_pieces`) close enough to the cubic, and the BLAS holds one swept sphere per piece. The
 //!     shaders reconstruct the hit from the same piece with `intersectLinearCurve`, the same primitive.
-//!   - `Analytic`: one procedural AABB per segment (`segment_aabb`); the shaders' ray-query loops intersect the exact
+//!   - `Analytic`: one procedural AABB per segment (`segment_aabb`), or a few (`segments_a_box`); the shaders' ray-query loops intersect the exact
 //!     cubic / linear tube or ribbon (curves.slang `intersectCurveSegment`). Any ray-tracing device.
 //!   - `Tubes`: 3-sided prism tubes, made from the segments (`tubes`) when the path tracer first needs them: no ray
 //!     tracing hardware, `ROSTRUM_RT_CURVES=tubes`, or strands that glow (the light sampler picks triangles). They
@@ -243,6 +243,14 @@ pub fn traced(segs: &[GpuCurveSegment], path: CurvePath) -> Cow<'_, [GpuCurveSeg
     }
 }
 
+/// How many following segments of a strand a box of the BLAS holds (`ROSTRUM_RT_STRAND_BOX`, 1 to 4). More make fewer boxes: a
+/// smaller structure, sooner built. But two segments of a strand that runs slantwise have a box of four times the surface
+/// one has, so a ray meets twice as many boxes and tries both segments in each. One, until a render says otherwise.
+pub fn segments_a_box() -> u32 {
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| std::env::var("ROSTRUM_RT_STRAND_BOX").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 4))
+}
+
 /// f32s of BLAS build input a traced segment takes: a `VkAabbPositionsKHR`, or two (xyz, radius) vertices; none for
 /// tubes, whose BLAS is triangles.
 pub fn input_floats(path: CurvePath) -> usize {
@@ -268,8 +276,19 @@ pub fn write_inputs(traced: &[GpuCurveSegment], path: CurvePath, out: &mut [f32]
 }
 
 /// `traced`'s build input on the card, for as long as its BLAS is being built (24 bytes a segment that nothing reads
-/// after that).
-pub fn build_input(ctx: &crate::vk_ctx::VkContext, traced: &[GpuCurveSegment], path: CurvePath) -> Result<GpuBuffer, String> {
+/// after that). `boxed`: the segments a box holds, and a strand (one each: strands need not be even).
+pub fn build_input(
+    ctx: &crate::vk_ctx::VkContext,
+    traced: &[GpuCurveSegment],
+    path: CurvePath,
+    boxed: (usize, usize),
+) -> Result<GpuBuffer, String> {
+    if path == CurvePath::Analytic && boxed.0 > 1 {
+        let of = |run: &[GpuCurveSegment]| extent(run).1;
+        let boxes: Vec<[f32; 6]> = traced.chunks(boxed.1.max(1)).flat_map(|own| own.chunks(boxed.0)).map(of).collect();
+        let usage = vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        return GpuBuffer::new_device_from_bytes(ctx, bytemuck::cast_slice(&boxes), usage, true);
+    }
     let floats = input_floats(path);
     let mut left = traced;
     GpuBuffer::new_device_with(
@@ -304,63 +323,8 @@ pub struct StrandShape {
     pub bounds: [f32; 6],
 }
 
-/// A coat cut between its strands into parts of `each` segments or a few more, and what `work` makes of each part (the
-/// place of its first segment, its segments), in their order: side by side once there is more than one.
-pub fn by_strands<T: Send>(segs: &[GpuCurveSegment], each: usize, work: impl Fn(usize, &[GpuCurveSegment]) -> T + Sync) -> Vec<T> {
-    let mut parts = vec![];
-    let mut from = 0;
-    while from < segs.len() {
-        let mut to = from.saturating_add(each.max(1)).min(segs.len());
-        while to < segs.len() && segs[to].basis_strand >> 2 == segs[to - 1].basis_strand >> 2 {
-            to += 1;
-        }
-        parts.push((from, &segs[from..to]));
-        from = to;
-    }
-    if parts.len() < 2 {
-        return parts.into_iter().map(|(at, part)| work(at, part)).collect();
-    }
-    let work = &work;
-    std::thread::scope(|s| {
-        let made: Vec<_> = parts.into_iter().map(|(at, part)| s.spawn(move || work(at, part))).collect();
-        made.into_iter().map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
-    })
-}
-
-/// How many of `n` segments a thread takes: fewer than this are not worth one.
-pub fn segs_a_thread(n: usize) -> usize {
-    n.div_ceil(crate::tex_cache::worker_threads()).max(16384)
-}
-
-pub fn strand_shape(segs: &[GpuCurveSegment]) -> StrandShape {
-    strand_shape_in(segs, segs_a_thread(segs.len()))
-}
-
-/// `strand_shape`, in parts of `each` segments: the same whatever they are.
-fn strand_shape_in(segs: &[GpuCurveSegment], each: usize) -> StrandShape {
-    let Some(last) = segs.last() else { return StrandShape::default() };
-    let strands = (last.basis_strand >> 2) as usize + 1;
-    let per = segs.len() / strands;
-    let whole = per * strands == segs.len();
-    let parts = by_strands(segs, each, |at, part| {
-        let even = whole && part.iter().enumerate().all(|(i, s)| (s.basis_strand >> 2) as usize == (at + i) / per);
-        (even, extent(part))
-    });
-    let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
-    let (mut even, mut longest) = (true, 0.0f32);
-    for (e, (length, bounds)) in parts {
-        even &= e;
-        longest = longest.max(length);
-        for k in 0..3 {
-            b[k] = b[k].min(bounds[k]);
-            b[3 + k] = b[3 + k].max(bounds[3 + k]);
-        }
-    }
-    StrandShape { per: if even { per as u32 } else { 0 }, length: longest, bounds: b }
-}
-
 /// The longest strand's length, and the box of all.
-fn extent(segs: &[GpuCurveSegment]) -> (f32, [f32; 6]) {
+pub fn extent(segs: &[GpuCurveSegment]) -> (f32, [f32; 6]) {
     let mut b = [f32::MAX, f32::MAX, f32::MAX, f32::MIN, f32::MIN, f32::MIN];
     let (mut longest, mut now, mut of) = (0.0f32, 0.0f32, u32::MAX);
     for s in segs {

@@ -13,6 +13,7 @@
 #include <pxr/base/gf/vec4f.h>
 
 #include "rostrum_rt_ffi.h"
+#include "svm_ops.h"
 #include "svm_regalloc.h"
 
 #include <pxr/base/tf/diagnostic.h>
@@ -22,7 +23,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
+#include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 
@@ -61,22 +65,6 @@ HdMaterialNode const *SourceNode(HdMaterialNetwork const &net, SdfPath const &ds
     return nullptr;
 }
 
-// A decal's picture / words laid over a base colour by core decal_stage.cpp layer (cycles_mix_color nodes named
-// "Decal_<id>_PictureMix" / "Decal_<id>_TextMix"). Luna lays projected decals itself (rt_set_raster_decals: Raster's
-// deferred fsDecal, the path tracer's decal_pt.slang), so every reader here takes such a node as its "a", the colour
-// under the decal: the decal is never laid twice, and its picture is never mistaken for the surface's UV-mapped base
-// colour texture. The decal's roughness / normal mixes stay in the graph (Luna's own decals carry colour only).
-bool IsDecalColorMix(HdMaterialNode const &n)
-{
-    std::string const name = n.path.GetName();
-    if (name.rfind("Decal_", 0) != 0) return false;
-    auto ends = [&](char const *suffix) {
-        size_t const len = std::char_traits<char>::length(suffix);
-        return name.size() >= len && name.compare(name.size() - len, len, suffix) == 0;
-    };
-    return ends("_PictureMix") || ends("_TextMix");
-}
-
 // Recursively search upstream (max depth 6) for an image texture node feeding an input
 std::string FindTexture(HdMaterialNetwork const &net, SdfPath const &nodePath, char const *inputName, int depth = 0,
                         bool *outFromColor = nullptr)
@@ -93,7 +81,6 @@ std::string FindTexture(HdMaterialNetwork const &net, SdfPath const &nodePath, c
         }
     }
     if (!src) return "";
-    if (IsDecalColorMix(*src)) return FindTexture(net, src->path, "a", depth + 1, outFromColor);
     for (char const *key : {"filename", "file"}) {
         for (auto const &[k, v] : src->parameters) {
             if (Lower(k.GetString()) == key) {
@@ -295,7 +282,6 @@ GfVec3f ResolveColor(HdMaterialNetwork const &net, HdMaterialNode const &n, char
     if (depth > 8) return fallback;
     HdMaterialNode const *src = SourceNode(net, n.path, inputName);
     if (!src) return NodeParams{n.parameters}.Color(inputName, fallback);
-    if (IsDecalColorMix(*src)) return ResolveColor(net, *src, "a", fallback, depth + 1);
 
     if (HasTextureParam(*src)) {
         // Image texture provides the color directly (keep multiplier = 1)
@@ -585,6 +571,7 @@ void ReadCyclesPrincipled(HdMaterialNetwork const &net, HdMaterialNode const &n,
     m.roughnessTex = FindTexture(net, n.path, "roughness");
     m.metallicTex = FindTexture(net, n.path, "metallic");
     m.emissionTex = FindTexture(net, n.path, "emission_color");
+    if (!m.emissionTex.empty()) m.emission = GfVec3f(1);  // (the picture is multiplied by it)
     bool opacityFromColor = false;
     m.opacityTex = FindTexture(net, n.path, "alpha", 0, &opacityFromColor);
     m.opacityFromGrey = opacityFromColor;
@@ -657,10 +644,6 @@ void ReadCyclesPrincipled(HdMaterialNetwork const &net, HdMaterialNode const &n,
 
         HdMaterialNode const *cur = SourceNode(net, n.path, "base_color");
         for (int step = 0; cur && step < 10; ++step) {
-            if (IsDecalColorMix(*cur)) {  // Luna's own decals, not a wear layer
-                cur = SourceNode(net, cur->path, "a");
-                continue;
-            }
             std::string cid = Lower(cur->identifier.GetString());
             NodeParams cp{cur->parameters};
             if (cid.find("mix") != std::string::npos) {
@@ -756,48 +739,183 @@ void ReadCyclesPrincipled(HdMaterialNetwork const &net, HdMaterialNode const &n,
 }
 
 // --- Cycles Material Graph -> GPU Shader VM (SVM) Compiler ---
-enum : uint32_t {
-    SVM_CONST4 = 0,
-    SVM_TEX_COORD = 1,
-    SVM_MAPPING = 2,
-    SVM_IMAGE_TEX = 3,
-    SVM_NOISE_TEX = 4,
-    SVM_VORONOI_TEX = 5,
-    SVM_BRICK_TEX = 6,
-    SVM_WAVE_TEX = 7,
-    SVM_GRADIENT_TEX = 8,
-    SVM_CHECKER_TEX = 9,
-    SVM_WHITE_NOISE = 10,
-    SVM_RGB_RAMP = 11,
-    SVM_MATH = 12,
-    SVM_VECTOR_MATH = 13,
-    SVM_MAP_RANGE = 14,
-    SVM_MIX_COLOR = 15,
-    SVM_HSV = 16,
-    SVM_COLOR_UNARY = 17,
-    SVM_SEP_COMB = 18,
-    SVM_OBJECT_INFO = 19,
-    SVM_GEOMETRY = 20,
-    SVM_FRESNEL_LAYER = 21,
-    SVM_AMBIENT_OCCLUSION = 22,
-    SVM_BLACKBODY = 23,
-    SVM_NORMAL_MAP = 24,
-    SVM_SET_BSDF = 25,
-    SVM_MIX_CLOSURE = 26,
-    SVM_BUMP_HEIGHT = 27,
-    SVM_BEVEL = 28,
-    SVM_ATTRIBUTE = 29,
-    // svm_more.slang
-    SVM_SPACE = 30,
-    SVM_RAY = 31,
-    SVM_ROTATE = 32,
-    SVM_CURVES = 33,
-    SVM_MAGIC_TEX = 34,
-    SVM_RADIAL_TILE = 35,
-    SVM_GABOR_TEX = 36,
-    SVM_WIREFRAME = 37,
-    SVM_RAYCAST = 38,
+
+// --- What a surface is made of: Blender's BSDFs, one alone or mixed ---
+enum class Closure {
+    None,
+    Surface,      // one surface of Luna's own
+    Faded,        // one mixed over a Transparent BSDF: a surface with an opacity
+    Glow,         // an Emission alone
+    Clear,        // a white Transparent BSDF
+    Film,         // a coloured one, or one with an Emission added
+    Translucent,
+    Portal,
+    Several,      // more than one surface, drawn by their shares (SVM_LAYER)
 };
+
+bool IsAdd(HdMaterialNode const &n)
+{
+    return Lower(n.identifier.GetString()).find("add_closure") != std::string::npos;
+}
+
+bool IsMix(HdMaterialNode const &n)
+{
+    return IsAdd(n) || Lower(n.identifier.GetString()).find("mix_closure") != std::string::npos;
+}
+
+// Whether `n`'s input is one number or colour all over the surface
+bool IsFixed(HdMaterialNetwork const &net, HdMaterialNode const &n, char const *input)
+{
+    return FixedInput(net, n, input, VtValue(0.0f), 0).has_value();
+}
+
+// What the two closures of a Mix or Add Shader make together; Several: Luna has no one surface like that.
+Closure Joined(HdMaterialNetwork const &net, HdMaterialNode const &mix, Closure a, Closure b)
+{
+    auto const pair = [&](Closure x, Closure y) { return (a == x && b == y) || (a == y && b == x); };
+    if (IsAdd(mix)) {
+        if (pair(Closure::Surface, Closure::Glow)) return Closure::Surface;
+        if (pair(Closure::Clear, Closure::Glow)) return Closure::Film;
+        // (a coloured Transparent BSDF alone; a film that glows already is one)
+        auto const tinted = [&](char const *side) {
+            HdMaterialNode const *n = SourceNode(net, mix.path, side);
+            return n && !IsMix(*n);
+        };
+        if (pair(Closure::Film, Closure::Glow) && tinted(a == Closure::Film ? "closure1" : "closure2")) return Closure::Film;
+        return Closure::Several;
+    }
+    for (Closure const solid : {Closure::Surface, Closure::Faded, Closure::Glow, Closure::Translucent}) {
+        if (pair(Closure::Clear, solid)) return Closure::Faded;
+    }
+    if (pair(Closure::Surface, Closure::Translucent) && IsFixed(net, mix, "fac")) return Closure::Surface;
+    if (pair(Closure::Surface, Closure::Portal)) return Closure::Surface;
+    return Closure::Several;
+}
+
+Closure ClosureOf(HdMaterialNetwork const &net, HdMaterialNode const *n, int depth = 0)
+{
+    if (!n || depth > 32) return Closure::None;
+    if (IsMix(*n)) {
+        Closure const a = ClosureOf(net, SourceNode(net, n->path, "closure1"), depth + 1);
+        Closure const b = ClosureOf(net, SourceNode(net, n->path, "closure2"), depth + 1);
+        if (a == Closure::None && b == Closure::None) return Closure::None;
+        return Joined(net, *n, a, b);
+    }
+    std::string const id = Lower(n->identifier.GetString());
+    if (id.compare(0, 7, "cycles_") != 0) return Closure::None;
+    auto const is = [&](char const *word) { return id.find(word) != std::string::npos; };
+    if (is("transparent_bsdf")) {
+        std::optional<VtValue> const c = FixedInput(net, *n, "color", VtValue(GfVec3f(1.0f)), 0);
+        if (!c) return Closure::Film;
+        std::map<TfToken, VtValue> const one{{TfToken("v"), *c}};
+        GfVec3f const v = NodeParams{one}.Color("v", GfVec3f(1.0f));
+        return std::min({v[0], v[1], v[2]}) >= 0.9999f ? Closure::Clear : Closure::Film;
+    }
+    if (is("translucent")) return Closure::Translucent;
+    if (is("ray_portal")) return Closure::Portal;
+    if (is("emission")) return Closure::Glow;
+    return is("bsdf") ? Closure::Surface : Closure::None;
+}
+
+// A material's own light group and AOV output blocks, on the node its surface ends in (core materials.cpp build_one)
+constexpr char kGroupInput[] = "rostrum_light_group";
+constexpr char kPassInput[] = "aov:";
+
+bool OfMaterial(std::string const &input)
+{
+    return input == kGroupInput || input.compare(0, 4, kPassInput) == 0;
+}
+
+// The network with the Mix or Add Shader `mix` gone and the closure on its input `side` in its place; `root`: the node
+// the surface ends in, of the network given and of the one returned (empty: nothing is wired there).
+HdMaterialNetwork PickSide(HdMaterialNetwork const &net, SdfPath const &mix, char const *side, SdfPath &root)
+{
+    HdMaterialRelationship kept;
+    for (HdMaterialRelationship const &r : net.relationships) {
+        if (r.outputId == mix && Lower(r.outputName.GetString()) == side) kept = r;
+    }
+    bool const top = root == mix;
+    if (kept.inputId.IsEmpty()) {
+        root = SdfPath();
+        return {};
+    }
+    HdMaterialNetwork out;
+    out.primvars = net.primvars;
+    for (HdMaterialRelationship r : net.relationships) {
+        if (r.outputId == mix) {
+            if (!top || !OfMaterial(r.outputName.GetString())) continue;
+            r.outputId = kept.inputId;
+        } else if (r.inputId == mix) {
+            r.inputId = kept.inputId;
+            r.inputName = kept.inputName;
+        }
+        out.relationships.push_back(r);
+    }
+    if (top) root = kept.inputId;
+    // what the surface still reads, in the order it was
+    std::set<SdfPath> used{root};
+    std::vector<SdfPath> todo{root};
+    while (!todo.empty()) {
+        SdfPath const at = todo.back();
+        todo.pop_back();
+        for (HdMaterialRelationship const &r : out.relationships) {
+            if (r.outputId == at && used.insert(r.inputId).second) todo.push_back(r.inputId);
+        }
+    }
+    auto &rels = out.relationships;
+    rels.erase(std::remove_if(rels.begin(), rels.end(), [&](auto const &r) { return !used.count(r.outputId); }), rels.end());
+    for (HdMaterialNode const &n : net.nodes) {
+        if (used.count(n.path)) out.nodes.push_back(n);
+    }
+    if (HdMaterialNode const *was = top ? FindNode(net, mix) : nullptr) {
+        for (HdMaterialNode &n : out.nodes) {
+            if (n.path != root) continue;
+            for (auto const &[name, v] : was->parameters) {
+                if (OfMaterial(name.GetString())) n.parameters[name] = v;
+            }
+        }
+    }
+    return out;
+}
+
+// One surface of several: its own network, and the Mix Shaders its share of the whole goes through (`second`: it is on
+// their second input, so its share is their Factor; else what is left of it). An Add Shader gives each all of itself.
+struct SurfaceLeaf {
+    HdMaterialNetwork net;
+    SdfPath root;
+    std::vector<std::pair<SdfPath, bool>> shares;
+};
+
+void SplitSurface(SurfaceLeaf leaf, std::vector<SurfaceLeaf> &out)
+{
+    constexpr size_t kMost = 64;
+    // the topmost Mix or Add Shader that makes no one surface
+    std::function<HdMaterialNode const *(HdMaterialNode const *, int)> const parting =
+        [&](HdMaterialNode const *n, int depth) -> HdMaterialNode const * {
+        if (!n || depth > 32 || !IsMix(*n)) return nullptr;
+        HdMaterialNode const *a = SourceNode(leaf.net, n->path, "closure1"), *b = SourceNode(leaf.net, n->path, "closure2");
+        Closure const ca = ClosureOf(leaf.net, a), cb = ClosureOf(leaf.net, b);
+        bool const faded = !IsAdd(*n) && ((ca == Closure::Clear && cb == Closure::Several) ||
+                                          (cb == Closure::Clear && ca == Closure::Several));
+        if (!faded && Joined(leaf.net, *n, ca, cb) == Closure::Several) return n;
+        HdMaterialNode const *of = parting(a, depth + 1);
+        return of ? of : parting(b, depth + 1);
+    };
+    HdMaterialNode const *mix = out.size() < kMost ? parting(FindNode(leaf.net, leaf.root), 0) : nullptr;
+    if (!mix) {
+        if (out.size() < kMost) out.push_back(std::move(leaf));
+        return;
+    }
+    for (bool const second : {false, true}) {
+        SurfaceLeaf one;
+        one.root = leaf.root;
+        one.net = PickSide(leaf.net, mix->path, second ? "closure2" : "closure1", one.root);
+        if (one.root.IsEmpty()) continue;
+        one.shares = leaf.shares;
+        if (!IsAdd(*mix)) one.shares.emplace_back(mix->path, second);
+        SplitSurface(std::move(one), out);
+    }
+}
 
 // An operation's number in svm.slang / svm_more.slang, by Cycles' name; `none` for a name it has not.
 uint32_t OpNumber(std::initializer_list<std::pair<char const *, uint32_t>> table, std::string const &op, uint32_t none)
@@ -805,6 +923,48 @@ uint32_t OpNumber(std::initializer_list<std::pair<char const *, uint32_t>> table
     for (auto const &[name, number] : table)
         if (op == name) return number;
     return none;
+}
+
+// A fibre's pigment as Cycles' Principled Hair has it (svm/closure.h): what it absorbs is added up by channel, `perMelanin`
+// times the pigment's amount and `rest`; a colour stands for that through `turn`, the inverse the shader turns back
+// (curves.slang hairSigmaAFromReflectance).
+struct HairPigment {
+    GfVec3f perMelanin{0.0f}, rest{0.0f};
+    float melanin = 0.0f, turn = 1.0f;
+
+    static float Amount(float melanin) { return -std::log(std::max(1.0f - std::clamp(melanin, 0.0f, 1.0f), 1e-4f)); }
+    GfVec3f Colour() const
+    {
+        GfVec3f c;
+        for (int i = 0; i < 3; ++i) c[i] = std::exp(-std::sqrt(std::max(perMelanin[i] * Amount(melanin) + rest[i], 0.0f)) * turn);
+        return c;
+    }
+};
+
+// The pigment of a Principled Hair; nothing where its colour is given (Direct coloring)
+std::optional<HairPigment> PigmentOf(HdMaterialNetwork const &net, HdMaterialNode const &n)
+{
+    std::string const kind = Lower(NodeParams{n.parameters}.String("parametrization", "melanin concentration"));
+    bool const melanin = kind.find("melanin") != std::string::npos;
+    if (n.identifier.GetString().find("principled") == std::string::npos ||
+        (!melanin && kind.find("absorption") == std::string::npos))
+        return std::nullopt;
+    HairPigment p;
+    float const b = std::clamp(ResolveFloat(net, n, "radial_roughness", 0.3f), 0.05f, 1.0f);
+    p.turn = 5.969f - 0.215f * b + 2.532f * b * b - 10.73f * b * b * b + 5.574f * b * b * b * b + 0.245f * b * b * b * b * b;
+    if (!melanin) {
+        p.rest = ResolveColor(net, n, "absorption_coefficient", GfVec3f(0.245531f, 0.52f, 1.365f));
+        return p;
+    }
+    p.melanin = ResolveFloat(net, n, "melanin", 0.8f);
+    float const red = std::clamp(ResolveFloat(net, n, "melanin_redness", 1.0f), 0.0f, 1.0f);
+    p.perMelanin = GfVec3f(0.506f, 0.841f, 1.653f) * (1.0f - red) + GfVec3f(0.343f, 0.733f, 1.924f) * red;
+    GfVec3f const tint = ResolveColor(net, n, "tint", GfVec3f(1.0f));
+    for (int i = 0; i < 3; ++i) {
+        float const dye = std::log(std::clamp(tint[i], 1e-4f, 1.0f)) / p.turn;
+        p.rest[i] = dye * dye;
+    }
+    return p;
 }
 
 struct SvmCompiler {
@@ -819,6 +979,10 @@ struct SvmCompiler {
     bool compilingBump = false;
     uint32_t nextReg = 0;
     std::map<std::string, Reg> cache;
+    static constexpr uint32_t kBand = 32;   // steps a chain is followed by calls (CompileBands)
+    std::map<SdfPath, std::vector<HdMaterialRelationship const *>> wires;   // by the node they feed
+    std::map<SdfPath, uint32_t> heights;    // HeightOf
+    std::set<SdfPath> banded[2];            // what CompileBands went through, for the surface and for the bump
     std::vector<rostrum_svm::VInsn> surfVirt;  // parallel to mat.svmNodes
     std::vector<rostrum_svm::VInsn> bumpVirt;  // parallel to mat.bumpSvmNodes
     // M3 §3 Step A: the surface program's virtual register holding the bump height's source (kNoReg = none), whether
@@ -1059,28 +1223,140 @@ struct SvmCompiler {
         return uint64_t(subOp & 0xFFFFu) | (uint64_t(dataOff) << 32);
     }
 
+    // How many steps lie under `root` on its longest way up. Walked with a list, not by calls: a Formula chains hundreds.
+    uint32_t HeightOf(SdfPath const &root)
+    {
+        if (auto it = heights.find(root); it != heights.end()) return it->second;
+        if (wires.empty())
+            for (HdMaterialRelationship const &r : net.relationships) wires[r.outputId].push_back(&r);
+        std::vector<std::pair<SdfPath, size_t>> todo{{root, 0}};
+        heights[root] = 0;  // (what a wire back to one still walked reads)
+        while (!todo.empty()) {
+            SdfPath const at = todo.back().first;
+            auto const w = wires.find(at);
+            if (w != wires.end() && todo.back().second < w->second.size()) {
+                SdfPath const &up = w->second[todo.back().second++]->inputId;
+                if (heights.emplace(up, 0u).second) todo.emplace_back(up, 0);
+                continue;
+            }
+            uint32_t h = 0;
+            if (w != wires.end())
+                for (HdMaterialRelationship const *r : w->second) h = std::max(h, heights[r->inputId] + 1);
+            heights[at] = h;
+            todo.pop_back();
+        }
+        return heights[root];
+    }
+
+    // A long chain under `root` compiled from its far end, a band of steps at a time: each band's calls end on what the
+    // one below it left in the cache, so no chain is cut and none runs out of stack.
+    void CompileBands(SdfPath const &root, bool srgb)
+    {
+        std::set<SdfPath> &walked = banded[compilingBump ? 1 : 0];
+        if (!walked.insert(root).second) return;
+        std::vector<SdfPath> todo{root};
+        std::vector<std::pair<uint32_t, HdMaterialRelationship const *>> across;  // the wires from one band into the next
+        while (!todo.empty()) {
+            SdfPath const at = todo.back();
+            todo.pop_back();
+            auto const w = wires.find(at);
+            if (w == wires.end()) continue;
+            uint32_t const band = HeightOf(at) / kBand;
+            for (HdMaterialRelationship const *r : w->second) {
+                uint32_t const h = HeightOf(r->inputId);
+                if (h < kBand) continue;
+                if (h / kBand < band) across.emplace_back(h, r);
+                if (walked.insert(r->inputId).second) todo.push_back(r->inputId);
+            }
+        }
+        std::stable_sort(across.begin(), across.end(), [](auto const &a, auto const &b) { return a.first < b.first; });
+        for (auto const &[h, r] : across) CompileWire(*r, srgb, 1);
+    }
+
+    std::string WireKey(HdMaterialRelationship const &rel) const
+    {
+        return rel.inputId.GetString() + "#" + Lower(rel.inputName.GetString()) + (compilingBump ? "@b" : "@s");
+    }
+
+    Reg CompileWire(HdMaterialRelationship const &rel, bool srgb, int depth)
+    {
+        HdMaterialNode const *src = FindNode(net, rel.inputId);
+        if (!src) return kNoReg;
+        std::string const key = WireKey(rel);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+        if (depth > 200) {  // (bands hold every chain far below this: a graph that feeds itself)
+            TF_WARN("Rostrum Fast RT: material graph loops through %s; that input keeps its own value", rel.inputId.GetText());
+            return kNoReg;
+        }
+        if (HeightOf(rel.inputId) >= kBand) CompileBands(rel.inputId, srgb);
+        Reg reg = CompileNodeOutput(*src, Lower(rel.inputName.GetString()), srgb, depth + 1);
+        cache[key] = reg;
+        return reg;
+    }
+
     Reg CompileSocket(HdMaterialNode const &dst, std::initializer_list<char const *> sockNames, bool srgb,
                           int depth = 0)
     {
-        if (depth > 64) return kNoReg;
         HdMaterialRelationship const *rel = FindRelAny(net, dst.path, sockNames);
+        return rel ? CompileWire(*rel, srgb, depth) : kNoReg;
+    }
+
+    // Whether a wire's three channels may differ (a colour, or a colour worked out as a vector), not one number in all.
+    static bool HoldsColour(HdMaterialNode const &src, std::string const &out)
+    {
+        std::string const id = Lower(src.identifier.GetString());
+        if (out == "alpha" || out == "a" || out == "fac" || out == "value" || id.find("mix_float") != std::string::npos)
+            return false;
+        if (id.find("ramp") != std::string::npos || id.find("valtorgb") != std::string::npos) {
+            VtValue const *v = NodeParams{src.parameters}.FindCI("ramp");
+            if (!v || !v->IsHolding<VtArray<GfVec3f>>()) return false;
+            for (GfVec3f const &c : v->UncheckedGet<VtArray<GfVec3f>>())
+                if (c[0] != c[1] || c[1] != c[2]) return true;
+            return false;
+        }
+        if (id.find("mix_") != std::string::npos || id == "cycles_mix") return true;
+        for (char const *k : {"color", "rgb", "vector", "position", "location", "normal", "true_normal", "object", "generated", "uv", "camera",
+                              "window", "incoming", "tangent", "world"})
+            if (out == k) return true;
+        return false;
+    }
+
+    // The first of `names` that is wired, as one number: a colour's brightness, as the exported file has it.
+    Reg CompileNumber(HdMaterialNode const &dst, std::initializer_list<char const *> names, int depth)
+    {
+        HdMaterialRelationship const *rel = FindRelAny(net, dst.path, names);
         if (!rel) return kNoReg;
         HdMaterialNode const *src = FindNode(net, rel->inputId);
         if (!src) return kNoReg;
-
-        std::string srcOut = Lower(rel->inputName.GetString());
-        std::string key = src->path.GetString() + "#" + srcOut + (compilingBump ? "@b" : "@s");
+        if (!HoldsColour(*src, Lower(rel->inputName.GetString()))) return CompileWire(*rel, false, depth);
+        std::string const key = WireKey(*rel) + "n";
         if (auto it = cache.find(key); it != cache.end()) return it->second;
+        std::string const id = Lower(src->identifier.GetString());
+        Reg r = kNoReg;
+        if (id.size() >= 9 && id.compare(id.size() - 9, 9, "attribute") == 0) {  // (one of a single channel is that channel)
+            NodeParams const p{src->parameters};
+            std::string const name = p.String("attribute", p.String("attribute_name", ""));
+            if (!name.empty()) r = EmitAttribute(name, 1u);
+        } else if (Reg const c = CompileWire(*rel, false, depth); c != kNoReg) {
+            r = AllocReg();   // (the dot fills every channel)
+            Emit(SVM_VECTOR_MATH, r, kNoReg, PackRegs(c), PackAux(5), GfVec4f(0), GfVec4f(0.2126f, 0.7152f, 0.0722f, 0.0f));
+        }
+        cache[key] = r;
+        return r;
+    }
 
-        Reg reg = CompileNodeOutput(*src, srcOut, srgb, depth + 1);
-        cache[key] = reg;
-        return reg;
+    // Up to three numbers in one value, for a step that reads more of them than it has places for registers.
+    Reg PackNumbers(Reg a, float av, Reg b, float bv, Reg c, float cv)
+    {
+        Reg const d = AllocReg();
+        Emit(SVM_SEP_COMB, d, kNoReg, PackRegs(a, b, c), PackAux(1), GfVec4f(av, bv, cv, 1.0f));
+        return d;
     }
 
     float InputFloat(HdMaterialNode const &n, std::initializer_list<char const *> names, float fallback, Reg &outReg,
                      int depth)
     {
-        outReg = CompileSocket(n, names, false, depth);
+        outReg = CompileNumber(n, names, depth);
         NodeParams p{n.parameters};
         for (char const *k : names) {
             if (p.FindCI(k)) return p.Float(k, fallback);
@@ -1313,6 +1589,11 @@ struct SvmCompiler {
             else if (outSock == "position" || outSock == "world") sub = 4;
             else if (outSock == "incoming") sub = 5;
             else if (outSock == "tangent") sub = 6;
+            if (id.find("uvmap") != std::string::npos) {   // a UV set by its name: the mesh's second one, or another it carries
+                std::string const set = p.String("attribute", "");
+                if (std::find(std::begin(kSecondaryUvNames), std::end(kSecondaryUvNames), set) != std::end(kSecondaryUvNames)) sub = 7;
+                else if (!set.empty() && set != "st" && set != "uv" && set != "UVMap") return EmitAttribute(set, 0u);
+            }
             Reg d = AllocReg();
             Emit(SVM_TEX_COORD, d, kNoReg, PackRegs(kNoReg), PackAux(sub), GfVec4f(0));
             return d;
@@ -1366,8 +1647,7 @@ struct SvmCompiler {
             }
             Emit(SVM_IMAGE_TEX, dCol, dAlp, PackRegs(rVec), PackAux(isUdim ? 1u : 0u, isUdim ? udimDataOff : RT_TEX_NONE),
                  GfVec4f(0));
-            // Respect the node's authored colorspace: Rostrum exports 8-bit color images as colorspace="data"
-            // followed by an explicit cycles_gamma(2.2) decode node, so hardware sRGB decode would double-gamma!
+            // the node's own colour space where it says one, else what the input it feeds holds
             std::string csLow = Lower(p.String("colorspace", p.String("sourcecolorspace", "")));
             bool texSrgb = srgb;
             if (csLow == "data" || csLow == "non-color" || csLow == "raw" || csLow == "linear") {
@@ -1397,13 +1677,22 @@ struct SvmCompiler {
             float sc = InputFloat(n, {"scale"}, 5.0f, rSc, depth);
             float det = InputFloat(n, {"detail"}, 2.0f, rDet, depth);
             float rgh = InputFloat(n, {"roughness"}, 0.5f, rRgh, depth);
-            float dist = p.Float("distortion", 0.0f);
+            Reg rDist = kNoReg, rLac = kNoReg;
+            float dist = InputFloat(n, {"distortion"}, 0.0f, rDist, depth);
             // Cycles 4's Lacunarity (default 2) and Normalize (default on); p1.z = 1 marks them authored so an old
             // program (p1 all 0) still reads as lacunarity 2, normalized.
-            float lac = p.Float("lacunarity", 2.0f);
+            float lac = InputFloat(n, {"lacunarity"}, 2.0f, rLac, depth);
+            uint32_t sub = 0;
+            if (rDist != kNoReg || rLac != kNoReg) {  // sub-op 1: scale, detail, roughness in one; distortion, lacunarity in the next
+                sub = 1;
+                rSc = PackNumbers(rSc, sc, rDet, det, rRgh, rgh);
+                rDet = PackNumbers(rDist, dist, rLac, lac, kNoReg, 0.0f);
+                rRgh = kNoReg;
+                dist = 1.0f;  // (what tells the engine its slope is measured, not derived)
+            }
             float normalize = p.Float("normalize", 1.0f) > 0.5f ? 1.0f : 0.0f;
             Reg dFac = AllocReg(), dCol = AllocReg();
-            Emit(SVM_NOISE_TEX, dFac, dCol, PackRegs(rVec, rSc, rDet, rRgh), PackAux(0), GfVec4f(sc, det, rgh, dist),
+            Emit(SVM_NOISE_TEX, dFac, dCol, PackRegs(rVec, rSc, rDet, rRgh), PackAux(sub), GfVec4f(sc, det, rgh, dist),
                  GfVec4f(lac, normalize, 1.0f, 0.0f));
             cache[n.path.GetString() + "#fac" + (compilingBump ? "@b" : "@s")] = dFac;
             cache[n.path.GetString() + "#color" + (compilingBump ? "@b" : "@s")] = dCol;
@@ -1452,32 +1741,44 @@ struct SvmCompiler {
             Reg rC1 = kNoReg, rC2 = kNoReg;
             GfVec3f c1 = InputColor(n, {"color1", "a"}, GfVec3f(0.8f), srgb, rC1, depth);
             GfVec3f c2 = InputColor(n, {"color2", "b"}, GfVec3f(0.2f), srgb, rC2, depth);
-            GfVec3f mo = p.Color("mortar", GfVec3f(0.05f));
+            Reg rMo = kNoReg, rSc = kNoReg, rSize = kNoReg, rBoth = kNoReg;
+            GfVec3f mo = InputColor(n, {"mortar"}, GfVec3f(0.05f), srgb, rMo, depth);
+            if (rMo != kNoReg) mo = GfVec3f(0.0f);  // (the wired one is laid in below, by the mortar's share)
+            float const sc = InputFloat(n, {"scale"}, 5.0f, rSc, depth);
+            float const size = InputFloat(n, {"mortar_size"}, 0.02f, rSize, depth);
+            if (rSc != kNoReg || rSize != kNoReg) rBoth = PackNumbers(rSc, sc, rSize, size, kNoReg, 0.0f);
             uint32_t off = PushData4(GfVec4f(mo[0], mo[1], mo[2], 0.0f));
-            PushData4(GfVec4f(p.Float("scale", 5.0f), p.Float("mortar_size", 0.02f), p.Float("brick_width", 0.5f),
+            PushData4(GfVec4f(sc, size, p.Float("brick_width", 0.5f),
                               p.Float("row_height", 0.25f)));
             PushData4(GfVec4f(p.Float("offset", 0.5f), p.Float("bias", 0.0f), p.Float("mortar_smooth", 0.0f),
                               p.Float("offset_frequency", 2.0f)));
             GfVec3f const rate = PlaceRate(net, n, {"vector"}).value_or(GfVec3f(0));
             PushData4(GfVec4f(rate[0], rate[1], 0.0f, 0.0f));   // what the pixel's width is measured by (svm.slang)
             Reg dCol = AllocReg(), dFac = AllocReg();
-            Emit(SVM_BRICK_TEX, dCol, dFac, PackRegs(rVec, rC1, rC2), PackAux(0, off),
+            Emit(SVM_BRICK_TEX, dCol, dFac, PackRegs(rVec, rC1, rC2, rBoth), PackAux(0, off),
                  GfVec4f(c1[0], c1[1], c1[2], 1.0f), GfVec4f(c2[0], c2[1], c2[2], 1.0f));
+            if (rMo != kNoReg) {
+                Reg const lit = AllocReg(), all = AllocReg();
+                Emit(SVM_VECTOR_MATH, lit, kNoReg, PackRegs(rMo, dFac), PackAux(2), GfVec4f(0));
+                Emit(SVM_VECTOR_MATH, all, kNoReg, PackRegs(dCol, lit), PackAux(0), GfVec4f(0));
+                dCol = all;
+            }
             cache[n.path.GetString() + "#color" + (compilingBump ? "@b" : "@s")] = dCol;
             cache[n.path.GetString() + "#fac" + (compilingBump ? "@b" : "@s")] = dFac;
             return (outSock == "fac") ? dFac : dCol;
         }
 
         // Wave Texture
-        if (id.find("wave") != std::string::npos) {
+        if (id.find("wave") != std::string::npos && id.find("wavelength") == std::string::npos) {
             Reg rVec = CompileSocket(n, {"vector"}, false, depth);
             Reg rSc = kNoReg, rDist = kNoReg, rPh = kNoReg;
             float sc = InputFloat(n, {"scale"}, 5.0f, rSc, depth);
             float dist = InputFloat(n, {"distortion"}, 0.0f, rDist, depth);
             float ph = InputFloat(n, {"phase", "phase_offset"}, 0.0f, rPh, depth);
-            float det = p.Float("detail", 2.0f);
-            float detScale = p.Float("detail_scale", 1.0f);
-            float detRough = p.Float("detail_roughness", 0.5f);
+            Reg rDet = kNoReg, rDetSc = kNoReg, rDetRgh = kNoReg;
+            float det = InputFloat(n, {"detail"}, 2.0f, rDet, depth);
+            float detScale = InputFloat(n, {"detail_scale"}, 1.0f, rDetSc, depth);
+            float detRough = InputFloat(n, {"detail_roughness"}, 0.5f, rDetRgh, depth);
             std::string wt = Lower(p.String("wave_type", "bands"));
             std::string bd = Lower(p.String("bands_direction", p.String("rings_direction", "x")));
             std::string pf = Lower(p.String("profile", p.String("wave_profile", "sine")));
@@ -1485,6 +1786,12 @@ struct SvmCompiler {
             uint32_t axU = (bd == "y") ? 1u : (bd == "z") ? 2u : (bd == "diagonal" || bd == "spherical") ? 3u : 0u;
             uint32_t pfU = (pf == "saw") ? 1u : (pf == "tri" || pf == "triangle") ? 2u : 0u;
             uint32_t sub = wtU | (axU << 2) | (pfU << 4);
+            if (rDet != kNoReg || rDetSc != kNoReg || rDetRgh != kNoReg) {  // bit 6: scale, distortion, phase in one, the detail's in the next
+                sub |= 64u;
+                rSc = PackNumbers(rSc, sc, rDist, dist, rPh, ph);
+                rDist = PackNumbers(rDet, det, rDetSc, detScale, rDetRgh, detRough);
+                rPh = kNoReg;
+            }
             Reg d = AllocReg();
             Emit(SVM_WAVE_TEX, d, kNoReg, PackRegs(rVec, rSc, rDist, rPh), PackAux(sub),
                  GfVec4f(sc, dist, det, ph), GfVec4f(detScale, detRough, 0.0f, 0.0f));
@@ -1522,18 +1829,17 @@ struct SvmCompiler {
         if (id.find("ramp") != std::string::npos || id.find("valtorgb") != std::string::npos ||
             id.find("float_curve") != std::string::npos) {
             bool isCurve = id.find("float_curve") != std::string::npos;
-            Reg rFac = isCurve ? CompileSocket(n, {"value"}, false, depth) : CompileSocket(n, {"fac"}, false, depth);
+            Reg rFac = CompileNumber(n, {isCurve ? "value" : "fac"}, depth);
             float fVal = p.Float(isCurve ? "value" : "fac", 0.5f);
             bool isConst = p.Float("interpolate", 1.0f) < 0.5f;
             std::vector<GfVec4f> stops;
             if (isCurve) {
                 if (VtValue const *v = p.FindCI("curve"); v && v->IsHolding<VtArray<float>>()) {
                     auto const &arr = v->UncheckedGet<VtArray<float>>();
-                    size_t nS = std::min<size_t>(arr.size(), 15);
+                    size_t const nS = std::min<size_t>(arr.size(), 256);  // evenly spaced, as a ramp's own table is
                     for (size_t i = 0; i < nS; ++i) {
-                        float pos = (nS > 1) ? float(i) / float(nS - 1) : 0.0f;
-                        float val = arr[i * (arr.size() - 1) / std::max<size_t>(nS - 1, 1)];
-                        stops.emplace_back(val, val, val, pos);
+                        float const val = arr[nS > 1 ? i * (arr.size() - 1) / (nS - 1) : 0];
+                        stops.emplace_back(val, val, val, nS > 1 ? float(i) / float(nS - 1) : 0.0f);
                     }
                 }
             } else if (VtValue const *v = p.FindCI("ramp"); v && v->IsHolding<VtArray<GfVec3f>>()) {
@@ -1564,7 +1870,7 @@ struct SvmCompiler {
                 }
             }
             if (stops.empty()) stops.emplace_back(0.5f, 0.5f, 0.5f, 0.0f);
-            uint32_t off = PushData4(GfVec4f(float(stops.size()), isConst ? 1.0f : 0.0f, 0.0f, 0.0f));
+            uint32_t off = PushData4(GfVec4f(float(stops.size()), isConst ? 1.0f : 0.0f, isCurve ? 1.0f : 0.0f, 0.0f));
             for (auto const &s : stops) PushData4(s);
             Reg d = AllocReg();
             Emit(SVM_RGB_RAMP, d, kNoReg, PackRegs(rFac), PackAux(0, off), GfVec4f(fVal, 0, 0, 0));
@@ -1667,29 +1973,28 @@ struct SvmCompiler {
             float f0 = InputFloat(n, {"from_min"}, 0.0f, rF0, depth);
             float f1 = InputFloat(n, {"from_max"}, 1.0f, rF1, depth);
             float t0 = InputFloat(n, {"to_min"}, 0.0f, rT0, depth);
-            float t1 = p.Float("to_max", 1.0f);
+            Reg rT1 = kNoReg;
+            float t1 = InputFloat(n, {"to_max"}, 1.0f, rT1, depth);
             float cl = p.Float("clamp", 1.0f) > 0.5f ? 1.0f : 0.0f;
             std::string it = Lower(p.String("range_type", p.String("interpolation_type", "linear")));
             uint32_t sub = (it == "smoothstep") ? 2u : (it == "smootherstep") ? 3u : 0u;
             Reg d = AllocReg();
+            if (rT1 != kNoReg) {  // a far end that varies: the range 0 to 1, then onto the two ends
+                Emit(SVM_MAP_RANGE, d, kNoReg, PackRegs(rV, rF0, rF1), PackAux(sub), GfVec4f(v, f0, f1, 0.0f), GfVec4f(1.0f, 0, cl, 0));
+                Reg const span = AllocReg(), all = AllocReg();
+                Emit(SVM_MATH, span, kNoReg, PackRegs(rT1, rT0), PackAux(1), GfVec4f(t1, t0, 0.0f, 0.0f));
+                Emit(SVM_MATH, all, kNoReg, PackRegs(d, span, rT0), PackAux(4), GfVec4f(0.0f, 0.0f, t0, 0.0f));
+                return all;
+            }
             Emit(SVM_MAP_RANGE, d, kNoReg, PackRegs(rV, rF0, rF1, rT0), PackAux(sub), GfVec4f(v, f0, f1, t0),
                  GfVec4f(t1, 0, cl, 0));
-            return d;
-        }
-
-        // A decal's colour mix: the colour under it (IsDecalColorMix; Luna lays the decal itself)
-        if (IsDecalColorMix(n)) {
-            if (Reg r = CompileSocket(n, {"a"}, srgb, depth); r != kNoReg) return r;
-            GfVec3f const a = p.Color("a", GfVec3f(0.8f));
-            Reg d = AllocReg();
-            Emit(SVM_CONST4, d, kNoReg, PackRegs(kNoReg), 0, GfVec4f(a[0], a[1], a[2], 1.0f));
             return d;
         }
 
         // Mix Color / Mix Float / Mix Vector
         if (id.find("mix_color") != std::string::npos || id.find("mix_float") != std::string::npos ||
             id.find("mix_vector") != std::string::npos || id == "cycles_mix") {
-            // Bypass Rostrum's universal CopyTint wrapper (`fac` = `cycles_object_info.alpha` == 0)
+            // Rostrum's CopyTint (`fac` = `cycles_object_info.alpha`) is the engine's to lay (IsCopyTint): what lies under it
             if (HdMaterialRelationship const *facRel = FindRelAny(net, n.path, {"fac", "mix", "factor"})) {
                 if (HdMaterialNode const *fn = FindNode(net, facRel->inputId)) {
                     std::string fid = Lower(fn->identifier.GetString());
@@ -1700,8 +2005,9 @@ struct SvmCompiler {
                 }
             }
             Reg rF = kNoReg, rA = kNoReg, rB = kNoReg;
-            float fac = InputFloat(n, {"fac", "mix", "factor"}, 0.5f, rF, depth);
             bool const byAxis = id.find("non_uniform") != std::string::npos;   // each axis by its own share
+            float const fac = byAxis ? 0.5f : InputFloat(n, {"fac", "mix", "factor"}, 0.5f, rF, depth);
+            if (byAxis) rF = CompileSocket(n, {"fac", "mix", "factor"}, false, depth);
             if (byAxis && rF == kNoReg) {
                 GfVec3f const f = p.Color("fac", GfVec3f(0.5f));
                 rF = AllocReg();
@@ -1709,6 +2015,10 @@ struct SvmCompiler {
             }
             GfVec3f a = InputColor(n, {"a", "bg", "color1", "value1"}, GfVec3f(0.5f), srgb, rA, depth);
             GfVec3f b = InputColor(n, {"b", "fg", "color2", "value2"}, GfVec3f(0.5f), srgb, rB, depth);
+            if (id.find("mix_float") != std::string::npos) {   // two numbers: a colour wired there is its brightness
+                rA = CompileNumber(n, {"a", "bg", "color1", "value1"}, depth);
+                rB = CompileNumber(n, {"b", "fg", "color2", "value2"}, depth);
+            }
             std::string bt = Lower(p.String("blend_type", "mix"));
             uint32_t sub = 0;
             if (bt == "darken") sub = 1;
@@ -1814,10 +2124,9 @@ struct SvmCompiler {
             float v = InputFloat(n, {"value"}, 0.0f, rV, depth);
             float mn = InputFloat(n, {"min"}, 0.0f, rMin, depth);
             float mx = InputFloat(n, {"max"}, 1.0f, rMax, depth);
-            // Reuse SVM_MAP_RANGE with to=[min,max] linear clamp, or MATH minmax. Simplest: MAP_RANGE [min,max]->[min,max] clamped!
-            Reg d = AllocReg();
-            Emit(SVM_MAP_RANGE, d, kNoReg, PackRegs(rV, rMin, rMax, rMin), PackAux(0), GfVec4f(v, mn, mx, mn),
-                 GfVec4f(mx, 0.0f, 1.0f, 0.0f));
+            Reg const low = AllocReg(), d = AllocReg();
+            Emit(SVM_MATH, low, kNoReg, PackRegs(rV, rMin), PackAux(10), GfVec4f(v, mn, 0.0f, 0.0f));
+            Emit(SVM_MATH, d, kNoReg, PackRegs(low, rMax), PackAux(9), GfVec4f(0.0f, mx, 0.0f, 0.0f));
             return d;
         }
         if (id.find("bevel") != std::string::npos) {
@@ -1838,6 +2147,10 @@ struct SvmCompiler {
             return d;
         }
         if (id.find("geometry") != std::string::npos) {
+            if (outSock == "random_per_island") {
+                mat.readsIslands = true;
+                return EmitAttribute(kIslandPrimvar, 1u);
+            }
             uint32_t sub = 0;
             if (outSock == "normal") sub = 1;
             else if (outSock == "tangent") sub = 2;
@@ -1915,9 +2228,201 @@ struct SvmCompiler {
              GfVec4f(share ? share->value : 1.0f, rest ? 1.0f : 0.0f, 0.0f, 0.0f));
     }
 
+    // Whether the program sets that part of the surface (svm.slang SET_BSDF's `slot`)
+    bool Drives(uint32_t slot) const
+    {
+        return std::any_of(mat.svmNodes.begin(), mat.svmNodes.end(),
+                           [&](RtSvmNode const &s) { return s.op[0] == SVM_SET_BSDF && (s.op[1] >> 16) == slot; });
+    }
+
+    // Whether that part of the surface is one number (not a colour, a normal or the subsurface's three radii)
+    static bool IsNumberSlot(uint32_t slot)
+    {
+        return slot != 0u && slot != 5u && slot != 10u && slot != 14u && slot != 18u && slot != 24u && slot != 27u;
+    }
+
+    // What is wired into `n`'s input drives the surface's own (svm.slang SET_BSDF's `slot`)
+    bool Drive(HdMaterialNode const &n, char const *input, uint32_t slot, bool srgb, int depth)
+    {
+        Reg const r = IsNumberSlot(slot) ? CompileNumber(n, {input}, depth) : CompileSocket(n, {input}, srgb, depth);
+        if (r == kNoReg) return false;
+        if (slot == 0u) mat.baseColorWired = true;
+        Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(slot), GfVec4f(0));
+        return true;
+    }
+
+    // Blender's Transparent BSDF as a surface of its own, with the Emission added to it (RtMaterialData::film)
+    void CompileFilm(HdMaterialNode const &n, int depth)
+    {
+        HdMaterialNode const *clear = &n, *glow = nullptr;
+        if (IsMix(n)) {
+            HdMaterialNode const *a = SourceNode(net, n.path, "closure1"), *b = SourceNode(net, n.path, "closure2");
+            bool const second = ClosureOf(net, a) == Closure::Glow;
+            clear = second ? b : a;
+            glow = second ? a : b;
+        }
+        mat.film = true;
+        mat.opacity = 0.0f;
+        mat.metallic = mat.specularLevel = mat.transmission = 0.0f;
+        mat.baseColor = ResolveColor(net, *clear, "color", GfVec3f(1.0f));
+        mat.baseColorWired = true;
+        Drive(*clear, "color", 0u, true, depth);
+        if (!glow) return;
+        mat.emission = ResolveColor(net, *glow, "color", GfVec3f(1.0f));
+        float const strength = ResolveFloat(net, *glow, "strength", 1.0f);
+        mat.filmTakes = strength < 0.0f;
+        mat.emissionStrength = std::abs(strength);
+        Drive(*glow, "color", 5u, true, depth);
+        if (!mat.filmTakes) Drive(*glow, "strength", 6u, false, depth);
+    }
+
+    // The passes of the material's AOV output blocks, last: what only they read is left out where no pass is asked
+    void CompilePasses(HdMaterialNode const &n)
+    {
+        mat.passesFrom = uint32_t(mat.svmNodes.size());
+        std::map<std::string, GfVec3f> asked;
+        for (auto const &[name, v] : n.parameters) {
+            if (name.GetString().compare(0, 4, kPassInput) == 0)
+                asked.emplace(name.GetString(), NodeParams{n.parameters}.Color(name.GetText(), GfVec3f(0.0f)));
+        }
+        for (HdMaterialRelationship const &r : net.relationships) {
+            if (r.outputId == n.path && r.outputName.GetString().compare(0, 4, kPassInput) == 0)
+                asked.emplace(r.outputName.GetString(), GfVec3f(0.0f));
+        }
+        for (auto const &[name, c] : asked) {
+            Reg const r = CompileSocket(n, {name.c_str()}, true, 0);
+            Emit(SVM_WRITE_PASS, kNoReg, kNoReg, PackRegs(r), PackAux(0, uint32_t(mat.passes.size())),
+                 GfVec4f(c[0], c[1], c[2], 1.0f));
+            mat.passes.push_back(name.substr(4));
+        }
+    }
+
+    // How much of the whole each of its surfaces is
+    void CompileShares(std::vector<SurfaceLeaf> const &leaves)
+    {
+        for (size_t i = 0; i < leaves.size(); ++i) {
+            float c = 1.0f;
+            Reg r = kNoReg;
+            for (auto const &[path, second] : leaves[i].shares) {
+                HdMaterialNode const *mix = FindNode(net, path);
+                if (!mix) continue;
+                Reg rf = kNoReg;
+                float f = std::clamp(InputFloat(*mix, {"fac"}, 0.5f, rf, 0), 0.0f, 1.0f);
+                if (rf != kNoReg) {
+                    // held to 0..1, and turned round for the first input's: SVM_MATH add / subtract, its clamp on
+                    Reg const d = AllocReg();
+                    if (second) Emit(SVM_MATH, d, kNoReg, PackRegs(rf), PackAux(0), GfVec4f(0.0f, 0.0f, 0.0f, 1.0f));
+                    else Emit(SVM_MATH, d, kNoReg, PackRegs(kNoReg, rf), PackAux(1), GfVec4f(1.0f, 0.0f, 0.0f, 1.0f));
+                    if (r == kNoReg) {
+                        r = d;
+                    } else {
+                        Reg const both = AllocReg();
+                        Emit(SVM_MATH, both, kNoReg, PackRegs(r, d), PackAux(2), GfVec4f(0.0f));
+                        r = both;
+                    }
+                } else {
+                    c *= second ? f : 1.0f - f;
+                }
+            }
+            if (r != kNoReg && c != 1.0f) {
+                Reg const d = AllocReg();
+                Emit(SVM_MATH, d, kNoReg, PackRegs(r), PackAux(2), GfVec4f(0.0f, c, 0.0f, 0.0f));
+                r = d;
+            }
+            Emit(SVM_LAYER, kNoReg, kNoReg, PackRegs(r), PackAux(0, uint32_t(i)), GfVec4f(c, 0.0f, 0.0f, 0.0f));
+        }
+    }
+
+    // Several bumps as one: a height moves the normal by its slope times its strength and distance, so theirs add up.
+    void CompileBumps(std::vector<HdMaterialNode const *> const &bumps, int depth)
+    {
+        compilingBump = true;
+        auto const times = [&](Reg a, Reg b, float by) {
+            Reg const d = AllocReg();
+            Emit(SVM_MATH, d, kNoReg, PackRegs(a, b), PackAux(2), GfVec4f(0.0f, by, 0.0f, 0.0f));
+            return d;
+        };
+        Reg sum = kNoReg;
+        for (HdMaterialNode const *b : bumps) {
+            Reg rH = kNoReg, rStr = kNoReg, rDst = kNoReg;
+            (void)InputFloat(*b, {"height"}, 0.0f, rH, depth + 1);
+            float const str = InputFloat(*b, {"strength"}, 0.5f, rStr, depth + 1), dst = InputFloat(*b, {"distance"}, 0.1f, rDst, depth + 1);
+            if (rH == kNoReg) continue;
+            Reg const own = times(times(rH, rStr, str), rDst, dst);
+            if (sum == kNoReg) {
+                sum = own;
+                continue;
+            }
+            Reg const both = AllocReg();
+            Emit(SVM_MATH, both, kNoReg, PackRegs(sum, own), PackAux(0), GfVec4f(0));
+            sum = both;
+        }
+        if (sum != kNoReg) {
+            Emit(SVM_BUMP_HEIGHT, AllocReg(), kNoReg, PackRegs(sum), 0, GfVec4f(0.0f, 1.0f, 1.0f, 0.0f));
+            ++bumpHeights;
+        }
+        compilingBump = false;
+    }
+
+    void CompileNormal(HdMaterialNode const &n, int depth)
+    {
+        if (HdMaterialRelationship const *rel = FindRel(net, n.path, "normal")) {
+            if (HdMaterialNode const *nsrc = FindNode(net, rel->inputId)) {
+                std::string nid = Lower(nsrc->identifier.GetString());
+                if (nid.find("bump") != std::string::npos) {
+                    // Bumps wired one into another: the heights of all of them, over what the innermost is wired to (a Bevel, a
+                    // Normal Map)
+                    std::vector<HdMaterialNode const *> bumps;
+                    HdMaterialNode const *inner = nsrc;
+                    for (int hops = 0; hops < 32; ++hops) {
+                        if (FindRel(net, inner->path, "height")) bumps.push_back(inner);
+                        HdMaterialNode const *under = SourceNode(net, inner->path, "normal");
+                        if (!under || Lower(under->identifier.GetString()).find("bump") == std::string::npos) break;
+                        inner = under;
+                    }
+                    if (Reg rBaseN = CompileSocket(*inner, {"normal"}, false, depth + 1); rBaseN != kNoReg) {
+                        Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rBaseN), PackAux(16), GfVec4f(0));
+                    }
+                    if (bumps.size() > 1) {
+                        CompileBumps(bumps, depth);
+                        return;
+                    }
+                    if (!bumps.empty()) nsrc = bumps.front();
+                    // M3 §3 Step A: is the height's source already a value of the surface program?
+                    Reg surfH = kNoReg;
+                    if (HdMaterialRelationship const *hr = FindRel(net, nsrc->path, "height")) {
+                        if (HdMaterialNode const *hs = FindNode(net, hr->inputId)) {
+                            auto it = cache.find(WireKey(*hr) + (HoldsColour(*hs, Lower(hr->inputName.GetString())) ? "n" : ""));
+                            if (it != cache.end() && it->second != kNoReg && HeightMatchesSurface(*hs))
+                                surfH = it->second;
+                        }
+                    }
+                    compilingBump = true;  // virtual registers keep counting: values stay distinct
+                    Reg rH = kNoReg, rStr = kNoReg, rDst = kNoReg;
+                    float hDef = InputFloat(*nsrc, {"height"}, 0.0f, rH, depth + 1);
+                    float str = InputFloat(*nsrc, {"strength"}, 0.5f, rStr, depth + 1);
+                    float dst = InputFloat(*nsrc, {"distance"}, 0.1f, rDst, depth + 1);
+                    if (rH != kNoReg) {
+                        Reg dOut = AllocReg();
+                        Emit(SVM_BUMP_HEIGHT, dOut, kNoReg, PackRegs(rH, rStr, rDst), 0, GfVec4f(hDef, str, dst, 0));
+                        // (a strength or distance that varies is only known once the bump's own program ran)
+                        if (++bumpHeights == 1 && rStr == kNoReg && rDst == kNoReg) fusedSurfVReg = surfH;
+                    }
+                    compilingBump = false;
+                } else if (Reg rN = CompileSocket(n, {"normal"}, false, depth); rN != kNoReg) {
+                    Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rN), PackAux(16), GfVec4f(0));
+                }
+            }
+        }
+    }
+
     void CompileSurfaceTerminal(HdMaterialNode const &n, int depth = 0)
     {
         std::string id = Lower(n.identifier.GetString());
+        if (Closure const c = ClosureOf(net, &n); c == Closure::Film || c == Closure::Clear) {
+            CompileFilm(n, depth);
+            return;
+        }
         if (id.find("principled_bsdf") != std::string::npos) {
             struct Slot {
                 char const *sock;
@@ -1939,13 +2444,6 @@ struct SvmCompiler {
                 if (!r) return false;
                 HdMaterialNode const *cur = FindNode(net, r->inputId);
                 std::string curOut = Lower(r->inputName.GetString());
-                // Peel the decals' colour mixes (IsDecalColorMix): what lies under them
-                while (cur && IsDecalColorMix(*cur)) {
-                    r = FindRelAny(net, cur->path, {"a"});
-                    if (!r) return true;  // a constant under the decals, already in m.baseColor (ResolveColor)
-                    cur = FindNode(net, r->inputId);
-                    curOut = Lower(r->inputName.GetString());
-                }
                 // Peel CopyTint wrapper
                 if (cur && Lower(cur->identifier.GetString()).find("mix") != std::string::npos) {
                     if (HdMaterialRelationship const *fr = FindRelAny(net, cur->path, {"fac", "mix", "factor"})) {
@@ -1983,10 +2481,7 @@ struct SvmCompiler {
                 if (isAlreadyDirectTex(sl.sock)) continue;
                 // (a picture there is read without a program: ReadLookDevCycles)
                 if ((sl.slotId == 24u || sl.slotId == 27u) && !FindTexture(net, n.path, sl.sock).empty()) continue;
-                if (Reg r = CompileSocket(n, {sl.sock}, sl.srgb, depth); r != kNoReg) {
-                    if (sl.slotId == 0u) mat.baseColorWired = true;
-                    Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(sl.slotId), GfVec4f(0));
-                }
+                Drive(n, sl.sock, sl.slotId, sl.srgb, depth);
             }
             // OpenPBR geometry_coat_tangent (engine/src/mtlx.rs lowers it as Rostrum's own coat_tangent input): slot 20,
             // the anisotropic coat's tangent (world space; svm.slang gSvmCoatTangent), wired or an authored constant
@@ -1997,119 +2492,107 @@ struct SvmCompiler {
                 if (GfDot(t, t) > 1e-8f)
                     Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(kNoReg), PackAux(20), GfVec4f(t[0], t[1], t[2], 0.0f));
             }
-            if (HdMaterialRelationship const *rel = FindRel(net, n.path, "normal")) {
-                if (HdMaterialNode const *nsrc = FindNode(net, rel->inputId)) {
-                    std::string nid = Lower(nsrc->identifier.GetString());
-                    if (nid.find("bump") != std::string::npos) {
-                        // Allow chaining Bevel / NormalMap into Bump.normal cleanly!
-                        if (Reg rBaseN = CompileSocket(*nsrc, {"normal"}, false, depth + 1); rBaseN != kNoReg) {
-                            Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rBaseN), PackAux(16), GfVec4f(0));
-                        }
-                        // M3 §3 Step A: is the height's source already a value of the surface program?
-                        Reg surfH = kNoReg;
-                        if (HdMaterialRelationship const *hr = FindRel(net, nsrc->path, "height")) {
-                            if (HdMaterialNode const *hs = FindNode(net, hr->inputId)) {
-                                auto it = cache.find(hs->path.GetString() + "#" + Lower(hr->inputName.GetString()) +
-                                                     "@s");
-                                if (it != cache.end() && it->second != kNoReg && HeightMatchesSurface(*hs))
-                                    surfH = it->second;
-                            }
-                        }
-                        compilingBump = true;  // virtual registers keep counting: values stay distinct
-                        cache.clear();
-                        Reg rH = kNoReg, rStr = kNoReg, rDst = kNoReg;
-                        float hDef = InputFloat(*nsrc, {"height"}, 0.0f, rH, depth + 1);
-                        float str = InputFloat(*nsrc, {"strength"}, 0.5f, rStr, depth + 1);
-                        float dst = InputFloat(*nsrc, {"distance"}, 0.1f, rDst, depth + 1);
-                        if (rH != kNoReg) {
-                            Reg dOut = AllocReg();
-                            Emit(SVM_BUMP_HEIGHT, dOut, kNoReg, PackRegs(rH), 0, GfVec4f(hDef, str, dst, 0));
-                            if (++bumpHeights == 1) fusedSurfVReg = surfH;
-                        }
-                        compilingBump = false;
-                    } else if (Reg rN = CompileSocket(n, {"normal"}, false, depth); rN != kNoReg) {
-                        Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rN), PackAux(16), GfVec4f(0));
-                    }
-                }
-            }
+            CompileNormal(n, depth);
             return;
         }
 
-        if (id.find("mix_closure") != std::string::npos || id.find("add_closure") != std::string::npos) {
-            bool isAdd = id.find("add_closure") != std::string::npos;
+        if (IsMix(n)) {  // two closures that make one surface (Joined)
+            HdMaterialNode const *n1 = SourceNode(net, n.path, "closure1"), *n2 = SourceNode(net, n.path, "closure2");
+            if (!n1 || !n2) return;
+            Closure const c1 = ClosureOf(net, n1), c2 = ClosureOf(net, n2);
+            if (IsAdd(n)) {
+                bool const second = c2 == Closure::Glow;
+                HdMaterialNode const &glow = second ? *n2 : *n1;
+                CompileSurfaceTerminal(second ? *n1 : *n2, depth + 1);
+                GfVec3f const ec = ResolveColor(net, glow, "color", GfVec3f(1.0f));
+                float const es = ResolveFloat(net, glow, "strength", 1.0f);
+                if (IsFixed(net, glow, "color") && IsFixed(net, glow, "strength") && mat.emissionStrength <= 0.0f && es >= 0.0f &&
+                    !Drives(5u) && !Drives(6u)) {
+                    // the surface has no light of its own: this is it, and a lamp like any other that glows evenly
+                    mat.emission = ec;
+                    mat.emissionStrength = es;
+                    mat.emissionTex.clear();
+                    return;
+                }
+                Reg const rEc = CompileSocket(glow, {"color"}, true, depth + 1), rEs = CompileNumber(glow, {"strength"}, depth + 1);
+                uint32_t const off = PushData4(GfVec4f(ec[0], ec[1], ec[2], es));
+                Emit(SVM_MIX_CLOSURE, kNoReg, kNoReg, PackRegs(kNoReg, rEc, rEs), PackAux(2, off), GfVec4f(1.0f, 0, 0, 0));
+                return;
+            }
             Reg rFac = kNoReg;
-            float fac = isAdd ? 1.0f : InputFloat(n, {"fac"}, 0.5f, rFac, depth);
-            HdMaterialRelationship const *c1 = FindRelAny(net, n.path, {"closure1"});
-            HdMaterialRelationship const *c2 = FindRelAny(net, n.path, {"closure2"});
-            HdMaterialNode const *n1 = c1 ? FindNode(net, c1->inputId) : nullptr;
-            HdMaterialNode const *n2 = c2 ? FindNode(net, c2->inputId) : nullptr;
-            // Blender's Translucent BSDF mixed in (a leaf, paper, a lampshade: Mix Shader of the surface and Translucent):
-            // its share of the diffuse lobe (bsdf.slang's back-side Lambert), Factor for closure 2, 1 - Factor for
-            // closure 1; Add Shader: half each (Luna's lobe splits the diffuse, it never adds energy). A wired Factor
-            // takes its constant.
-            auto translucentOf = [](HdMaterialNode const *t) {
-                return t && Lower(t->identifier.GetString()).find("translucent") != std::string::npos;
-            };
-            if (translucentOf(n1) || translucentOf(n2)) {
-                HdMaterialNode const *tn = translucentOf(n2) ? n2 : n1;
-                HdMaterialNode const *other = translucentOf(n2) ? n1 : n2;
-                float const share = isAdd ? 0.5f : (translucentOf(n2) ? fac : 1.0f - fac);
-                if (other && !translucentOf(other)) CompileSurfaceTerminal(*other, depth + 1);
-                NodeParams pt{tn->parameters};
-                mat.translucentColor = pt.Color("color", GfVec3f(0.8f));
-                mat.translucency = std::clamp(other ? share : 1.0f, 0.0f, 1.0f);
+            float const fac = InputFloat(n, {"fac"}, 0.5f, rFac, depth);
+            // Blender's Translucent BSDF mixed in (a leaf, paper, a lampshade): its share of the diffuse lobe (bsdf.slang's
+            // back-side Lambert), Factor for closure 2, 1 - Factor for closure 1
+            if ((c1 == Closure::Translucent || c2 == Closure::Translucent) && c1 != Closure::Clear && c2 != Closure::Clear) {
+                bool const second = c2 == Closure::Translucent;
+                CompileSurfaceTerminal(second ? *n1 : *n2, depth + 1);
+                mat.translucentColor = NodeParams{(second ? n2 : n1)->parameters}.Color("color", GfVec3f(0.8f));
+                mat.translucency = std::clamp(second ? fac : 1.0f - fac, 0.0f, 1.0f);
                 return;
             }
-            // A Ray Portal mixed in: the rest is the surface, and the portal takes its share of the rays. (Add Shader: half
-            // each, as the Translucent's.)
-            auto portalOf = [](HdMaterialNode const *t) {
-                return t && Lower(t->identifier.GetString()).find("ray_portal") != std::string::npos;
-            };
-            if (portalOf(n1) || portalOf(n2)) {
-                bool const second = portalOf(n2);
-                HdMaterialNode const *other = second ? n1 : n2;
-                if (other && !portalOf(other)) CompileSurfaceTerminal(*other, depth + 1);
-                Share const share{isAdd ? 0.5f : fac, isAdd ? kNoReg : rFac};
-                EmitPortal(second ? *n2 : *n1, &share, !second && !isAdd, depth);
+            // a Ray Portal mixed in: the rest is the surface, and the portal takes its share of the rays
+            if (c1 == Closure::Portal || c2 == Closure::Portal) {
+                bool const second = c2 == Closure::Portal;
+                CompileSurfaceTerminal(second ? *n1 : *n2, depth + 1);
+                Share const share{fac, rFac};
+                EmitPortal(second ? *n2 : *n1, &share, !second, depth);
                 return;
             }
-            if (n1) CompileSurfaceTerminal(*n1, depth + 1);
-            if (n2) {
-                std::string id2 = Lower(n2->identifier.GetString());
-                if (id2.find("transparent") != std::string::npos) {
-                    Emit(SVM_MIX_CLOSURE, kNoReg, kNoReg, PackRegs(rFac), PackAux(0), GfVec4f(fac, 0, 0, 0));
-                } else if (id2.find("glass") != std::string::npos) {
-                    NodeParams p2{n2->parameters};
-                    Emit(SVM_MIX_CLOSURE, kNoReg, kNoReg, PackRegs(rFac), PackAux(1),
-                         GfVec4f(fac, 0, 0, 0), GfVec4f(p2.Float("roughness", 0.05f), p2.Float("ior", 1.45f), 0, 0));
-                } else if (id2.find("emission") != std::string::npos) {
-                    Reg rEc = kNoReg, rEs = kNoReg;
-                    GfVec3f ec = InputColor(*n2, {"color"}, GfVec3f(1), true, rEc, depth + 1);
-                    float es = InputFloat(*n2, {"strength"}, 1.0f, rEs, depth + 1);
-                    uint32_t off = PushData4(GfVec4f(ec[0], ec[1], ec[2], es));
-                    Emit(SVM_MIX_CLOSURE, kNoReg, kNoReg, PackRegs(rFac, rEc, rEs), PackAux(2, off), GfVec4f(fac, 0, 0, 0));
-                } else {
-                    CompileSurfaceTerminal(*n2, depth + 1);
-                }
-            }
+            // over a Transparent BSDF: what is left of it is the surface's opacity
+            bool const second = c2 == Closure::Clear;
+            CompileSurfaceTerminal(second ? *n1 : *n2, depth + 1);
+            // (a fixed one is part of the material's own number, which shadows read, unless a program sets that)
+            if (rFac == kNoReg && !Drives(15u)) mat.opacity *= second ? 1.0f - fac : fac;
+            else Emit(SVM_MIX_CLOSURE, kNoReg, kNoReg, PackRegs(rFac), PackAux(second ? 0 : 3), GfVec4f(fac, 0, 0, 0));
             return;
         }
 
-        // Principled Hair / Hair BSDF (Wave 19): what is wired into its Colour (Direct coloring: a groom's Hair info ›
-        // Colour = the `rostrumColor` Attribute, read per point from the strand's vertex colours) and Roughness runs
-        // per hit, as Cycles evaluates the hair closure's inputs at the shading point. The constants stay in
-        // RtMaterialData (the Sync hair branch); melanin / absorption parametrizations take no colour input.
+        // Principled Hair / Hair BSDF: what is wired into its Colour (a groom's Hair info, read per point) and Roughness runs
+        // per hit, and each strand's own turn of its colour and roughness; the constants are ReadHair's.
         if (id.find("hair_bsdf") != std::string::npos) {
-            std::string const param = Lower(NodeParams{n.parameters}.String("parametrization", "melanin_concentration"));
-            bool const direct = param.find("melanin") == std::string::npos && param.find("absorption") == std::string::npos;
-            if (direct) {
-                if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg) {
-                    mat.baseColorWired = true;
-                    Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(0), GfVec4f(0));
-                }
+            if (id.find("principled") == std::string::npos) {
+                Drive(n, "color", 0u, true, depth);
+                Drive(n, "roughness_u", 1u, false, depth);
+                Drive(n, "roughness_v", 28u, false, depth);
+                return;
             }
-            if (Reg r = CompileSocket(n, {"roughness"}, false, depth); r != kNoReg)
-                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(1), GfVec4f(0));
+            std::optional<HairPigment> const pigment = PigmentOf(net, n);
+            if (!pigment) Drive(n, "color", 0u, true, depth);
+            auto const number = [&](uint32_t op, Reg a, float av, Reg b, float bv, Reg c = kNoReg, float cv = 0.0f) {
+                Reg const d = AllocReg();
+                Emit(SVM_MATH, d, kNoReg, PackRegs(a, b, c), PackAux(op), GfVec4f(av, bv, cv, 0.0f));
+                return d;
+            };
+            enum : uint32_t { SUB = 1u, MUL = 2u, MADD = 4u, POW = 5u, LOG = 6u, SQRT = 7u };
+            float const colour = std::clamp(ResolveFloat(net, n, "random_color", 0.0f), 0.0f, 1.0f);
+            float const rough = std::clamp(ResolveFloat(net, n, "random_roughness", 0.0f), 0.0f, 1.0f);
+            bool const turned = pigment && pigment->melanin > 0.0f && colour > 0.0f;
+            // times 1 + 2 (random - 0.5) x how much it may vary (Cycles')
+            Reg const random = turned || rough > 0.0f ? EmitAttribute("rostrumRandom", 1u) : kNoReg;
+            if (turned) {
+                Reg const m = number(MADD, random, 0.0f, kNoReg, 2.0f * colour * pigment->melanin, kNoReg,
+                                     (1.0f - colour) * pigment->melanin);
+                Reg const left = number(10u /*max*/, number(SUB, kNoReg, 1.0f, m, 0.0f), 0.0f, kNoReg, 1e-4f);
+                Reg const amount = number(MUL, number(LOG, left, 0.0f, kNoReg, 2.718281828f), 0.0f, kNoReg, -1.0f);
+                Reg channel[3];
+                for (int i = 0; i < 3; ++i) {
+                    Reg const sigma = number(MADD, amount, 0.0f, kNoReg, pigment->perMelanin[i], kNoReg, pigment->rest[i]);
+                    channel[i] = number(POW, kNoReg, std::exp(-pigment->turn), number(SQRT, sigma, 0.0f, kNoReg, 0.0f), 0.0f);
+                }
+                Reg const c = AllocReg();
+                Emit(SVM_SEP_COMB, c, kNoReg, PackRegs(channel[0], channel[1], channel[2]), PackAux(1), GfVec4f(0.0f));
+                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(c), PackAux(0), GfVec4f(0.0f));
+            }
+            if (rough > 0.0f) {
+                Reg const by = number(MADD, random, 0.0f, kNoReg, 2.0f * rough, kNoReg, 1.0f - rough);
+                Reg rR = kNoReg;
+                float const r = InputFloat(n, {"roughness"}, 0.3f, rR, depth);
+                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(number(MUL, by, 0.0f, rR, r)), PackAux(1), GfVec4f(0.0f));
+                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(number(MUL, by, 0.0f, kNoReg, mat.hairRadialRoughness)), PackAux(28),
+                     GfVec4f(0.0f));
+            } else {
+                Drive(n, "roughness", 1u, false, depth);
+            }
             return;
         }
         if (id.find("ray_portal") != std::string::npos) {
@@ -2129,27 +2612,40 @@ struct SvmCompiler {
             return;
         }
         if (id.find("glass_bsdf") != std::string::npos) {
-            NodeParams p{n.parameters};
-            GfVec3f col = p.Color("color", GfVec3f(1));
-            float rgh = p.Float("roughness", 0.02f), ior = p.Float("ior", 1.5f);
-            mat.baseColor = col; mat.roughness = rgh; mat.ior = ior; mat.transmission = 1.0f;
-            if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg) {
-                mat.baseColorWired = true;
-                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(r), PackAux(0), GfVec4f(0));
-            }
-            Emit(SVM_CONST4, kNoReg, kNoReg, PackRegs(kNoReg), 0, GfVec4f(0));
+            mat.baseColor = ResolveColor(net, n, "color", GfVec3f(1.0f));
+            mat.baseColorWired = true;
+            mat.roughness = std::clamp(ResolveFloat(net, n, "roughness", 0.0f), 0.0f, 1.0f);
+            mat.ior = std::max(ResolveFloat(net, n, "IOR", 1.5f), 1.0f);
+            mat.anisotropy = std::clamp(ResolveFloat(net, n, "anisotropy", 0.0f), 0.0f, 1.0f);
+            mat.anisotropyRotation = ResolveFloat(net, n, "rotation", 0.0f);
+            mat.thinFilmThickness = std::max(ResolveFloat(net, n, "thin_film_thickness", 0.0f), 0.0f);
+            mat.thinFilmIor = std::max(ResolveFloat(net, n, "thin_film_ior", 1.33f), 1.0f);
+            mat.metallic = 0.0f;
+            mat.transmission = 1.0f;
+            Drive(n, "color", 0u, true, depth);
+            Drive(n, "roughness", 1u, false, depth);
+            Drive(n, "IOR", 3u, false, depth);
+            Drive(n, "anisotropy", 19u, false, depth);
+            Drive(n, "rotation", 25u, false, depth);
+            Drive(n, "thin_film_thickness", 26u, false, depth);
+            CompileNormal(n, depth);
             return;
         }
-        if (id.find("emission") != std::string::npos) {
-            Reg rC = kNoReg, rS = kNoReg;
-            if (Reg r = CompileSocket(n, {"color"}, true, depth); r != kNoReg) {
-                rC = r;
-                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rC), PackAux(5), GfVec4f(0));
+        if (id.find("emission") != std::string::npos) {  // light alone, nothing reflected
+            mat.baseColor = GfVec3f(0.0f);
+            mat.baseColorWired = true;
+            mat.metallic = mat.specularLevel = mat.transmission = 0.0f;
+            mat.roughness = 1.0f;
+            mat.emission = ResolveColor(net, n, "color", GfVec3f(1.0f));
+            mat.emissionStrength = std::max(ResolveFloat(net, n, "strength", 1.0f), 0.0f);
+            // (a picture as it lies is read without a program, and its glow lights the scene as a lamp does)
+            HdMaterialNode const *c = SourceNode(net, n.path, "color");
+            if (c && HasTextureParam(*c) && !SourceNode(net, c->path, "vector")) {
+                mat.emissionTex = FindTexture(net, n.path, "color");
+                if (!mat.emissionTex.empty()) mat.emission = GfVec3f(1.0f);
             }
-            if (Reg r = CompileSocket(n, {"strength"}, false, depth); r != kNoReg) {
-                rS = r;
-                Emit(SVM_SET_BSDF, kNoReg, kNoReg, PackRegs(rS), PackAux(6), GfVec4f(0));
-            }
+            if (mat.emissionTex.empty() && !IsFixed(net, n, "color")) Drive(n, "color", 5u, true, depth);
+            if (!IsFixed(net, n, "strength")) Drive(n, "strength", 6u, false, depth);
             return;
         }
     }
@@ -2161,6 +2657,7 @@ int CompileCyclesGraphToSvm(HdMaterialNetwork const &net, HdMaterialNode const &
 {
     SvmCompiler comp{net, m};
     comp.CompileSurfaceTerminal(terminal);
+    comp.CompilePasses(terminal);
     comp.Finalize();
     return comp.fusedBumpHeightReg;
 }
@@ -2268,22 +2765,18 @@ bool ReadCyclesVolume(HdMaterialNetwork const &vnet, RtMaterialData &m)
     return false;
 }
 
-// Wave 8 (ATELIER #7): the surface network's closure is Cycles' Transparent BSDF alone (light passes unchanged): the
-// surface is invisible.
-bool SurfaceIsTransparentOnly(HdMaterialNetwork const &net)
+// Whether a node is a picture shown over the surface's first UVs as they are.
+bool IsPlainPicture(HdMaterialNetwork const &net, HdMaterialNode const &n)
 {
-    bool transparent = false;
-    for (HdMaterialNode const &n : net.nodes) {
-        std::string const idLow = Lower(n.identifier.GetString());
-        if (idLow.find("usdpreviewsurface") != std::string::npos) continue;   // a preview sibling (Storm's look)
-        if (idLow.find("transparent_bsdf") != std::string::npos) {
-            transparent = true;
-        } else if (idLow.find("bsdf") != std::string::npos || idLow.find("emission") != std::string::npos ||
-                   idLow.find("closure") != std::string::npos || idLow.find("surface") != std::string::npos) {
-            return false;   // another closure (or a mix of closures) on the surface
-        }
-    }
-    return transparent;
+    if (!HasTextureParam(n) || FindFile(n).empty()) return false;
+    HdMaterialRelationship const *at = SvmCompiler::FindRelAny(net, n.path, {"vector", "texcoord"});
+    if (!at) return true;
+    HdMaterialNode const *from = FindNode(net, at->inputId);
+    if (!from) return true;
+    std::string const id = Lower(from->identifier.GetString());
+    if (id.find("uvmap") == std::string::npos) return id.find("texture_coordinate") != std::string::npos && Lower(at->inputName.GetString()) == "uv";
+    std::string const set = NodeParams{from->parameters}.String("attribute", "");
+    return set.empty() || set == "st" || set == "uv" || set == "UVMap";
 }
 
 void ReadCyclesDisplacement(HdMaterialNetwork const &dnet, RtMaterialData &m)
@@ -2317,52 +2810,27 @@ void ReadCyclesDisplacement(HdMaterialNetwork const &dnet, RtMaterialData &m)
         return;
     }
 
-    // Resolve height source: image texture first, else procedural height node
-    m.displacementTex = FindTexture(dnet, disp->path, vector ? "vector" : "height");
-    if (vector) {
-        m.displacementVector = dp.Color("vector", GfVec3f(0.0f));
-        for (HdMaterialNode const &n : dnet.nodes)
-            if (!m.displacementTex.empty() && FindFile(n) == m.displacementTex)
-                m.displacementSrgb = SvmCompiler::ImageTexSrgb(n, false);
-    }
-    if (!vector && m.displacementTex.empty()) {
-        // Walk upstream from "height" through simple math/map_range/ramp wrappers to find procedural generator
-        SdfPath cur = disp->path;
-        for (int hops = 0; hops < 6; ++hops) {
-            HdMaterialRelationship const *rel = nullptr;
-            for (HdMaterialRelationship const &r : dnet.relationships) {
-                if (r.outputId == cur) {
-                    std::string on = Lower(r.outputName.GetString());
-                    if (hops == 0 && on != "height") continue;
-                    rel = &r;
-                    break;
-                }
+    // What is wired: a picture by itself (its own UVs, all of it) is read as it is, anything else is the graph's program
+    if (vector) m.displacementVector = dp.Color("vector", GfVec3f(0.0f));
+    char const *const input = vector ? "vector" : "height";
+    if (HdMaterialRelationship const *wire = SvmCompiler::FindRel(dnet, disp->path, input)) {
+        HdMaterialNode const *src = FindNode(dnet, wire->inputId);
+        if (src && IsPlainPicture(dnet, *src) && Lower(wire->inputName.GetString()) != "alpha" &&
+            (vector || !SvmCompiler::ImageTexSrgb(*src, false))) {
+            m.displacementTex = FindFile(*src);
+            m.displacementSrgb = vector && SvmCompiler::ImageTexSrgb(*src, false);
+        } else if (src) {
+            RtMaterialData tmp;
+            SvmCompiler comp{dnet, tmp};
+            SvmCompiler::Reg r = SvmCompiler::kNoReg;
+            if (vector) r = comp.CompileSocket(*disp, {input}, false);
+            else (void)comp.InputFloat(*disp, {input}, m.displacementMid, r, 0);
+            if (r != SvmCompiler::kNoReg) {
+                // (the last step gives the program's value)
+                comp.Emit(SVM_VECTOR_MATH, comp.AllocReg(), SvmCompiler::kNoReg, SvmCompiler::PackRegs(r), SvmCompiler::PackAux(0), GfVec4f(0));
+                comp.Finalize();
             }
-            if (!rel) break;
-            HdMaterialNode const *src = FindNode(dnet, rel->inputId);
-            if (!src) break;
-            std::string sid = Lower(src->identifier.GetString());
-            NodeParams sp{src->parameters};
-            if (sid.find("noise") != std::string::npos) {
-                m.displacementProcKind = 1;
-                m.displacementProcScale = std::max(sp.Float("scale", 4.0f), 0.05f);
-                m.displacementProcDetail = std::clamp(sp.Float("detail", 4.0f), 1.0f, 10.0f);
-                m.displacementProcRoughness = std::clamp(sp.Float("roughness", 0.5f), 0.0f, 1.0f);
-                break;
-            } else if (sid.find("voronoi") != std::string::npos) {
-                m.displacementProcKind = 2;
-                m.displacementProcScale = std::max(sp.Float("scale", 4.0f), 0.05f);
-                break;
-            } else if (sid.find("wave") != std::string::npos) {
-                m.displacementProcKind = 3;
-                m.displacementProcScale = std::max(sp.Float("scale", 4.0f), 0.05f);
-                break;
-            } else if (sid.find("checker") != std::string::npos) {
-                m.displacementProcKind = 4;
-                m.displacementProcScale = std::max(sp.Float("scale", 4.0f), 0.05f);
-                break;
-            }
-            cur = src->path;
+            m.displacementGraph = {std::move(tmp.svmNodes), std::move(tmp.svmData), std::move(tmp.svmTexRefs)};
         }
     }
 
@@ -2403,6 +2871,7 @@ void ReadCyclesDisplacement(HdMaterialNetwork const &dnet, RtMaterialData &m)
                       GfVec4f(hDef, 1.0f, std::abs(m.displacementScale), 0.0f));
             comp.Finalize();
             if (!tmp.bumpSvmNodes.empty()) {
+                m.readsIslands = m.readsIslands || tmp.readsIslands;
                 m.bumpSvmNodes = std::move(tmp.bumpSvmNodes);
                 m.svmData = std::move(tmp.svmData);
                 for (SvmTexRef &tr : tmp.svmTexRefs) {
@@ -2434,6 +2903,15 @@ void ReadUsdPreviewSurface(HdMaterialNetwork const &net, HdMaterialNode const &n
     m.roughnessTex = FindTexture(net, n.path, "roughness");
     m.metallicTex = FindTexture(net, n.path, "metallic");
     m.emissionTex = FindTexture(net, n.path, "emissiveColor");
+    if (!m.emissionTex.empty()) {
+        // the picture times its UsdUVTexture's own scale (a light panel's card: the light's colour and strength)
+        GfVec4f scale(1);
+        if (HdMaterialNode const *tex = SourceNode(net, n.path, "emissiveColor"))
+            if (auto it = tex->parameters.find(TfToken("scale")); it != tex->parameters.end() && it->second.IsHolding<GfVec4f>())
+                scale = it->second.UncheckedGet<GfVec4f>();
+        m.emission = GfVec3f(scale[0], scale[1], scale[2]);
+        m.emissionStrength = 1.0f;
+    }
     m.opacityTex = FindTexture(net, n.path, "opacity");
     m.normalTex = FindTexture(net, n.path, "normal");
     if (!m.normalTex.empty()) m.normalMapIsTangent = true;
@@ -2528,7 +3006,6 @@ HdMaterialNode const *FindTextureNode(HdMaterialNetwork const &net, SdfPath cons
     if (depth > 6) return nullptr;
     HdMaterialNode const *src = SourceNode(net, nodePath, inputName);
     if (!src) return nullptr;
-    if (IsDecalColorMix(*src)) return FindTextureNode(net, src->path, "a", depth + 1);
     if (HasTextureParam(*src)) return src;
     for (char const *inKey :
          {"a", "color", "in1", "color1", "value1", "height", "input", "fg", "bg", "in", "b", "in2", "color2", "value2"}) {
@@ -2805,12 +3282,257 @@ bool ReadFullIndirectDetail(HdSceneDelegate *sd, SdfPath const &id, HdMaterialNe
     return false;
 }
 
+// The node a surface's network ends in: the BSDF, Mix or Add Shader nothing else reads
+HdMaterialNode const *SurfaceEnd(HdMaterialNetwork const &net)
+{
+    for (HdMaterialNode const &n : net.nodes) {
+        if (ClosureOf(net, &n) == Closure::None) continue;
+        if (std::none_of(net.relationships.begin(), net.relationships.end(), [&](auto const &r) { return r.inputId == n.path; }))
+            return &n;
+    }
+    return nullptr;
+}
+
+// Blender's Principled Hair and Hair BSDF (bsdf.slang reads what a surface's pattern would hold: hairLobes, hairAspect,
+// hairCoat)
+void ReadHair(HdMaterialNetwork const &net, HdMaterialNode const &n, RtMaterialData &m)
+{
+    NodeParams const p{n.parameters};
+    m.isHair = true;
+    if (Lower(n.identifier.GetString()).find("principled") == std::string::npos) {
+        bool const through = Lower(p.String("component", "reflection")) == "transmission";
+        m.roughness = std::clamp(ResolveFloat(net, n, "roughness_u", 0.1f), 0.04f, 1.0f);
+        m.hairRadialRoughness = std::clamp(ResolveFloat(net, n, "roughness_v", 1.0f), 0.05f, 1.0f);
+        m.hairCuticleShiftRad = ResolveFloat(net, n, "offset", 0.0f);
+        m.ior = 1.55f;
+        m.procColorB = GfVec3f(1.0f);
+        m.procScale = through ? 3.0f : 2.0f;
+        m.baseColor = ResolveColor(net, n, "color", GfVec3f(0.8f));
+        m.baseColorWired = true;
+        return;
+    }
+    bool const huang = Lower(p.String("model", "huang")).find("huang") != std::string::npos;
+    m.roughness = std::clamp(ResolveFloat(net, n, "roughness", 0.3f), 0.04f, 1.0f);
+    m.hairRadialRoughness = std::clamp(ResolveFloat(net, n, "radial_roughness", 0.3f), 0.05f, 1.0f);
+    m.ior = std::max(ResolveFloat(net, n, "ior", 1.55f), 1.05f);
+    // (Cycles' `offset` is in radians: core materials.cpp author_hair)
+    m.hairCuticleShiftRad = ResolveFloat(net, n, "offset", 2.0f * 3.1415926535f / 180.0f);
+    m.procScale = huang ? 1.0f : 0.0f;
+    m.procColorB = huang ? GfVec3f(ResolveFloat(net, n, "R", 1.0f), ResolveFloat(net, n, "TT", 1.0f), ResolveFloat(net, n, "TRT", 1.0f))
+                         : GfVec3f(1.0f);
+    m.procColorC = GfVec3f(ResolveFloat(net, n, "aspect_ratio", 0.85f), std::clamp(ResolveFloat(net, n, "coat", 0.0f), 0.0f, 1.0f), 0.0f);
+    if (std::optional<HairPigment> const pigment = PigmentOf(net, n)) {
+        m.baseColorWired = true;
+        m.baseColor = pigment->Colour();
+    } else {
+        m.baseColor = ResolveColor(net, n, "color", m.baseColor);
+    }
+}
+
+// Whether `n` lays the colour a copy is given over another (core materials.cpp CopyTint): the engine does that itself
+// (RtMaterialData::copyTint), after the program, which goes by what lies under it.
+bool IsCopyTint(HdMaterialNetwork const &net, HdMaterialNode const *n)
+{
+    if (!n || Lower(n->identifier.GetString()).find("mix_color") == std::string::npos) return false;
+    HdMaterialRelationship const *fac = SvmCompiler::FindRelAny(net, n->path, {"fac"});
+    HdMaterialNode const *from = fac ? FindNode(net, fac->inputId) : nullptr;
+    return from && Lower(from->identifier.GetString()).find("object_info") != std::string::npos && Lower(fac->inputName.GetString()) == "alpha";
+}
+
+// One surface's network, which ends in `end` (null: a surface that isn't Blender's), as Luna draws it. Returns whether its
+// glass has a colour of its own (MaterialX transmission_color).
+bool ReadSurface(HdMaterialNetwork const &net, HdMaterialNode const *end, RtScene *scene, SdfPath const &id, RtMaterialData &m,
+                 RtMaterialLookDev &ld)
+{
+    bool ownTransmissionColor = false;
+    // Check for Chiang/Marschner Hair BSDF first so it isn't misread
+    bool parsed = false;
+    for (HdMaterialNode const &n : net.nodes) {
+        std::string idLow = Lower(n.identifier.GetString());
+        if (idLow.find("hair_bsdf") != std::string::npos) {
+            ReadHair(net, n, m);
+            m.baseColorTex = FindTexture(net, n.path, "color");
+            m.copyTint = IsCopyTint(net, SourceNode(net, n.path, "color"));
+            // Wave 19: a wired Colour / Roughness (a groom's per-point Hair info › Colour) runs per hit
+            // in the SVM program (CompileSurfaceTerminal's hair branch); the constants above are what
+            // a hit sees when nothing is wired. Before this the wire was resolved once to a constant,
+            // so every strand point got one colour (polyhaven_optics_portrait's silvertip brush).
+            ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, end ? *end : n, m);
+            parsed = true;
+            break;
+        }
+    }
+    // Next look for cycles_principled_bsdf (highest parity with Cycles)
+    if (!parsed)
+    for (HdMaterialNode const &n : net.nodes) {
+        std::string idLow = Lower(n.identifier.GetString());
+        if (idLow.find("principled_bsdf") != std::string::npos) {
+            ReadCyclesPrincipled(net, n, m);
+            m.copyTint = IsCopyTint(net, SourceNode(net, n.path, "base_color"));
+            ReadLookDevCycles(net, n, ld);
+            ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, end ? *end : n, m);
+            parsed = true;
+            break;
+        }
+    }
+    if (!parsed && end) {
+        ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, *end, m);
+        parsed = true;
+    }
+    // A MaterialX surface (OpenPBR / Standard Surface and its node graph): lowered to Cycles nodes and
+    // compiled like them, so every texture, pattern and wire reaches the SVM program as authored
+    if (!parsed) {
+        if (HdMaterialNode const *mx = FindMaterialXSurface(net)) {
+            MtlxUnitMap units;
+            {
+                std::lock_guard<std::mutex> ug(scene->mtlxUnitsLock);
+                for (HdMaterialNode const &n : net.nodes) {
+                    if (auto uit = scene->mtlxUnits.find(n.path.GetString());
+                        uit != scene->mtlxUnits.end())
+                        units.emplace(uit->first, uit->second);
+                }
+            }
+            HdMaterialNetwork const low =
+                LowerMaterialX(net, *mx, id, scene->metersPerUnit.load(), units);
+            if (HdMaterialNode const *pb = FindNode(low, mx->path)) {
+                ReadCyclesPrincipled(low, *pb, m);
+                ReadLookDevCycles(low, *pb, ld);
+                ownTransmissionColor = Authored(low, *pb, "transmission_color");
+                ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(low, *pb, m);
+                parsed = true;
+            }
+        }
+    }
+    if (!parsed) {
+        for (HdMaterialNode const &n : net.nodes) {
+            std::string idLow = Lower(n.identifier.GetString());
+            if (idLow.find("usdpreviewsurface") != std::string::npos) {
+                ReadUsdPreviewSurface(net, n, m);
+                ld.fusedBumpHeightReg = CompileUdimSlots(m);
+                parsed = true;
+                break;
+            }
+        }
+    }
+    return ownTransmissionColor;
+}
+
+// Alpha is one picture, times a number and cut at another at most: a shadow ray reads that without the program
+bool PlainAlpha(HdMaterialNetwork const &net, HdMaterialNode const *end)
+{
+    HdMaterialNode const *at = end ? SourceNode(net, end->path, "alpha") : nullptr;
+    for (char const *step : {"greater_than", "multiply"}) {
+        if (at && Lower(NodeParams{at->parameters}.String("math_type")) == step && !SourceNode(net, at->path, "value2"))
+            at = SourceNode(net, at->path, "value1");
+    }
+    return at && Lower(at->identifier.GetString()).find("image_texture") != std::string::npos &&
+           !SvmCompiler::FindRelAny(net, at->path, {"vector", "texcoord"});
+}
+
+// Whether what light goes through a surface is its program's to say (RtMaterialData::cut)
+bool IsCut(HdMaterialNetwork const &net, HdMaterialNode const *end, RtMaterialData const &m)
+{
+    auto const sets = [&](uint32_t slot) {
+        return std::any_of(m.svmNodes.begin(), m.svmNodes.end(),
+                           [&](RtSvmNode const &s) { return s.op[0] == SVM_SET_BSDF && (s.op[1] >> 16) == slot; });
+    };
+    bool const mixes = std::any_of(m.svmNodes.begin(), m.svmNodes.end(), [](RtSvmNode const &s) {
+        uint32_t const how = s.op[1] >> 16;
+        return s.op[0] == SVM_MIX_CLOSURE && (how == 0u || how == 3u);  // a Transparent BSDF mixed in
+    });
+    if (mixes || sets(11u) || (sets(15u) && !PlainAlpha(net, end))) return true;
+    return (m.film || (m.thinWalled && m.transmission > 0.01f)) && (sets(0u) || !m.baseColorTex.empty());
+}
+
+// The look-dev values once the surface is read; `volumeSigmaA`: a volume that only absorbs, inside a solid (Cycles')
+void FinishLookDev(RtMaterialData const &m, RtMaterialLookDev &ld, bool ownTransmissionColor,
+                   std::optional<GfVec3f> const &volumeSigmaA)
+{
+    ld.subsurfaceAnisotropy = std::clamp(ld.subsurfaceAnisotropy, -0.9f, 0.9f);
+    if (!ld.subsurfaceAnisotropyAuthored) ld.subsurfaceAnisotropy = 0.0f;
+    ld.specularTint = GfVec3f(std::max(ld.specularTint[0], 0.0f), std::max(ld.specularTint[1], 0.0f),
+                              std::max(ld.specularTint[2], 0.0f));
+    ld.absorptionDistance = std::max(ld.absorptionDistance, 0.0f);
+    // MaterialX has its own transmission_color (default white); Cycles' glass colour is its base colour
+    if (!ownTransmissionColor) ld.transmissionColor = m.baseColor;
+    if (ld.absorptionDistance > 0.0f && !m.thinWalled && m.transmission > 0.0f) {
+        // OpenPBR 1.1 translucent base medium: mu_t = -ln(T) / d, mu_s = S / d, mu_a = mu_t - mu_s, and when
+        // min(mu_a) < 0, mu_a -= min(mu_a) (the extinction becomes mu_a + mu_s). S = 0 (every Cycles material,
+        // an OpenPBR glass with no scatter): mu_a = mu_t, the Beer-Lambert medium as before.
+        float const d = std::max(ld.absorptionDistance, 1e-4f);
+        float minA = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            float const muT = -std::log(std::clamp(ld.transmissionColor[c], 1e-4f, 1.0f)) / d;
+            ld.sigmaS[c] = ld.transmissionScatter[c] / d;
+            ld.sigmaA[c] = muT - ld.sigmaS[c];
+            minA = std::min(minA, ld.sigmaA[c]);
+        }
+        for (int c = 0; c < 3; ++c) ld.sigmaA[c] -= minA;
+    }
+    // Wave 18: the volume Cycles renders inside the solid wins over Rostrum's own absorption_distance input
+    if (volumeSigmaA && !m.thinWalled && m.transmission > 0.0f) ld.sigmaA = *volumeSigmaA;
+}
+
+// What a surface mixed of several is where no program runs (a shadow, a far bounce): the first one's colours, with as much
+// light through it as all of them let through by their shares.
+RtMaterialData Whole(RtMaterialData const &own, std::vector<RtMaterialData> const &leaves, std::vector<float> const &shares)
+{
+    RtMaterialData m = leaves.front();
+    float sum = 0.0f, opacity = 0.0f, through = 0.0f;
+    bool sameCut = true;
+    for (size_t i = 0; i < leaves.size(); ++i) {
+        RtMaterialData const &l = leaves[i];
+        sum += shares[i];
+        opacity += shares[i] * l.opacity;
+        through += shares[i] * l.opacity * l.transmission;
+        sameCut = sameCut && l.opacityTex == m.opacityTex && l.alphaThreshold == m.alphaThreshold;
+    }
+    m.opacity = sum > 0.0f ? opacity / sum : 1.0f;
+    m.transmission = opacity > 0.0f ? through / opacity : 0.0f;
+    if (!sameCut) {
+        m.opacityTex.clear();
+        m.alphaThreshold = 0.0f;
+    }
+    m.layer = -1;
+    m.film = m.filmTakes = m.isHair = false;
+    m.cut = std::any_of(leaves.begin(), leaves.end(), [](RtMaterialData const &l) { return l.LetsThrough(); });
+    m.emission = GfVec3f(0.0f);
+    m.emissionStrength = 0.0f;
+    m.emissionTex.clear();
+    m.passes.clear();
+    m.bumpSvmNodes.clear();
+    m.svmNodes = own.svmNodes;
+    m.svmData = own.svmData;
+    m.svmTexRefs = own.svmTexRefs;
+    m.readsIslands = own.readsIslands || std::any_of(leaves.begin(), leaves.end(), [](RtMaterialData const &l) { return l.readsIslands; });
+    m.passesFrom = uint32_t(m.svmNodes.size());
+    m.layers = uint32_t(leaves.size());
+    return m;
+}
+
 }  // namespace
+
+bool RtEmissionGraph(HdMaterialNetwork const &net, bool srgb, RtMaterialData::DisplacementGraph &graph, GfVec3f &plain)
+{
+    HdMaterialNode const *end = SurfaceEnd(net);
+    if (!end) return false;
+    plain = NodeParams{end->parameters}.Color("color", GfVec3f(0.0f));
+    RtMaterialData tmp;
+    SvmCompiler comp{net, tmp};
+    SvmCompiler::Reg const r = comp.CompileSocket(*end, {"color"}, srgb);
+    if (r == SvmCompiler::kNoReg) return true;
+    // (the last step gives the program's value)
+    comp.Emit(SVM_VECTOR_MATH, comp.AllocReg(), SvmCompiler::kNoReg, SvmCompiler::PackRegs(r), SvmCompiler::PackAux(0), GfVec4f(0));
+    comp.Finalize();
+    graph = {std::move(tmp.svmNodes), std::move(tmp.svmData), std::move(tmp.svmTexRefs)};
+    return !graph.nodes.empty();
+}
 
 HdRostrumRTMaterial::~HdRostrumRTMaterial()
 {
     std::lock_guard<std::mutex> g(_scene->lock);
     _scene->materials.erase(GetId());
+    for (size_t i = 0; i < _layerLookDev.size(); ++i) _scene->materials.erase(RtLayerPath(GetId(), i));
     ++_scene->materialsVersion;
 }
 
@@ -2822,6 +3544,12 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
         HdMaterialNetworkMap const *nmPtr = nullptr;
         std::optional<GfVec3f> volumeSigmaA;   // Wave 18: Beer-Lambert from the Cycles volume terminal (per scene unit)
         bool ownTransmissionColor = false;  // the surface has its own glass colour (MaterialX transmission_color)
+        bool clear = false;                 // its surface is a white Transparent BSDF: light passes it unchanged
+        std::string group;
+        std::vector<SurfaceLeaf> leaves;    // a surface mixed of several: each of them
+        std::vector<RtMaterialData> own;
+        std::vector<RtMaterialLookDev> ownLook;
+        std::vector<bool> ownColour;
         VtValue res = sd->GetMaterialResource(GetId());
         if (res.IsHolding<HdMaterialNetworkMap>()) {
             HdMaterialNetworkMap const &nm = res.UncheckedGet<HdMaterialNetworkMap>();
@@ -2829,139 +3557,61 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
             auto it = nm.map.find(HdMaterialTerminalTokens->surface);
             if (it != nm.map.end()) {
                 HdMaterialNetwork const &net = it->second;
-                // FindCycles root sink closure first, then parse base principled parameters + compile full SVM DAG
-                auto hasOutgoing = [&](SdfPath const &p) {
-                    for (HdMaterialRelationship const &r : net.relationships) {
-                        if (r.inputId == p) return true;
-                    }
-                    return false;
-                };
-                HdMaterialNode const *cyclesTerm = nullptr;
-                for (HdMaterialNode const &n : net.nodes) {
-                    std::string idLow = Lower(n.identifier.GetString());
-                    if ((idLow.find("mix_closure") != std::string::npos ||
-                         idLow.find("add_closure") != std::string::npos ||
-                         idLow.find("principled_bsdf") != std::string::npos ||
-                         idLow.find("glass_bsdf") != std::string::npos ||
-                         idLow.find("ray_portal") != std::string::npos ||
-                         idLow.find("translucent_bsdf") != std::string::npos) &&
-                        !hasOutgoing(n.path)) {
-                        cyclesTerm = &n;
-                        break;
-                    }
+                HdMaterialNode const *end = SurfaceEnd(net);
+                clear = ClosureOf(net, end) == Closure::Clear;
+                if (end) {
+                    group = NodeParams{end->parameters}.String(kGroupInput, "");
+                    SplitSurface({net, end->path, {}}, leaves);
                 }
-
-                // Check for Chiang/Marschner Hair BSDF first so it isn't misread
-                bool parsed = false;
-                for (HdMaterialNode const &n : net.nodes) {
-                    std::string idLow = Lower(n.identifier.GetString());
-                    if (idLow.find("hair_bsdf") != std::string::npos) {
-                        NodeParams hp{n.parameters};
-                        m.isHair = true;
-                        m.roughness = std::clamp(ResolveFloat(net, n, "roughness", 0.3f), 0.04f, 1.0f);
-                        m.hairRadialRoughness = std::clamp(ResolveFloat(net, n, "radial_roughness", 0.3f), 0.04f, 1.0f);
-                        m.ior = std::max(ResolveFloat(net, n, "ior", 1.55f), 1.05f);
-                        // Cycles' Principled Hair `offset` socket is in radians (default 2 degrees; core materials.cpp
-                        // author_hair writes offset_deg * pi / 180): no second degrees -> radians conversion
-                        m.hairCuticleShiftRad = ResolveFloat(net, n, "offset", 2.0f * 3.1415926535f / 180.0f);
-                        std::string param = Lower(hp.String("parametrization", "melanin_concentration"));
-                        if (param.find("melanin") != std::string::npos) {
-                            m.baseColorWired = true;
-                            float mel = std::clamp(ResolveFloat(net, n, "melanin", 0.6f), 0.0f, 1.0f);
-                            float red = std::clamp(ResolveFloat(net, n, "melanin_redness", 0.5f), 0.0f, 1.0f);
-                            float conc = -std::log(std::max(1.0f - mel, 1e-4f));
-                            float eu = conc * (1.0f - 0.5f * red) * 1.4f;
-                            float ph = conc * (0.5f * red) * 1.6f;
-                            m.baseColor = GfVec3f(
-                                std::exp(-(0.419f * eu + 0.187f * ph)),
-                                std::exp(-(0.697f * eu + 0.400f * ph)),
-                                std::exp(-(1.370f * eu + 1.050f * ph)));
-                        } else if (param.find("absorption") != std::string::npos) {
-                            m.baseColorWired = true;
-                            GfVec3f sig = ResolveColor(net, n, "absorption_coefficient", GfVec3f(0.25f, 0.52f, 1.36f));
-                            m.baseColor = GfVec3f(std::exp(-sig[0]), std::exp(-sig[1]), std::exp(-sig[2]));
-                        } else {
-                            m.baseColor = ResolveColor(net, n, "color", m.baseColor);
-                        }
-                        m.baseColorTex = FindTexture(net, n.path, "color");
-                        // Wave 19: a wired Colour / Roughness (a groom's per-point Hair info › Colour) runs per hit
-                        // in the SVM program (CompileSurfaceTerminal's hair branch); the constants above are what
-                        // a hit sees when nothing is wired. Before this the wire was resolved once to a constant,
-                        // so every strand point got one colour (polyhaven_optics_portrait's silvertip brush).
-                        if (SourceNode(net, n.path, "color") || SourceNode(net, n.path, "roughness"))
-                            ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, n, m);
-                        parsed = true;
-                        break;
+                if (!end) {
+                    ownTransmissionColor = ReadSurface(net, nullptr, _scene, GetId(), m, ld);
+                    m.cut = IsCut(net, nullptr, m);
+                } else if (leaves.size() == 1 && leaves[0].shares.empty()) {
+                    HdMaterialNetwork const &of = leaves[0].net;
+                    ownTransmissionColor = ReadSurface(of, FindNode(of, leaves[0].root), _scene, GetId(), m, ld);
+                    m.cut = IsCut(of, FindNode(of, leaves[0].root), m);
+                    leaves.clear();
+                }
+            }
+            // each of its surfaces, and how it is mixed of them
+            if (!leaves.empty()) {
+                own.assign(leaves.size(), {});
+                ownLook.assign(leaves.size(), {});
+                HdMaterialNetwork const &net = it->second;
+                std::vector<float> shares;
+                for (size_t i = 0; i < leaves.size(); ++i) {
+                    HdMaterialNetwork const &of = leaves[i].net;
+                    bool const colour = ReadSurface(of, FindNode(of, leaves[i].root), _scene, GetId(), own[i], ownLook[i]);
+                    ownColour.push_back(colour);
+                    own[i].cut = IsCut(of, FindNode(of, leaves[i].root), own[i]);
+                    own[i].layer = int(i);
+                    float share = 1.0f;
+                    for (auto const &[mix, second] : leaves[i].shares) {
+                        HdMaterialNode const *n = FindNode(net, mix);
+                        float const f = n ? std::clamp(ResolveFloat(net, *n, "fac", 0.5f), 0.0f, 1.0f) : 0.5f;
+                        share *= second ? f : 1.0f - f;
                     }
+                    shares.push_back(share);
                 }
-                // Next look for cycles_principled_bsdf (highest parity with Cycles)
-                if (!parsed)
-                for (HdMaterialNode const &n : net.nodes) {
-                    std::string idLow = Lower(n.identifier.GetString());
-                    if (idLow.find("principled_bsdf") != std::string::npos) {
-                        ReadCyclesPrincipled(net, n, m);
-                        ReadLookDevCycles(net, n, ld);
-                        ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, cyclesTerm ? *cyclesTerm : n, m);
-                        parsed = true;
-                        break;
-                    }
+                RtMaterialData mixed;
+                SvmCompiler comp{net, mixed};
+                comp.CompileShares(leaves);
+                comp.Finalize();
+                if (mixed.svmNodes.empty()) {  // more of a graph than a program holds: the first surface alone
+                    m = own.front();
+                    ld = ownLook.front();
+                    m.layer = -1;
+                    own.clear();
+                    ownLook.clear();
+                } else {
+                    m = Whole(mixed, own, shares);
+                    ld = ownLook.front();
                 }
-                if (!parsed && cyclesTerm) {
-                    ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(net, *cyclesTerm, m);
-                    parsed = true;
-                }
-                // A MaterialX surface (OpenPBR / Standard Surface and its node graph): lowered to Cycles nodes and
-                // compiled like them, so every texture, pattern and wire reaches the SVM program as authored
-                if (!parsed) {
-                    if (HdMaterialNode const *mx = FindMaterialXSurface(net)) {
-                        MtlxUnitMap units;
-                        {
-                            std::lock_guard<std::mutex> ug(_scene->mtlxUnitsLock);
-                            for (HdMaterialNode const &n : net.nodes) {
-                                if (auto uit = _scene->mtlxUnits.find(n.path.GetString());
-                                    uit != _scene->mtlxUnits.end())
-                                    units.emplace(uit->first, uit->second);
-                            }
-                        }
-                        HdMaterialNetwork const low =
-                            LowerMaterialX(net, *mx, GetId(), _scene->metersPerUnit.load(), units);
-                        if (HdMaterialNode const *pb = FindNode(low, mx->path)) {
-                            ReadCyclesPrincipled(low, *pb, m);
-                            ReadLookDevCycles(low, *pb, ld);
-                            ownTransmissionColor = Authored(low, *pb, "transmission_color");
-                            ld.fusedBumpHeightReg = CompileCyclesGraphToSvm(low, *pb, m);
-                            parsed = true;
-                        }
-                    }
-                }
-                if (!parsed) {
-                    for (HdMaterialNode const &n : net.nodes) {
-                        std::string idLow = Lower(n.identifier.GetString());
-                        if (idLow.find("usdpreviewsurface") != std::string::npos) {
-                            ReadUsdPreviewSurface(net, n, m);
-                            ld.fusedBumpHeightReg = CompileUdimSlots(m);
-                            parsed = true;
-                            break;
-                        }
-                    }
-                }
-                // Handle pure emission terminal (e.g. light cards / emissive shaders)
-                if (!parsed) {
-                    for (HdMaterialNode const &n : net.nodes) {
-                        std::string idLow = Lower(n.identifier.GetString());
-                        if (idLow.find("cycles_emission") != std::string::npos) {
-                            NodeParams p{n.parameters};
-                            m.baseColor = GfVec3f(0);
-                            m.emission = p.Color("color", GfVec3f(1));
-                            m.emissionStrength = p.Float("strength", 1.0f);
-                            m.emissionTex = FindTexture(net, n.path, "color");
-                            parsed = true;
-                            break;
-                        }
-                    }
-                }
+            }
+            if (own.empty()) own.push_back(m);
+            if (it != nm.map.end()) {
                 // Check for alpha threshold authored on a sibling preview node if not set
-                for (HdMaterialNode const &n : net.nodes) {
+                for (HdMaterialNode const &n : it->second.nodes) {
                     if (Lower(n.identifier.GetString()).find("usdpreviewsurface") != std::string::npos) {
                         NodeParams p{n.parameters};
                         float thresh = p.Float("opacityThreshold", 0.0f);
@@ -2977,14 +3627,17 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
             bool volumeRead = false;
             auto sit = nm.map.find(HdMaterialTerminalTokens->surface);
             bool const noSurface = (sit == nm.map.end()) || sit->second.nodes.empty();
-            bool const transparentSurface = !noSurface && SurfaceIsTransparentOnly(sit->second);
+            bool const transparentSurface = !noSurface && clear;
             if (auto vit = nm.map.find(HdMaterialTerminalTokens->volume); vit != nm.map.end()) {
                 // Wave 18 (pool caustics FAULT-LOG #2): an absorption-only volume (no scattering, no emission) inside
                 // a refracting solid (water, honey, thick glass) is Beer-Lambert along every segment inside it, as
                 // Cycles renders it: Luna's per-material sigma_a (wavefront.slang), not a volume over the mesh's
                 // bounds. A scattering or emitting volume stays the homogeneous volume (ReadCyclesVolume).
                 CyclesVolumeCoefficients const vc = ReadCyclesVolumeCoefficients(vit->second);
-                bool const refractingSolid = !noSurface && !transparentSurface && m.transmission > 0.0f && !m.thinWalled;
+                bool const refractingSolid = !noSurface && !transparentSurface &&
+                                             std::any_of(own.begin(), own.end(), [](RtMaterialData const &l) {
+                                                 return l.transmission > 0.0f && !l.thinWalled;
+                                             });
                 if (vc.found && refractingSolid && MaxComponent(vc.sigmaS) <= 0.0f && !vc.emits) {
                     if (MaxComponent(vc.sigmaA) > 0.0f) volumeSigmaA = vc.sigmaA;
                 } else {
@@ -2993,6 +3646,7 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
             }
             if ((volumeRead && noSurface) || transparentSurface) {
                 m.opacity = 0.0f;
+                m.film = m.cut = false;
                 m.transmission = 0.0f;
                 m.emission = GfVec3f(0.0f);
                 m.emissionStrength = 0.0f;
@@ -3000,38 +3654,31 @@ void HdRostrumRTMaterial::Sync(HdSceneDelegate *sd, HdRenderParam *, HdDirtyBits
                 m.bumpSvmNodes.clear();
                 m.svmData.clear();
                 m.svmTexRefs.clear();
+                m.passes.clear();
+                m.passesFrom = 0;
             }
         }
-        // finish the look-dev values from the parsed material
-        ld.subsurfaceAnisotropy = std::clamp(ld.subsurfaceAnisotropy, -0.9f, 0.9f);
-        if (!ld.subsurfaceAnisotropyAuthored) ld.subsurfaceAnisotropy = 0.0f;
-        ld.specularTint = GfVec3f(std::max(ld.specularTint[0], 0.0f), std::max(ld.specularTint[1], 0.0f),
-                                  std::max(ld.specularTint[2], 0.0f));
-        ld.absorptionDistance = std::max(ld.absorptionDistance, 0.0f);
-        // MaterialX has its own transmission_color (default white); Cycles' glass colour is its base colour
-        if (!ownTransmissionColor) ld.transmissionColor = m.baseColor;
-        if (ld.absorptionDistance > 0.0f && !m.thinWalled && m.transmission > 0.0f) {
-            // OpenPBR 1.1 translucent base medium: mu_t = -ln(T) / d, mu_s = S / d, mu_a = mu_t - mu_s, and when
-            // min(mu_a) < 0, mu_a -= min(mu_a) (the extinction becomes mu_a + mu_s). S = 0 (every Cycles material,
-            // an OpenPBR glass with no scatter): mu_a = mu_t, the Beer-Lambert medium as before.
-            float const d = std::max(ld.absorptionDistance, 1e-4f);
-            float minA = 0.0f;
-            for (int c = 0; c < 3; ++c) {
-                float const muT = -std::log(std::clamp(ld.transmissionColor[c], 1e-4f, 1.0f)) / d;
-                ld.sigmaS[c] = ld.transmissionScatter[c] / d;
-                ld.sigmaA[c] = muT - ld.sigmaS[c];
-                minA = std::min(minA, ld.sigmaA[c]);
-            }
-            for (int c = 0; c < 3; ++c) ld.sigmaA[c] -= minA;
+        bool const fullDetail = ReadFullIndirectDetail(sd, GetId(), nmPtr);
+        auto const finish = [&](RtMaterialData &of, RtMaterialLookDev &look, bool ownGlass) {
+            FinishLookDev(of, look, ownGlass, volumeSigmaA);
+            look.fullIndirectDetail = fullDetail;
+            if (of.svmNodes.empty() || of.bumpSvmNodes.empty()) look.fusedBumpHeightReg = -1;
+            of.lightGroup = group;
+        };
+        finish(m, ld, ownTransmissionColor);
+        for (size_t i = 0; i < ownLook.size(); ++i) {
+            finish(own[i], ownLook[i], ownColour[i]);
         }
-        // Wave 18: the volume Cycles renders inside the solid wins over Rostrum's own absorption_distance input
-        if (volumeSigmaA && !m.thinWalled && m.transmission > 0.0f) ld.sigmaA = *volumeSigmaA;
-        ld.fullIndirectDetail = ReadFullIndirectDetail(sd, GetId(), nmPtr);
-        if (m.svmNodes.empty() || m.bumpSvmNodes.empty()) ld.fusedBumpHeightReg = -1;
 
         std::lock_guard<std::mutex> g(_scene->lock);
+        for (size_t i = ownLook.size(); i < _layerLookDev.size(); ++i) _scene->materials.erase(RtLayerPath(GetId(), i));
         _lookDev = std::move(ld);
         m.version = ++_scene->materialsVersion;
+        for (size_t i = 0; i < ownLook.size(); ++i) {
+            own[i].version = m.version;
+            _scene->materials[RtLayerPath(GetId(), i)] = std::move(own[i]);
+        }
+        _layerLookDev = std::move(ownLook);
         _scene->materials[GetId()] = std::move(m);
     }
     *bits = Clean;

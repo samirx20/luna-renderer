@@ -1,15 +1,13 @@
 //! Screen-space Line Style (Shoot; `structure-rethink/3D.md` § 6): comic / anime outlines drawn from the frame's own
 //! depth, normal, object ID and material ID, with no extra geometry.
 //!
-//! ONE method, three copies that must agree (each one's test draws `line_style_scene.txt` and must give its mask):
+//! ONE method, two copies that must agree:
 //! - this file: Luna finals and exports (the read-back frame, `RtRenderer::apply_line_style_flat`);
 //! - `shaders/line_style.slang` (`line_gpu.rs`): the viewport, a post pass over Luna Raster's own targets (Solid,
-//!   Material) and over the live path tracer's (Rendered: `LinePtGpu`, its ids and normals packed by line_pack.slang);
-//! - `apps/3d/core/src/line_style_pass.h`: Cycles finals, over its depth / normal / IndexOB (primId) passes and
-//!   CryptoMaterial's first rank.
+//!   Material) and over the live path tracer's (Rendered: `LinePtGpu`, its ids and normals packed by line_pack.slang).
 //!
-//! Depth for the silhouette and the taper is planar (view-space z) in all of them: the viewport and Luna finals turn
-//! window depth into it through the inverse projection (`planar_depth`), Cycles' Z pass is it.
+//! Depth for the silhouette and the taper is planar (view-space z) in both: window depth turned into it through the
+//! inverse projection (`planar_depth`).
 //!
 //! The rule, pixel by pixel, against its 4 neighbours (right, left, down, up; off-frame neighbours skipped):
 //! - foreground: depth finite and > 0 (background: infinite or <= 0);
@@ -36,8 +34,7 @@ pub const MIN_NORMAL_LEN_SQ: f32 = 1e-4;
 pub const DEPTH_EPS: f32 = 1e-4;
 
 /// Shoot Line Style settings: the shot's `lineStyle` section (`apps/3d/base/src/order.rs`, compiled by
-/// `apps/3d/compile/src/shot.rs`), the same fields as `line_style_pass.h`'s `LineStyleParams` and
-/// `line_style.slang`'s push constants.
+/// `apps/3d/compile/src/shot.rs`), the same fields as `line_style.slang`'s push constants.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineStyle {
     pub enabled: bool,

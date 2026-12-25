@@ -97,7 +97,7 @@ float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, uint 
     float NoL = dot(mat.normal, dir);
     if (NoL <= 1e-5 || geom <= 0.0) return 0.0;
     BsdfEval ev = evalBsdf(mat, wo, dir);
-    return max(luma((ev.diffuse + ev.specular) * s.radiance * NoL * geom), 0.0);
+    return max(luma((ev.diffuse + ev.specular) * s.radiance * geom), 0.0);
 }
 
 float evalDiTarget(DiReservoir s, float3 pos, EvalMaterial mat, float3 wo, uint inst) {
@@ -166,7 +166,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
             float NoL = dot(mat.normal, dDir);
             if (NoL > 1e-5 && any(dRad > 0.0)) {
                 BsdfEval ev = evalBsdf(mat, wo, dDir);
-                float pHat = luma((ev.diffuse + ev.specular) * dRad * NoL);
+                float pHat = luma((ev.diffuse + ev.specular) * dRad);
                 float srcPdf = max(dPdf * pDome, 1e-8);
                 updateDiRes(res, RES_DOME, dDir, dRad, 1u, pHat, pHat / srcPdf, rng);
             } else {
@@ -183,7 +183,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
                 float NoL = dot(mat.normal, ls.dir);
                 if (NoL > 1e-5 && any(ls.radiance > 0.0)) {
                     BsdfEval ev = evalBsdf(mat, wo, ls.dir);
-                    float pHat = luma((ev.diffuse + ev.specular) * ls.radiance * NoL);
+                    float pHat = luma((ev.diffuse + ev.specular) * ls.radiance);
                     float srcPdf = max(ls.pdf * (pDist / float(firstLocal)), 1e-8);
                     uint flags = 2u | (ls.castShadow ? 0u : 4u);
                     updateDiRes(res, li, ls.lightPos, ls.radiance, flags, pHat, pHat / srcPdf, rng);
@@ -222,7 +222,7 @@ void csRestirDiInitial(uint3 tid : SV_DispatchThreadID) {
                 float NoL = dot(mat.normal, ls.dir);
                 if (NoL > 1e-5 && any(ls.radiance > 0.0)) {
                     BsdfEval ev = evalBsdf(mat, wo, ls.dir);
-                    float pHat = luma((ev.diffuse + ev.specular) * ls.radiance * NoL);
+                    float pHat = luma((ev.diffuse + ev.specular) * ls.radiance);
                     float srcPdf = ls.pdf * pLocal * pSel;
                     uint flags = diLocalFlags(ls);
                     // area measure: both the target and the source pdf take G = cosL / d^2 (the RIS weight is unchanged)
@@ -442,14 +442,13 @@ void csRestirDiSpatial(uint3 tid : SV_DispatchThreadID) {
         }
 
         if (vis) {
-            float NoL = max(dot(mat.normal, dir), 0.0);
             BsdfEval ev = evalBsdf(mat, wo, dir);
             // Demodulate diffuse by baseColor so SVGF preserves albedo texture sharpness!
             float3 safeAlb = max(mat.baseColor, float3(0.02));
-            diffIrrad = (ev.diffuse / safeAlb) * combined.radiance * NoL * Wfinal;
+            diffIrrad = (ev.diffuse / safeAlb) * combined.radiance * Wfinal;
             // Smooth mirrors, glossy clearcoat & transmissive glass get direct light from the sharp BSDF specular ray in Pass 3 (avoid double-counting)
             bool pass3HandlesDirectSpec = (mat.transmission > 0.05) || (mat.roughness < 0.25 && mat.metallic > 0.1) || (mat.coatWeight > 0.1 && mat.coatRoughness < 0.2);
-            specRad = pass3HandlesDirectSpec ? float3(0.0) : (ev.specular * combined.radiance * NoL * Wfinal);
+            specRad = pass3HandlesDirectSpec ? float3(0.0) : (ev.specular * combined.radiance * Wfinal);
         }
     }
 

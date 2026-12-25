@@ -106,6 +106,11 @@ EvalMaterial gbufMaterial(uint2 px, out float3 pos, out float3 wo, out float lin
     m.subsurfRadius = max(gm.subsurfColorRadius.rgb, float3(0.01));
     m.subsurfScale = max(gm.sssAnisoHair.x, 1e-4);
     m.hairRadialRoughness = max(gm.sssAnisoHair.z, 0.05);
+#if RT_ENABLE_HAIR
+    m.hairLobes = gm.procColorB;
+    m.hairAspect = gm.procColorC.x;
+    m.hairCoat = gm.procColorC.y;
+#endif
     m.hairShiftRad = gm.sssAnisoHair.w;
     m.isHair = (ex.z & (1u << 30u)) != 0u;
     m.isThinWalled = (ex.z & (1u << 31u)) != 0u;

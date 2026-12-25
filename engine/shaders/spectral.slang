@@ -298,10 +298,10 @@ float specF82Tint(float cosTheta, float F0, float tint) {
 // its own the RGB Fresnel at the view angle is divided out and the per-wavelength one put in: a dielectric thin film
 // (exact Airy per wavelength), a thin film over a pure conductor (exact Airy against the metal's n + ik) and a pure
 // conductor (F82-tint from the upsampled base colour and edge tint). A coat
-// or sheen on top (their lobes share ev.specular) keeps the plain upsampling.
+// on top (its lobe shares ev.specular) keeps the plain upsampling.
 float4 specSpecularLobe(EvalMaterial m, float3 specRgb, float cosV) {
     cosV = clamp(abs(cosV), 1e-4, 1.0);
-    bool plainTop = m.coatWeight <= 1e-4 && m.sheenWeight <= 1e-4;
+    bool plainTop = m.coatWeight <= 1e-4;
     if (plainTop && m.thinFilmThickness > 1.0 && m.metallic <= 1e-4 && m.transmission <= 1e-4) {
         float3 fRgb = max(evalThinFilmIridescence(cosV, m.thinFilmThickness, m.thinFilmIor, m.ior, m.baseColor, 0.0),
                           float3(1e-3));
@@ -343,14 +343,15 @@ float4 specCandidateTransmit(uint instIdx, uint primIdx, float2 bary, float3 dir
                              out float3 wRgb) {
     float4 parts;
     wRgb = shadowCandidateTransmitParts(instIdx, primIdx, bary, dir, glassRng, hitKind, parts);
+    if (parts.x < -1.5) return specReflect(saturate(wRgb));
     if (parts.x < 0.0) return float4(wRgb.r);       // grey: 0 (blocks) or 1
     float alpha = parts.x;
     float trans = parts.y;
     float fAng = parts.z;
     float4 coveredT = float4(0.0);
     if (trans > 0.01) {
-        GpuMaterial mat = gMaterials[gInstances[instIdx].materialIndex];
-        float4 tint = saturate(specReflect(saturate(mat.baseColorAlpha.rgb)));
+        GpuInstance inst = gInstances[instIdx];
+        float4 tint = saturate(specReflect(lightTint(inst, gMaterials[inst.materialIndex])));
         coveredT = (parts.w > 0.5) ? (trans * (1.0 - fAng) / (1.0 + fAng)) * tint
                                    : sqrt(trans * tint) * (1.0 - fAng);
     }
@@ -370,37 +371,31 @@ float4 traceVisibilitySpectral4(float3 origin, float3 dir, float tMin, float tMa
     visRgb = float3((visCode == 0u) ? 1.0 : 0.0);
     return float4(visRgb.r);
 #else
-    if ((gCam.aovFlags.x & 4u) != 0u) {
-        visCode = traceVisibilityEx(origin, dir, tMin, tMax, glassRng, linkTag);
-        visRgb = float3((visCode == 0u) ? 1.0 : 0.0);
-        return float4(visRgb.r);
-    }
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
     ray.TMin = tMin;
     ray.TMax = tMax;
     bool linked = (linkTag != 0u);
-    uint rflags = linked ? (RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_NON_OPAQUE)
-                         : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
     float4 vis = float4(1.0);
     uint hitKind = 1u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(gScene, rflags, 0x02, ray);
+    q.TraceRayInline(gScene, shadowRayFlags(linked), 0x02, ray);
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
             // LUNA-NEXT rank 5: a hair / fur curve segment blocks as in traceVisibilitySpectral
-            if (!linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag)) {
-                CV_PROCEDURAL(q, tMax, cvUh)
-            }
+            CV_SHADOW(q, tMax, cvUh, !linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag))
         } else if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceID();
-            if (linked && !shadowLinkBlocks(instIdx, linkTag)) continue;
             uint k = 1u;
             float3 wRgb;
-            vis *= specCandidateTransmit(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir,
-                                         glassRng, k, wRgb);
+            float4 w = specCandidateTransmit(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k, wRgb);
+            if (linked && !shadowLinkBlocks(instIdx, linkTag)) {
+                if (max(wRgb.r, max(wRgb.g, wRgb.b)) < 0.5) gShadowPassed = true;
+                continue;
+            }
+            vis *= w;
             visRgb *= wRgb;
             if (max(visRgb.r, max(visRgb.g, visRgb.b)) < 1e-3) {
                 hitKind = any(wRgb > 0.0) ? 1u : k;

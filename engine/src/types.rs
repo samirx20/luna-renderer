@@ -194,7 +194,7 @@ pub fn unpack_vertex_color(c: u32) -> [f32; 4] {
     [dec(c), dec(c >> 8), dec(c >> 16), ((c >> 24) & 0xFF) as f32 / 255.0]
 }
 
-/// Authored `rostrumRayVisibility` (Blender's Object > Visibility > Ray visibility, `core/src/cycles_lights.cpp`:
+/// Authored `rostrumRayVisibility` (Blender's Object > Visibility > Ray visibility, `core/src/light_filter.cpp`:
 /// 1 camera, 2 diffuse, 4 glossy, 8 transmission, 16 shadow, 32 volume) -> the instance mask bits above. Hydra's
 /// mesh.cpp does the same mapping (`RtRayMaskFromAuthored`); this copy is for Rust callers and tests.
 pub fn ray_mask_from_authored(rays: i32, holdout: bool) -> u8 {
@@ -230,12 +230,13 @@ pub struct GpuInstance {
     pub normal_row2: [f32; 4],
     pub display_color: [f32; 4],
     /// Luna v3 M3 light & shadow linking: [0], [1] = lightMask (low, high 32 bits), [2], [3] = shadowLightMask
-    /// (low, high). Hydra's RtMeshData::lightMask / shadowLightMask (`rt_set_mesh_links`); `LINK_ALL` when unlinked.
+    /// (low, high). Hydra's RtMeshData::lightMask / shadowLightMask (`rt_set_mesh_links`); `UNLINKED` when no linked light names it.
     pub link_masks: [u32; 4],
 }
 
-/// GpuInstance.link_masks of an instance with no light / shadow linking: every bit (lit by and blocking every light).
-pub const LINK_ALL: [u32; 4] = [u32::MAX; 4];
+/// GpuInstance.link_masks of an instance no linked light names: no bit (lit by the unlinked lights alone, and in the way of
+/// theirs alone).
+pub const UNLINKED: [u32; 4] = [0; 4];
 
 /// Splits a 64-bit link mask into the (low, high) 32-bit words the shaders read.
 pub fn split_mask64(m: u64) -> [u32; 2] {
@@ -297,6 +298,8 @@ pub const MAT2_BUMP_ANALYTIC: u32 = 1 << 3;
 /// Set when base colour is explicitly driven by a texture, procedural pattern, SVM slot 0 wire, or hair
 /// melanin / absorption parametrization (bsdf.slang skips automatic strand/point colour override).
 pub const MAT2_BASE_COLOR_WIRED: u32 = 1 << 4;
+/// A copy's own colour lies over the base colour (rt_set_mesh_tints).
+pub const MAT2_COPY_TINT: u32 = 1 << 5;
 
 /// Generic custom primvar domains for `rt_set_mesh_primvars` / `sampleMeshAttribute`.
 pub const PRIMVAR_CONSTANT: u32 = 0;
@@ -392,29 +395,82 @@ pub fn unpack_translucent_color(f: f32) -> [f32; 3] {
 }
 
 /// Whether an SVM program can switch on a non-core lobe at run time: SET_BSDF writes of transmission (11), sheen
-/// (12..14), anisotropy (19, its turn 25) or a thin film (26), or a MIX_CLOSURE with a Glass BSDF (subOp 1).
+/// (12..14), anisotropy (19, its turn 25) or a thin film (26).
 pub fn svm_needs_ext_bsdf(nodes: &[SvmNode]) -> bool {
     const SVM_OP_SET_BSDF: u32 = 25;
-    const SVM_OP_MIX_CLOSURE: u32 = 26;
     nodes.iter().any(|n| {
         let sub = n.op[1] >> 16;
-        (n.op[0] == SVM_OP_SET_BSDF && matches!(sub, 11..=14 | 19 | 25 | 26)) || (n.op[0] == SVM_OP_MIX_CLOSURE && sub == 1)
+        n.op[0] == SVM_OP_SET_BSDF && matches!(sub, 11..=14 | 19 | 25 | 26)
     })
 }
 
-/// Whether light goes through a material: its own transmission, or a graph of its own that sets it (SET_BSDF 11, a
-/// MIX_CLOSURE with a Glass BSDF). Hair scatters: it is never clear. `nodes`: the scene's (Renderer.svm_nodes).
-pub fn material_is_clear(m: &GpuMaterial, nodes: &[SvmNode]) -> bool {
+/// Whether a node's op[3] is an offset into the programs' data (hydra renderPass.cpp SvmReadsData).
+pub fn svm_reads_data(n: &SvmNode) -> bool {
+    let sub = n.op[1] >> 16;
+    match n.op[0] {
+        // mapping, brick, colour ramp, rotate, curves
+        2 | 6 | 11 | 32 | 33 => true,
+        // the vector math that takes a third vector, an emission mixed in
+        13 => sub >= 21,
+        26 => sub == 2,
+        _ => svm_picture_table(n),
+    }
+}
+
+/// Whether a node shows a picture of tiles: its op[3] is the table's place in the programs' data.
+pub fn svm_picture_table(n: &SvmNode) -> bool {
+    n.op[0] == SVM_OP_IMAGE_TEX && n.op[1] >> 16 & 1 != 0
+}
+
+/// The texture a node shows, where it is one alone.
+pub fn svm_picture(n: &SvmNode) -> Option<u32> {
+    (n.op[0] == SVM_OP_IMAGE_TEX && n.op[1] >> 16 & 1 == 0).then_some(n.op[3])
+}
+
+/// The material a node takes as one of those its own is mixed of.
+pub fn svm_layer_material(n: &SvmNode) -> Option<u32> {
+    (n.op[0] == SVM_OP_LAYER).then_some(n.op[3])
+}
+
+/// Whether a material's own program says what light goes through it (common.slang MAT_CUT): shadow rays run it.
+pub fn material_is_cut(m: &GpuMaterial) -> bool {
+    m.tex_ids1[3] & 0x1000_0000 != 0
+}
+
+/// GpuMaterial.tex_ids1[2] (bsdf.slang): a film that light goes straight through, and how many surfaces a mixed one has.
+const MAT_FILM: u32 = 0x80;
+const MAT_LAYERS: u32 = 0xFE00;
+/// svm.slang SVM_LAYER: one surface of a mixed one, its material in op[3].
+const SVM_OP_LAYER: u32 = 40;
+
+/// Light goes straight through it, tinted.
+pub fn material_is_film(m: &GpuMaterial) -> bool {
+    m.tex_ids1[2] & MAT_FILM != 0
+}
+
+/// The light group a material's glow is in (tex_ids2[2] bits 8..19; 0 = none the render writes).
+pub fn material_light_group(m: &GpuMaterial) -> u32 {
+    (m.tex_ids2[2] >> 8) & 0xFFF
+}
+
+/// Whether light goes through a material: its own transmission, or a graph of its own that sets it (SET_BSDF 11). Hair scatters: it is never clear. `table`, `nodes`: the scene's (Renderer.svm_nodes).
+pub fn material_is_clear(m: &GpuMaterial, table: &[GpuMaterial], nodes: &[SvmNode]) -> bool {
+    if m.tex_ids1[2] & MAT_FILM != 0 {
+        return true;
+    }
     const SVM_OP_SET_BSDF: u32 = 25;
-    const SVM_OP_MIX_CLOSURE: u32 = 26;
     let hair = m.tex_ids1[2] & 8 != 0;
     let (from, count) = (m.svm_span[0] as usize, m.svm_span[1] as usize);
     let graph = nodes.get(from..from.saturating_add(count).min(nodes.len())).unwrap_or(&[]);
+    if m.tex_ids1[2] & MAT_LAYERS != 0 {
+        let mixed = graph.iter().filter(|n| n.op[0] == SVM_OP_LAYER).filter_map(|n| table.get(n.op[3] as usize));
+        return mixed.into_iter().any(|l| l.tex_ids1[2] & MAT_LAYERS == 0 && material_is_clear(l, table, nodes));
+    }
     !hair
         && (m.coat_params[3] > 1e-4
             || graph.iter().any(|n| {
                 let sub = n.op[1] >> 16;
-                (n.op[0] == SVM_OP_SET_BSDF && sub == 11) || (n.op[0] == SVM_OP_MIX_CLOSURE && sub == 1)
+                n.op[0] == SVM_OP_SET_BSDF && sub == 11
             }))
 }
 
@@ -523,14 +579,16 @@ pub struct GpuLight {
     /// by the engine; 0 = none), [2] = IES profile texture (TEX_NONE = none), [3] = `LIGHTF_*` flags.
     pub tex_ies: [u32; 4],
     /// [0] = IES multiplier (1 / profile mean when normalised, else 1), [1] = IES angle scale, [2] = the colour
-    /// temperature (K) the light's colour carries (0 = none; the spectral kernels emit Planck's law), [3] = 0.
+    /// temperature (K) the light's colour carries (0 = none; the spectral kernels emit Planck's law), [3] = how much darker a sun's
+    /// disc is at its rim (its limb darkening, 0 = none).
     pub ies_params: [f32; 4],
 }
 
 /// GpuLight.tex_ies[3]: the texture is a gobo projected through a spot's cone.
 pub const LIGHTF_GOBO: u32 = 1;
 /// GpuLight.tex_ies[3]: the light's shape is not seen by camera rays (`visibleInPrimaryRay = false`, Rostrum's
-/// `seen_by_camera=False`). Luna's camera rays never hit analytic lights, so this records the intent.
+/// `seen_by_camera=False`): a sun without it has its disc in the sky. A panel or a bulb is never seen itself (a panel's
+/// card is a mesh).
 pub const LIGHTF_HIDE_CAMERA: u32 = 2;
 /// GpuLight.tex_ies[3]: the light's shape is not seen by rays that left a glossy / mirror-like lobe (lights.slang
 /// intersectAnalyticLightsVis): no flat card in a puddle or chrome. It still lights everything through NEE.
@@ -591,21 +649,23 @@ pub struct CameraUniforms {
     pub scene_params: [u32; 4],
     pub ortho_params: [f32; 4],
     pub lens_params: [f32; 4],  // x = blades, y = rotationRad, z = ratio, w = filterWidth
-    pub pano_params: [f32; 4],  // x = panoType (-1=none, 0=equirect, 1=fisheyeEquidist, 2=fisheyeEquisolid), y = fovRad, z = lensMm, w = evGain
+    pub pano_params: [f32; 4],  // x = panoType (-1=none, 0=equirect, 1=fisheyeEquidist, 2=fisheyeEquisolid, 3=mirrorBall, 6=cylindrical), y = fovRad, z = lens in half sensor widths, w = evGain
     pub fog_params0: [f32; 4],  // rgb = world fog color, w = fog density (extinction per metre, 0=off)
     pub fog_params1: [f32; 4],  // x = fog height (m), y = fog anisotropy (g), z = numVolumes as f32, w = unused
     pub aov_slots0: [u32; 4],   // [0]=trans, [1]=emit, [2]=bg, [3]=vol (0xFFFFFFFF=disabled)
     pub aov_slots1: [u32; 4],   // [0]=diffDirect, [1]=pos, [2]=uv, [3]=ao
     pub aov_slots2: [u32; 4],   // [0]=primMatDepthSc, [1]=motion, [2]=crypto0, [3]=crypto1
-    pub aov_slots3: [u32; 4],   // [0]=crypto2, [1]=lg0, [2]=lg1, [3]=lg2
-    pub aov_flags: [u32; 4],    // [0]: bit0=castShadows, bit1=transparentBg, bit2=allOpaque, bit3=hasAnyAov; [1]=lg3 slot
-    pub aov_slots4: [u32; 4],   // [0]=lg4, [1]=lg5, [2]=lg6, [3]=lg7
-    pub aov_slots5: [u32; 4],   // [0]=lgRest, [1]=domeLg1Based (0=rest, 1..8=lg0..lg7), [2]=0, [3]=0
+    pub aov_slots3: [u32; 4],   // [0]=crypto2, [1]=light of no group, [2]=the backdrop's texture (TEX_NONE = the dome's own picture), [3]=its strength (f32 bits)
+    pub aov_flags: [u32; 4],    // [0]: bit0=castShadows, bit1=transparentBg, bit2=allOpaque, bit3=hasAnyAov; [2] [3]=DLSS jitter
+    pub aov_slots4: [u32; 4],   // [0]=the first light group's slot, [1]=how many, [2]=the first material pass's slot, [3]=how many
+    pub aov_slots5: [u32; 4],   // [1]=the dome's light group (0=none), [2]=portal table offset, [3]=portal count
     /// Phase 1A: the camera's clipping range from its projection (renderer.rs camera_clip_range): x = near (camera
     /// rays start on the near plane; 0 = none), y = far - near (camera rays end on the far plane; 1e20 = none),
-    /// z = the path tracer's projected decal count as f32 (renderer.rs PT_DECALS_BIND, decal_pt.slang; 0 = none),
+    /// z = the path tracer's projected decal count as f32 (renderer.rs PT_DECALS_BIND, decals.slang; 0 = none),
     /// w = the bits of the render's noise seed (rt_set_trace_options). Only camera rays are clipped: a ray past the far plane misses and sees the dome.
     pub clip_params: [f32; 4],
+    /// The clipping region (rt_set_clip_planes): world planes, a*x + b*y + c*z + d >= 0 is seen by the camera.
+    pub clip_planes: [[f32; 4]; 6],
 }
 
 #[repr(C)]
@@ -617,7 +677,7 @@ pub struct GpuVolume {
     pub emit_color_str: [f32; 4],  // rgb = emission color, w = emission scale
     pub dims_offset: [u32; 4],     // xyz = nx, ny, nz, w = voxel offset in u32 packed f16x2 array
     /// x = kK one unit of the light's grid is (1: it is in kK, or no temperature), y = kK^4 a full flame adds to the heat
-    /// (0: no flame lies beside it), zw = 0 (common.slang volFireK4)
+    /// (0: no flame lies beside it), z = its receiver set (0: named by no linked light; common.slang GpuVolume)
     pub heat: [f32; 4],
 }
 const _: () = assert!(std::mem::size_of::<GpuVolume>() == 96, "common.slang GpuVolume, rostrum_rt_ffi.h RtGpuVolume");

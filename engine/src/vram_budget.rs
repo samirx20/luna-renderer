@@ -25,7 +25,7 @@
 //! ```text
 //! M_pool = max(M_min, 0.65 * (vram_free_headroom + M_reusable - vram_safety_reserve - M_oidn_tile))
 //! P      = M_pool / B_path, rounded down to a multiple of 65 536,
-//!          clamped to [min(262 144, work), min(work, sm_count * 262 144, max_buffer_paths)]
+//!          clamped to [min(262 144, work), min(work, busy_paths(sm_count), max_buffer_paths)]
 //! ```
 //! with `M_min = min(262 144, cap) * B_path`. The texture pool and the guide table are carved out of the same
 //! headroom *before* the law (they are subtracted next to `M_oidn_tile`), so the four budgets together never
@@ -56,8 +56,17 @@ pub const GIB: u64 = 1 << 30;
 pub const PATH_GRANULE: u64 = 65_536;
 /// Pool floor in paths (brief 03 §1: `min(262_144, total_px * total_spp)`).
 pub const MIN_POOL_PATHS: u64 = 262_144;
-/// Most paths one SM keeps in flight before sorting stops being L2-friendly.
-pub const PATHS_PER_SM: u64 = 262_144;
+/// Most paths in flight a SM: 16 for each of the 2,048 threads it runs, but [`FEWEST_BUSY`] on any card and never more than
+/// [`MOST_BUSY`]. More keep it no busier, a path that ends being begun anew at the next step, and each takes 280 bytes of
+/// the card, which the process answers for as if it were its own (MEMORY.md): four million were 1.1 GB for a picture of
+/// 800 x 587. Standard: Cycles' queue holds 16 states a thread, a million at least.
+pub const PATHS_PER_SM: u64 = 32_768;
+pub const FEWEST_BUSY: u64 = 1 << 20;
+pub const MOST_BUSY: u64 = 1 << 22;
+/// The paths that keep a card of `sm_count` SMs busy.
+pub fn busy_paths(sm_count: u32) -> u64 {
+    (sm_count as u64 * PATHS_PER_SM).clamp(FEWEST_BUSY, MOST_BUSY)
+}
 /// The most paths a pool can hold when each of its buffers must fit one storage-buffer descriptor of
 /// `max_storage_buffer_range` bytes (`VkContext::max_storage_buffer_range`) and the pool's largest buffer takes
 /// `largest_buffer_bytes_per_path` bytes a path. 0 when either is unknown (0): no buffer cap. This replaces the old
@@ -366,7 +375,7 @@ pub struct VramPlan {
     pub pool_min_bytes: u64,
     /// `M_pool` in bytes as the law defines it (may exceed what fits when `starved`).
     pub pool_law_bytes: u64,
-    /// `min(work, sm_count * 262 144, 64 000 000)`: most paths the pool may hold.
+    /// `min(work, busy_paths(sm_count), max_buffer_paths)`: most paths the pool may hold.
     pub path_cap: u64,
     /// `P`: active path slots in the streaming pool.
     pub active_paths: u64,
@@ -480,7 +489,7 @@ pub fn plan(inp: &BudgetInputs) -> Result<VramPlan, BudgetError> {
         path_cap = path_cap.min(inp.max_buffer_paths);
     }
     if inp.sm_count > 0 {
-        path_cap = path_cap.min(inp.sm_count as u64 * PATHS_PER_SM);
+        path_cap = path_cap.min(busy_paths(inp.sm_count));
     }
     let floor_paths = MIN_POOL_PATHS.min(path_cap);
     let pool_min_bytes = floor_paths * b;

@@ -15,6 +15,10 @@ use std::os::raw::c_int;
 use crate::mem::GpuImage;
 use crate::vk_ctx::VkContext;
 
+/// Whether this Luna was built with NVIDIA's SDK (build.rs says why when not); without it Luna's status says
+/// "Ray Reconstruction: not in this build".
+pub const BUILT: bool = cfg!(have_dlss_rr);
+
 #[cfg_attr(not(have_dlss_rr), allow(dead_code))] // only the DLSS SDK build uses it
 const SPV_DLSS_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dlss_pack.spv"));
 /// csDlssPresent (dlss_present.slang): the live viewport's DLSS output into the presentation images (alpha 1) and,
@@ -254,6 +258,8 @@ extern "C" {
         extra_dll_dir: *const u16,
     ) -> *mut c_void;
     fn dlss_rr_destroy(ctx: *mut c_void);
+    fn dlss_rr_let_go(ctx: *mut c_void);
+    fn dlss_rr_there(ctx: *mut c_void) -> c_int;
     fn dlss_rr_get_optimal_size(
         ctx: *mut c_void,
         out_w: u32,
@@ -385,6 +391,21 @@ pub struct DlssRrState {
     pack_pipe: vk::Pipeline,
     /// the live viewport's present pass (made on its first viewport frame)
     present: Option<PresentPass>,
+    /// the network being loaded beside the pictures (`network_there`)
+    loading: Option<Loading>,
+    /// it can't be: the network is loaded in the frame that needs it
+    load_failed: bool,
+    /// what NGX said of an output size: (width, height, mode, its input size)
+    sizes: Option<(u32, u32, DlssRrMode, (u32, u32))>,
+}
+
+/// NGX's feature being made on a thread of its own: what it records goes on the queue once it is done. NGX is asked for
+/// nothing else meanwhile (`loaded` first).
+#[cfg_attr(not(have_dlss_rr), allow(dead_code))]
+struct Loading {
+    thread: std::thread::JoinHandle<bool>,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
 }
 
 unsafe impl Send for DlssRrState {}
@@ -547,7 +568,7 @@ impl DlssRrState {
         #[cfg(not(have_dlss_rr))]
         {
             let _ = ctx;
-            return Err("DLSS-RR compiled out (SDK not found at build time)".into());
+            return Err("Ray Reconstruction: not in this build".into());
         }
         #[cfg(have_dlss_rr)]
         {
@@ -659,13 +680,109 @@ impl DlssRrState {
                 pack_layout: layout,
                 pack_pipe: pipe,
                 present: None,
+                loading: None,
+                load_failed: false,
+                sizes: None,
             })
         }
     }
 
-    pub fn optimal_input_size(&self, out_w: u32, out_h: u32, mode: DlssRrMode) -> (u32, u32) {
+    /// Whether the network is on the card. Where there is none yet (the first picture, or Rendered left and come back to) it
+    /// is loaded on a thread of its own, some hundred milliseconds in which the window goes on, and this is asked again;
+    /// `wait`: until it is there. One made for another size is made again in the frame, as a view resized always was.
+    pub fn network_there(&mut self, ctx: &VkContext, cfg_in: (u32, u32), out: (u32, u32), mode: DlssRrMode, wait: bool) -> bool {
+        #[cfg(not(have_dlss_rr))]
+        {
+            let _ = (ctx, cfg_in, out, mode, wait);
+            true
+        }
         #[cfg(have_dlss_rr)]
         {
+            if self.loading.as_ref().is_some_and(|l| !wait && !l.thread.is_finished()) {
+                return false;
+            }
+            self.loaded(ctx);
+            if wait || self.load_failed || unsafe { dlss_rr_there(self.raw) } != 0 {
+                return true; // (evaluate_viewport's configure makes what is missing, or says why it can't)
+            }
+            match self.load(ctx, cfg_in, out, mode) {
+                Ok(l) => {
+                    self.loading = Some(l);
+                    false
+                }
+                Err(e) => {
+                    eprintln!("[rostrum-rt] DLSS-RR: {e}; loaded in the frame");
+                    self.load_failed = true;
+                    true
+                }
+            }
+        }
+    }
+
+    #[cfg(have_dlss_rr)]
+    fn load(&self, ctx: &VkContext, cfg_in: (u32, u32), out: (u32, u32), mode: DlssRrMode) -> Result<Loading, String> {
+        let ci = vk::CommandPoolCreateInfo::default().queue_family_index(ctx.queue_family);
+        let pool = unsafe { ctx.device.create_command_pool(&ci, None) }.map_err(|e| format!("command pool: {e}"))?;
+        let ai = vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1);
+        let made = unsafe { ctx.device.allocate_command_buffers(&ai) }.map_err(|e| format!("command buffer: {e}")).and_then(|c| {
+            let cmd = c[0];
+            // (a pointer goes to another thread as its number)
+            let (device, raw) = (ctx.device.clone(), self.raw as usize);
+            let make = move || unsafe {
+                let bi = vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                if device.begin_command_buffer(cmd, &bi).is_err() {
+                    return false;
+                }
+                let ok = dlss_rr_configure(raw as *mut c_void, cmd, cfg_in.0, cfg_in.1, out.0, out.1, mode as c_int, PRESET);
+                // what it copied is read by the frames after it
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)];
+                device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().memory_barriers(&mb));
+                device.end_command_buffer(cmd).is_ok() && ok != 0
+            };
+            let thread = std::thread::Builder::new().name("rostrum-dlss-load".into()).spawn(make).map_err(|e| format!("thread: {e}"))?;
+            Ok(Loading { thread, pool, cmd })
+        });
+        made.map_err(|e| {
+            unsafe { ctx.device.destroy_command_pool(pool, None) };
+            e
+        })
+    }
+
+    /// The network being loaded, waited for and on the card; nothing where none is. NGX may be asked again after it.
+    #[cfg(have_dlss_rr)]
+    fn loaded(&mut self, ctx: &VkContext) {
+        let Some(l) = self.loading.take() else { return };
+        let made = l.thread.join().unwrap_or(false);
+        let sent = if made { ctx.submit_recorded(l.cmd, "DLSS-RR's network") } else { Err("its network wasn't made".into()) };
+        if let Err(e) = sent {
+            eprintln!("[rostrum-rt] DLSS-RR: {e}; loaded in the frame");
+            self.load_failed = true;
+            // (a feature whose weights never reached the card is none)
+            unsafe { dlss_rr_let_go(self.raw) };
+        }
+        // (a device that is lost keeps what was on its queue)
+        if !ctx.is_lost() {
+            unsafe { ctx.device.destroy_command_pool(l.pool, None) };
+        }
+    }
+
+    pub fn optimal_input_size(&mut self, ctx: &VkContext, out_w: u32, out_h: u32, mode: DlssRrMode) -> (u32, u32) {
+        if let Some((_, _, _, size)) = self.sizes.filter(|s| (s.0, s.1, s.2) == (out_w, out_h, mode)) {
+            return size;
+        }
+        let size = self.ask_input_size(ctx, out_w, out_h, mode);
+        self.sizes = Some((out_w, out_h, mode, size));
+        size
+    }
+
+    fn ask_input_size(&mut self, ctx: &VkContext, out_w: u32, out_h: u32, mode: DlssRrMode) -> (u32, u32) {
+        #[cfg(have_dlss_rr)]
+        {
+            self.loaded(ctx);
             let mut iw = out_w;
             let mut ih = out_h;
             let ok = unsafe {
@@ -675,7 +792,7 @@ impl DlssRrState {
                 return (iw, ih);
             }
         }
-        let _ = mode;
+        let _ = (ctx, mode);
         (out_w, out_h)
     }
 
@@ -689,6 +806,19 @@ impl DlssRrState {
         if let Some(p) = self.present.as_mut() {
             p.free_depth_tmp(ctx);
         }
+    }
+
+    /// Frees NGX's feature, the network with its history. NGX itself stays, so the next DLSS picture only loads the network
+    /// again (`dlss_rr_configure`) and starts its history over.
+    pub fn let_feature_go(&mut self, ctx: &VkContext) {
+        #[cfg(have_dlss_rr)]
+        {
+            self.loaded(ctx);
+            let _ = ctx.wait_in_flight();
+            unsafe { dlss_rr_let_go(self.raw) };
+        }
+        #[cfg(not(have_dlss_rr))]
+        let _ = ctx;
     }
 
     /// One live viewport frame: packs the traced inputs (the `render` part of them), evaluates DLSS 4.5 Ray
@@ -706,6 +836,7 @@ impl DlssRrState {
         }
         #[cfg(have_dlss_rr)]
         {
+            self.loaded(ctx);
             let (cfg_w, cfg_h) = f.cfg_in;
             let (rw, rh) = (f.render.0.min(cfg_w).max(1), f.render.1.min(cfg_h).max(1));
             let (out_w, out_h) = f.out;
@@ -944,6 +1075,8 @@ impl DlssRrState {
     }
 
     pub fn destroy(&mut self, ctx: &VkContext) {
+        #[cfg(have_dlss_rr)]
+        self.loaded(ctx);
         unsafe { let _ = ctx.wait_idle(); }
         if let Some(t) = self.targets.take() {
             t.destroy(ctx);

@@ -21,6 +21,7 @@ pub mod two_sizes;
 pub mod let_go;
 pub mod level_store;
 pub mod light_tables;
+pub mod light_tree;
 pub mod line_gpu;
 pub mod line_style;
 pub mod live_times;
@@ -34,10 +35,12 @@ pub mod pipeline_cache;
 pub mod raster;
 pub mod raster_pipes;
 pub mod raster_shadow;
+pub mod raster_sky;
 pub mod ray_batch;
 pub mod renderer;
 pub mod scene_geometry;
 pub mod ser;
+pub mod shadow_watch;
 pub mod shutter;
 pub mod slide;
 pub mod sms;
@@ -334,7 +337,7 @@ pub unsafe extern "C" fn rt_set_mesh(
         for c in xf_raw.chunks_exact(16) {
             transforms.push(Mat4::from_cols_slice(c));
         }
-        // The transforms the last rendered frame drew (prev_transforms; commit_rendered_transforms), so motion
+        // The transforms the last rendered frame drew (prev_transforms; end_frame_motion), so motion
         // vectors stay frame to frame even when the host updates a mesh more than once between two frames.
         let prev_transforms = r
             .meshes
@@ -614,6 +617,19 @@ pub unsafe extern "C" fn rt_clay_run(
     })
 }
 
+/// The next lines of a clay's stroke run now, not ahead of the next frame: what they read back is waited for. What is drawn
+/// comes with the next rt_clay_run. From the thread that draws. 1 = they run; 0 = they can't, and what they were to read is lost.
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_run_now(ptr: *mut RtRenderer, mesh_id: u64, ops: *const clay_card::ClayOp, op_count: u32, data: *const u8, data_bytes: u64) -> i32 {
+    ffi_guard("rt_clay_run_now", 0, || {
+        if ptr.is_null() || ops.is_null() || op_count == 0 || (data.is_null() && data_bytes > 0) {
+            return 0;
+        }
+        let data = if data_bytes == 0 { &[][..] } else { std::slice::from_raw_parts(data, data_bytes as usize) };
+        i32::from((*ptr).clay_run_now(mesh_id, std::slice::from_raw_parts(ops, op_count as usize), data))
+    })
+}
+
 /// 1 = the clay's last stroke couldn't be shown whole (known a frame or two after). `used`: the vertices and triangles its
 /// bricks have (0 till a picture of them is done).
 #[no_mangle]
@@ -679,6 +695,13 @@ pub unsafe extern "C" fn rt_clay_read(ticket: u32, out: *mut u8, bytes: u64, wai
     })
 }
 
+/// Sculpt was left: what the card kept for the next stroke is let go, nothing waited for. 1: some is still read, the next
+/// picture lets go of it. From the thread that draws.
+#[no_mangle]
+pub unsafe extern "C" fn rt_clay_rest(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_clay_rest", 0, || i32::from(!ptr.is_null() && (*ptr).clay_rest(false)))
+}
+
 /// These lines of a stroke are handed to no engine: what they would have read back is lost (`rt_clay_read`).
 #[no_mangle]
 pub unsafe extern "C" fn rt_clay_lose(ops: *const clay_card::ClayOp, op_count: u32) {
@@ -689,57 +712,21 @@ pub unsafe extern "C" fn rt_clay_lose(ops: *const clay_card::ClayOp, op_count: u
     })
 }
 
-/// Luna M5 Slice E: each instance's shutter-open (`t0`) and shutter-close (`t1`) transform of a mesh already set,
-/// 16 column-major floats per instance each, `count` = the mesh's instance count (0 / null clears). Used by
-/// in-engine motion blur (rt_set_motion_slices > 1). 1 = taken; 0 = no such mesh or a count that is not its
-/// instance count.
+/// The next picture is one time `t` (0..1) of an open shutter: the meshes that change shape (rt_set_mesh_deform_motion) are
+/// drawn as they are then, and what the render's watch is told is the share `share` of it from `from` on. The host places
+/// everything else for that time. `t` < 0: no longer (0, 1: the whole of a render); the meshes lie as they were sent.
 #[no_mangle]
-pub unsafe extern "C" fn rt_set_mesh_motion_transforms(
-    ptr: *mut RtRenderer,
-    mesh_id: u64,
-    t0_col_major_f32: *const f32,
-    t1_col_major_f32: *const f32,
-    count: u32,
-) -> i32 {
-    ffi_guard("rt_set_mesh_motion_transforms", 0, || {
-        if ptr.is_null() {
-            return 0;
-        }
-        let read = |p: *const f32| -> Vec<Mat4> {
-            if p.is_null() || count == 0 {
-                return Vec::new();
-            }
-            std::slice::from_raw_parts(p, count as usize * 16)
-                .chunks_exact(16)
-                .map(Mat4::from_cols_slice)
-                .collect()
-        };
-        let (t0, t1) = (read(t0_col_major_f32), read(t1_col_major_f32));
-        if t0.len() != t1.len() {
-            return 0;
-        }
-        if each_device(ptr, |x| x.set_mesh_motion_transforms(mesh_id, &t0, &t1)) {
-            1
-        } else {
-            0
-        }
-    })
-}
-
-/// Luna M5 Slice E: time slices per final (wavefront) render, 1..=4096 (1 = off, the default). With > 1 and a mesh
-/// whose rt_set_mesh_motion_transforms pair moves, the render's samples are split over that many shutter times.
-#[no_mangle]
-pub unsafe extern "C" fn rt_set_motion_slices(ptr: *mut RtRenderer, slices: u32) {
-    ffi_guard("rt_set_motion_slices", (), || {
+pub unsafe extern "C" fn rt_set_slice(ptr: *mut RtRenderer, t: f32, from: f32, share: f32) {
+    ffi_guard("rt_set_slice", (), || {
         if ptr.is_null() {
             return;
         }
-        each_device(ptr, |x| x.set_motion_slices(slices));
+        each_device(ptr, |x| x.set_slice(t, (from, share)));
     })
 }
 
 /// LUNA-NEXT rank 6: the whole render's samples per pixel while the host renders it as accumulated slices (core
-/// hydra.cpp's slice loop for deforming scenes), 0 = none: each slice then chooses (light split, path guiding) as
+/// hydra.cpp: motion blur), 0 = none: each slice then chooses (light split, path guiding) as
 /// that render and the slices share one guide table.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_render_samples(ptr: *mut RtRenderer, spp: u32) {
@@ -751,9 +738,21 @@ pub unsafe extern "C" fn rt_set_render_samples(ptr: *mut RtRenderer, spp: u32) {
     })
 }
 
+/// The next path-traced picture read back is the last of its render (1): what it was traced with goes before it is denoised,
+/// and the denoiser after it. 0: another follows at once, or it is the live view's.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_render_ends(ptr: *mut RtRenderer, ends: i32) {
+    ffi_guard("rt_set_render_ends", (), || {
+        if ptr.is_null() {
+            return;
+        }
+        each_device(ptr, |x| x.render_ends = ends != 0);
+    })
+}
+
 /// LUNA-NEXT rank 6: deformation blur. A mesh's vertex positions (and optional normals when non-null) (3 floats each,
 /// object space, rt_set_mesh order; `count` = its vertex count) at shutter open (`p0`/`n0`) and close (`p1`/`n1`).
-/// With motion slices on, each slice lerps them (and normalises normals when given, else keeps current normals) into
+/// A picture at a time of the shutter (rt_set_slice) lerps them (and normalises normals when given, else keeps current normals) into
 /// the vertex buffer and refits the mesh's BLAS (on top of the instance-transform slices). null / 0 clears. 1 = taken;
 /// 0 = no such mesh or a count that is not its vertex count.
 #[no_mangle]
@@ -789,52 +788,54 @@ pub unsafe extern "C" fn rt_set_mesh_deform_motion(
     })
 }
 
-/// LUNA-NEXT rank 5: a hair / curves mesh's strands as analytic segments (hydra/scene.h `RtCurveSegment`, 80 bytes
-/// each, object space; curves.rs `GpuCurveSegment`), sent after its `rt_set_mesh` (which clears them, but with
-/// MESH_FLAG_KEEP_CURVES; it needs no
-/// triangles then). The path tracer traces them (hardware swept spheres, exact analytic curves, or tubes the engine
-/// makes from them when it must: curves.rs `choose_curve_path`), raster draws them as ribbons. null / 0 clears.
-/// 1 = taken, 0 = no such mesh. `segments` are read in this call alone: the engine keeps them packed (strand_rows.rs)
-/// until the card has them, and then no more.
-#[no_mangle]
-pub unsafe extern "C" fn rt_set_mesh_curves(
-    ptr: *mut RtRenderer,
-    mesh_id: u64,
-    segments: *const curves::GpuCurveSegment,
-    count: u32,
-) -> i32 {
-    ffi_guard("rt_set_mesh_curves", 0, || {
-        if ptr.is_null() {
-            return 0;
-        }
-        let segs: &[curves::GpuCurveSegment] =
-            if segments.is_null() || count == 0 { &[] } else { std::slice::from_raw_parts(segments, count as usize) };
-        let rows = std::sync::Arc::new(strand_rows::pack(segs));
-        if each_device(ptr, |x| x.set_mesh_curves(mesh_id, rows.clone())) {
-            1
-        } else {
-            0
-        }
-    })
+/// Gives part `part` of a coat: where its segments are and, returned, how many. They stay there until the same thread asks for
+/// another part, or the coat is packed.
+pub type CutCurves = unsafe extern "C" fn(from: *mut std::ffi::c_void, part: u32, segments: *mut *const curves::GpuCurveSegment) -> u32;
+
+/// Who cuts a coat, handed back to its `CutCurves` on every thread that packs it.
+struct CutFrom(*mut std::ffi::c_void);
+// SAFETY: `rt_pack_curves` asks its host for a cut that several threads may call at once
+unsafe impl Sync for CutFrom {}
+impl CutFrom {
+    fn get(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
 }
 
-/// The rows the engine keeps of `count` segments (rt_set_mesh_curves), made on any thread, with no engine there yet: while a
-/// project opens, before its first picture. Null: none.
+/// LUNA-NEXT rank 5: a hair / curves mesh's strands as the engine keeps them (strand_rows.rs), made of analytic segments
+/// (hydra/scene.h `RtCurveSegment`, 80 bytes each, object space; curves.rs `GpuCurveSegment`) that `cut` gives in `parts`,
+/// whole strands each, numbered from the part's first. Several threads ask it at once, each for a part at a time, so a
+/// coat's segments are never there together. On any thread, with no engine there yet: while a project opens, before its first
+/// picture. Null: it has no segments.
+///
+/// # Safety
+/// `cut` may be called from several threads at once with `from`, and does not throw.
 #[no_mangle]
-pub unsafe extern "C" fn rt_pack_curves(segments: *const curves::GpuCurveSegment, count: u32) -> *mut std::sync::Arc<strand_rows::Rows> {
+pub unsafe extern "C" fn rt_pack_curves(from: *mut std::ffi::c_void, parts: u32, cut: Option<CutCurves>) -> *mut std::sync::Arc<strand_rows::Rows> {
     ffi_guard("rt_pack_curves", std::ptr::null_mut(), || {
-        if segments.is_null() || count == 0 {
+        let Some(cut) = cut else { return std::ptr::null_mut() };
+        let from = CutFrom(from);
+        let rows = strand_rows::pack_by(parts as usize, curves::segments_a_box(), |part, take| {
+            let mut segments = std::ptr::null();
+            let count = cut(from.get(), part as u32, &mut segments);
+            if count > 0 && !segments.is_null() {
+                take(std::slice::from_raw_parts(segments, count as usize));
+            }
+        });
+        if rows.facts.segs == 0 {
             return std::ptr::null_mut();
         }
-        let segs = std::slice::from_raw_parts(segments, count as usize);
-        Box::into_raw(Box::new(std::sync::Arc::new(strand_rows::pack(segs))))
+        Box::into_raw(Box::new(std::sync::Arc::new(rows)))
     })
 }
 
-/// `rt_set_mesh_curves` with what `rt_pack_curves` made; it stays the caller's.
+/// Gives a mesh its strands, after its `rt_set_mesh` (which clears them, but with MESH_FLAG_KEEP_CURVES; it needs no
+/// triangles then). The path tracer traces them (hardware swept spheres, exact analytic curves, or tubes the engine
+/// makes from them when it must: curves.rs `choose_curve_path`), raster draws them as ribbons. `packed` stays the caller's;
+/// the engine keeps it until the card has the strands, and then no more. 1 = taken, 0 = no such mesh, or null.
 #[no_mangle]
-pub unsafe extern "C" fn rt_set_mesh_packed_curves(ptr: *mut RtRenderer, mesh_id: u64, packed: *const std::sync::Arc<strand_rows::Rows>) -> i32 {
-    ffi_guard("rt_set_mesh_packed_curves", 0, || {
+pub unsafe extern "C" fn rt_set_mesh_curves(ptr: *mut RtRenderer, mesh_id: u64, packed: *const std::sync::Arc<strand_rows::Rows>) -> i32 {
+    ffi_guard("rt_set_mesh_curves", 0, || {
         if ptr.is_null() || packed.is_null() {
             return 0;
         }
@@ -1576,26 +1577,16 @@ pub unsafe extern "C" fn rt_set_cinema_post(
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_bounce_limits(
     ptr: *mut RtRenderer,
-    diffuse_bounces: u32,
-    glossy_bounces: u32,
+    diffuse: i32,
+    glossy: i32,
+    transmission: i32,
+    see_through: i32,
+    volume: i32,
 ) {
     ffi_guard("rt_set_bounce_limits", (), || {
         if !ptr.is_null() {
             each_device(ptr, |x| {
-                x.diffuse_bounces = diffuse_bounces;
-                x.glossy_bounces = glossy_bounces;
-            });
-        }
-    })
-}
-
-/// rostrum:rt:volume_bounces: volume scatter vertices a path may continue from (< 0 = the engine default, 4).
-#[no_mangle]
-pub unsafe extern "C" fn rt_set_volume_bounces(ptr: *mut RtRenderer, volume_bounces: i32) {
-    ffi_guard("rt_set_volume_bounces", (), || {
-        if !ptr.is_null() {
-            each_device(ptr, |x| {
-                x.volume_bounces = volume_bounces;
+                x.bounce_limits = renderer::BounceLimits { diffuse, glossy, transmission, see_through, volume };
             });
         }
     })
@@ -1612,6 +1603,17 @@ pub unsafe extern "C" fn rt_get_progress(ptr: *const RtRenderer) -> f32 {
                 .progress_done
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    })
+}
+
+/// Told how far a render is, on its own thread, after each batch it waits for (null: nobody). An answer other than 0 ends
+/// the render there: rt_render_frame then answers 0, and the next one starts over.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_watch(ptr: *mut RtRenderer, watch: *const renderer::Watch) {
+    ffi_guard("rt_set_watch", (), || {
+        if !ptr.is_null() {
+            (*ptr).watch = watch.as_ref().copied();
+        }
     })
 }
 
@@ -1644,7 +1646,7 @@ pub unsafe extern "C" fn rt_set_mesh_colors(ptr: *mut RtRenderer, mesh_ids: *con
     })
 }
 
-/// Luna v3 M3 light / shadow linking of a mesh already set (`u64::MAX` = unlinked). 1 = taken.
+/// Luna v3 M3 light / shadow linking of a mesh already set (0 = unlinked). 1 = taken.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_mesh_links(
     ptr: *mut RtRenderer,
@@ -1657,6 +1659,20 @@ pub unsafe extern "C" fn rt_set_mesh_links(
             return 0;
         }
         each_device(ptr, |x| x.set_mesh_links(mesh_id, light_mask, shadow_mask)) as i32
+    })
+}
+
+/// The colour each copy of a mesh already set is given, in its transforms' order (rostrum_rt_ffi.h; 0, or past the end:
+/// none). 1 = taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_mesh_tints(ptr: *mut RtRenderer, mesh_id: u64, tints: *const u32, count: u32) -> i32 {
+    ffi_guard("rt_set_mesh_tints", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        let tints: &[u32] =
+            if tints.is_null() || count == 0 { &[] } else { std::slice::from_raw_parts(tints, count as usize) };
+        each_device(ptr, |x| x.set_mesh_tints(mesh_id, tints)) as i32
     })
 }
 
@@ -1737,18 +1753,19 @@ pub unsafe extern "C" fn rt_add_texture_rgba8(
     })
 }
 
-/// A picture that is painted on: RGBA8 with its mips, whole on the card, so that `rt_update_texture` can write parts of it
-/// (never compressed, streamed or kept on disk). Returns the bindless index or TEX_NONE.
+/// A picture that is painted on: RGBA8 (or, by `flags`, one 16-bit number a texel) with its mips, whole on the card, so that
+/// `rt_update_texture` can write parts of it (never compressed, streamed or kept on disk). Returns the bindless index or
+/// TEX_NONE.
 #[no_mangle]
-pub unsafe extern "C" fn rt_add_texture_plain(ptr: *mut RtRenderer, width: u32, height: u32, rgba: *const u8, srgb: i32) -> u32 {
+pub unsafe extern "C" fn rt_add_texture_plain(ptr: *mut RtRenderer, width: u32, height: u32, px: *const u8, flags: i32) -> u32 {
     ffi_guard("rt_add_texture_plain", types::TEX_NONE, || {
-        if ptr.is_null() || rgba.is_null() || width == 0 || height == 0 {
+        if ptr.is_null() || px.is_null() || width == 0 || height == 0 {
             return types::TEX_NONE;
         }
-        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
-        let kind = textures::TexKind::from_flags(srgb);
+        let kind = textures::TexKind::from_flags(flags);
+        let slice = std::slice::from_raw_parts(px, (width as usize) * (height as usize) * if kind.grey16 { 2 } else { 4 });
         each_device(ptr, |r| {
-            r.add_texture_plain(width, height, slice, kind.srgb).unwrap_or_else(|e| {
+            r.add_texture_plain(width, height, slice, kind).unwrap_or_else(|e| {
                 eprintln!("[rostrum-rt] rt_add_texture_plain {width}x{height}: {e}");
                 types::TEX_NONE
             })
@@ -1756,19 +1773,19 @@ pub unsafe extern "C" fn rt_add_texture_plain(ptr: *mut RtRenderer, width: u32, 
     })
 }
 
-/// `count` boxes (x, y, w, h each) of the texture `id` (rt_add_texture_plain's, `width` × `height`) written from `rgba`, the
-/// whole picture's texels, with the mips under them, ahead of the next frame. 1 = written, 0 = refused (logged).
+/// `count` boxes (x, y, w, h each) of the texture `id` (rt_add_texture_plain's, `width` × `height`) written from `px`, the
+/// whole picture's texels of `texel` bytes, with the mips under them, ahead of the next frame. 1 = written, 0 = refused (logged).
 #[no_mangle]
-pub unsafe extern "C" fn rt_update_texture(ptr: *mut RtRenderer, id: u32, width: u32, height: u32, rgba: *const u8, boxes: *const u32, count: u32) -> i32 {
+pub unsafe extern "C" fn rt_update_texture(ptr: *mut RtRenderer, id: u32, width: u32, height: u32, texel: u32, px: *const u8, boxes: *const u32, count: u32) -> i32 {
     ffi_guard("rt_update_texture", 0, || {
-        if ptr.is_null() || rgba.is_null() || boxes.is_null() || count == 0 {
+        if ptr.is_null() || px.is_null() || boxes.is_null() || count == 0 {
             return 0;
         }
-        let slice = std::slice::from_raw_parts(rgba, (width as usize) * (height as usize) * 4);
+        let slice = std::slice::from_raw_parts(px, (width as usize) * (height as usize) * texel as usize);
         let boxes: &[[u32; 4]] = std::slice::from_raw_parts(boxes as *const [u32; 4], count as usize);
         let mut done = 1;
         each_device(ptr, |r| {
-            if let Err(e) = r.update_texture(id, width, height, slice, boxes) {
+            if let Err(e) = r.update_texture(id, width, height, slice, texel as usize, boxes) {
                 eprintln!("[rostrum-rt] rt_update_texture: {e}");
                 done = 0;
             }
@@ -1828,7 +1845,7 @@ unsafe fn ffi_tex_stamp(
         size: file_size,
         mtime: mtime_ticks,
         host_version,
-        flags: flags as u32,
+        flags: (flags & !textures::FLAG_GREY16) as u32, // (asked for before the file is read: textures.rs `grey16`)
     })
 }
 
@@ -2324,7 +2341,7 @@ pub unsafe extern "C" fn rt_set_dome_hdri_stamped(
         let mut smaller: Option<(u32, u32, Vec<f32>)> = None;
         for _ in 0..textures::dome_halvings(width, height, most_side, card) {
             let (w, h, px) = smaller.as_ref().map_or((width, height, pixels), |(w, h, px)| (*w, *h, px.as_slice()));
-            let next = textures::half_f32(w, h, px, textures::TexKind { srgb: false, normal_map: false });
+            let next = textures::half_f32(w, h, px, textures::TexKind::default());
             smaller = Some(next);
         }
         let (width, height, pixels) = smaller.as_ref().map_or((width, height, pixels), |(w, h, px)| (*w, *h, px.as_slice()));
@@ -2492,6 +2509,17 @@ pub unsafe extern "C" fn rt_set_picture_shown(ptr: *mut RtRenderer, on: i32) {
     })
 }
 
+/// The next picture is one pane of a split view, and among its panes one shows Rendered (`rendered`), one Material or
+/// another look with shadow maps (`shadows`): what those need is kept however long the others are drawn.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_beside(ptr: *mut RtRenderer, rendered: i32, shadows: i32) {
+    ffi_guard("rt_set_beside", (), || {
+        if !ptr.is_null() {
+            ((*ptr).rendered_beside, (*ptr).shadows_beside) = (rendered != 0, shadows != 0);
+        }
+    })
+}
+
 /// The size of the window's own view, whose moving pictures may be asked for smaller: what both sizes are drawn into is
 /// kept (two_sizes.rs). 0, 0: no such view, nothing is kept.
 #[no_mangle]
@@ -2570,7 +2598,7 @@ pub unsafe extern "C" fn rt_render_frame(
                     view,
                     proj,
                     spp.max(1),
-                    max_bounces.max(1),
+                    max_bounces,
                     denoise != 0,
                 )),
                 Some(why) => {
@@ -2607,7 +2635,7 @@ pub unsafe extern "C" fn rt_render_frame(
             view,
             proj,
             spp.max(1),
-            max_bounces.max(1),
+            max_bounces,
             false,
             reset_accum != 0,
         );
@@ -2740,6 +2768,29 @@ pub unsafe extern "C" fn rt_set_stream_ram(ptr: *mut RtRenderer, bytes: u64) {
     })
 }
 
+/// 1 = the view shows another look than Rendered and holds what only Rendered needs: rt_rendered_left is to be asked.
+#[no_mangle]
+pub unsafe extern "C" fn rt_holds_rendered(ptr: *const RtRenderer) -> i32 {
+    ffi_guard("rt_holds_rendered", 0, || i32::from(!ptr.is_null() && (*ptr).holds_rendered()))
+}
+
+/// The host's clock, picture or not (RtRenderer::rendered_left). 1 = ask again in a while, 0 = nothing is left to let go.
+#[no_mangle]
+pub unsafe extern "C" fn rt_rendered_left(ptr: *mut RtRenderer) -> i32 {
+    ffi_guard("rt_rendered_left", 0, || {
+        if ptr.is_null() {
+            return 0;
+        }
+        match (*ptr).rendered_left() {
+            Ok(again) => i32::from(again),
+            Err(e) => {
+                eprintln!("[rostrum-rt] what Rendered held: {e}");
+                0
+            }
+        }
+    })
+}
+
 /// Nobody looks at the view: what is only there to draw its next picture goes (RtRenderer::rest). 1 = done.
 #[no_mangle]
 pub unsafe extern "C" fn rt_rest(ptr: *mut RtRenderer) -> i32 {
@@ -2764,6 +2815,16 @@ pub unsafe extern "C" fn rt_wait_idle(ptr: *mut RtRenderer) {
             let r = &mut *ptr;
             let _ = r.ctx.wait_async();
             let _ = r.ctx.wait_idle();
+        }
+    })
+}
+
+/// What a still view is traced to (`rostrum:rt:still_samples`, `still_bounces`, `still_denoise`): 128, 4 and 1 unless set.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_still(ptr: *mut RtRenderer, samples: u32, bounces: u32, denoise: i32) {
+    ffi_guard("rt_set_still", (), || {
+        if !ptr.is_null() {
+            (*ptr).set_still(samples, bounces, denoise != 0);
         }
     })
 }
@@ -2839,10 +2900,10 @@ pub unsafe extern "C" fn rt_set_render_flags(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rt_set_aov_mask(ptr: *mut RtRenderer, mask: u32) {
+pub unsafe extern "C" fn rt_set_aov_mask(ptr: *mut RtRenderer, mask: u32, light_groups: u32, material_passes: u32) {
     ffi_guard("rt_set_aov_mask", (), || {
         if !ptr.is_null() {
-            each_device(ptr, |x| x.set_aov_mask(mask));
+            each_device(ptr, |x| x.set_aov_mask(mask, light_groups, material_passes));
         }
     })
 }
@@ -2852,6 +2913,17 @@ pub unsafe extern "C" fn rt_set_dome_light_group(ptr: *mut RtRenderer, lg_one_ba
     ffi_guard("rt_set_dome_light_group", (), || {
         if !ptr.is_null() {
             each_device(ptr, |x| x.set_dome_light_group(lg_one_based));
+        }
+    })
+}
+
+/// The picture the camera sees in place of the dome's, times `gain` (TEX_NONE: the dome's own): a lat-long texture whose
+/// first row is its bottom one, turned with the dome.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_backdrop(ptr: *mut RtRenderer, texture: u32, gain: f32) {
+    ffi_guard("rt_set_backdrop", (), || {
+        if !ptr.is_null() {
+            each_device(ptr, |x| x.set_backdrop(texture, gain));
         }
     })
 }
@@ -3113,7 +3185,7 @@ pub unsafe extern "C" fn rt_engine_trace_path(ptr: *const RtRenderer) -> i32 {
 
 /// 1 when the live viewport can use DLSS 4.5 Ray Reconstruction on this engine's GPU (hardware RT, NVIDIA NGX made
 /// here, not switched off by `ROSTRUM_RT_DLSS_RR=0`, not failed this session); 0 = SVGF + OIDN only, and the window
-/// shows no AI denoise control. The first call makes NGX's state (once); call it on the render thread.
+/// shows no AI denoise control; 2 = this Luna was built without it (dlss_rr.rs BUILT), and the window says so. The first call makes NGX's state (once); call it on the render thread.
 #[no_mangle]
 pub unsafe extern "C" fn rt_engine_supports_dlss_rr(ptr: *mut RtRenderer) -> i32 {
     ffi_guard("rt_engine_supports_dlss_rr", 0, || {
@@ -3122,6 +3194,8 @@ pub unsafe extern "C" fn rt_engine_supports_dlss_rr(ptr: *mut RtRenderer) -> i32
         }
         if (*ptr).supports_dlss_rr() {
             1
+        } else if !dlss_rr::BUILT {
+            2
         } else {
             0
         }
@@ -3274,18 +3348,20 @@ pub unsafe extern "C" fn rt_set_raster_samples(ptr: *mut RtRenderer, samples: u3
     })
 }
 
-/// The clipping region (the view's Alt+B; renderPass, Hydra's camera clip planes): `count` world planes (at most 6), 4
-/// floats each [a, b, c, d], a*x + b*y + c*z + d >= 0 is drawn; what is cut away has no depth and no pick id. 0 or a
-/// null list = nothing cut. Kept until set again, so a pick through any camera cuts as the picture does.
+/// The clipping region (the view's Alt+B, a camera's own planes; renderPass, Hydra's camera clip planes): `count` world
+/// planes (at most 6), 4 floats each [a, b, c, d], a*x + b*y + c*z + d >= 0 is seen by the camera; what is cut away has no
+/// depth and no pick id, and still casts its shadow. 0 or a null list = nothing cut. Kept until set again, so a pick
+/// through any camera cuts as the picture does.
 #[no_mangle]
-pub unsafe extern "C" fn rt_set_raster_clip(ptr: *mut RtRenderer, planes: *const f32, count: u32) {
-    ffi_guard("rt_set_raster_clip", (), || {
+pub unsafe extern "C" fn rt_set_clip_planes(ptr: *mut RtRenderer, planes: *const f32, count: u32) {
+    ffi_guard("rt_set_clip_planes", (), || {
         if ptr.is_null() {
             return;
         }
         let n = if planes.is_null() { 0 } else { (count as usize).min(crate::raster::MAX_CLIP_PLANES) };
         let given = if n == 0 { &[] as &[f32] } else { std::slice::from_raw_parts(planes, n * 4) };
-        (*ptr).raster_opts.clip = crate::raster::clip_planes(given);
+        let planes = crate::raster::clip_planes(given);
+        each_device(ptr, |x| x.set_clip_planes(planes));
     })
 }
 
@@ -3321,9 +3397,10 @@ pub unsafe extern "C" fn rt_set_raster_look(
 }
 
 /// Projected decals: raster material mode's deferred depth decals (against Luna's own depth) and the path
-/// tracer's (decal_pt.slang, over each surface hit's base colour before lighting). `count` decals; per decal:
+/// tracer's (decals.slang, over each surface hit before lighting). `count` decals; per decal:
 /// `world_to_box_col_major` 16 floats (world -> the unit box -0.5..0.5 projecting along its -Z, column-major for
-/// column vectors: a USD GfMatrix4f's own memory), `texture_ids` (rt_add_texture_*; RT_TEX_NONE skips it), `opacity`
+/// column vectors: a USD GfMatrix4f's own memory), `texture_ids`, `roughness_ids`, `normal_ids` (its
+/// colour, roughness and normal pictures: rt_add_texture_*, RT_TEX_NONE = none, null = none has one), `opacity`
 /// 0..1, `fade_deg` (the angle fade, 180 = none), `target_counts` (0 = every surface, at most 4), `targets` 4 object
 /// ids each (rt_set_mesh object ids) and `multiply` (1 = Multiply blend, 0 = Mix; null = every decal Mix). `count` 0
 /// clears; the same set again changes nothing. Returns 1 when applied.
@@ -3338,6 +3415,8 @@ pub unsafe extern "C" fn rt_set_raster_decals(
     target_counts: *const u32,
     targets: *const u32,
     multiply: *const u32,
+    roughness_ids: *const u32,
+    normal_ids: *const u32,
 ) -> i32 {
     ffi_guard("rt_set_raster_decals", 0, || {
         if ptr.is_null() {
@@ -3374,6 +3453,7 @@ pub unsafe extern "C" fn rt_set_raster_decals(
         } else {
             Some(std::slice::from_raw_parts(multiply, n))
         };
+        let finish = |ids: *const u32, i: usize| if ids.is_null() { crate::types::TEX_NONE } else { *ids.add(i) };
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             let m = Mat4::from_cols_slice(&mats[i * 16..i * 16 + 16]);
@@ -3386,9 +3466,8 @@ pub unsafe extern "C" fn rt_set_raster_decals(
                 None => &[],
             };
             let mul = blend.map_or(false, |b| b[i] != 0);
-            out.push(crate::raster::make_decal(
-                m, tex[i], op[i], fade[i], t, mul,
-            ));
+            let pictures = [tex[i], finish(roughness_ids, i), finish(normal_ids, i)];
+            out.push(crate::raster::make_decal(m, pictures, op[i], fade[i], t, mul));
         }
         (*ptr).set_raster_decals(out);
         1

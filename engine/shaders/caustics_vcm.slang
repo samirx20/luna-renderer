@@ -3,12 +3,10 @@
 //   B. A lightweight GPU caustic photon map (fixed-VRAM spatial hash) for reflective caustics (gold rings, water
 //      ripples, light off mirrors) and caustics seen through mirrors.
 //
-// Standalone module. It includes common.slang (#pragma once, so a later #include from wavefront.slang
-// is free) for the scene TLAS, instances, materials, lights and the 2-interface MNEE helpers it generalises
+// It includes common.slang (#pragma once) for the scene TLAS, instances, materials, lights and the MNEE vertex helpers
 // (MneeVertex, mneeReconstructVertex, mneeProjectToInstance, mneeFresnelDielectric, mneeDispersiveIor,
-// mneeSpectralWeight). Every name this file adds is cv-/Cv-/cs- prefixed (plus evalMneeCausticChain and
-// evalCausticPhotonGather / evalCausticPhotonIrradiance). Wiring (build.rs targets, renderer buffers, the per-frame
-// dispatch order) is the integration step; nothing else in the engine references this file yet.
+// mneeSpectralWeight). The path tracer's shadow stage solves chains (evalSpecularChains), its shade stage gathers photons
+// (evalCausticPhotonGather); every other name here is cv- / Cv- prefixed.
 //
 // ---------------------------------------------------------------------------------------------------------------
 // Units and conventions (all world space, metres, linear Rec.709 radiometry as in the rest of Luna)
@@ -18,7 +16,7 @@
 //   - Every specular vertex normal n is oriented toward the INCIDENT side (toward x_{i-1}, i.e. toward the shading
 //     point x0 for MNEE). etaI = IOR on the incident side, etaO = IOR on the far side (etaO == etaI on reflection).
 //   - "Specular" = roughness < LUNA_SPEC_ROUGH_MAX (common.slang, 0.08). Smooth dielectric: transmissionWeight >= 0.85,
-//     metallic <= 0.5. Smooth mirror: metallic > 0.5. Same tests as common.slang evalMneeCaustic.
+//     metallic <= 0.5. Smooth mirror: metallic > 0.5.
 //   - Nested dielectrics: a 4-deep IOR stack (Schmidt & Budge 2002 without priorities). Entering a front face pushes
 //     the material IOR; leaving pops that instance. An interface whose two sides have the same IOR (liquid filling a
 //     glass with coincident walls) is not a vertex. Both A and B start with the shading point / light in air
@@ -26,10 +24,8 @@
 //     not applied.
 // ---------------------------------------------------------------------------------------------------------------
 //
-// A. evalMneeCausticChain(x0, dirToLight, tMax, glassRng, out CvMneeResult)
-//    Drop-in for common.slang evalMneeCaustic (same arguments, same return meaning: the factor that replaces the
-//    shadow ray's 0/1 visibility for a light sample whose straight shadow ray traceVisibilityEx() reported 2u =
-//    "blocked by smooth glass"). Steps:
+// A. evalSpecularChains(x0, dirToLight, tMax, glassRng, ...), without SMS: the factor that replaces the shadow ray's 0/1
+//    visibility for a light sample whose straight shadow ray was "blocked by smooth glass" (visCode 2). Steps:
 //      1. Seed: walk the straight shadow ray, collect every specular interface (nested IOR stack); a non-specular
 //         blocker or more than 4 vertices -> 0 (a real shadow / out of budget).
 //      2. Newton solve of the generalized half-vector constraints (Hanika et al. 2015, Zeltner et al. 2020):
@@ -45,16 +41,14 @@
 //         * focus, where focus = 1 / |det(d x_L / d w0)| normalised by the straight ray (dimensionless):
 //         point/area light: (|x_L - x0|^2) / |d x_L/d u x d x_L/d v|, distant: 1 / |d w_out/d u x d w_out/d v|,
 //         measured by shooting the converged chain analytically (second-order local surfaces, 0 extra rays).
-//    CvMneeResult also returns the true direction from x0 to the first vertex (evaluate the receiver BSDF on it,
-//    not on the straight shadow ray), |det| and the MNEE pdf in solid angle at x0 for MIS (cvMneeMisWeight).
+//    CvMneeResult also returns the chain's segments in air (their fog).
 //
-// B. Caustic photon map, three dispatches per frame (one dispatch writes only its own buffers):
+// B. Caustic photon map, two dispatches per frame (one dispatch writes only its own buffers):
 //      csCausticPhotonClear   (64 threads/group, dispatch ceil(max(tableSize, 4) / 64))  heads = empty, counters = 0
 //      csCausticPhotonTrace   (64 threads/group, dispatch ceil(photonCount / 64))  emit, follow specular chains,
 //                             deposit at the first non-specular surface after >= 1 specular event (L S+ D paths)
-//      csCausticPhotonGatherPass (8x8, the frame size)  optional G-buffer pass writing caustic radiance per pixel
-//    or call evalCausticPhotonGather() from the path tracer at the first non-specular camera vertex (after any
-//    mirror / glass prefix: that is how a caustic seen in a mirror is shown).
+//    The path tracer calls evalCausticPhotonGather() at the first non-specular camera vertex (after any mirror / glass
+//    prefix: that is how a caustic seen in a mirror is shown).
 //    Hash: cell = floor(p / cellSize), slot = hash(cell) & tableMask, one singly linked list per slot (atomic head
 //    exchange). Capacity comes from the card (renderer.rs caustic_photon_capacity: photonCapacity entries of 32 bytes
 //    + as many heads of 4 bytes, 1/128 of VRAM as a power of two: 512k photons = 18 MB on 4 GB, 16M on 80 GB, 64M on
@@ -68,10 +62,6 @@
 //    sum A + B counts every caustic path once. Smooth glass below 0.95 transmission stays B's. Without the
 //    flag, B stores every L S+ D photon and the host must disable A for caustics.
 //
-// MIS with the unidirectional path tracer: a BSDF-sampled camera path that crosses the same chain and hits an area
-// light finds the same path. cvMneeMisWeight(res, lightIsDelta, bsdfChainPdf) is the power heuristic between the
-// MNEE solid-angle pdf and the caller's BSDF chain pdf (receiver BSDF pdf at res.dirToFirst times the product of the
-// Fresnel reflect/refract selection probabilities, res.fresnelSelectPdf); delta lights -> 1.
 
 #ifndef LUNA_CAUSTICS_VCM_SLANG
 #define LUNA_CAUSTICS_VCM_SLANG
@@ -98,24 +88,6 @@
 #ifndef CV_BIND_LIGHT_CDF
 #define CV_BIND_LIGHT_CDF 76
 #endif
-#ifndef CV_BIND_GBUF_POS
-#define CV_BIND_GBUF_POS 77
-#endif
-#ifndef CV_BIND_GBUF_NORMAL
-#define CV_BIND_GBUF_NORMAL 78
-#endif
-#ifndef CV_BIND_GBUF_ALBEDO
-#define CV_BIND_GBUF_ALBEDO 79
-#endif
-#ifndef CV_BIND_OUT
-#define CV_BIND_OUT 80
-#endif
-// Luna M5: the standalone G-buffer gather pass (gCvGbuf* 77..79, gCvOut 80, csCausticPhotonGatherPass). 0 when
-// wavefront.slang includes this file: binding 80 is gNvdbBuf there (nanovdb_hdda.slang) and the wavefront gathers
-// in csWfShade (evalCausticPhotonGather) instead.
-#ifndef CV_ENABLE_GATHER_PASS
-#define CV_ENABLE_GATHER_PASS 1
-#endif
 
 static const uint CV_MAX_CHAIN = 4u;            // specular vertices per MNEE chain
 static const uint CV_IOR_STACK = 4u;            // nested dielectric depth
@@ -127,7 +99,6 @@ static const uint CV_VTX_REFLECT = 1u;
 // cvParams.flags
 static const uint CV_FLAG_MNEE_PARTITION = 1u;  // photons skip refraction-only chains of <= 4 vertices (A covers them)
 static const uint CV_FLAG_LIGHT_CDF = 2u;       // pick photon lights by gCvLightCdf (else uniformly)
-static const uint CV_FLAG_ACCUMULATE = 4u;      // the gather / MNEE passes add into gCvOut instead of overwriting
 static const uint CV_FLAG_DISPERSION = 8u;      // photons carry one hero wavelength through dispersive glass
 // LUNA-NEXT rank 8: SMS (A2) runs in the shadow stage: photons skip the chains it sums (instead of the MNEE partition):
 // <= 4 specular vertices, every one a refraction through caustic glass or a smooth shadow-casting mirror, no
@@ -191,14 +162,6 @@ struct CvPhoton {
 // numLights + 1 floats, non-decreasing, cdf[0] = 0, cdf[numLights] = 1 (light power: luma(colour) * intensity *
 // area-or-pi-r^2 as the host computes it); only read with CV_FLAG_LIGHT_CDF.
 [[vk::binding(CV_BIND_LIGHT_CDF, CV_SET)]] StructuredBuffer<float> gCvLightCdf;
-// G-buffer inputs of the optional per-pixel passes, gbuffer.slang layout: pos = (world pos, asfloat(objectId),
-// 0xFFFFFFFF = background), normal = (world shading normal, roughness), albedo = (base colour, metallic).
-#if CV_ENABLE_GATHER_PASS
-[[vk::binding(CV_BIND_GBUF_POS, CV_SET)]] Texture2D<float4> gCvGbufPos;
-[[vk::binding(CV_BIND_GBUF_NORMAL, CV_SET)]] Texture2D<float4> gCvGbufNormal;
-[[vk::binding(CV_BIND_GBUF_ALBEDO, CV_SET)]] Texture2D<float4> gCvGbufAlbedo;
-[[vk::binding(CV_BIND_OUT, CV_SET)]] RWTexture2D<float4> gCvOut;   // linear caustic radiance (rgb), a = 1
-#endif
 
 // ------------------------------------------------------------------ small helpers
 
@@ -223,7 +186,7 @@ bool cvIsSmoothMirror(GpuMaterial mat) {
 // Smooth solid caustic glass on a shadow-casting instance: exactly wavefront.slang wfIsMneeCausticGlass (the
 // path tracer culls the paths through it that SMS and MNEE add; the two must agree) and the glass whose shadow rays
 // hand off to MNEE (common.slang shadowCandidateTransmit smoothCaustic, hitKind 2). Every caustic estimator's glass
-// test is this one: SMS's seed walk (cvSmsSeedTrace), MNEE's (cvMneeSeedStraight) and the photon trace's partition
+// test is this one: the seed walk SMS and MNEE share (cvSeedWalk) and the photon trace's partition
 // (csCausticPhotonTrace offSms / offMnee). Smooth glass below 0.95 transmission (cvIsSmoothDielectric, >= 0.85) lets
 // shadow rays through straight, so neither SMS nor MNEE sums its chains: its caustics are the photon map's.
 bool cvIsCausticGlassInst(uint instIdx) {
@@ -256,9 +219,9 @@ bool cvMaterialDisperses(GpuMaterial mat) {
 }
 
 // Conductor / coated mirror reflectance: linear Rec.709 base colour, F82 edge tint (specTint), and clearcoat.
-float3 cvMirrorReflectance(GpuMaterial mat, float cosI) {
+float3 cvMirrorReflectance(uint instIdx, GpuMaterial mat, float cosI) {
     bool furnace = (gCam.sceneParams.z & 1u) != 0u;
-    float3 base = furnace ? float3(1.0) : glassSurfaceTint(mat);
+    float3 base = furnace ? float3(1.0) : lightTint(gInstances[instIdx], mat);
     float3 specTint = furnace ? float3(1.0) : saturate(max(mat.specTintSssG.rgb, float3(0.0)));
     float metallic = saturate(mat.roughMetalIorSpec.y);
     float specLevel = max(mat.roughMetalIorSpec.w, 0.0);
@@ -402,12 +365,8 @@ struct CvChain {
 };
 
 struct CvMneeResult {
-    float3 weight;          // the visibility factor (same meaning as evalMneeCaustic's return)
-    float3 dirToFirst;      // unit direction x0 -> first specular vertex (evaluate the receiver BSDF on it)
-    float jacobianDet;      // |d x_L / d w0| / straight-ray |d x_L / d w0| (1 / focus before the clamp)
-    float pdfSolidAngle;    // MNEE pdf at x0 in solid angle, per unit light-sample pdf (multiply by the light pdf)
-    float fresnelSelectPdf; // product of the Fresnel reflect / refract probabilities a path tracer uses on the chain
-    uint vertexCount;
+    float3 weight;          // the visibility factor (what a light sample's radiance is multiplied by)
+    float3 dirToFirst;      // unit direction x0 -> first specular vertex
     bool valid;
     float3 lastPos;         // Wave 8: the chain's last specular vertex (the light segment starts here: its fog)
     float firstDist;        // Wave 8: |x0 -> first specular vertex| (the receiver segment: its fog)
@@ -417,10 +376,6 @@ CvMneeResult cvMneeResultNone() {
     CvMneeResult r;
     r.weight = float3(0.0);
     r.dirToFirst = float3(0.0, 0.0, 1.0);
-    r.jacobianDet = 0.0;
-    r.pdfSolidAngle = 0.0;
-    r.fresnelSelectPdf = 0.0;
-    r.vertexCount = 0u;
     r.valid = false;
     r.lastPos = float3(0.0);
     r.firstDist = 0.0;
@@ -459,10 +414,6 @@ float2 cvConstraintI(
     bool nextIsDir = last && isDistant;
     float3 xNext = last ? (isDistant ? dL : xL) : ((pj == i + 1u) ? pjPos : ch.v[i + 1u].g.pos);
     return cvConstraint(p, n, ch.v[i].g.T, ch.v[i].g.B, ch.v[i].kind, ch.v[i].etaI, ch.v[i].etaO, xPrev, xNext, nextIsDir);
-}
-
-bool cvInvert2x2(float2x2 m, out float2x2 inv) {
-    return mneeInvert2x2(m, inv);
 }
 
 // Block-tridiagonal Newton step: J dx = -c with J_i = [A_i | B_i | C_i] on (x_{i-1}, x_i, x_{i+1}).
@@ -505,12 +456,12 @@ bool cvNewtonStep(CvChain ch, float3 x0, float3 xL, bool isDistant, float3 dL, f
     float2x2 Cp[4];
     float2 dp[4];
     float2x2 inv;
-    if (!cvInvert2x2(Bm[0], inv)) return false;
+    if (!mneeInvert2x2(Bm[0], inv)) return false;
     Cp[0] = mul(inv, Cm[0]);
     dp[0] = mul(inv, -c[0]);
     for (uint i = 1u; i < N; ++i) {
         float2x2 M = Bm[i] - mul(Am[i], Cp[i - 1u]);
-        if (!cvInvert2x2(M, inv)) return false;
+        if (!mneeInvert2x2(M, inv)) return false;
         Cp[i] = mul(inv, Cm[i]);
         dp[i] = mul(inv, -c[i] - mul(Am[i], dp[i - 1u]));
     }
@@ -537,21 +488,28 @@ float cvChainError(CvChain ch, float3 x0, float3 xL, bool isDistant, float3 dL, 
     return err;
 }
 
-// Walks the straight segment x0 -> x0 + dir * tMax and builds the specular chain along it.
-// wlNm > 0: the dispersive IORs at that hero wavelength. Returns false on a non-specular blocker, a mirror (cannot be
-// seeded by a straight ray: those chains are B's), a full IOR stack, more than CV_MAX_CHAIN vertices, or no vertex.
-bool cvMneeSeedStraight(float3 x0, float3 dir, float tMax, float wlNm, out CvChain ch) {
+// Walks a seed path x0 -> dir through caustic glass (nested IOR stack) and builds its specular chain. `bend`:
+//   false (MNEE's): straight on to tMax, whatever the glass does to the ray. Anything but caustic glass on the way (a
+//     mirror too: those chains are B's) blocks it. Exactly the chains the photon partition skips and the path tracer culls
+//     (WF_MNEE_CULL): a pane under 0.95 transmission on the line is the photon map's;
+//   true (SMS's): as light goes, refracted at every interface (and with allowMirror reflected off smooth mirrors), until it
+//     leaves the glass; total internal reflection ends it (a reflection off glass: not this chain kind).
+// wlNm > 0: the dispersive IORs at that hero wavelength; a straight walk whose first glass disperses picks it from
+// glassRng (one for the whole chain).
+// False: no vertex, more than CV_MAX_CHAIN, a full IOR stack, or an end inside glass (the chain must end in air).
+bool cvSeedWalk(float3 x0, float3 dir, float tMax, bool bend, bool allowMirror, float glassRng, inout float wlNm, out CvChain ch) {
     ch = (CvChain)0;
     ch.count = 0u;
     CvIorStack stack = cvIorStackEmpty();
     float3 origin = x0;
+    float3 d = dir;
     float remaining = tMax;
     [loop]
     for (uint hop = 0u; hop < 2u * CV_MAX_CHAIN + 2u; ++hop) {
         RayDesc ray;
         ray.Origin = origin;
-        ray.Direction = dir;
-        ray.TMin = 1e-5;
+        ray.Direction = d;
+        ray.TMin = bend ? 1e-4 : 1e-5;
         ray.TMax = remaining;
         RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
         q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, ray);
@@ -561,46 +519,59 @@ bool cvMneeSeedStraight(float3 x0, float3 dir, float tMax, float wlNm, out CvCha
             CV_PROCEDURAL(q, ray.TMax, cvUhq)
         }
         if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) break;
-
         uint instIdx = q.CommittedInstanceID();
         uint primIdx = COMMITTED_PRIM(q);
-        GpuInstance inst = gInstances[instIdx];
-        GpuMaterial mat = gMaterials[inst.materialIndex];
-        // caustic glass only (cvIsCausticGlassInst): exactly the chains the photon partition skips and the path
-        // tracer culls (WF_MNEE_CULL); a smoother-than-0.95 pane on the line is the photon map's, not MNEE's
-        if (!cvIsCausticGlassInst(instIdx) || !cvIsSmoothDielectric(mat)) return false;
-
-        float t = q.CommittedRayT();
-        float3 hp = origin + dir * t;
-        bool entering = dot(cvGeomNormal(instIdx, primIdx), dir) < 0.0;
-        float matIor = cvMaterialIor(mat, wlNm);
-        float etaI, etaO;
-        if (entering) {
-            etaI = cvIorTop(stack);
-            if (!cvIorPush(stack, instIdx, matIor)) return false;
-            etaO = matIor;
-        } else {
-            cvIorPop(stack, instIdx, matIor, etaI);
-            etaO = cvIorTop(stack);
+        bool mirror = allowMirror && cvIsSmsMirrorInst(instIdx);
+        if (!mirror && !cvIsCausticGlassInst(instIdx)) {
+            if (!bend) return false;
+            break;
         }
-        if (abs(etaI - etaO) > 1e-4) {
+        uint matIdx = gInstances[instIdx].materialIndex;
+        GpuMaterial mat = gMaterials[matIdx];
+        if (hop == 0u && !bend && wlNm <= 0.0 && cvMaterialDisperses(mat)) {
+            uint s = asuint(glassRng) ^ pcgHash(instIdx * 0x9E3779B9u + 0x51a7u);
+            wlNm = 425.0 + rand01(s) * 235.0;
+        }
+        float t = q.CommittedRayT();
+        float3 hp = origin + d * t;
+        float etaI = cvIorTop(stack);
+        float etaO = etaI;
+        bool entering = false;
+        if (!mirror) {
+            entering = dot(cvGeomNormal(instIdx, primIdx), d) < 0.0;
+            float matIor = cvMaterialIor(mat, wlNm);
+            if (entering) {
+                if (!cvIorPush(stack, instIdx, matIor)) return false;
+                etaO = matIor;
+            } else {
+                cvIorPop(stack, instIdx, matIor, etaI);
+                etaO = cvIorTop(stack);
+            }
+        }
+        if (mirror || abs(etaI - etaO) > 1e-4) {
             if (ch.count >= CV_MAX_CHAIN) return false;
             CvChainVertex cv;
-            cv.g = mneeReconstructVertex(instIdx, primIdx, q.CommittedTriangleBarycentrics(), hp, -dir);
+            cv.g = mneeReconstructVertex(instIdx, primIdx, q.CommittedTriangleBarycentrics(), hp, -d);
             cv.inst = instIdx;
-            cv.kind = CV_VTX_REFRACT;
+            cv.kind = mirror ? CV_VTX_REFLECT : CV_VTX_REFRACT;
             cv.etaI = etaI;
             cv.etaO = etaO;
-            cv.matIdx = inst.materialIndex;
+            cv.matIdx = matIdx;
             cv.entering = entering ? 1u : 0u;
             ch.v[ch.count] = cv;
             ch.count += 1u;
+            if (mirror) {
+                d = normalize(reflect(d, cv.g.n));
+            } else if (bend) {
+                float3 wr = refract(d, cv.g.n, etaI / etaO);
+                if (dot(wr, wr) < 1e-4) return false;
+                d = normalize(wr);
+            }
         }
-        origin = hp + dir * 1e-5;
+        origin = hp + d * 1e-5;
         remaining -= t + 1e-5;
         if (remaining <= 1e-4) break;
     }
-    // The light must be outside every dielectric (stack empty), else the chain does not end in air.
     return ch.count > 0u && stack.count == 0u;
 }
 
@@ -665,7 +636,7 @@ bool cvSegmentClear(float3 a, float3 b) {
 
 // Newton-solves a seeded chain (any mix of refraction / reflection vertices, 1..4) onto the specular manifold between
 // x0 and the light. False = it did not converge (within the accept tolerance). dL = unit direction toward the light
-// (distant) / the straight seed direction. SMS's Bernoulli trials (cvSmsTrial) stop here: no rays.
+// (distant) / the straight seed direction. SMS's trials after its first solution stop here: no visibility rays.
 bool cvChainConverge(inout CvChain ch, float3 x0, float3 xL, bool isDistant, float3 dL) {
     if (ch.count == 0u || ch.count > CV_MAX_CHAIN) return false;
 
@@ -735,7 +706,6 @@ CvMneeResult cvChainWeigh(CvChain ch, float3 x0, float3 xL, bool isDistant, floa
 
     // Validate sides, TIR, accumulate Fresnel / tint / Beer-Lambert absorption.
     float3 throughput = spectralW;
-    float selectPdf = 1.0;
     CvIorStack med = cvIorStackEmpty();
     for (uint i = 0u; i < ch.count; ++i) {
         CvChainVertex v = ch.v[i];
@@ -752,9 +722,8 @@ CvMneeResult cvChainWeigh(CvChain ch, float3 x0, float3 xL, bool isDistant, floa
             if (cvIsSmoothDielectric(mat)) {
                 float F = mneeFresnelDielectric(cosI, v.etaI, max(cvMaterialIor(mat, -1.0), 1.0001));
                 throughput *= F;
-                selectPdf *= F;
             } else {
-                throughput *= cvMirrorReflectance(mat, cosI);
+                throughput *= cvMirrorReflectance(v.inst, mat, cosI);
             }
         } else {
             if (cosO >= -0.02) return res;
@@ -762,10 +731,9 @@ CvMneeResult cvChainWeigh(CvChain ch, float3 x0, float3 xL, bool isDistant, floa
             if (r * r * max(0.0, 1.0 - cosI * cosI) >= 1.0) return res;   // TIR
             float F = mneeFresnelDielectric(cosI, v.etaI, v.etaO);
             throughput *= (1.0 - F);
-            selectPdf *= (1.0 - F);
             if (v.entering != 0u) {
                 cvIorPush(med, v.inst, v.etaO, v.matIdx);
-                if (!any(glassSigmaA(mat) > 0.0)) throughput *= glassSurfaceTint(mat);
+                if (!any(glassSigmaA(mat) > 0.0)) throughput *= glassSurfaceTint(gInstances[v.inst], mat);
             } else {
                 float unusedEta;
                 cvIorPop(med, v.inst, v.etaI, unusedEta);
@@ -787,7 +755,6 @@ CvMneeResult cvChainWeigh(CvChain ch, float3 x0, float3 xL, bool isDistant, floa
     float d0 = length(w0);
     if (d0 <= 1e-4) return res;
     w0 /= d0;
-    if (!traceVisibility(x0, w0, 1e-4, max(d0 - 2e-3, 1e-4), -1.0)) return res;
     for (uint i = 0u; i + 1u < ch.count; ++i) {
         if (!cvSegmentClear(ch.v[i].g.pos, ch.v[i + 1u].g.pos)) return res;
     }
@@ -795,135 +762,84 @@ CvMneeResult cvChainWeigh(CvChain ch, float3 x0, float3 xL, bool isDistant, floa
     float3 wOut = isDistant ? dL : normalize(xL - vl.g.pos);
     float dOut = isDistant ? 1e20 : max(length(xL - vl.g.pos) - 2e-3, 1e-4);
     float3 outOff = (vl.kind == CV_VTX_REFLECT) ? vl.g.n : -vl.g.n;     // the light is on the far side for refraction
-    if (!traceVisibility(vl.g.pos + outOff * 2e-3, wOut, 1e-4, dOut, -1.0)) return res;
+    [loop]
+    for (uint e = 0u; e < 2u; ++e) {
+        bool first = e == 0u;
+        if (!traceVisibility(first ? x0 : (vl.g.pos + outOff * 2e-3), first ? w0 : wOut, 1e-4, first ? max(d0 - 2e-3, 1e-4) : dOut, -1.0))
+            return res;
+    }
 
-    // Jacobian of the chain: x0 solid angle -> light plane area (or leaving solid angle for distant lights).
+    // Jacobian of the chain: x0 solid angle -> light plane area (or leaving solid angle for distant lights): shot along w0
+    // and beside it on both sides
     float3 ub, vb;
     buildOnb(w0, ub, vb);
-    float3 lPlaneN = -wOut;
     const float fEps = 1e-4;
-    float3 dC, dU, dV, pC, pU, pV;
-    if (!cvShootChain(ch, x0, w0, isDistant, xL, lPlaneN, dC, pC) ||
-        !cvShootChain(ch, x0, normalize(w0 + ub * fEps), isDistant, xL, lPlaneN, dU, pU) ||
-        !cvShootChain(ch, x0, normalize(w0 + vb * fEps), isDistant, xL, lPlaneN, dV, pV)) {
-        return res;
+    float3 dS[3], pS[3];
+    [loop]
+    for (uint k = 0u; k < 3u; ++k) {
+        float3 w = (k == 0u) ? w0 : normalize(w0 + (k == 1u ? ub : vb) * fEps);
+        float3 dK, pK;
+        if (!cvShootChain(ch, x0, w, isDistant, xL, -wOut, dK, pK)) return res;
+        dS[k] = dK;
+        pS[k] = pK;
     }
     float det;
     if (isDistant) {
-        det = length(cross((dU - dC) / fEps, (dV - dC) / fEps));
+        det = length(cross((dS[1] - dS[0]) / fEps, (dS[2] - dS[0]) / fEps));
     } else {
         float dTot = max(length(xL - x0), 0.05);
-        det = length(cross((pU - pC) / fEps, (pV - pC) / fEps)) / (dTot * dTot);
+        det = length(cross((pS[1] - pS[0]) / fEps, (pS[2] - pS[0]) / fEps)) / (dTot * dTot);
     }
     if (!isfinite(det)) return res;
     float focus = clampFocus ? clamp(1.0 / max(det, 0.04), 0.0, maxFocus) : (1.0 / max(det, 1e-8));
 
     float3 result = throughput * focus;
     float mx = max(result.r, max(result.g, result.b));
-    float cap = clampFocus ? clampMax : 0.0;   // SMS caps after its trial count (evalSmsCaustic)
+    float cap = clampFocus ? clampMax : 0.0;   // SMS caps after its trial count (evalSpecularChains)
     if (cap > 0.0 && mx > cap) result *= cap / mx;
     result = select(isfinite(result) & (result > 0.0), result, float3(0.0));
 
     res.weight = result;
     res.dirToFirst = w0;
-    res.jacobianDet = det;
-    res.pdfSolidAngle = 1.0 / max(focus, 1e-6);  // p_mnee(w0) = p_light(straight) * det
-    res.fresnelSelectPdf = selectPdf;
-    res.vertexCount = ch.count;
     res.valid = any(result > 0.0);
     res.lastPos = vl.g.pos;
     res.firstDist = d0;
     return res;
 }
 
-// MNEE: one solve from the seed, validated and weighed with MNEE's clamps.
-CvMneeResult cvMneeSolveChain(inout CvChain ch, float3 x0, float3 xL, bool isDistant, float3 dL, float3 spectralW) {
-    if (!cvChainConverge(ch, x0, xL, isDistant, dL)) return cvMneeResultNone();
-    return cvChainWeigh(ch, x0, xL, isDistant, dL, spectralW, true);
-}
-
-// Drop-in successor of evalMneeCaustic: nested glass + up to 4 refracting interfaces on the straight seed.
-float3 evalMneeCausticChain(float3 x0, float3 dOrig, float tMax, float glassRng, out CvMneeResult res) {
-    res = cvMneeResultNone();
-    // Hero wavelength only when the first glass on the line disperses (one wavelength for the whole chain).
-    float wlNm = -1.0;
-    float3 spectralW = float3(1.0);
-    {
-        RayDesc ray;
-        ray.Origin = x0;
-        ray.Direction = dOrig;
-        ray.TMin = 1e-4;
-        ray.TMax = tMax;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, ray);
-        float2 cvUhq = float2(0.0, 0.5);
-        // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
-        while (q.Proceed()) {
-            CV_PROCEDURAL(q, ray.TMax, cvUhq)
-        }
-        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return float3(0.0);
-        uint instIdx = q.CommittedInstanceID();
-        GpuMaterial mat = gMaterials[gInstances[instIdx].materialIndex];
-        if (cvMaterialDisperses(mat)) {
-            uint s = asuint(glassRng) ^ pcgHash(instIdx * 0x9E3779B9u + 0x51a7u);
-            wlNm = 425.0 + rand01(s) * 235.0;
-            spectralW = mneeSpectralWeight(wlNm);
-        }
-    }
-    CvChain ch;
-    if (!cvMneeSeedStraight(x0, dOrig, tMax, wlNm, ch)) return float3(0.0);
-    bool isDistant = (tMax > 1e10);
-    float3 xL = isDistant ? (x0 + dOrig * 1e6) : (x0 + dOrig * tMax);
-    CvChain chSeed = ch;
-    res = cvMneeSolveChain(ch, x0, xL, isDistant, dOrig, spectralW);
-    if (res.valid) return res.weight;
-
-    // Wave 8 (ATELIER #5): a curved two-interface lens (a glass ball, a magnifier) images the light INVERTED. Behind
-    // its focus the real path crosses the lens on the far side of its axis, so Newton from the straight seed has to
-    // cross the caustic (where the focus Jacobian is singular) and fails: the whole lit disc behind a sunlit ball lens
-    // came out as a dead black shadow with no focal spot. Retry from seeds aimed through the paraxial entry height:
-    // centre of curvature C from the two vertices (v_i = C + R o_i, o_i the outward normals, least squares), axis
-    // through C toward the light, focal length f = n R / (2 (n - 1)) from C (ball lens EFL), and a receiver at axial
-    // distance D behind C and lateral offset o is reached by the ray entering at height h = -o f / (D - f).
-    if (chSeed.count == 2u && chSeed.v[0].inst == chSeed.v[1].inst && chSeed.v[0].entering != 0u) {
-        float3 o0 = chSeed.v[0].g.n;              // faces x0: outward on the entry surface
-        float3 o1 = -chSeed.v[1].g.n;             // faces the interior on the exit surface: outward is its negation
-        float3 dO = o1 - o0;
-        float dO2 = dot(dO, dO);
-        float R = (dO2 > 1e-4) ? (dot(chSeed.v[1].g.pos - chSeed.v[0].g.pos, dO) / dO2) : -1.0;
-        if (R > 1e-4 && isfinite(R)) {
-            float3 C = 0.5 * ((chSeed.v[0].g.pos - o0 * R) + (chSeed.v[1].g.pos - o1 * R));
-            float3 ax = isDistant ? dOrig : normalize(xL - C);
-            float3 rel = x0 - C;
-            float3 lat = rel - ax * dot(rel, ax);
-            float D = -dot(rel, ax);                 // receiver behind the lens: D > 0
-            float n = max(chSeed.v[0].etaO / max(chSeed.v[0].etaI, 1e-3), 1.0001);
-            float f = n * R / (2.0 * (n - 1.0));
-            float denom = D - f;
-            float s = (abs(denom) > 1e-3 * R) ? (f / denom) : (sign(denom + 1e-9) * 1e3);
-            float3 h = -lat * s;
-            float hl = length(h);
-            if (hl > 0.92 * R) h *= (0.92 * R) / hl;
-            [loop]
-            for (uint tryIdx = 0u; tryIdx < 2u; ++tryIdx) {
-                float3 hTry = (tryIdx == 0u) ? h : (h * 0.6);
-                float3 aim = C + hTry - x0;
-                float aimLen = length(aim);
-                if (aimLen <= 1e-4) break;
-                float3 dSeed = aim / aimLen;
-                CvChain chM;
-                float seedT = isDistant ? 1e20 : max(length(xL - x0) - 1e-3, 1e-4);
-                if (!cvMneeSeedStraight(x0, dSeed, seedT, wlNm, chM)) continue;
-                if (chM.count != 2u || chM.v[0].inst != chSeed.v[0].inst || chM.v[1].inst != chSeed.v[1].inst) continue;
-                CvMneeResult r2 = cvMneeSolveChain(chM, x0, xL, isDistant, dOrig, spectralW);
-                if (r2.valid) {
-                    res = r2;
-                    return res.weight;
-                }
-            }
-        }
-    }
-    return res.weight;
+// Where the seeds of MNEE's second and third tries go. Wave 8 (ATELIER #5): a curved two-interface lens (a glass ball, a
+// magnifier) images the light INVERTED. Behind its focus the real path crosses the lens on the far side of its axis, so
+// Newton from the straight seed has to cross the caustic (where the focus Jacobian is singular) and fails: the whole lit
+// disc behind a sunlit ball lens came out as a dead black shadow with no focal spot. These aim through the paraxial entry
+// height: centre of curvature C from the straight seed's two vertices (v_i = C + R o_i, o_i the outward normals, least
+// squares), axis through C toward the light, focal length f = n R / (2 (n - 1)) from C (ball lens EFL), and a receiver at
+// axial distance D behind C and lateral offset o is reached by the ray entering at height h = -o f / (D - f).
+bool cvLensSeedDir(CvChain seed, float3 x0, float3 xL, bool isDistant, float3 dL, float reach, out float3 dir) {
+    dir = dL;
+    if (seed.count != 2u || seed.v[0].inst != seed.v[1].inst || seed.v[0].entering == 0u) return false;
+    float3 o0 = seed.v[0].g.n;              // faces x0: outward on the entry surface
+    float3 o1 = -seed.v[1].g.n;             // faces the interior on the exit surface: outward is its negation
+    float3 dO = o1 - o0;
+    float dO2 = dot(dO, dO);
+    float R = (dO2 > 1e-4) ? (dot(seed.v[1].g.pos - seed.v[0].g.pos, dO) / dO2) : -1.0;
+    if (!(R > 1e-4) || !isfinite(R)) return false;
+    float3 C = 0.5 * ((seed.v[0].g.pos - o0 * R) + (seed.v[1].g.pos - o1 * R));
+    float3 ax = isDistant ? dL : normalize(xL - C);
+    float3 rel = x0 - C;
+    float3 lat = rel - ax * dot(rel, ax);
+    float D = -dot(rel, ax);                 // receiver behind the lens: D > 0
+    float n = max(seed.v[0].etaO / max(seed.v[0].etaI, 1e-3), 1.0001);
+    float f = n * R / (2.0 * (n - 1.0));
+    float denom = D - f;
+    float s = (abs(denom) > 1e-3 * R) ? (f / denom) : (sign(denom + 1e-9) * 1e3);
+    float3 h = -lat * s;
+    float hl = length(h);
+    if (hl > 0.92 * R) h *= (0.92 * R) / hl;
+    float3 aim = C + h * reach - x0;
+    float aimLen = length(aim);
+    if (aimLen <= 1e-4) return false;
+    dir = aim / aimLen;
+    return true;
 }
 
 // ===================================================================================== A2. specular manifold sampling
@@ -971,87 +887,6 @@ float3 cvSmsConeDir(float3 x, float4 sph, float2 u) {
     return normalize(t * (cos(phi) * sinT) + b * (sin(phi) * sinT) + ax * cosT);
 }
 
-// Traces the seed path x0 -> dir through caustic glass, refracting at every interface (nested IOR stack as in A), and
-// with allowMirror reflecting off smooth mirrors, and builds its chain. False: no specular vertex, total internal
-// reflection (a reflection off glass: not this chain kind), more than CV_MAX_CHAIN vertices, or the path left for
-// something else while still inside glass.
-bool cvSmsSeedTrace(float3 x0, float3 dir, float wlNm, bool allowMirror, out CvChain ch) {
-    ch = (CvChain)0;
-    ch.count = 0u;
-    CvIorStack stack = cvIorStackEmpty();
-    float3 origin = x0;
-    float3 d = dir;
-    [loop]
-    for (uint hop = 0u; hop < 2u * CV_MAX_CHAIN + 2u; ++hop) {
-        RayDesc ray;
-        ray.Origin = origin;
-        ray.Direction = d;
-        ray.TMin = 1e-4;
-        ray.TMax = 1e20;
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> q;
-        q.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, ray);
-        float2 cvUhq = float2(0.0, 0.5);
-        // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
-        while (q.Proceed()) {
-            CV_PROCEDURAL(q, ray.TMax, cvUhq)
-        }
-        if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) break;
-        uint instIdx = q.CommittedInstanceID();
-        uint primIdx = COMMITTED_PRIM(q);
-        if (allowMirror && cvIsSmsMirrorInst(instIdx)) {
-            if (ch.count >= CV_MAX_CHAIN) return false;
-            float3 mp = origin + d * q.CommittedRayT();
-            CvChainVertex mv;
-            mv.g = mneeReconstructVertex(instIdx, primIdx, q.CommittedTriangleBarycentrics(), mp, -d);
-            mv.inst = instIdx;
-            mv.kind = CV_VTX_REFLECT;
-            mv.etaI = cvIorTop(stack);
-            mv.etaO = mv.etaI;
-            mv.matIdx = gInstances[instIdx].materialIndex;
-            mv.entering = 0u;
-            ch.v[ch.count] = mv;
-            ch.count += 1u;
-            d = normalize(reflect(d, mv.g.n));
-            origin = mp + d * 1e-5;
-            continue;
-        }
-        if (!cvIsCausticGlassInst(instIdx)) break;
-        GpuInstance inst = gInstances[instIdx];
-        GpuMaterial mat = gMaterials[inst.materialIndex];
-        float t = q.CommittedRayT();
-        float3 hp = origin + d * t;
-        bool entering = dot(cvGeomNormal(instIdx, primIdx), d) < 0.0;
-        float matIor = cvMaterialIor(mat, wlNm);
-        float etaI, etaO;
-        if (entering) {
-            etaI = cvIorTop(stack);
-            if (!cvIorPush(stack, instIdx, matIor)) return false;
-            etaO = matIor;
-        } else {
-            cvIorPop(stack, instIdx, matIor, etaI);
-            etaO = cvIorTop(stack);
-        }
-        if (abs(etaI - etaO) > 1e-4) {
-            if (ch.count >= CV_MAX_CHAIN) return false;
-            CvChainVertex cv;
-            cv.g = mneeReconstructVertex(instIdx, primIdx, q.CommittedTriangleBarycentrics(), hp, -d);
-            cv.inst = instIdx;
-            cv.kind = CV_VTX_REFRACT;
-            cv.etaI = etaI;
-            cv.etaO = etaO;
-            cv.matIdx = inst.materialIndex;
-            cv.entering = entering ? 1u : 0u;
-            ch.v[ch.count] = cv;
-            ch.count += 1u;
-            float3 wr = refract(d, cv.g.n, etaI / etaO);
-            if (dot(wr, wr) < 1e-4) return false;
-            d = normalize(wr);
-        }
-        origin = hp + d * 1e-5;
-    }
-    return ch.count > 0u && stack.count == 0u;
-}
-
 // The solid angle (over 2 pi) sphere s subtends from x: 1 - cos of its cone's half angle, 2 from inside it.
 float cvSmsConeWeight(float3 x, float4 sph) {
     float dist = length(sph.xyz - x);
@@ -1074,17 +909,6 @@ uint cvSmsPickCaster(float3 x0, uint nc, float sum, float u) {
     return nc - 1u;
 }
 
-// One SMS seed (steps 1-2): a caster (one of the first nc spheres, cvSmsPickCaster), a cone direction, the traced
-// chain, Newton onto the light sample's manifold.
-bool cvSmsTrial(float3 x0, float3 xL, bool isDistant, float3 dL, float wlNm, uint nc, float coneSum, bool allowMirror,
-                inout uint rng, out CvChain ch) {
-    uint j = cvSmsPickCaster(x0, nc, coneSum, rand01(rng));
-    float2 u = float2(rand01(rng), rand01(rng));
-    float3 dir = cvSmsConeDir(x0, gCvParams.smsCasters[j], u);
-    if (!cvSmsSeedTrace(x0, dir, wlNm, allowMirror, ch)) return false;
-    return cvChainConverge(ch, x0, xL, isDistant, dL);
-}
-
 // Two converged chains are the same solution: the same interfaces of the same instances at the same places (within
 // a hair of the Newton tolerance, relative to the receiver's distance).
 bool cvSmsSameSolution(CvChain a, CvChain b, float3 x0) {
@@ -1097,65 +921,84 @@ bool cvSmsSameSolution(CvChain a, CvChain b, float3 x0) {
     return true;
 }
 
-// The SMS estimate for one light sample (the same arguments and return meaning as evalMneeCausticChain: the factor
-// on the light sample's radiance), covering every receiver -> caustic glass (<= CV_MAX_CHAIN interfaces) -> light
-// path, through the straight line or not, and with allowMirror (a point-like light) the chains with smooth mirror
-// reflections too. res: the solution's segments for the shadow stage's fog.
-float3 evalSmsCaustic(float3 x0, float3 dL, float tMax, float glassRng, bool allowMirror, out CvMneeResult res) {
+// The chains between x0 and one light sample (dL its direction, tMax its distance): the factor on its radiance, 0 = none.
+//   sms: SMS's estimate (A2), covering every receiver -> caustic glass (<= CV_MAX_CHAIN interfaces) -> light path, through
+//     the straight line or not, and with allowMirror (a point-like light) the chains with smooth mirror reflections too;
+//   else MNEE's (A): the chain on the straight line, or that of a lens that turns the light over (cvLensSeedDir).
+// res: the solution's segments for the shadow stage's fog.
+// Both are one loop of "seed, solve, weigh": each part (its rays, and in the kernels that run materials for a shadow ray
+// their whole program) is laid into the kernel once.
+float3 evalSpecularChains(float3 x0, float3 dL, float tMax, float glassRng, bool sms, bool allowMirror, out CvMneeResult res) {
     res = cvMneeResultNone();
-    uint total = min(gCvParams.sms.x, CV_SMS_MAX_CASTERS);
-    uint mirrors = min((gCvParams.sms.w >> 8u) & 0xFFu, total);
-    // without mirrors the seeds aim at the glass spheres only (the mirror ones follow them)
-    uint nc = allowMirror ? total : (total - mirrors);
-    if (nc == 0u) return float3(0.0);
-    float coneSum = 0.0;
-    for (uint j = 0u; j < nc; ++j) coneSum += cvSmsConeWeight(x0, gCvParams.smsCasters[j]);
     bool isDistant = (tMax > 1e10);
     float3 xL = isDistant ? (x0 + dL * 1e6) : (x0 + dL * tMax);
-    uint rng = pcgHash(asuint(glassRng) ^ 0x5BD1E995u);
     // one hero wavelength for the sample (dispersive glass refracts by it; every seed and trial uses the same one)
     float wlNm = -1.0;
-    float3 spectralW = float3(1.0);
-    if ((gCvParams.sms.w & CV_SMS_DISPERSIVE) != 0u) {
-        wlNm = 425.0 + rand01(rng) * 235.0;
-        spectralW = mneeSpectralWeight(wlNm);
+    uint rng = pcgHash(asuint(glassRng) ^ 0x5BD1E995u);
+    uint nc = 0u;
+    float coneSum = 0.0;
+    if (sms) {
+        uint total = min(gCvParams.sms.x, CV_SMS_MAX_CASTERS);
+        uint mirrors = min((gCvParams.sms.w >> 8u) & 0xFFu, total);
+        // without mirrors the seeds aim at the glass spheres only (the mirror ones follow them)
+        nc = allowMirror ? total : (total - mirrors);
+        if (nc == 0u) return float3(0.0);
+        for (uint j = 0u; j < nc; ++j) coneSum += cvSmsConeWeight(x0, gCvParams.smsCasters[j]);
+        if ((gCvParams.sms.w & CV_SMS_DISPERSIVE) != 0u) wlNm = 425.0 + rand01(rng) * 235.0;
     }
-    CvChain sol;
-    if (!cvSmsTrial(x0, xL, isDistant, dL, wlNm, nc, coneSum, allowMirror, rng, sol)) return float3(0.0);
-    // the spectral weight only where the chain disperses (elsewhere the integrand is flat over the wavelength)
-    bool disperses = false;
-    for (uint i = 0u; i < sol.count; ++i) {
-        if (cvMaterialDisperses(gMaterials[sol.v[i].matIdx])) disperses = true;
-    }
-    res = cvChainWeigh(sol, x0, xL, isDistant, dL, disperses ? spectralW : float3(1.0), false);
-    if (!res.valid) {
-        res = cvMneeResultNone();
-        return float3(0.0);
-    }
-    // K = fresh seeds until this solution comes back (the one that does counts): E[K] = 1 / p_k
-    uint K = 1u;
+    CvChain kept = (CvChain)0;    // SMS: the solution (the first seed's); MNEE: the straight seed
+    uint n = 0u;
+    uint most = sms ? CV_SMS_MAX_TRIALS : 3u;
     [loop]
-    while (K < CV_SMS_MAX_TRIALS) {
-        CvChain c2;
-        if (cvSmsTrial(x0, xL, isDistant, dL, wlNm, nc, coneSum, allowMirror, rng, c2) && cvSmsSameSolution(sol, c2, x0)) break;
-        K += 1u;
+    for (; n < most; ++n) {
+        // the seed
+        float3 dir = dL;
+        float reach = sms ? 1e20 : tMax;
+        if (sms) {
+            uint j = cvSmsPickCaster(x0, nc, coneSum, rand01(rng));
+            float2 u = float2(rand01(rng), rand01(rng));
+            dir = cvSmsConeDir(x0, gCvParams.smsCasters[j], u);
+        } else if (n > 0u) {
+            if (!cvLensSeedDir(kept, x0, xL, isDistant, dL, n == 1u ? 1.0 : 0.6, dir)) return float3(0.0);
+            reach = isDistant ? 1e20 : max(length(xL - x0) - 1e-3, 1e-4);
+        }
+        CvChain ch;
+        bool ok = cvSeedWalk(x0, dir, reach, sms, sms && allowMirror, glassRng, wlNm, ch);
+        if (!sms) {
+            if (n == 0u) {
+                if (!ok) return float3(0.0);
+                kept = ch;
+            } else {
+                ok = ok && ch.count == 2u && ch.v[0].inst == kept.v[0].inst && ch.v[1].inst == kept.v[1].inst;
+            }
+        }
+        // solved onto the light
+        ok = ok && cvChainConverge(ch, x0, xL, isDistant, dL);
+        if (sms && n > 0u) {
+            // a fresh seed, until the solution comes back (the one that does counts): n of them, E[n] = 1 / p_k
+            if (ok && cvSmsSameSolution(kept, ch, x0)) break;
+            continue;
+        }
+        // and weighed. The spectral weight only where the chain disperses (elsewhere the integrand is flat over the wavelength)
+        if (ok) {
+            bool disperses = !sms;
+            for (uint i = 0u; i < ch.count; ++i) disperses = disperses || cvMaterialDisperses(gMaterials[ch.v[i].matIdx]);
+            float3 spectralW = (disperses && wlNm > 0.0) ? mneeSpectralWeight(wlNm) : float3(1.0);
+            res = cvChainWeigh(ch, x0, xL, isDistant, dL, spectralW, !sms);
+        }
+        if (!sms) {
+            if (res.valid) return res.weight;
+            continue;
+        }
+        if (!res.valid) return float3(0.0);
+        kept = ch;
     }
-    float3 w = res.weight * float(K);
+    if (!sms) return float3(0.0);
+    float3 w = res.weight * float(n);
     w = select(isfinite(w) & (w > 0.0), w, float3(0.0));
     res.weight = w;
     res.valid = any(w > 0.0);
     return w;
-}
-
-// Power heuristic (beta = 2) between MNEE and a BSDF-sampled path through the same chain.
-// lightPdf: the light sample's solid-angle pdf for the straight ray; bsdfPdf: receiver BSDF pdf at res.dirToFirst.
-float cvMneeMisWeight(CvMneeResult res, bool lightIsDelta, float lightPdf, float bsdfPdf) {
-    if (lightIsDelta || !res.valid) return 1.0;
-    float pM = lightPdf * res.pdfSolidAngle;
-    float pB = bsdfPdf * res.fresnelSelectPdf;
-    float a = pM * pM;
-    float b = pB * pB;
-    return (a + b > 0.0) ? (a / (a + b)) : 1.0;
 }
 
 // ===================================================================================== B. caustic photon map
@@ -1395,7 +1238,7 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
     // LUNA-NEXT rank 8 (CV_FLAG_SMS): a reflection off glass, or a specular vertex SMS does not walk (glass that is
     // not caustic glass, a mirror that casts no shadow): such chains stay the photon map's
     bool offSms = false;
-    // (CV_FLAG_MNEE_PARTITION) the chain met smooth glass MNEE's walk (cvMneeSeedStraight) does not take: glass that
+    // (CV_FLAG_MNEE_PARTITION) the chain met smooth glass MNEE's walk (cvSeedWalk) does not take: glass that
     // is not caustic glass (below 0.95 transmission, or on an instance that casts no shadow). Shadow rays pass such
     // glass straight, so MNEE never sums these chains and the photon map keeps them (0.85..0.95 glass's caustics)
     bool offMnee = false;
@@ -1403,7 +1246,7 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
     [loop]
     for (uint depth = 0u; depth < maxDepth; ++depth) {
         HitSurface hit;
-        if (!traceClosest(origin, dir, 1e-4, 1e20, hit)) return;
+        if (!traceClosest(origin, dir, 1e-4, 1e20, hit, RAY_LIGHT)) return;
         float segLen = length(hit.pos - origin);
         uint medMat = cvIorTopMat(stack);
         if (medMat != CV_EMPTY) {
@@ -1425,8 +1268,8 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
         float cosI = saturate(dot(-dir, n));
 
         if (!hit.isHair && cvIsSmoothDielectric(mat)) {
-            // Tested on every smooth-glass hit, index-matched or not: both walkers (cvMneeSeedStraight,
-            // cvSmsSeedTrace) stop at any glass that is not caustic glass, even where the IORs match.
+            // Tested on every smooth-glass hit, index-matched or not: both walks (cvSeedWalk)
+            // stop at any glass that is not caustic glass, even where the IORs match.
             if (!cvIsCausticGlassInst(hit.instanceIdx)) {
                 offSms = true;
                 offMnee = true;
@@ -1466,13 +1309,13 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
                     // that light (shadowCandidateTransmit's two-face Fresnel transmittance), so a photon that only
                     // went straight through panes is direct light (NEE's job) and is not deposited. Counting it
                     // here as well stored the whole sunlit floor behind a window a second time (2.67 x the sun).
-                    power *= glassSurfaceTint(mat);
+                    power *= glassSurfaceTint(gInstances[hit.instanceIdx], mat);
                     hadThin = true;
                     origin = offsetRay(hit.pos, -hit.geomNormal);
                     continue;
                 }
                 dir = normalize(wr);
-                if (hit.frontFace && !any(glassSigmaA(mat) > 0.0)) power *= glassSurfaceTint(mat);
+                if (hit.frontFace && !any(glassSigmaA(mat) > 0.0)) power *= glassSurfaceTint(gInstances[hit.instanceIdx], mat);
                 stack = after;
                 origin = offsetRay(hit.pos, -hit.geomNormal);
             }
@@ -1481,7 +1324,7 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
         }
         if (!hit.isHair && cvIsSmoothMirror(mat)) {
             if (!cvIsSmsMirrorInst(hit.instanceIdx)) offSms = true;
-            power *= cvMirrorReflectance(mat, cosI);
+            power *= cvMirrorReflectance(hit.instanceIdx, mat, cosI);
             dir = normalize(reflect(dir, n));
             origin = offsetRay(hit.pos, hit.geomNormal);
             specCount += 1u;
@@ -1571,167 +1414,5 @@ float3 evalCausticPhotonIrradiance(float3 pos, float3 n) {
 float3 evalCausticPhotonGather(float3 pos, float3 n, float3 diffuseAlbedo) {
     return diffuseAlbedo * INV_PI * evalCausticPhotonIrradiance(pos, n);
 }
-
-#if CV_ENABLE_GATHER_PASS
-void cvWriteOut(uint2 px, float3 c) {
-    c = select(isfinite(c), max(c, float3(0.0)), float3(0.0));
-    if ((gCvParams.control.x & CV_FLAG_ACCUMULATE) != 0u) {
-        float4 prev = gCvOut[px];
-        gCvOut[px] = float4(prev.rgb + c, 1.0);
-    } else {
-        gCvOut[px] = float4(c, 1.0);
-    }
-}
-
-bool cvReadGbuf(uint2 px, out float3 pos, out float3 n, out float3 diffAlbedo) {
-    float4 gp = gCvGbufPos[px];
-    float4 gn = gCvGbufNormal[px];
-    float4 ga = gCvGbufAlbedo[px];
-    pos = gp.xyz;
-    n = gn.xyz;
-    diffAlbedo = ga.rgb * (1.0 - saturate(ga.a));
-    if (asuint(gp.w) == 0xFFFFFFFFu || dot(n, n) < 0.25) return false;
-    n = normalize(n);
-    return true;
-}
-
-// Optional per-pixel photon gather on the G-buffer surface.
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void csCausticPhotonGatherPass(uint3 tid: SV_DispatchThreadID) {
-    uint2 px = tid.xy;
-    if (px.x >= gCam.frameParams.x || px.y >= gCam.frameParams.y) return;
-    float3 pos, n, alb;
-    if (!cvReadGbuf(px, pos, n, alb)) {
-        cvWriteOut(px, float3(0.0));
-        return;
-    }
-    cvWriteOut(px, evalCausticPhotonGather(pos, n, alb));
-}
-#endif // CV_ENABLE_GATHER_PASS
-
-// Light point sample for the MNEE pass: radiance, solid-angle pdf at P (for the straight ray), distance.
-bool cvSampleLightPoint(GpuLight l, float3 P, float2 u, out float3 dir, out float dist, out float3 Le, out float pdf,
-                        out bool isDistant, out bool isDelta) {
-    dir = float3(0.0, 0.0, 1.0);
-    dist = 0.0;
-    Le = float3(0.0);
-    pdf = 0.0;
-    isDistant = false;
-    isDelta = false;
-    uint ltype = asuint(l.posType.w);
-    float3 Lcol = l.colorArea.rgb;
-    float intensity = l.dirIntensity.w;
-    bool normalizeArea = (uint(l.extra.z + 0.5) & 1u) != 0u;
-    if (ltype == LIGHT_DISTANT) {
-        float3 toSun = normalize(-l.dirIntensity.xyz);
-        float halfAngle = max(l.extra.w * 0.5, 0.0);
-        isDistant = true;
-        dist = 1e20;
-        if (halfAngle > 1e-4) {
-            float cosMax = cos(halfAngle);
-            float omega = TWO_PI * (1.0 - cosMax);
-            dir = cvUniformCone(toSun, cosMax, u);
-            Le = Lcol * (intensity / max(omega, 1e-8));
-            pdf = 1.0 / max(omega, 1e-8);
-        } else {
-            dir = toSun;
-            Le = Lcol * intensity;
-            pdf = 1.0;
-            isDelta = true;
-        }
-        return true;
-    }
-    if (ltype == LIGHT_RECT || ltype == LIGHT_DISK) {
-        float3 ex = l.tangentWidth.xyz;
-        float3 ey = l.bitangentHeight.xyz;
-        float area;
-        float3 sp;
-        if (ltype == LIGHT_RECT) {
-            float W = l.tangentWidth.w, H = l.bitangentHeight.w;
-            area = max(W * H, 1e-8);
-            sp = l.posType.xyz + ex * ((u.x - 0.5) * W) + ey * ((u.y - 0.5) * H);
-        } else {
-            float R = max(l.tangentWidth.w, 1e-4);
-            area = PI * R * R;
-            float2 d = cvConcentricDisk(u) * R;
-            sp = l.posType.xyz + ex * d.x + ey * d.y;
-        }
-        float3 toL = sp - P;
-        float d2 = dot(toL, toL);
-        dist = sqrt(max(d2, 1e-8));
-        dir = toL / dist;
-        float cosL = dot(normalize(l.dirIntensity.xyz), -dir);
-        if (cosL <= 1e-5) return false;
-        Le = Lcol * (normalizeArea ? (intensity / area) : intensity);
-        pdf = d2 / max(area * cosL, 1e-8);
-        return true;
-    }
-    if (ltype == LIGHT_SPHERE || ltype == LIGHT_SPOT) {
-        float R = max(l.tangentWidth.w, 1e-4);
-        float3 toC = l.posType.xyz - P;
-        float dC2 = dot(toC, toC);
-        float dC = sqrt(max(dC2, 1e-8));
-        if (dC <= R * 1.01) return false;
-        float sinMax2 = min((R * R) / dC2, 0.999999);
-        float cosMax = sqrt(max(0.0, 1.0 - sinMax2));
-        float omc = sinMax2 / max(1.0 + cosMax, 1e-6);
-        dir = cvUniformCone(toC / dC, 1.0 - omc, u);
-        float bDot = dot(toC, dir);
-        float disc = max(0.0, bDot * bDot - dC2 + R * R);
-        dist = max(bDot - sqrt(disc), 1e-4);
-        float rad = normalizeArea ? (intensity / max(4.0 * PI * R * R, 1e-8)) : intensity;
-        float spot = 1.0;
-        if (ltype == LIGHT_SPOT) {
-            float3 lDir = normalize(l.dirIntensity.xyz);
-            float cosA = dot(lDir, -dir);
-            float cosOuter = l.bitangentHeight.w;
-            if (cosA <= cosOuter) return false;
-            spot = smoothstep(cosOuter, max(l.extra.x, cosOuter + 1e-4), cosA);
-        }
-        Le = Lcol * (rad * spot);
-        pdf = 1.0 / max(TWO_PI * omc, 1e-8);
-        return true;
-    }
-    return false;
-}
-
-#if CV_ENABLE_GATHER_PASS
-// Optional per-pixel chain-MNEE pass on the G-buffer surface: one light sample per pixel; only light samples whose
-// straight shadow ray is blocked by smooth glass (traceVisibilityEx == 2u) contribute, so this adds exactly the
-// refractive caustic and never the direct light. Use it OR the in-path evalMneeCaustic(Chain) call, not both.
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void csCausticMneeGatherPass(uint3 tid: SV_DispatchThreadID) {
-    uint2 px = tid.xy;
-    if (px.x >= gCam.frameParams.x || px.y >= gCam.frameParams.y) return;
-    float3 pos, n, alb;
-    uint numLights = gCam.sceneParams.x;
-    if (!cvReadGbuf(px, pos, n, alb) || numLights == 0u) {
-        cvWriteOut(px, float3(0.0));
-        return;
-    }
-    uint rng = initRng(px, gCvParams.control.y, 0xCA05u);
-    uint li = min(uint(rand01(rng) * float(numLights)), numLights - 1u);
-    float3 dir, Le;
-    float dist, pdf;
-    bool isDistant, isDelta;
-    float3 c = float3(0.0);
-    if (cvSampleLightPoint(gLights[li], pos, rand02(rng), dir, dist, Le, pdf, isDistant, isDelta) && dot(dir, n) > 0.0) {
-        float3 x0 = offsetRay(pos, n);
-        float tMax = isDistant ? 1e20 : max(dist - 1e-3, 1e-4);
-        if (traceVisibilityEx(x0, dir, 1e-4, tMax, -1.0) == 2u) {
-            CvMneeResult res;
-            float3 w = evalMneeCausticChain(x0, dir, tMax, rand01(rng), res);
-            if (res.valid) {
-                float cosR = saturate(dot(res.dirToFirst, n));
-                float misW = cvMneeMisWeight(res, isDelta, pdf, cosR * INV_PI);
-                c = alb * INV_PI * Le * w * (cosR * misW * float(numLights) / max(pdf, 1e-8));
-            }
-        }
-    }
-    cvWriteOut(px, c);
-}
-#endif // CV_ENABLE_GATHER_PASS
 
 #endif  // LUNA_CAUSTICS_VCM_SLANG

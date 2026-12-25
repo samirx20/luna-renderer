@@ -8,6 +8,8 @@
 #pragma once
 
 #include "curve_segments.h"
+#include "face_cut.h"
+#include "rostrum_rt_ffi.h"
 #include "sync_times.h"
 
 #include <algorithm>
@@ -16,7 +18,9 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -125,11 +129,14 @@ inline std::vector<GfVec3f> ComputeSmoothNormals(GfVec3f const *pts, size_t np, 
     std::vector<GfVec3f> smooth(np, GfVec3f(0));
     int const *const counts = faceCounts.cdata(), *const idx = faceIndices.cdata();
     size_t const idxCount = faceIndices.size();
+    FaceCutter cutter;
     for (size_t f = 0, k = 0; f < faceCounts.size(); k += size_t(std::max(counts[f], 0)), ++f) {
-        if (k + size_t(std::max(counts[f], 0)) > idxCount) break;
-        for (int j = 1; j + 1 < counts[f]; ++j) {
-            int a = idx[k], b = idx[k + j], c = idx[k + j + 1];
-            if (a < 0 || b < 0 || c < 0 || size_t(a) >= np || size_t(b) >= np || size_t(c) >= np) continue;
+        size_t const own = size_t(std::max(counts[f], 0));
+        if (k + own > idxCount) break;
+        if (std::any_of(idx + k, idx + k + own, [&](int i) { return i < 0 || size_t(i) >= np; })) continue;
+        std::vector<int> const &cut = cutter.Cut(pts, idx + k, int(own));
+        for (size_t j = 0; j < cut.size(); j += 3) {
+            int const a = idx[k + size_t(cut[j])], b = idx[k + size_t(cut[j + 1])], c = idx[k + size_t(cut[j + 2])];
             GfVec3f n = GfCross(pts[b] - pts[a], pts[c] - pts[a]) * (flip ? -1.f : 1.f);
             smooth[a] += n;
             smooth[b] += n;
@@ -221,15 +228,17 @@ inline void WeldMesh(MeshSource const &s, MeshMade &m)
     for (size_t f = 0; f < faces; ++f) if (counts[f] >= 3) estTris += size_t(counts[f] - 2);
     corners.at.reserve(estTris * 3);
     d.faceOfTri.reserve(estTris);
+    FaceCutter cutter;
     for (size_t f = 0, k = 0; f < faces; k += size_t(std::max(counts[f], 0)), ++f) {
         if (k + size_t(std::max(counts[f], 0)) > idxCount) break;
         if (!hole.empty() && hole[f]) continue;
-        for (int j = 1; j + 1 < counts[f]; ++j) {
-            uint32_t tri[3] = {uint32_t(k), uint32_t(k + j), uint32_t(k + j + 1)};
+        // A face with a bad index isn't drawn, and takes no row in faceOfTri, so that stays in step with the triangles Luna
+        // draws and reports (picks, elementId).
+        if (std::any_of(idx + k, idx + k + std::max(counts[f], 0), [&](int i) { return i < 0 || size_t(i) >= pointCount; })) continue;
+        std::vector<int> const &tris = cutter.Cut(P, idx + k, counts[f]);
+        for (size_t t = 0; t + 2 < tris.size(); t += 3) {
+            uint32_t tri[3] = {uint32_t(k + tris[t]), uint32_t(k + tris[t + 1]), uint32_t(k + tris[t + 2])};
             if (s.flip) std::swap(tri[1], tri[2]);
-            if (std::any_of(tri, tri + 3, [&](uint32_t c) { return idx[c] < 0 || size_t(idx[c]) >= pointCount; })) continue;
-            // the triangle is kept: its face, for picks (elementId). A triangle dropped above (a bad index)
-            // takes no row, so the table stays in step with the triangles Luna draws and reports.
             d.faceOfTri.push_back(uint32_t(f));
             corners.at.insert(corners.at.end(), tri, tri + 3);
         }
@@ -322,6 +331,8 @@ inline RtMeshData::CustomPrimvar LayMeshPrimvar(NamedPrimvar const &p, MeshMade 
 
 // --- A coat, or any other curves ---
 
+inline constexpr char kRootUvPrimvar[] = "rostrumRootUV";
+
 struct CurveSource {
     HdBasisCurvesTopology topo;
     VtVec3fArray points;
@@ -347,6 +358,21 @@ struct CurveSource {
         if (!color.value.IsEmpty()) constColor = ConstantOf(displayColor.value, constColor);
     }
 
+    // The UV each strand's root stands on: a groom's own (core stage_items.cpp write_strands), else a file's `st`, one a
+    // curve, as hair is written by other programs. First of `custom`, where common.slang strandRootUv looks for it.
+    void RootUvs(Primvar const &st)
+    {
+        auto const uniform = [](Primvar const &p) {
+            return p.interp == HdInterpolationUniform && p.value.IsHolding<VtVec2fArray>() && !p.value.UncheckedGet<VtVec2fArray>().empty();
+        };
+        auto const own = std::find_if(custom.begin(), custom.end(), [&](NamedPrimvar const &p) { return p.name == kRootUvPrimvar; });
+        if (own != custom.end() && uniform(own->pv)) {
+            std::rotate(custom.begin(), own, own + 1);
+        } else if (own == custom.end() && uniform(st)) {
+            custom.insert(custom.begin(), NamedPrimvar{kRootUvPrimvar, st});
+        }
+    }
+
     size_t Size() const { return points.size(); }
 
     char const *Differs(CurveSource const &o) const
@@ -363,50 +389,106 @@ struct CurveSource {
     }
 };
 
+// Whether `custom` holds a value that goes along the strands (LayStrandPrimvar), which is laid by what each segment was cut from.
+inline bool AlongStrands(std::vector<NamedPrimvar> const &custom, bool groomColor)
+{
+    return std::any_of(custom.begin(), custom.end(), [&](NamedPrimvar const &p) {
+        return p.pv.interp != HdInterpolationConstant && !(groomColor && p.name == "rostrumColor");
+    });
+}
+
 struct CurvesMade {
-    std::shared_ptr<RtCurveSegments> segments;
-    CurveSources sources;
+    std::shared_ptr<void const> packed;  // the strands as the engine keeps them (rt_pack_curves); none: no segments, or not made
+    CurveSources sources;                // each segment's, where a primvar goes along them (AlongStrands)
+    std::vector<uint32_t> missed;        // the curves that have no segment, in no order
     size_t strands = 0;
     RtStrands facts;
-    std::shared_ptr<void const> packed;  // the engine's own rows of them (rt_pack_curves), or none
     std::vector<Laid> laid;
 };
 
-// All of `m` but `packed` and `laid`.
-inline void CutCurves(CurveSource const &s, CurvesMade &m)
+// All of `m` but `laid`, with the engine's own `pack` and `drop` (rt_pack_curves, rt_drop_curves).
+inline void CutCurves(CurveSource const &s, decltype(&rt_pack_curves) pack, decltype(&rt_drop_curves) drop, CurvesMade &m)
 {
-    VtIntArray const &counts = s.topo.GetCurveVertexCounts();
-    bool const coloured = !s.color.value.IsEmpty();
-    // varying values per curve (one per span boundary) are wanted per control point, so a varying
-    // colour is read at the nearest span boundary (segments + 1 values on a nonperiodic curve)
-    auto colourAt = [&](size_t curve, size_t first, int n, int j, size_t varyingFirst, int nVarying) {
-        GfVec3f col = s.constColor;
-        if (s.color.value.IsHolding<GfVec3f>()) return s.color.value.UncheckedGet<GfVec3f>();
-        if (s.color.interp == HdInterpolationVarying && nVarying > 0 && n > 1) {
-            int const k = std::clamp(int(std::lround(float(j) * float(nVarying - 1) / float(n - 1))), 0, nVarying - 1);
-            Fetch(s.color, int(curve), int(varyingFirst + size_t(k)), 0, &col);
-        } else {
-            Fetch(s.color, int(curve), int(first + size_t(j)), int(first + size_t(j)), &col);
+    struct Cut {
+        CurveSource const &s;
+        VtIntArray const &counts;
+        CurveShape shape;
+        std::vector<CurveStart> starts;
+        std::vector<CurveChunkFacts> facts;
+        std::vector<CurveSources> sources;  // (empty: not asked for)
+        std::vector<uint32_t> missed;
+        std::mutex lock;
+        std::atomic<bool> failed{false};
+
+        // varying values per curve (one per span boundary) are wanted per control point, so a varying
+        // colour is read at the nearest span boundary (segments + 1 values on a nonperiodic curve)
+        uint32_t Colour(size_t curve, size_t first, int n, int j, size_t varyingFirst, int nVarying) const
+        {
+            if (s.color.value.IsEmpty()) return 0xFFFFFFFFu;
+            GfVec3f col = s.constColor;
+            if (s.color.value.IsHolding<GfVec3f>()) {
+                col = s.color.value.UncheckedGet<GfVec3f>();
+            } else if (s.color.interp == HdInterpolationVarying && nVarying > 0 && n > 1) {
+                int const k = std::clamp(int(std::lround(float(j) * float(nVarying - 1) / float(n - 1))), 0, nVarying - 1);
+                Fetch(s.color, int(curve), int(varyingFirst + size_t(k)), 0, &col);
+            } else {
+                Fetch(s.color, int(curve), int(first + size_t(j)), int(first + size_t(j)), &col);
+            }
+            float const rgba[4] = {col[0], col[1], col[2], 1.0f};
+            return RtPackVertexColor(rgba);
         }
-        return col;
+        uint32_t Chunk(size_t chunk, void const **segments)
+        {
+            static thread_local CurveRoom room;
+            std::vector<uint32_t> none;
+            CutCurveChunk(shape, counts, starts, chunk, s.points, s.widths, s.ribbon,
+                          [this](size_t c, size_t first, int n, int j, size_t varying, int nVarying) {
+                              return Colour(c, first, n, j, varying, nVarying);
+                          },
+                          room, sources.empty() ? nullptr : &sources[chunk], none);
+            facts[chunk] = CurveChunkFacts(room.segments);
+            if (!none.empty()) {
+                std::lock_guard<std::mutex> g(lock);
+                missed.insert(missed.end(), none.begin(), none.end());
+            }
+            *segments = room.segments.data();
+            return uint32_t(room.segments.size());
+        }
     };
-    std::vector<GfVec3f> pointColours;
-    if (coloured) {
-        pointColours.assign(s.points.size(), s.constColor);
-        CurveShape const shape(s.topo);
-        std::vector<CurveStart> const starts = CurveStarts(shape, counts, s.points.size());
-        InParts(starts.size() - 1, 1, [&](size_t from, size_t to) {
-            for (size_t chunk = from; chunk < to; ++chunk)
-                EachCurve(shape, counts, starts, chunk, [&](size_t c, int n, CurvePlan const &plan, size_t point, size_t varying) {
-                    for (int j = 0; j < n && point + size_t(j) < s.points.size(); ++j)
-                        pointColours[point + size_t(j)] = colourAt(c, point, n, j, varying, plan.varying);
-                });
-        });
+    m = CurvesMade();
+    VtIntArray const &counts = s.topo.GetCurveVertexCounts();
+    CurveShape const shape(s.topo);
+    Cut cut{s, counts, shape, CurveStarts(shape, counts, s.points.size())};
+    size_t const chunks = cut.starts.size() - 1;
+    cut.facts.resize(chunks);
+    if (AlongStrands(s.custom, s.groomColor)) cut.sources.resize(chunks);
+    void *const rows = pack(&cut, uint32_t(chunks), [](void *from, uint32_t chunk, void const **segments) -> uint32_t {
+        Cut &of = *static_cast<Cut *>(from);
+        try {
+            return of.failed ? 0u : of.Chunk(chunk, segments);
+        } catch (...) {  // (no memory; the engine's threads can't carry it)
+            of.failed = true;
+            return 0u;
+        }
+    });
+    if (rows) m.packed = std::shared_ptr<void const>(rows, [drop](void const *p) { drop(const_cast<void *>(p)); });
+    if (cut.failed) throw std::bad_alloc();
+    m.facts = StrandsOf(cut.facts);
+    if (!rows) m.facts = RtStrands();
+    m.missed = std::move(cut.missed);
+    size_t all = 0;
+    for (CurveSources const &of : cut.sources) all += of.size();
+    m.sources.reserve(all);
+    for (size_t chunk = 0; chunk < chunks; ++chunk) {
+        if (!cut.sources.empty()) {
+            for (CurveSegSrc src : cut.sources[chunk]) {
+                src.strand += uint32_t(m.strands);
+                m.sources.push_back(src);
+            }
+            CurveSources().swap(cut.sources[chunk]);
+        }
+        m.strands += cut.facts[chunk].strands;
     }
-    m.segments = std::make_shared<RtCurveSegments>();
-    ExtractCurveSegments(s.topo, s.points, s.widths, s.ribbon, coloured ? &pointColours : nullptr, *m.segments, &m.sources);
-    m.strands = m.sources.empty() ? 0 : size_t(m.segments->back().basisStrand >> 2) + 1;
-    m.facts = StrandsOf(*m.segments);
 }
 
 // A custom primvar on curves (RT_PRIMVAR_*): one value a strand, or one at each segment's start and the strand's end,
@@ -426,7 +508,7 @@ inline RtMeshData::CustomPrimvar LayStrandPrimvar(NamedPrimvar const &p, bool gr
         cp.dataF4.assign(raw.rawF4.begin(), raw.rawF4.begin() + 4);
     } else {
         cp.domain = raw.interp == HdInterpolationUniform ? RT_PRIMVAR_CURVE_UNIFORM : RT_PRIMVAR_CURVE_VERTEX;
-        cp.dataF4 = LayCurvePrimvar(*m.segments, m.sources, m.strands, raw);
+        cp.dataF4 = LayCurvePrimvar(m.sources, m.strands, raw);
     }
     return cp;
 }
@@ -471,7 +553,7 @@ public:
     {
         auto job = std::make_shared<Job>(std::move(from), std::move(make));
         std::lock_guard<std::mutex> g(_m);
-        _all.push_back(job);
+        _all[job->from.Size()].push_back(job);
         return job;
     }
 
@@ -481,7 +563,9 @@ public:
         std::vector<std::shared_ptr<Job>> all;
         {
             std::lock_guard<std::mutex> g(_m);
-            all = _all;
+            auto const same = _all.find(wanted.Size());
+            if (same == _all.end()) return nullptr;
+            all = same->second;
         }
         char const *other = nullptr;
         for (std::shared_ptr<Job> const &job : all) {
@@ -491,9 +575,11 @@ public:
             }
             {
                 std::lock_guard<std::mutex> g(_m);
-                auto const at = std::find(_all.begin(), _all.end(), job);
-                if (at == _all.end()) continue;  // (another prim of the same arrays had it)
-                _all.erase(at);
+                auto const same = _all.find(wanted.Size());
+                if (same == _all.end()) return nullptr;
+                auto const at = std::find(same->second.begin(), same->second.end(), job);
+                if (at == same->second.end()) continue;  // (another prim of the same arrays had it)
+                same->second.erase(at);
             }
             auto const from = std::chrono::steady_clock::now();
             std::unique_ptr<Made> made = job->Give();
@@ -510,15 +596,16 @@ public:
     // What nobody took goes.
     void Clear()
     {
-        std::vector<std::shared_ptr<Job>> gone;
+        std::unordered_map<size_t, std::vector<std::shared_ptr<Job>>> gone;
         std::lock_guard<std::mutex> g(_m);
         gone.swap(_all);
-        for (std::shared_ptr<Job> const &job : gone) job->unwanted = true;
+        for (auto const &[size, jobs] : gone)
+            for (std::shared_ptr<Job> const &job : jobs) job->unwanted = true;
     }
 
 private:
     std::mutex _m;
-    std::vector<std::shared_ptr<Job>> _all;
+    std::unordered_map<size_t, std::vector<std::shared_ptr<Job>>> _all;  // by their size: a scene has thousands
 };
 
 struct Pool {

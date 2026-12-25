@@ -59,6 +59,8 @@ pub enum TexFormat {
     R8,
     Rg8,
     R16f,
+    /// One 16-bit number (a height).
+    R16,
     Rgba8,
     R32f,
     Rgba16f,
@@ -78,7 +80,7 @@ impl TexFormat {
     pub fn block_bytes(self) -> u32 {
         match self {
             TexFormat::R8 => 1,
-            TexFormat::Rg8 | TexFormat::R16f => 2,
+            TexFormat::Rg8 | TexFormat::R16f | TexFormat::R16 => 2,
             TexFormat::Rgba8 | TexFormat::R32f => 4,
             TexFormat::Bc1 | TexFormat::Bc4 | TexFormat::Rgba16f => 8,
             TexFormat::Bc5 | TexFormat::Bc6h | TexFormat::Bc7 | TexFormat::Rgba32f => 16,

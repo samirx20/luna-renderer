@@ -7,6 +7,10 @@
 
 // WF_ALL_OPAQUE=1: kernels the host binds only for scenes where nothing can cut out (no alpha, no glass, no
 // shadow catchers): rays are FORCE_OPAQUE RayQuery types without a candidate loop.
+// WF_SHADOW_CUT=1: the shadow kernels that run a material's own program for what light goes through it (MAT_CUT)
+#ifndef WF_SHADOW_CUT
+#define WF_SHADOW_CUT 0
+#endif
 #ifndef WF_ALL_OPAQUE
 #define WF_ALL_OPAQUE 0
 #endif
@@ -70,6 +74,8 @@ static const uint RAY_GLOSSY       = 0x08u;
 static const uint RAY_TRANSMISSION = 0x10u;
 static const uint RAY_VOLUME       = 0x20u;
 static const uint RAY_ALL          = 0x3Fu;
+// what light, not the camera, meets: a photon, or a probe of the surface itself. (A light's card is the camera's alone.)
+static const uint RAY_LIGHT        = RAY_ALL & ~RAY_CAMERA;
 
 // GpuInstance.objectId tag bits above the 29-bit id (types.rs OBJECT_TAG_*)
 static const uint OBJ_TAG_HOLDOUT  = 0x20000000u;
@@ -97,12 +103,12 @@ struct GpuInstance {
     float4 prevModelRow2;
     float4 normalRow0; // inverse-transpose 3x3 rows (w: row0 casts-shadow, row1 instance flags, row2 below)
     float4 normalRow1;
-    float4 normalRow2; // w = asfloat((uv1BasePlus1 << 4) | (routeBits & 0xF))
+    float4 normalRow2; // w = asfloat((uv1BasePlus1 << 4) | (routeBits & 0xF)); strands: instCurveBase for uv1BasePlus1
     float4 displayColor; // fallback color when no material bound
     // Luna v3 M3 light & shadow linking (types.rs GpuInstance.link_masks): xy = lightMask (lo, hi 32 bits), zw =
     // shadowLightMask (lo, hi). A linked light (GpuLight.link.xy != 0) lights this instance only when
     // (lightMask & light.link.xy) != 0; a shadow-linked light (GpuLight.link.zw != 0) is blocked by it only when
-    // (shadowLightMask & light.link.zw) != 0. Unlinked instances carry every bit.
+    // (shadowLightMask & light.link.zw) != 0. An instance named by no linked light carries no bit.
     uint4 linkMasks;
 };
 
@@ -116,7 +122,7 @@ struct GpuMaterial {
     float4 sheenTintAniso;         // rgb = sheenTint, w = anisotropy
     float4 subsurfColorRadius;     // rgb = subsurfaceColor, w = thinFilmThickness (nm, 0=off)
     uint4 texIds0;                 // x = baseColorTex, y = roughnessTex, z = metallicTex, w = normalOrBumpTex
-    uint4 texIds1;                 // x = emissionTex, y = opacityTex, z = flags (bit0=bumpIsHeight, bit1=opacityFromGrey, bit2=isNormalMap, bit3=isHair, bits4..5=anisoRadialAxis, bit6=thinWalled, bits16..31=thinFilmIor*10000), w = procMode
+    uint4 texIds1;                 // x = emissionTex, y = opacityTex, z = flags (bit0=bumpIsHeight, bit1=opacityFromGrey, bit2=isNormalMap, bit3=isHair, bits4..5=anisoRadialAxis, bit6=thinWalled, bit7=film, bit8=the film's glow is taken away, bits9..15=how many surfaces it is mixed of (bsdf.slang), bits16..31=thinFilmIor*10000), w = procMode
     float4 procColorB;             // xyz = colorB, w = procScale
     float4 procColorC;             // xyz = colorC/mortar, w = distortion/mortarSize
     float4 procParams;             // x = dir, y = flags (1=const), z = bumpKind (1=wave, 2=noise), w = bumpScale
@@ -134,7 +140,7 @@ struct GpuMaterial {
     uint4 texIds2;                 // x = specular tint texture, y = coat normal / height texture (TEX_NONE = none),
                                    // z = flags (bit0 full_indirect_detail, bits1..2 coat normal kind: 1 tangent normal map,
                                    //     2 bump height; bit3 bump program is analytic (one dual-number pass);
-                                   //     bit4 base colour explicitly wired via tex/proc/SVM/melanin),
+                                   //     bit4 base colour explicitly wired via tex/proc/SVM/melanin; bits8..19 the glow's light group),
                                    // w = fused bump height register + 1 (0 = none; the surface program's register that
                                    //     holds the bump program's tap-0 height)
     uint4 udimTables;              // UDIM tile tables of the slots (gSvmData float4 offset + 1; 0 = a plain texture):
@@ -153,7 +159,8 @@ struct GpuVolume {
     float4 emitColorStr;           // rgb = emission color, w = emission scale
     uint4 dimsOffset;              // xyz = nx, ny, nz, w = voxel offset in u32 packed f16x2 array (NanoVDB: volIsNanovdb)
     float4 heat;                   // x = kK one unit of the light's grid is (1: it is in kK, or no temperature),
-                                   // y = kK^4 a full flame adds to the heat (0: no flame lies beside it), zw = 0
+                                   // y = kK^4 a full flame adds to the heat (0: no flame lies beside it),
+                                   // z = its receiver set (1..62; 0 = named by no linked light: lights.slang lightReachesVolume)
 };
 
 struct SvmNode {
@@ -196,20 +203,21 @@ struct CameraUniforms {
     float4 domeColorIntensity;     // rgb = dome tint, w = dome intensity
     float4 domeParams;             // x = domeRotRad, y = domeVisible (0/1), z = domeWidth, w = domeHeight
     uint4 frameParams;             // x = width, y = height, z = frameIndex, w = accumIndex
-    uint4 sceneParams;             // x = numLights, y = maxBounces (bits 0..7 total, 8..15 diffuse, 16..23 glossy, 24..31 maxVolumeBounces + 1, 0 = 4), z = flags (bit0=whiteFurnace, bit1=hasDomeTex, bit2=interactive, bit3=ortho), w = sppPerDispatch
+    uint4 sceneParams;             // x = numLights, y = bounce limits (6 bits in all, 5 each diffuse, glossy, transmission, see-through layers, 4 volume: wavefront.slang wfMaxBounces), z = flags (bit0=whiteFurnace, bit1=hasDomeTex, bit2=interactive, bit3=ortho), w = sppPerDispatch
     float4 orthoParams;            // x = ReSTIR GI ping-pong half (0/1) of gGiRes, y = scene motion (1 = an instance moved since the last frame), z = clampIndirect, w = clampDirect
     float4 lensParams;             // x = blades, y = rotationRad, z = ratio, w = filterWidth
-    float4 panoParams;             // x = panoType (-1=none, 0=equirect, 1=fisheyeEquidist, 2=fisheyeEquisolid), y = fovRad, z = lensMm, w = evGain
+    float4 panoParams;             // x = panoType (-1=none, 0=equirect, 1=fisheyeEquidist, 2=fisheyeEquisolid, 3=mirrorBall, 6=cylindrical), y = fovRad, z = lens in half sensor widths, w = evGain
     float4 fogParams0;             // rgb = world fog color, w = fog density (extinction per metre, 0=off)
     float4 fogParams1;             // x = fog height (m), y = fog anisotropy g, z = numVolumes as f32, w = pixel filter type as f32 (PIXEL_FILTER_*)
     uint4 aovSlots0;               // [0]=trans, [1]=emit, [2]=bg, [3]=vol (0xFFFFFFFF=disabled)
     uint4 aovSlots1;               // [0]=diffDirect, [1]=pos, [2]=uv, [3]=ao
     uint4 aovSlots2;               // [0]=primMatDepthSc, [1]=motion, [2]=crypto0, [3]=crypto1
-    uint4 aovSlots3;               // [0]=crypto2, [1]=lg0, [2]=lg1, [3]=lg2
-    uint4 aovFlags;                // x: bit0=castShadows, bit1=transparentBg, bit2=allOpaque, bit3=hasAnyAov; y=lg3 slot
-    uint4 aovSlots4;               // [0]=lg4, [1]=lg5, [2]=lg6, [3]=lg7
-    uint4 aovSlots5;               // [0]=lgRest, [1]=domeLg1Based (0=rest, 1..8=lg0..lg7), [2]=portal table word offset in gLightGrid (0 = none), [3]=portal count (M3)
-    float4 clipParams;             // x = camera near clip (0 = none), y = far - near (1e20 = none) (cameraClipTMax), z = projected decal count (decal_pt.slang, 0 = none), w = the render's noise seed (its bits: noiseSeed)
+    uint4 aovSlots3;               // [0]=crypto2, [1]=light of no group, [2]=the backdrop's texture (TEX_NONE = none), [3]=its strength (a float's bits) (lights.slang seenSky)
+    uint4 aovFlags;                // x: bit0=castShadows, bit1=transparentBg, bit2=allOpaque, bit3=hasAnyAov; y=unused; zw = DLSS jitter
+    uint4 aovSlots4;               // [0]=the first light group's slot, [1]=how many groups, [2]=the first material pass's slot (AOV output blocks), [3]=how many
+    uint4 aovSlots5;               // [0]=unused, [1]=the dome's light group (0=none), [2]=portal table word offset in gLightGrid (0 = none), [3]=portal count (M3)
+    float4 clipParams;             // x = camera near clip (0 = none), y = far - near (1e20 = none) (cameraClip), z = projected decal count (decals.slang, 0 = none), w = the render's noise seed (its bits: noiseSeed)
+    float4 clipPlanes[6];          // the clipping region (cameraClip): world planes, dot(xyz, P) + w >= 0 is seen
 };
 
 struct DiReservoir {
@@ -271,12 +279,12 @@ static const float HASH_RAD_SCALE = 1024.0;
 // into the diffuse / specular parts at the moment it is added, with the first real surface's BSDF diffuse fraction.
 struct WfPathState {
     float4 originRng;        // xyz = ray origin (world), w = asfloat(rng)
-    uint4  dirPdfTpFlags;    // x = oct(dir), y = asuint(lastBsdfPdf), z = packHalf2(tp.rg), w = flags (bit0=active, bit1=lastWasSpec, bit2=hitPrimary, bit3=gotFirst, bit4..8=opSteps, bit9..11=dgBounces, ...)
+    uint4  dirPdfTpFlags;    // x = oct(dir), y = asuint(lastBsdfPdf), z = packHalf2(tp.rg), w = flags (bit0=active, bit1=lastWasSpec, bit2=hitPrimary, bit3=gotFirst, bit4..8=opSteps, bit9=lastRay, bit10..11 free, ...)
     float4 diffTpB;          // xyz = diffuse radiance carried to the pixel at exit, w = tp.b
     float4 specFrac;         // xyz = specular radiance carried to the pixel at exit, w = asfloat(wfPackFrac9(b0DiffFrac) | volBounces << 27)
-    uint4  slotPx;           // x = full-frame pixel index (y * width + x), y = sampleIdx (bits 0..23) | step (bits 24..31),
-                             // z = ray cone (ray_cones.slang packRayCone: half width | half spread << 16), w = asuint(emit.r)
-    uint4  guideEmit;        // x = albedo guide packFrac10 | bit31 hasGuide, y = oct(normal guide), z = asuint(emit.g), w = asuint(emit.b)
+    uint4  slotPx;           // x = full-frame pixel index (y * width + x), y = sample, step and marks (wavefront.slang WF_SPX_*),
+                             // z = ray cone (ray_cones.slang packRayCone: half width | half spread << 16), w = asuint(emit.r), its low 5 bits the matte scatters
+    uint4  guideEmit;        // x = albedo guide packFrac10 | bit31 hasGuide, y = oct(normal guide), z = asuint(emit.g), its low 5 bits the glossy scatters, w = asuint(emit.b), the scatters through a surface
 };
 
 // Wave 24: in memory the 96 bytes are two parallel 48-byte arrays (same slot index), so csWfIntersect's plain
@@ -655,12 +663,6 @@ float3 glassSigmaA(GpuMaterial mat) {
     return max(mat.sigmaA.rgb, float3(0.0));
 }
 
-// Dielectric surface transmission tint when Beer-Lambert absorption is off (linear Rec.709 base colour in [0, 1]).
-float3 glassSurfaceTint(GpuMaterial mat) {
-    if ((gCam.sceneParams.z & 1u) != 0u) return float3(1.0);
-    return clamp(mat.baseColorAlpha.rgb, float3(0.0), float3(1.0));
-}
-
 // Orthonormal basis (Duff et al. 2017)
 void buildOnb(float3 n, out float3 t, out float3 b) {
     float s = (n.z >= 0.0) ? 1.0 : -1.0;
@@ -741,6 +743,7 @@ uint instanceShadeRoute(GpuInstance inst) {
 }
 
 float2 vertexUv1(GpuInstance inst, uint localVertIdx, float2 fallbackUv0) {
+    if ((inst.objectId & 0x80000000u) != 0u) return fallbackUv0;  // strands have none (instCurveBase is there)
     uint basePlus1 = asuint(inst.normalRow2.w) >> 4u;
     if (basePlus1 == 0u) return fallbackUv0;
     return gUv1[(basePlus1 - 1u) + localVertIdx];
@@ -794,6 +797,26 @@ bool sampleMeshAttribute(HitSurface hit, uint hashLo, uint hashHi, out float4 va
         return true;
     }
     return false;
+}
+
+// The UV of the surface a strand grows on, where its root stands: what every picture its material shows is read at, so a
+// picture colours a coat by where each strand grows (Blender's UV on hair). `other` for a groom that doesn't say. It is
+// the first of a groom's primvars or none (hydra mesh_source.h CurveSource::RootUvs), so nothing is searched for.
+static const uint2 STRAND_ROOT_UV = uint2(0xF46A2358u, 0xA94153EFu);  // "rostrumRootUV", FNV-1a-64, low word first
+bool strandRootUvs(uint instIdx, out uint at) {
+    at = 0u;
+    if (instIdx >= gAttrTable[0].x) return false;
+    uint4 entry = gAttrTable[1u + instIdx];
+    if (entry.y == 0u) return false;
+    uint4 first = gAttrTable[entry.x];
+    at = first.w;
+    return all(first.xy == STRAND_ROOT_UV) && first.z == 4u;
+}
+float2 strandRootUv(uint instIdx, uint strand, float2 other) {
+    uint at;
+    if (!strandRootUvs(instIdx, at)) return other;
+    float4 two = gAttrData[at + (strand >> 1u)];  // (two strands' in a float4: strandValue)
+    return (strand & 1u) != 0u ? two.zw : two.xy;
 }
 
 struct HitSurface {
@@ -971,6 +994,8 @@ static float gRcFootprint = 0.0;
 // counts it. gPathKind: 1 the camera's, 2 a shadow's, 4 diffuse, 8 glossy, 16 reflected, 32 transmitted, 64 singular,
 // 128 scattered in a volume. gPathDepth, 6 bits each: bounces, diffuse, glossy, see-through, transmitted.
 static uint gPathKind = 1u;
+// GpuMaterial.texIds1.w: what light goes through it by comes from its program (material.cpp RtMaterialData::cut)
+static const uint MAT_CUT = 0x10000000u;
 static uint gPathDepth = 0u;
 void pathIsDiffuse(uint bounces) { gPathKind = 4u | 16u; gPathDepth = min(bounces, 63u) * 65u; }
 void pathIsGlossy(uint bounces, bool through) {
@@ -1021,7 +1046,7 @@ float3 ensureValidReflection(float3 Ng, float3 I, float3 N) {
 // swept spheres (VK_NV_ray_tracing_linear_swept_spheres; the hit is committed like a triangle) or procedural AABBs
 // whose candidates the ray-query loops intersect (CV_PROCEDURAL). Its GpuInstance carries INST_FLAG_CURVES in
 // normalRow1.w (a float of flag bits, raster.slang instanceFlags) and its first row in gCvSegments (cvLoad) as
-// displayColor.w's bits (renderer.rs build_instance_lists). A curve hit's "barycentrics" are (u, h * 0.5 + 0.5): the
+// normalRow2.w's high 28 bits (renderer.rs build_instance_lists). A curve hit's "barycentrics" are (u, h * 0.5 + 0.5): the
 // curve parameter and the signed offset across the strand (curves.slang CurveHit.u / v).
 static const uint INST_FLAG_CURVES = 2u;
 static const uint INST_FLAG_PRIM_COLOR = 4u;
@@ -1045,7 +1070,34 @@ bool instHasPrimColor(GpuInstance inst) {
 }
 
 uint instCurveBase(GpuInstance inst) {
-    return asuint(inst.displayColor.w);
+    return asuint(inst.normalRow2.w) >> 4u;
+}
+
+static const uint MAT2_COPY_TINT = 32u;  // GpuMaterial.texIds2.z (rostrum_rt_ffi.h RT_MAT2_COPY_TINT)
+
+// The colour this copy is given (linear rgb, its share 0..1; 0 all: none), packed by rt/hydra instancer.cpp PackTint.
+float4 copyTint(GpuInstance inst) {
+    uint t = asuint(inst.displayColor.w);
+    if (t == 0u) return float4(0.0, 0.0, 0.0, 0.0);
+    float share = float(((t >> 24u) & 31u) | ((t >> 31u) << 5u)) * (1.0 / 63.0);
+    return float4(unpackVertexColor((t & 0xFFFFFFu) | 0xFF000000u).rgb, share);
+}
+
+// What light that goes through a surface, or off a mirror, takes its colour from: the material's base colour (linear
+// Rec.709, 0..1) under the colour this copy is given.
+float3 lightTint(GpuInstance inst, GpuMaterial mat) {
+    float3 base = mat.baseColorAlpha.rgb;
+    if ((mat.texIds2.z & MAT2_COPY_TINT) != 0u) {
+        float4 given = copyTint(inst);
+        base = lerp(base, given.rgb, given.a);
+    }
+    return saturate(base);
+}
+
+// Dielectric surface transmission tint when Beer-Lambert absorption is off (white in the furnace).
+float3 glassSurfaceTint(GpuInstance inst, GpuMaterial mat) {
+    if ((gCam.sceneParams.z & 1u) != 0u) return float3(1.0);
+    return lightTint(inst, mat);
 }
 
 // Object space of an instance: M^-1 = transpose(the normal rows, M^-T).
@@ -1138,8 +1190,8 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     h.geomNormal = gn;
     h.shadeNormal = gn;
     float2 range = cvStrandRange(s.flags);
-    // as the prism tubes' UVs: x around the strand, y from root (0) to tip (1)
-    h.uv = float2(hh * 0.5 + 0.5, lerp(range.x, range.y, u));
+    // where the strand grows; without that, as the prism tubes' UVs: x around the strand, y from root (0) to tip (1)
+    h.uv = strandRootUv(instIdx, cvSegStrand(s), float2(hh * 0.5 + 0.5, lerp(range.x, range.y, u)));
     h.uv1 = h.uv;
     h.bary = float2(u, hh);
     h.strandSeg = primIdx;
@@ -1163,18 +1215,47 @@ HitSurface reconstructCurveHit(uint instIdx, uint primIdx, float2 bary, float ra
     return h;
 }
 
-// One procedural candidate of ray query q (a curve segment's AABB): the segment intersected in object space, a hit
-// closer than the committed one committed, its (u, h) left in uhOut. Expands to an `if`, so `else CV_PROCEDURAL(...)`
+// The committed procedural hit's segment, from its box and the (u, h) CV_PROCEDURAL left, whose u says which of the box's
+// it is: that is taken off.
+uint cvHitSegment(uint instIdx, uint box, inout float2 uh) {
+    uint k = uint(uh.x);
+    uh.x -= float(k);
+    return cvBoxRun(gCvSegments, instCurveBase(gInstances[instIdx]), box).x + k;
+}
+
+// One procedural candidate of ray query q (a BLAS box of curve segments): they are intersected in object space, a hit
+// closer than the committed one committed, its (u, h) left in uhOut, u plus which of the box's segments (cvHitSegment). Expands to an `if`, so `else CV_PROCEDURAL(...)`
 // chains after a triangle branch.
 #define CV_PROCEDURAL(q, rayTMax, uhOut) \
     if ((q).CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { \
         float cvTop_ = ((q).CommittedStatus() != COMMITTED_NOTHING) ? (q).CommittedRayT() : (rayTMax); \
-        CurveHit cvH_ = intersectCurveSegment( \
-            cvLoad(gCvSegments, instCurveBase(gInstances[(q).CandidateInstanceID()]), (q).CandidatePrimitiveIndex()), \
-            (q).CandidateObjectRayOrigin(), (q).CandidateObjectRayDirection(), (q).RayTMin(), cvTop_); \
+        uint cvK_; \
+        CurveHit cvH_ = cvIntersectBox(gCvSegments, instCurveBase(gInstances[(q).CandidateInstanceID()]), (q).CandidatePrimitiveIndex(), \
+            (q).CandidateObjectRayOrigin(), (q).CandidateObjectRayDirection(), (q).RayTMin(), cvTop_, cvK_); \
         if (cvH_.hit && cvH_.t < cvTop_) { \
-            uhOut = cvPackHitParams(cvH_.u, cvH_.v); \
+            uhOut = cvPackHitParams(min(cvH_.u, 0.999999), cvH_.v) + float2(float(cvK_), 0.0); \
             (q).CommitProceduralPrimitiveHit(cvH_.t); \
+        } \
+    }
+
+// The same for a shadow ray, whose light a strand may cast none from (`blocks` false: shadowLinkBlocks): one it goes through
+// is told of (gShadowPassed), as a triangle is, and stops nothing.
+#define CV_SHADOW(q, rayTMax, uhOut, blocks) \
+    if ((q).CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) { \
+        bool cvBlocks_ = (blocks); \
+        if (cvBlocks_ || !gShadowPassed) { \
+            float cvTop_ = ((q).CommittedStatus() != COMMITTED_NOTHING) ? (q).CommittedRayT() : (rayTMax); \
+            uint cvK_; \
+            CurveHit cvH_ = cvIntersectBox(gCvSegments, instCurveBase(gInstances[(q).CandidateInstanceID()]), (q).CandidatePrimitiveIndex(), \
+                (q).CandidateObjectRayOrigin(), (q).CandidateObjectRayDirection(), (q).RayTMin(), cvTop_, cvK_); \
+            if (cvH_.hit && cvH_.t < cvTop_) { \
+                if (cvBlocks_) { \
+                    uhOut = cvPackHitParams(min(cvH_.u, 0.999999), cvH_.v) + float2(float(cvK_), 0.0); \
+                    (q).CommitProceduralPrimitiveHit(cvH_.t); \
+                } else { \
+                    gShadowPassed = true; \
+                } \
+            } \
         } \
     }
 #endif
@@ -1274,6 +1355,8 @@ HitSurface reconstructHit(uint instIdx, uint primIdx, float2 bary, float rayT, f
         h.strandSeg = primIdx / 6u;
         h.strand = cvLoadBasisStrand(gCvSegments, instCurveBase(inst), h.strandSeg) >> 2u;
         h.strandU = (primIdx & 1u) == 0u ? bary.y : bary.x + bary.y;
+        h.uv = strandRootUv(instIdx, h.strand, uv);
+        h.uv1 = h.uv;
     }
 #endif
     h.isShadowCatcher = (inst.objectId & 0x40000000u) != 0u;
@@ -1314,8 +1397,9 @@ float3 reconstructPrevPos(HitSurface h) {
     return transformPoint3x4(inst.prevModelRow0, inst.prevModelRow1, inst.prevModelRow2, h.localPos);
 }
 
-// The camera ray through film position px + jitter (pixels; jitter may leave [0, 1) under a wide filter).
-void generateCameraRayAt(uint2 px, float2 jitter, uint W, uint H, bool interactive, inout uint rng, out float3 origin, out float3 dir, float2 lensU) {
+// The camera ray through film position px + jitter (pixels; jitter may leave [0, 1) under a wide filter). False where a
+// panoramic lens throws no picture (outside a fisheye's or a mirror ball's circle).
+bool generateCameraRayAt(uint2 px, float2 jitter, uint W, uint H, bool interactive, inout uint rng, out float3 origin, out float3 dir, float2 lensU) {
     float2 uv01 = (float2(px) + jitter) / float2(W, H);
     float2 ndc = uv01 * 2.0 - 1.0;
 
@@ -1333,23 +1417,43 @@ void generateCameraRayAt(uint2 px, float2 jitter, uint W, uint H, bool interacti
             float cp = cos(theta);
             float3 localDir = float3(sin(phi) * cp, sin(theta), cos(phi) * cp);
             dir = normalize(right * localDir.x + up * localDir.y + fwd * localDir.z);
-            origin += dir * gCam.clipParams.x;  // Phase 1A: near clip along the ray (cameraClipTMax)
-            return;
+            origin += dir * gCam.clipParams.x;  // Phase 1A: near clip along the ray (cameraClip)
+            return true;
         } else {
-            // Fisheye equidistant (1) / equisolid (2)
+            // The rest see through a round or whole frame: its angle from the lens axis (theta) toward d2
             float aspect = float(W) / max(float(H), 1.0);
-            float2 p = float2(ndc.x * aspect, ndc.y);
-            float r = length(p);
-            float fov = max(gCam.panoParams.y, 0.05);
-            float theta = (panoType == 2)
-                ? 2.0 * asin(clamp(r * sin(fov * 0.25), -1.0, 1.0))
-                : r * (fov * 0.5);
-            float2 d2 = (r > 1e-6) ? (p / r) : float2(1.0, 0.0);
-            float st = sin(min(theta, PI));
-            float ct = cos(min(theta, PI));
-            dir = normalize(right * (d2.x * st) + up * (d2.y * st) + fwd * ct);
-            origin += dir * gCam.clipParams.x;  // Phase 1A: near clip along the ray (cameraClipTMax)
-            return;
+            float3 localDir;
+            bool seen = true;
+            if (panoType == 6) {
+                // Cylindrical: once round across the frame, its height the cylinder's (45 degrees up and down)
+                float phi = ndc.x * PI;
+                localDir = normalize(float3(sin(phi), ndc.y, cos(phi)));
+            } else {
+                // the lens circle fits the frame's shorter side; equisolid is a real lens on its sensor (z: its focal
+                // length in half sensor widths)
+                float2 p = (panoType == 2) ? float2(ndc.x, ndc.y / aspect) : ((aspect >= 1.0) ? float2(ndc.x * aspect, ndc.y) : float2(ndc.x, ndc.y / aspect));
+                float r = length(p);
+                float fov = max(gCam.panoParams.y, 0.05);
+                float theta;
+                if (panoType == 3) {  // a chrome ball seen from far off: its middle looks ahead, its rim behind
+                    theta = 2.0 * asin(min(r, 1.0));
+                    seen = r <= 1.0;
+                } else {
+                    float s = r / max(2.0 * gCam.panoParams.z, 1e-4);
+                    theta = (panoType == 2) ? 2.0 * asin(min(s, 1.0)) : r * (fov * 0.5);
+                    seen = (panoType != 2 || s <= 1.0) && theta <= min(fov * 0.5, PI);
+                }
+                float2 d2 = (r > 1e-6) ? (p / r) : float2(1.0, 0.0);
+                float st = sin(min(theta, PI));
+                localDir = float3(d2 * st, cos(min(theta, PI)));
+            }
+            dir = normalize(right * localDir.x + up * localDir.y + fwd * localDir.z);
+            origin += dir * gCam.clipParams.x;  // Phase 1A: near clip along the ray (cameraClip)
+            if (!seen) {  // outside the lens circle: a ray that starts far outside the scene and leaves it, no light
+                dir = -fwd;
+                origin -= fwd * 1e7;
+            }
+            return seen;
         }
     }
 
@@ -1416,16 +1520,30 @@ void generateCameraRayAt(uint2 px, float2 jitter, uint W, uint H, bool interacti
         // Phase 1A: the camera's near clip plane (an orthographic ray already starts on it: pNear)
         origin += dir * (gCam.clipParams.x / max(dot(dir, gCam.camForwardFocus.xyz), 1e-4));
     }
+    return true;
 }
 
 // Phase 1A: how far a camera ray goes (from its origin on the near plane) before the camera's far clip plane:
 // planar for a perspective / orthographic camera, along the ray for a panorama; 1e20 = no far clip. Past it the
-// ray misses (the dome / background shows), as Cycles' clip_end.
-float cameraClipTMax(float3 dir) {
+// ray misses (the dome / background shows), as Cycles' clip_end. The clipping region ends it too, and starts it at `tMin`:
+// what the camera sees is inside all its planes, one stretch of the ray (tMax < tMin: none of it).
+float cameraClip(float3 origin, float3 dir, out float tMin) {
+    tMin = 0.0;
+    float tMax = 1e20;
     float len = gCam.clipParams.y;
-    if (len >= 1e19) return 1e20;
-    bool pano = int(round(gCam.panoParams.x)) >= 0 && (gCam.sceneParams.z & 12u) == 0u;  // not interactive / ortho
-    return pano ? len : len / max(dot(dir, gCam.camForwardFocus.xyz), 1e-4);
+    if (len < 1e19) {
+        bool pano = int(round(gCam.panoParams.x)) >= 0 && (gCam.sceneParams.z & 12u) == 0u;  // not interactive / ortho
+        tMax = pano ? len : len / max(dot(dir, gCam.camForwardFocus.xyz), 1e-4);
+    }
+    for (uint k = 0u; k < 6u; ++k) {
+        float4 plane = gCam.clipPlanes[k];
+        float away = dot(plane.xyz, origin) + plane.w;
+        float along = dot(plane.xyz, dir);
+        if (along > 1e-9) tMin = max(tMin, -away / along);
+        else if (along < -1e-9) tMax = min(tMax, -away / along);
+        else if (away < 0.0) tMax = -1.0;
+    }
+    return tMax;
 }
 
 // Primary camera ray generation (supports perspective + orthographic + panoramic/fisheye + polygonal bokeh + pixel
@@ -1444,7 +1562,7 @@ float generateCameraRayFiltered(uint2 px, float2 jitter, inout uint rng, out flo
         jitter = float2(0.5, 0.5) + pf.offset;
         filterWeight = pf.weight;
     }
-    generateCameraRayAt(px, jitter, W, H, interactive, rng, origin, dir, lensU);
+    if (!generateCameraRayAt(px, jitter, W, H, interactive, rng, origin, dir, lensU)) filterWeight = 0.0;
     return filterWeight;
 }
 
@@ -1461,9 +1579,26 @@ float computeWindowDepth(float3 worldPos) {
     return clamp(ndcZ, 0.0, 1.0);
 }
 
+// Luna (g): the one roughness below which a surface is "smooth" for the caustic estimators: smooth solid caustic glass
+// (shadowCandidateTransmit's hand-off to MNEE / SMS, wavefront.slang wfIsMneeCausticGlass's cull, caustics_vcm.slang
+// cvIsCausticGlassInst), the photon trace's and the SMS walks' smooth dielectric / mirror (cvIsSmoothDielectric,
+// cvIsSmoothMirror) and the host's SMS caster table (sms.rs SPEC_ROUGH_MAX, the same number). One bound, so the
+// glass a shadow ray hands to SMS is always glass SMS walks through.
+static const float LUNA_SPEC_ROUGH_MAX = 0.08;
+
+float mneeFresnelDielectric(float cosThetaI, float etaI, float etaT) {
+    float ci = clamp(abs(cosThetaI), 0.0, 1.0);
+    float sinT2 = (etaI / etaT) * (etaI / etaT) * max(0.0, 1.0 - ci * ci);
+    if (sinT2 >= 1.0) return 1.0;
+    float ct = sqrt(max(0.0, 1.0 - sinT2));
+    float rs = (etaI * ci - etaT * ct) / max(etaI * ci + etaT * ct, 1e-6);
+    float rp = (etaT * ci - etaI * ct) / max(etaT * ci + etaI * ct, 1e-6);
+    return 0.5 * (rs * rs + rp * rp);
+}
+
 #ifdef LUNA_RASTER
 // Raster profile: no acceleration structure. Nothing is hit, everything is visible (an AO node reads 1).
-bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
+bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit, uint seenBy = RAY_CAMERA) {
     hit = (HitSurface)0;
     return false;
 }
@@ -1471,8 +1606,8 @@ bool traceVisibility(float3 origin, float3 dir, float tMin, float tMax, float gl
     return true;
 }
 #else
-// Inline RayQuery closest hit (with alpha-threshold cutout support)
-bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit) {
+// Inline RayQuery closest hit (with alpha-threshold cutout support) of what rays of the kinds `seenBy` (RAY_*) see
+bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurface hit, uint seenBy = RAY_CAMERA) {
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
@@ -1480,7 +1615,7 @@ bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurf
     ray.TMax = tMax;
 
     RayQuery<RAY_FLAG_NONE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_NONE, 0x01, ray);
+    q.TraceRayInline(gScene, RAY_FLAG_NONE, seenBy, ray);
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
@@ -1493,6 +1628,8 @@ bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurf
                 continue;
             }
             GpuMaterial mat = gMaterials[inst.materialIndex];
+            // the moving view's bounced rays go straight on through a film (bsdf.slang MAT_FILM)
+            if (seenBy != RAY_CAMERA && (mat.texIds1.z & 0x80u) != 0u) continue;
             float thresh = mat.sheenParams.z;
             float alpha = mat.baseColorAlpha.a;
             if (mat.texIds1.y != TEX_NONE) {
@@ -1511,7 +1648,8 @@ bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurf
                 bool fromGrey = (mat.texIds1.z & 2u) != 0u;
                 alpha *= fromGrey ? tex.r : tex.a;
             }
-            if (thresh <= 0.0 || alpha >= thresh) {
+            // (one whose program says so is cut where it is shaded)
+            if (thresh <= 0.0 || alpha >= thresh || (mat.texIds1.w & MAT_CUT) != 0u) {
                 q.CommitNonOpaqueTriangleHit();
             }
         } else CV_PROCEDURAL(q, tMax, cvUh)
@@ -1525,7 +1663,9 @@ bool traceClosest(float3 origin, float3 dir, float tMin, float tMax, out HitSurf
         return true;
     }
     if (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
-        hit = reconstructHit(q.CommittedInstanceID(), COMMITTED_PRIM(q), cvUh, q.CommittedRayT(), dir);
+        uint ci = q.CommittedInstanceID();
+        uint cp = cvHitSegment(ci, COMMITTED_PRIM(q), cvUh);
+        hit = reconstructHit(ci, cp, cvUh, q.CommittedRayT(), dir);
         return true;
     }
     hit = (HitSurface)0;
@@ -1555,6 +1695,10 @@ bool shadowCandidateBlocks(uint instIdx, uint primIdx, float2 bary, float3 dir, 
     return block;
 }
 
+// A linked shadow ray went through something that casts no shadow from its light. A path's own ray in that direction stops
+// there, so the light's sample stands alone (wavefront.slang csWfShadow).
+static bool gShadowPassed = false;
+
 // Luna v3 M3 shadow linking: does instance instIdx cast shadows from the shadow-linked light linkTag - 1?
 bool shadowLinkBlocks(uint instIdx, uint linkTag) {
     uint2 sm = gLights[linkTag - 1u].link.zw;
@@ -1562,34 +1706,20 @@ bool shadowLinkBlocks(uint instIdx, uint linkTag) {
     return ((im.z & sm.x) | (im.w & sm.y)) != 0u;
 }
 
-// A shadow ray toward a shadow-linked light (linkTag = light index + 1): every triangle is a candidate (forced
-// non-opaque) and only the light's blocker sets may occlude.
-uint traceVisibilityLinked(RayDesc ray, float3 dir, float glassRng, uint linkTag) {
-    uint hitKind = 1u;
-    RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> q;
-    q.TraceRayInline(gScene, RAY_FLAG_FORCE_NON_OPAQUE, 0x02, ray);
-    float2 cvUh = float2(0.0, 0.5);
-    while (q.Proceed()) {
-        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
-            uint instIdx = q.CandidateInstanceID();
-            if (!shadowLinkBlocks(instIdx, linkTag)) continue;
-            uint k = 1u;
-            if (shadowCandidateBlocks(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k)) {
-                hitKind = k;
-                q.CommitNonOpaqueTriangleHit();
-                q.Abort();
-            }
-        } else if (shadowLinkBlocks(q.CandidateInstanceID(), linkTag)) {
-            CV_PROCEDURAL(q, ray.TMax, cvUh)
-            if (q.CommittedStatus() != COMMITTED_NOTHING) q.Abort();
-        }
-    }
-    return (q.CommittedStatus() == COMMITTED_NOTHING) ? 0u : hitKind;
+// A shadow ray's flags: a linked one meets every triangle as a candidate; the moving view's (camera aov_flags bit 4,
+// opaque-fast) takes every triangle as a blocker.
+uint shadowRayFlags(bool linked) {
+    if (linked) return RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_NON_OPAQUE;
+    return (gCam.aovFlags.x & 4u) != 0u ? (RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE)
+                                        : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
 }
 
 // Inline RayQuery shadow / visibility ray: returns 0u if UNOCCLUDED, 1u if blocked by opaque/rough/thin-wall,
 // 2u if blocked by smooth solid glass (eligible for bounce-0 MNEE refractive caustics)
-// linkTag (M3 shadow linking): 0 = every occluder blocks; light index + 1 = only that light's blocker sets block.
+// linkTag (M3 shadow linking): 0 = every occluder blocks; light index + 1 = only that light's blocker sets block (every
+// triangle is then a candidate, forced non-opaque).
+// One ray loop for them all: what a candidate runs (a material's whole program in the WF_SHADOW_CUT kernels) is laid into
+// the kernel once for every loop written here.
 uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float glassRng = -1.0, uint linkTag = 0u) {
     if ((gCam.aovFlags.x & 1u) == 0u) return 0u;
     RayDesc ray;
@@ -1597,46 +1727,41 @@ uint traceVisibilityEx(float3 origin, float3 dir, float tMin, float tMax, float 
     ray.Direction = dir;
     ray.TMin = tMin;
     ray.TMax = tMax;
-    if (linkTag != 0u) return traceVisibilityLinked(ray, dir, glassRng, linkTag);
-
+    bool linked = (linkTag != 0u);
 #if WF_ALL_OPAQUE
     // wf_shadow_opaque (no alpha, no glass in the scene): any hit blocks, first hit ends the search.
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> qo;
-    qo.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02, ray);
-    qo.Proceed();
-    return (qo.CommittedStatus() == COMMITTED_NOTHING) ? 0u : 1u;
-#else
-    bool opaqueFast = (gCam.aovFlags.x & 4u) != 0u;
-    uint rflags = opaqueFast
-        ? (RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE)
-        : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+    if (!linked) {
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE> qo;
+        qo.TraceRayInline(gScene, RAY_FLAG_NONE, 0x02, ray);
+        qo.Proceed();
+        return (qo.CommittedStatus() == COMMITTED_NOTHING) ? 0u : 1u;
+    }
+#endif
+    // (the first committed blocker ends the search)
     uint hitKind = 1u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(gScene, rflags, 0x02, ray);
+    q.TraceRayInline(gScene, shadowRayFlags(linked), 0x02, ray);
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
-        if (!opaqueFast && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+        bool blocks = !linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag);
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            if (!blocks) {
+                gShadowPassed = true;
+                continue;
+            }
             uint k = 1u;
             if (shadowCandidateBlocks(q.CandidateInstanceID(), CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k)) {
                 hitKind = k;
                 q.CommitNonOpaqueTriangleHit();
             }
-        } else CV_PROCEDURAL(q, tMax, cvUh)
+        } else CV_SHADOW(q, tMax, cvUh, blocks)
     }
     return (q.CommittedStatus() == COMMITTED_NOTHING) ? 0u : hitKind;
-#endif
 }
 
 bool traceVisibility(float3 origin, float3 dir, float tMin, float tMax, float glassRng = -1.0) {
     return traceVisibilityEx(origin, dir, tMin, tMax, glassRng) == 0u;
 }
-
-// Luna (g): the one roughness below which a surface is "smooth" for the caustic estimators: smooth solid caustic glass
-// (shadowCandidateTransmit's hand-off to MNEE / SMS, wavefront.slang wfIsMneeCausticGlass's cull, caustics_vcm.slang
-// cvIsCausticGlassInst), the photon trace's and the SMS walks' smooth dielectric / mirror (cvIsSmoothDielectric,
-// cvIsSmoothMirror) and the host's SMS caster table (sms.rs SPEC_ROUGH_MAX, the same number). One bound, so the
-// glass a shadow ray hands to SMS is always glass SMS walks through.
-static const float LUNA_SPEC_ROUGH_MAX = 0.08;
 
 // One shadow candidate's spectral transmittance (traceVisibilitySpectral). float3(0) = it blocks (hitKind set: 1
 // opaque / alpha cutout / fully covered, 2 smooth solid glass, left to MNEE as in shadowCandidateBlocks).
@@ -1654,8 +1779,8 @@ static const float LUNA_SPEC_ROUGH_MAX = 0.08;
 //         x (1 - F), so entering + leaving = transmission x baseColor x (1 - F_in)(1 - F_out);
 //     (1 - alpha) passes straight through the uncovered part; an opaque covered part blocks.
 // parts (Luna (e), spectral.slang specCandidateTransmit): (alpha, transmission, Fresnel F, thin-walled 1 / 0) of a
-// candidate whose covered part passes tinted (the tint is the material's base colour); x < 0 = the answer is grey
-// (0 or 1: a cutout, smooth caustic glass) and w is the whole of it.
+// candidate whose covered part passes tinted (the tint is lightTint); x < 0 = the answer is grey
+// (0 or 1: a cutout, smooth caustic glass) and w is the whole of it; -2 = w is, in colour (a material's own program).
 float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, float3 dir, float glassRng, inout uint hitKind,
                                     out float4 parts) {
     parts = float4(-1.0, 0.0, 0.0, 0.0);
@@ -1664,6 +1789,12 @@ float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, flo
     // read; strands block (hitKind stays 1)
     if (instIsCurves(inst)) return float3(0.0);
     GpuMaterial mat = gMaterials[inst.materialIndex];
+#if WF_SHADOW_CUT
+    if ((mat.texIds1.w & MAT_CUT) != 0u) {
+        parts.x = -2.0;
+        return cutTransmit(instIdx, primIdx, bary, dir, glassRng, hitKind);  // cut.slang
+    }
+#endif
     float thresh = mat.sheenParams.z;
     float alpha = mat.baseColorAlpha.a;
     uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
@@ -1686,6 +1817,10 @@ float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, flo
     bool causticsOff = (gCam.aovFlags.x & 128u) != 0u;
     bool smoothCaustic = (trans >= 0.95) && !isThinWall && (mat.roughMetalIorSpec.x < LUNA_SPEC_ROUGH_MAX) && !causticsOff && (alpha >= 0.999);
     bool glassy = smoothCaustic || (trans > 0.01);
+    if ((mat.texIds1.z & 0x80u) != 0u) {  // a film (bsdf.slang MAT_FILM): light goes through it, tinted
+        parts = float4(1.0, 1.0, 0.0, 1.0);
+        return lightTint(inst, mat);
+    }
     if (!glassy && thresh > 0.0) {
         if (alpha >= thresh) {
             hitKind = 1u;
@@ -1723,7 +1858,7 @@ float3 shadowCandidateTransmitParts(uint instIdx, uint primIdx, float2 bary, flo
 
     float3 coveredT = float3(0.0);
     if (trans > 0.01) {
-        float3 tint = saturate(mat.baseColorAlpha.rgb);
+        float3 tint = lightTint(inst, mat);
         coveredT = isThinWall ? (trans * (1.0 - fAng) / (1.0 + fAng)) * tint
                               : sqrt(trans * tint) * (1.0 - fAng);
     }
@@ -1775,11 +1910,6 @@ float3 traceVisibilitySpectral(float3 origin, float3 dir, float tMin, float tMax
     visCode = traceVisibilityEx(origin, dir, tMin, tMax, glassRng, linkTag);
     return (visCode == 0u) ? float3(1.0) : float3(0.0);
 #else
-    if ((gCam.aovFlags.x & 4u) != 0u) {
-        // opaque-fast mode: every hit blocks
-        visCode = traceVisibilityEx(origin, dir, tMin, tMax, glassRng, linkTag);
-        return (visCode == 0u) ? float3(1.0) : float3(0.0);
-    }
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = dir;
@@ -1788,23 +1918,22 @@ float3 traceVisibilitySpectral(float3 origin, float3 dir, float tMin, float tMax
     bool linked = (linkTag != 0u);
     // ACCEPT_FIRST_HIT: the first committed blocker (an opaque triangle, or a candidate committed below) ends the
     // search; candidates that only attenuate are not committed, so the search goes on past them.
-    uint rflags = linked ? (RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_NON_OPAQUE)
-                         : RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
     float3 vis = float3(1.0);
     uint hitKind = 1u;
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> q;
-    q.TraceRayInline(gScene, rflags, 0x02, ray);
+    q.TraceRayInline(gScene, shadowRayFlags(linked), 0x02, ray);
     float2 cvUh = float2(0.0, 0.5);
     while (q.Proceed()) {
         if (q.CandidateType() == CANDIDATE_PROCEDURAL_PRIMITIVE) {
-            if (!linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag)) {
-                CV_PROCEDURAL(q, tMax, cvUh)
-            }
+            CV_SHADOW(q, tMax, cvUh, !linked || shadowLinkBlocks(q.CandidateInstanceID(), linkTag))
         } else if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceID();
-            if (linked && !shadowLinkBlocks(instIdx, linkTag)) continue;
             uint k = 1u;
             float3 w = shadowCandidateTransmit(instIdx, CANDIDATE_PRIM(q), q.CandidateTriangleBarycentrics(), dir, glassRng, k);
+            if (linked && !shadowLinkBlocks(instIdx, linkTag)) {
+                if (max(w.r, max(w.g, w.b)) < 0.5) gShadowPassed = true;
+                continue;
+            }
             vis *= w;
             if (max(vis.r, max(vis.g, vis.b)) < 1e-3) {
                 hitKind = any(w > 0.0) ? 1u : k;
@@ -1821,11 +1950,8 @@ float3 traceVisibilitySpectral(float3 origin, float3 dir, float tMin, float tMax
 }
 
 // =====================================================================
-// Manifold Next Event Estimation (MNEE — Hanika et al. 2015)
-// Solves 2-interface refractive specular manifolds (x0 -> x1 -> x2 -> xL)
-// with Weingarten surface curvature, 4x4 Schur-complement Newton-Raphson,
-// analytic Snell focusing Jacobian determinant, and Cauchy hero-wavelength
-// spectral dispersion for sharp & rainbow refractive caustics!
+// Manifold Next Event Estimation (MNEE, Hanika et al. 2015): a specular vertex with its surface's curvature (Weingarten),
+// its projection back onto its instance, and Cauchy dispersion at a hero wavelength. The solver is caustics_vcm.slang's.
 // =====================================================================
 struct MneeVertex {
     float3 pos;
@@ -1835,16 +1961,6 @@ struct MneeVertex {
     float3 dNdu;
     float3 dNdv;
 };
-
-float mneeFresnelDielectric(float cosThetaI, float etaI, float etaT) {
-    float ci = clamp(abs(cosThetaI), 0.0, 1.0);
-    float sinT2 = (etaI / etaT) * (etaI / etaT) * max(0.0, 1.0 - ci * ci);
-    if (sinT2 >= 1.0) return 1.0;
-    float ct = sqrt(max(0.0, 1.0 - sinT2));
-    float rs = (etaI * ci - etaT * ct) / max(etaI * ci + etaT * ct, 1e-6);
-    float rp = (etaT * ci - etaI * ct) / max(etaT * ci + etaI * ct, 1e-6);
-    return 0.5 * (rs * rs + rp * rp);
-}
 
 float3 mneeSpectralWeight(float wlNm) {
     float t1 = (wlNm - 442.0) * ((wlNm < 442.0) ? 0.0624 : 0.0374);
@@ -1947,29 +2063,6 @@ bool mneeProjectToInstance(uint targetInst, float3 predPos, float3 nGuide, float
     return false;
 }
 
-void mneeEvalConstraints(
-    float3 p1, float3 n1, float3 T1, float3 B1,
-    float3 p2, float3 n2, float3 T2, float3 B2,
-    float3 x0, float3 xL, bool isDistant, float3 dL, float eta,
-    out float2 c1, out float2 c2
-) {
-    float3 wi1 = normalize(x0 - p1);
-    float3 wo1 = normalize(p2 - p1);
-    float3 h1 = -(wi1 + eta * wo1);
-    h1 /= max(length(h1), 1e-8);
-    float3 t1p = normalize(T1 - n1 * dot(T1, n1));
-    float3 b1p = cross(n1, t1p);
-    c1 = float2(dot(h1, t1p), dot(h1, b1p));
-
-    float3 wi2 = -wo1;
-    float3 wo2 = isDistant ? dL : normalize(xL - p2);
-    float3 h2 = -(eta * wi2 + wo2);
-    h2 /= max(length(h2), 1e-8);
-    float3 t2p = normalize(T2 - n2 * dot(T2, n2));
-    float3 b2p = cross(n2, t2p);
-    c2 = float2(dot(h2, t2p), dot(h2, b2p));
-}
-
 bool mneeInvert2x2(float2x2 m, out float2x2 invM) {
     float det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
     if (abs(det) < 1e-12) {
@@ -1981,233 +2074,6 @@ bool mneeInvert2x2(float2x2 m, out float2x2 invM) {
     return true;
 }
 
-bool mneeShootAnalytic(
-    float3 x0, float3 w1, MneeVertex v1, MneeVertex v2, float eta,
-    bool isDistant, float3 xL, float3 lightPlaneN,
-    out float3 outDir, out float3 outLightPt
-) {
-    outDir = float3(0.0);
-    outLightPt = float3(0.0);
-    float denom1 = dot(w1, v1.n);
-    if (abs(denom1) < 1e-5) return false;
-    float t1 = dot(v1.pos - x0, v1.n) / denom1;
-    if (t1 <= 1e-5) return false;
-    float3 p1 = x0 + w1 * t1;
-    float3 dp1 = p1 - v1.pos;
-    float3 n1 = normalize(v1.n + v1.dNdu * dot(dp1, v1.T) + v1.dNdv * dot(dp1, v1.B));
-    float3 w12 = refract(w1, n1, 1.0 / eta);
-    if (dot(w12, w12) < 1e-4) return false;
-    w12 = normalize(w12);
-
-    float denom2 = dot(w12, v2.n);
-    if (abs(denom2) < 1e-5) return false;
-    float t2 = dot(v2.pos - p1, v2.n) / denom2;
-    if (t2 <= 1e-5) return false;
-    float3 p2 = p1 + w12 * t2;
-    float3 dp2 = p2 - v2.pos;
-    float3 n2 = normalize(v2.n + v2.dNdu * dot(dp2, v2.T) + v2.dNdv * dot(dp2, v2.B));
-    // Exiting glass -> air: surface normal points into air (+n2), refract expects normal opposing incident w12 (-n2)
-    float3 wOut = refract(w12, -n2, eta);
-    if (dot(wOut, wOut) < 1e-4) return false;
-    wOut = normalize(wOut);
-    outDir = wOut;
-    if (!isDistant) {
-        float dl = dot(wOut, lightPlaneN);
-        if (abs(dl) < 1e-5) return false;
-        float tL = dot(xL - p2, lightPlaneN) / dl;
-        if (tL <= 1e-5) return false;
-        outLightPt = p2 + wOut * tL;
-    }
-    return true;
-}
-
-float3 evalMneeCaustic(float3 x0, float3 dOrig, float tMax, float glassRng) {
-    // 1. Find closest seed refractive caster along shadow ray (x0, dOrig)
-    RayDesc seedRay;
-    seedRay.Origin = x0;
-    seedRay.Direction = dOrig;
-    seedRay.TMin = 1e-4;
-    seedRay.TMax = tMax;
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q1;
-    q1.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, seedRay);
-    float2 cvUhq1 = float2(0.0, 0.5);
-    // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
-    while (q1.Proceed()) {
-        CV_PROCEDURAL(q1, seedRay.TMax, cvUhq1)
-    }
-    if (q1.CommittedStatus() != COMMITTED_TRIANGLE_HIT) return float3(0.0);
-
-    uint instIdx = q1.CommittedInstanceID();
-    GpuInstance inst = gInstances[instIdx];
-    GpuMaterial mat = gMaterials[inst.materialIndex];
-    bool isThinWall = (mat.texIds1.z & 0x40u) != 0u;
-    if (isThinWall || mat.coatParams.w < 0.85 || mat.roughMetalIorSpec.x >= 0.08 || mat.roughMetalIorSpec.y > 0.5) {
-        return float3(0.0);
-    }
-
-    float t1 = q1.CommittedRayT();
-    float3 p1Seed = x0 + dOrig * t1;
-    MneeVertex v1 = mneeReconstructVertex(instIdx, COMMITTED_PRIM(q1), q1.CommittedTriangleBarycentrics(), p1Seed, -dOrig);
-
-    // 2. Find exit face on the same refractive caster along dOrig
-    RayDesc exitRay;
-    exitRay.Origin = p1Seed + dOrig * 1e-3;
-    exitRay.Direction = dOrig;
-    exitRay.TMin = 1e-4;
-    exitRay.TMax = max(tMax - t1 - 1e-3, 1e-4);
-    RayQuery<RAY_FLAG_FORCE_OPAQUE> q2;
-    q2.TraceRayInline(gScene, RAY_FLAG_FORCE_OPAQUE, 0x02, exitRay);
-    float2 cvUhq2 = float2(0.0, 0.5);
-    // LUNA-NEXT rank 5: curve segments (procedural AABBs) are candidates even on a FORCE_OPAQUE query
-    while (q2.Proceed()) {
-        CV_PROCEDURAL(q2, exitRay.TMax, cvUhq2)
-    }
-    if (q2.CommittedStatus() != COMMITTED_TRIANGLE_HIT || q2.CommittedInstanceID() != instIdx) {
-        return float3(0.0);
-    }
-    float3 p2Seed = exitRay.Origin + dOrig * q2.CommittedRayT();
-    MneeVertex v2 = mneeReconstructVertex(instIdx, COMMITTED_PRIM(q2), q2.CommittedTriangleBarycentrics(), p2Seed, dOrig);
-
-    // Hero-wavelength spectral dispersion support for rainbow prism caustics!
-    float baseIor = max(mat.roughMetalIorSpec.z, 1.02);
-    float dispScale = float((mat.texIds1.w >> 8u) & 0xFFu) * (1.0 / 255.0);
-    float dispAbbe = float((mat.texIds1.w >> 16u) & 0xFFFu) * 0.05;
-    float eta = baseIor;
-    float3 spectralW = float3(1.0);
-    if (dispScale > 0.005) {
-        uint sSeed = asuint(glassRng) ^ pcgHash(instIdx * 0x9E3779B9u + 0x51a7u);
-        float wlNm = 425.0 + rand01(sSeed) * 235.0;
-        eta = mneeDispersiveIor(baseIor, dispScale, dispAbbe, wlNm);
-        spectralW = mneeSpectralWeight(wlNm);
-    }
-
-    bool isDistant = (tMax > 1e10);
-    float3 xL = isDistant ? (x0 + dOrig * 1e6) : (x0 + dOrig * tMax);
-    float3 dL = dOrig;
-    float chord = max(length(v2.pos - v1.pos), 0.05);
-    float projR = clamp(chord * 0.40, 0.02, 0.5);
-    float maxStep = chord * 0.30;
-
-    // 3. 4x4 Newton-Raphson Specular Manifold Walk (up to 6 iterations)
-    float2 c1 = float2(0.0), c2 = float2(0.0);
-    bool converged = false;
-    const float eps = 1e-4;
-    [loop]
-    for (uint iter = 0u; iter < 6u; ++iter) {
-        mneeEvalConstraints(v1.pos, v1.n, v1.T, v1.B, v2.pos, v2.n, v2.T, v2.B, x0, xL, isDistant, dL, eta, c1, c2);
-        float err = length(c1) + length(c2);
-        if (err < 5e-4) {
-            converged = true;
-            break;
-        }
-
-        // Exact 4x4 tangent-plane Jacobian via analytical Weingarten normal perturbation (0 extra rays!)
-        float2 c1a, c2a, c1b, c2b, c1c, c2c, c1d, c2d;
-        mneeEvalConstraints(v1.pos + v1.T * eps, normalize(v1.n + v1.dNdu * eps), v1.T, v1.B, v2.pos, v2.n, v2.T, v2.B, x0, xL, isDistant, dL, eta, c1a, c2a);
-        mneeEvalConstraints(v1.pos + v1.B * eps, normalize(v1.n + v1.dNdv * eps), v1.T, v1.B, v2.pos, v2.n, v2.T, v2.B, x0, xL, isDistant, dL, eta, c1b, c2b);
-        mneeEvalConstraints(v1.pos, v1.n, v1.T, v1.B, v2.pos + v2.T * eps, normalize(v2.n + v2.dNdu * eps), v2.T, v2.B, x0, xL, isDistant, dL, eta, c1c, c2c);
-        mneeEvalConstraints(v1.pos, v1.n, v1.T, v1.B, v2.pos + v2.B * eps, normalize(v2.n + v2.dNdv * eps), v2.T, v2.B, x0, xL, isDistant, dL, eta, c1d, c2d);
-
-        float invEps = 1.0 / eps;
-        float2 dC1_du1 = (c1a - c1) * invEps, dC1_dv1 = (c1b - c1) * invEps;
-        float2 dC2_du1 = (c2a - c2) * invEps, dC2_dv1 = (c2b - c2) * invEps;
-        float2 dC1_du2 = (c1c - c1) * invEps, dC1_dv2 = (c1d - c1) * invEps;
-        float2 dC2_du2 = (c2c - c2) * invEps, dC2_dv2 = (c2d - c2) * invEps;
-
-        float2x2 A = float2x2(dC1_du1.x + 1e-5, dC1_dv1.x, dC1_du1.y, dC1_dv1.y + 1e-5);
-        float2x2 B = float2x2(dC1_du2.x, dC1_dv2.x, dC1_du2.y, dC1_dv2.y);
-        float2x2 D = float2x2(dC2_du1.x, dC2_dv1.x, dC2_du1.y, dC2_dv1.y);
-        float2x2 E = float2x2(dC2_du2.x + 1e-5, dC2_dv2.x, dC2_du2.y, dC2_dv2.y + 1e-5);
-
-        float2x2 invE, invS;
-        if (!mneeInvert2x2(E, invE)) break;
-        float2x2 B_invE = mul(B, invE);
-        float2x2 S = A - mul(B_invE, D);
-        if (!mneeInvert2x2(S, invS)) break;
-
-        float2 dx1 = -mul(invS, c1 - mul(B_invE, c2));
-        float2 dx2 = -mul(invE, c2 + mul(D, dx1));
-        if (!all(isfinite(dx1)) || !all(isfinite(dx2))) break;
-
-        float stepLen = max(length(dx1), length(dx2));
-        float beta = (stepLen > maxStep) ? (maxStep / stepLen) : 1.0;
-
-        MneeVertex nv1, nv2;
-        bool projected = false;
-        [unroll]
-        for (uint ls = 0u; ls < 2u; ++ls) {
-            float3 pred1 = v1.pos + v1.T * (dx1.x * beta) + v1.B * (dx1.y * beta);
-            float3 pred2 = v2.pos + v2.T * (dx2.x * beta) + v2.B * (dx2.y * beta);
-            if (mneeProjectToInstance(instIdx, pred1, v1.n, projR, nv1) &&
-                mneeProjectToInstance(instIdx, pred2, v2.n, projR, nv2)) {
-                projected = true;
-                break;
-            }
-            beta *= 0.4;
-        }
-        if (!projected) break;
-        v1 = nv1;
-        v2 = nv2;
-    }
-    if (!converged) {
-        mneeEvalConstraints(v1.pos, v1.n, v1.T, v1.B, v2.pos, v2.n, v2.T, v2.B, x0, xL, isDistant, dL, eta, c1, c2);
-        if (length(c1) + length(c2) > 4e-3) return float3(0.0);
-    }
-
-    // 4. Verify physical refraction orientation & non-TIR at both interfaces
-    float3 w1 = normalize(v1.pos - x0);
-    float3 w12 = normalize(v2.pos - v1.pos);
-    float3 wOut = isDistant ? dL : normalize(xL - v2.pos);
-    float cosI1 = dot(-w1, v1.n);
-    float cosT1 = dot(w12, -v1.n);
-    float cosI2 = dot(w12, v2.n);
-    float cosT2 = dot(wOut, v2.n);
-    if (cosI1 <= 0.02 || cosT1 <= 0.02 || cosI2 <= 0.02 || cosT2 <= 0.02) return float3(0.0);
-
-    // 5. Verify unobstructed visibility on x0 -> v1 and v2 -> xL
-    float d01 = length(v1.pos - x0);
-    if (d01 <= 1e-4) return float3(0.0);
-    if (!traceVisibility(x0, w1, 1e-4, max(d01 - 2e-3, 1e-4), -1.0)) return float3(0.0);
-    float d2L = isDistant ? 1e20 : max(length(xL - v2.pos) - 2e-3, 1e-4);
-    if (!traceVisibility(v2.pos + v2.n * 2e-3, wOut, 1e-4, d2L, -1.0)) return float3(0.0);
-
-    // 6. Exact Analytic Snell Focusing Factor (dimensionless magnification vs direct straight ray)
-    float3 u1b, v1b;
-    buildOnb(w1, u1b, v1b);
-    float3 d0, dU, dV, pL0, pLU, pLV;
-    float3 lPlaneN = -wOut;
-    const float fEps = 1e-4;
-    if (!mneeShootAnalytic(x0, w1, v1, v2, eta, isDistant, xL, lPlaneN, d0, pL0) ||
-        !mneeShootAnalytic(x0, normalize(w1 + u1b * fEps), v1, v2, eta, isDistant, xL, lPlaneN, dU, pLU) ||
-        !mneeShootAnalytic(x0, normalize(w1 + v1b * fEps), v1, v2, eta, isDistant, xL, lPlaneN, dV, pLV)) {
-        return float3(0.0);
-    }
-
-    float focus = 1.0;
-    if (isDistant) {
-        float detOmega = length(cross((dU - d0) / fEps, (dV - d0) / fEps));
-        focus = 1.0 / max(detOmega, 0.04);
-    } else {
-        float dTot = max(length(xL - x0), 0.05);
-        float directArea = dTot * dTot;
-        float refrArea = length(cross((pLU - pL0) / fEps, (pLV - pL0) / fEps));
-        focus = directArea / max(refrArea, 0.04 * directArea);
-    }
-    focus = clamp(focus, 0.0, 24.0);
-
-    // 7. Fresnel transmission + glass color tint (or Beer-Lambert along v1 -> v2) + hero-wavelength dispersion weight
-    float F1 = mneeFresnelDielectric(cosI1, 1.0, eta);
-    float F2 = mneeFresnelDielectric(cosT2, 1.0, eta);
-    float transF = (1.0 - F1) * (1.0 - F2);
-    float3 sigmaA = glassSigmaA(mat);
-    float3 glassTint = any(sigmaA > 0.0)
-        ? exp(-sigmaA * length(v2.pos - v1.pos))
-        : glassSurfaceTint(mat);
-    float3 result = glassTint * spectralW * (transF * focus);
-    float mx = max(result.r, max(result.g, result.b));
-    if (mx > 32.0) result *= 32.0 / mx;
-    return select(isfinite(result) & (result > 0.0), result, float3(0.0));
-}
 #endif  // LUNA_RASTER
 
 // --- Phase B: Volume / Fog Transmittance & Grid Helpers ---

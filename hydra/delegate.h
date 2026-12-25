@@ -90,7 +90,7 @@ public:
     void SetTimings(RtTimings const &t) { _timings = t; }
     void SetProgress(double frac) { _progressDone = frac; }
     // The interactive pass (the viewport's) and whether its engine traces rays: picks go through it, and
-    // GetRenderStats says "rostrum:rt:supportsRt" (core requests.cpp view sends Rendered to Cycles without it) and
+    // GetRenderStats says "rostrum:rt:supportsRt" (core requests.cpp view draws Material without it) and
     // "rostrum:rt:tracePath" (rt_engine_trace_path: 1 hardware, 2 soft, 0 none; the render's status line says it).
     void SetLivePass(HdRostrumRTRenderPass *pass, bool supportsRt, int tracePath)
     {
@@ -99,8 +99,9 @@ public:
         _tracePath = tracePath;
     }
     // Whether the live viewport's engine can use DLSS-RR (rt_engine_supports_dlss_rr, asked by the pass in Rendered):
-    // GetRenderStats says "rostrum:rt:supportsDlssRr" (the window shows its AI denoise control only when it is 1)
-    void SetSupportsDlssRr(bool supported) { _supportsDlssRr = supported ? 1 : 0; }
+    // GetRenderStats says "rostrum:rt:supportsDlssRr" (the window shows its AI denoise control only when it is 1; 2 = this
+    // Luna was built without it)
+    void SetSupportsDlssRr(int supported) { _supportsDlssRr = supported; }
     // Solid's MatCap picture (rostrum:rt:matcap) when it can't be read, "" when it was: GetRenderStats'
     // "rostrum:rt:matcapUnread"
     void SetMatcapUnread(std::string path) { _matcapUnread = std::move(path); }
