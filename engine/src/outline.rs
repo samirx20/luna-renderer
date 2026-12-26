@@ -15,7 +15,7 @@ use ash::vk;
 use std::collections::HashMap;
 
 use crate::mem::{GpuBuffer, GpuImage};
-use crate::pipeline_cache::KernelFiles;
+use crate::pipeline_cache::{code_hash, KernelFiles};
 use crate::raster::{
     create_depth_image, draws_front, DrawKind, HiddenPlace, RasterDraw, StrandLod, DEPTH_FORMAT,
     FRONT_DEPTH, PICK_ID_MASK,
@@ -40,6 +40,16 @@ const FS: Stage = Stage {
 
 /// For the driver cache's key (pipeline_cache.rs shader_set_hash).
 pub const SPVS: [&[u8]; 3] = [VS.spv, RIBBON_VS.spv, FS.spv];
+
+/// The pipelines' files in the driver cache folder: `[strands + 2 * xray]`.
+const NAMES: [&str; 4] = ["outline_mesh", "outline_strands", "outline_mesh_xray", "outline_strands_xray"];
+
+/// The hash of what pipeline `key` is compiled from.
+pub fn code(key: &str) -> Option<u64> {
+    let i = NAMES.iter().position(|n| *n == key)?;
+    let vs = if i % 2 == 1 { RIBBON_VS } else { VS };
+    Some(code_hash(crate::raster_pipes::LAID_OUT, &[vs.spv, FS.spv]))
+}
 
 /// The mask's first byte.
 pub const SELECTED: u32 = 1;
@@ -441,12 +451,7 @@ impl Outline {
         if self.pipes[i] != vk::Pipeline::null() {
             return Ok(());
         }
-        let key = [
-            "outline_mesh",
-            "outline_strands",
-            "outline_mesh_xray",
-            "outline_strands_xray",
-        ][i];
+        let key = NAMES[i];
         let desc = PipeDesc {
             vs: if strands { RIBBON_VS } else { VS },
             fs: FS,

@@ -5,8 +5,9 @@
 //! the first Rendered picture comes. A frame asks for exactly the kernels it dispatches (`Needs`), the largest first. It
 //! asked for all it might have used, dispatched or not, and for each shade kernel twice (its compute build and its SER
 //! one, of which a queue runs one). The variants (registers, hidden lobes) are the same code with less in it: one still
-//! compiling is stood in for by a larger one that is there (`supersets`), so only the largest are made ahead and a
-//! scene's own when it is met.
+//! compiling is stood in for by a larger one that is there (`supersets`), in the view, a look and a final render alike (the
+//! same picture, a little slower), so only the largest are made ahead and a scene's own when it is met, behind the picture
+//! that met it.
 //!
 //! Nothing here knows Vulkan, so what a frame asks for is counted without a card.
 
@@ -43,6 +44,7 @@ pub const NEXT: &[&str] = &[
 pub const LAST: &[&str] = &[
     "wf_shadow_mnee", "wf_shade_core", "caustic_photon_clear", "caustic_photon_trace", "wf_intersect_media", "wf_shadow_media",
     "wf_intersect_aov_nomedia", "wf_shadow_aov_lean", "wf_exit_aov", "wf_shade_core_aov", "wf_shade_svm_sss8_aov",
+    "wf_shade_svm_aov", "wf_shade_simple_aov", "wf_shadow_aov", "wf_intersect_aov",
 ];
 
 /// Every kernel made ahead, first needed first: the small one that draws while the others are made (first_light.rs), then
@@ -52,7 +54,8 @@ pub fn ahead() -> impl Iterator<Item = &'static str> {
 }
 
 /// The kernels that draw what `key` draws and more, the nearest first: the same code with more registers, lobes or cases
-/// in it (build.rs), so the picture is the same and only its time differs.
+/// in it (build.rs), so the picture is the same and only its time differs. (A render's passes are written by the `_aov`
+/// ones alone, and by none for a render without: never one for the other.)
 pub fn supersets(key: &str) -> &'static [&'static str] {
     match key {
         "wf_intersect_opaque" => &["wf_intersect", "wf_intersect_media"],
@@ -71,8 +74,35 @@ pub fn supersets(key: &str) -> &'static [&'static str] {
         "wf_shade_svm_sss" => &["wf_shade_svm"],
         "wf_shade_svm_hair8" => &["wf_shade_svm_hair16", "wf_shade_svm"],
         "wf_shade_svm_hair16" => &["wf_shade_svm"],
+        "wf_intersect_aov_nomedia" => &["wf_intersect_aov"],
+        "wf_shadow_aov_lean" => &["wf_shadow_aov"],
+        "wf_shade_core_aov" => &["wf_shade_ext_aov", "wf_shade_simple_aov"],
+        "wf_shade_ext_aov" => &["wf_shade_simple_aov"],
+        "wf_shade_svm_sss8_aov" => &["wf_shade_svm_sss_aov", "wf_shade_svm_aov"],
+        "wf_shade_svm_sss_aov" => &["wf_shade_svm_aov"],
         _ => &[],
     }
+}
+
+/// What a kernel is for, as a person reads it while it is compiled (the bank's name for it, trace or raster).
+pub fn words(key: &str) -> &'static str {
+    const OF: &[(&str, &str)] = &[
+        ("wf_shade_svm_hair", "hair with node materials"),
+        ("wf_shade_svm", "node materials"),
+        ("wf_shade_ext", "glass, sheen and film"),
+        ("wf_shade_simple", "hair, skin and glass"),
+        ("wf_shade", "plain materials"),
+        ("wf_shadow_cut", "shadows of materials with holes"),
+        ("wf_shadow_aov_cut", "shadows of materials with holes"),
+        ("wf_shadow_mnee", "light through glass"),
+        ("wf_shadow", "shadows"),
+        ("wf_intersect", "what each ray meets"),
+        ("caustic", "caustics"),
+        ("raster_ShadowCut", "shadows of materials with holes"),
+        ("raster_SkyCut", "shadows of materials with holes"),
+        ("raster", "the Material look"),
+    ];
+    OF.iter().find(|(of, _)| key.starts_with(of)).map_or("the path tracer", |(_, w)| w)
 }
 
 /// `key` where it is `there` (made, or on disk), else the nearest that can stand in for it and is, else `key`: compiled.

@@ -173,6 +173,7 @@ private:
     void _SyncScene(RtSubdivCamera const *subCam, bool preserveDiced = false);
     void _SyncRasterDecals();
     uint32_t _LoadTexture2D(std::string const &path, bool srgb);
+    void _TellGlow(std::string const &path, uint32_t id);
     uint32_t _LoadLightTexture(std::string const &path);
     uint32_t _LoadIesTexture(std::string const &path, RtIesProfile const &ies);
     std::vector<std::pair<uint32_t, uint32_t>> _LoadUdimTextures(std::string const &patternPath, bool srgb);
@@ -257,6 +258,7 @@ private:
     // Every texture id the caches made and the engine still holds; what each user references now (materials incl.
     // SVM images / UDIM tiles, Luna Raster decals, lights' emission / gobo / IES). An owned id in none is released.
     std::set<uint32_t> _texOwned;
+    std::set<uint32_t> _glowTold;  // the textures whose brightness the engine has (_TellGlow)
     std::set<uint32_t> _matTexIds, _decalTexIds, _lightTexIds, _matcapTexIds;
     std::set<uint32_t> *_texCollect = nullptr;  // where _LoadTexture2D records the ids it hands out (a user's set)
     bool _texReloaded = false;  // a picture was loaded again at the same path: the materials look theirs up again

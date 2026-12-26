@@ -364,6 +364,10 @@ EvalMaterial evaluateOneMaterial(HitSurface hit, bool evalBump, uint sampleSalt)
     float specLevel = gm.roughMetalIorSpec.w;
     float3 emitColor = gm.emissionStrength.rgb;
     float emitStrength = gm.emissionStrength.w;
+#if !RT_ENABLE_SVM
+    // the program that makes this glow doesn't run here: what it would give is not known, so it lights nothing
+    if ((gm.texIds2.z & MAT2_GLOWS_BY_PROGRAM) != 0u) emitStrength = 0.0;
+#endif
     if (gm.texIds1.x != TEX_NONE) {
         emitColor *= sampleHitTex(hit, gm.texIds1.x, hit.uv).rgb;
     }
@@ -742,6 +746,7 @@ EvalMaterial evaluateOneMaterial(HitSurface hit, bool evalBump, uint sampleSalt)
 
 #if RT_ENABLE_SVM
 // Runs the program that shares a mixed surface out (SVM_LAYER; the gSvmLayer* above say what is asked)
+RT_APART
 void runLayers(HitSurface hit, GpuMaterial gm, uint sampleSalt) {
     float3 c0 = float3(0.0), c1 = c0, c2 = c0, c3 = c0, c4 = c0, n = hit.shadeNormal;
     float f0 = 0.0, f1 = 0.0, f2 = 0.0, f3 = 0.0, f4 = 0.0, f5 = 0.0, f6 = 0.0, f7 = 0.0, f8 = 0.0, f9 = 0.0, f10 = 0.0;
@@ -965,6 +970,7 @@ HairChiangParams hairChiangParamsOf(EvalMaterial m, HairFrame f) {
     return hp;
 }
 
+RT_APART
 BsdfEval evalHairBsdf(EvalMaterial m, float3 wo, float3 wi) {
     BsdfEval res;
     res.diffuse = float3(0.0);
@@ -979,6 +985,7 @@ BsdfEval evalHairBsdf(EvalMaterial m, float3 wo, float3 wi) {
     return res;
 }
 
+RT_APART
 BsdfSample sampleHairBsdf(EvalMaterial m, float3 wo, inout uint rng) {
     BsdfSample s;
     s.isDiffuseTrans = false;
@@ -1359,6 +1366,7 @@ void thinFilmDielectricAmp(float cosI, float etaI, float etaT, out float rS, out
     pP = (rp < 0.0) ? PI : 0.0;
 }
 
+RT_APART
 float3 evalThinFilmIridescence(float cos1, float thicknessNm, float eta2, float eta3, float3 baseColor, float metallic, float eta1 = 1.0) {
     float sin2Sq = (eta1 * eta1 / max(eta2 * eta2, 1e-4)) * max(0.0, 1.0 - cos1 * cos1);
     if (sin2Sq >= 1.0) return float3(1.0);
@@ -2024,8 +2032,9 @@ BsdfEval evalBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, float3 wi) {
     F *= v.msComp;
     float glassShare = 0.0;  // of the samples sent to the glass, those mirrored at this facet
     if (v.glass > 0.0) {
-        float3 Fg = m.isThinWalled ? v.thinR * v.thinCompR : glassFresnel(m, v, VoH) * v.glassComp;
-        glassShare = m.isThinWalled ? v.thinShare : saturate(luma(glassFresnel(m, v, VoH)));
+        float3 facet = m.isThinWalled ? float3(0.0) : glassFresnel(m, v, VoH);
+        float3 Fg = m.isThinWalled ? v.thinR * v.thinCompR : facet * v.glassComp;
+        glassShare = m.isThinWalled ? v.thinShare : saturate(luma(facet));
         F += v.glass * saturate(m.specTint) * Fg;
     }
     float pdfSpec = (G1_v * D) / max(4.0 * NoV, 1e-6);
@@ -2154,6 +2163,8 @@ bool finishSample(inout BsdfSample s, BsdfEval ev, float3 wi) {
 }
 
 // Sample Principled BSDF (supports diffuse, metallic, dielectric spec, anisotropic GGX, clearcoat, glass, hair)
+// A lobe only picks the direction; it is weighed in one place, at the end: each evaluation written here is a whole copy of
+// the BSDF in every kernel that samples it, and those copies are most of what a driver compiles.
 BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, inout uint rng, float uSelQmc = -1.0, float2 uDirQmc = float2(-1.0, -1.0)) {
 #if RT_ENABLE_EXT_BSDF && RT_ENABLE_HAIR
     if (m.isHair) return sampleHairBsdf(m, wo, rng);
@@ -2185,6 +2196,9 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, inout uint rng
     float uSelect = (uSelQmc >= 0.0) ? uSelQmc : rand01(rng);
     float2 u = (uDirQmc.x >= 0.0) ? uDirQmc : rand02(rng);
 
+    float3 wi;
+    bool farSide = false;  // `wi` leaves on the far side: weighed by evalTransmissionBsdfV
+
     // 1. Glass (solid, or a thin-walled sheet): mirrored or let through at the facet the view sees
     if (uSelect < pTrans && BSDF_TRANSMISSION(m)) {
         // Wave 12 variance: mirrored or through is the rest of the lobe-selection number, remapped to [0, 1) (Cycles
@@ -2204,44 +2218,40 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, inout uint rng
         if (!m.isThinWalled) mirrored = uEvt < share;
         s.isSpecular = m.roughness < 0.25;
         if (mirrored) {
-            float3 wi = reflect(-wo, H);
+            wi = reflect(-wo, H);
             if (dot(wi, m.geomNormal) <= 0.0 || dot(N, wi) <= 1e-5) return s;
             s.isGlossy = true;
-            finishSample(s, evalBsdfV(m, v, wo, wi), wi);
-            return s;
-        }
-        s.isTransmission = true;
-        float3 wi;
-        if (m.isThinWalled) {
-            // the mirror of the mirrored direction: straight on through a smooth sheet, blurred by a frosted one
-            float3 r = reflect(-wo, H);
-            wi = normalize(r - 2.0 * dot(r, N) * N);
         } else {
-            wi = refract(-wo, H, v.etaI / v.etaT);
-            if (dot(wi, wi) < 0.25) return s;
-            wi = normalize(wi);
+            s.isTransmission = true;
+            farSide = true;
+            if (m.isThinWalled) {
+                // the mirror of the mirrored direction: straight on through a smooth sheet, blurred by a frosted one
+                float3 r = reflect(-wo, H);
+                wi = normalize(r - 2.0 * dot(r, N) * N);
+            } else {
+                wi = refract(-wo, H, v.etaI / v.etaT);
+                if (dot(wi, wi) < 0.25) return s;
+                wi = normalize(wi);
+            }
+            float NoL = -dot(N, wi);
+            if (NoL <= 1e-5) return s;
+            if (m.roughness < 0.08) {
+                // smooth: no light sample finds this direction, so the pdf only says "sharp"
+                s.wi = wi;
+                s.pdf = 1.0;
+                // Exact Cycles 4.x Principled v2 solid dielectric transmission tint: sqrt(baseColor) per interface
+                // so entering + exiting a solid applies baseColor^1 exactly (matching Cycles to 4 decimal places!).
+                // M3: an absorbing solid (sigmaA > 0) tints by Beer-Lambert along the path inside instead (wavefront.slang)
+                float3 tint = any(m.sigmaA > 0.0) ? float3(1.0) : sqrt(max(m.baseColor, float3(1e-4)));
+                float3 let = m.isThinWalled ? v.thinT * (v.thinCompT / max(1.0 - v.thinShare, 1e-4))
+                                            : tint * (float3(1.0) - F) * (v.glassComp / max(1.0 - share, 1e-4));
+                s.weight = v.through * let * (v.glass / pTrans * ggxG2(NoV, NoL, a) / max(ggxG1(NoV, a), 1e-6));
+                return s;
+            }
         }
-        float NoL = -dot(N, wi);
-        if (NoL <= 1e-5) return s;
-        if (m.roughness >= 0.08) {
-            finishSample(s, evalTransmissionBsdfV(m, v, wo, wi), wi);
-            return s;
-        }
-        // smooth: no light sample finds this direction, so the pdf only says "sharp"
-        s.wi = wi;
-        s.pdf = 1.0;
-        // Exact Cycles 4.x Principled v2 solid dielectric transmission tint: sqrt(baseColor) per interface
-        // so entering + exiting a solid applies baseColor^1 exactly (matching Cycles to 4 decimal places!).
-        // M3: an absorbing solid (sigmaA > 0) tints by Beer-Lambert along the path inside instead (wavefront.slang)
-        float3 tint = any(m.sigmaA > 0.0) ? float3(1.0) : sqrt(max(m.baseColor, float3(1e-4)));
-        float3 let = m.isThinWalled ? v.thinT * (v.thinCompT / max(1.0 - v.thinShare, 1e-4))
-                                    : tint * (float3(1.0) - F) * (v.glassComp / max(1.0 - share, 1e-4));
-        s.weight = v.through * let * (v.glass / pTrans * ggxG2(NoV, NoL, a) / max(ggxG1(NoV, a), 1e-6));
-        return s;
     }
-
     // 2. Clearcoat lobe
-    if (uSelect < pTrans + pCoat && m.coatWeight > 1e-4) {
+    else if (uSelect < pTrans + pCoat && m.coatWeight > 1e-4) {
         // M3: sampled in the coat normal's frame (the frame of N when coat_normal is not authored)
         float3 Tc = T, Bc = B, Nc = N;
         float3 woC = woLocal;
@@ -2265,18 +2275,15 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, inout uint rng
             hLocal = sampleGgxVndf(woC, m.coatAlpha, u);
         }
         float3 H = normalize(Tc * hLocal.x + Bc * hLocal.y + Nc * hLocal.z);
-        float3 wi = reflect(-wo, H);
+        wi = reflect(-wo, H);
         // Below the geometric surface: reject (pdf 0). Bending wi up to the horizon without its pdf biased
         // grazing samples toward distant lit walls.
         if (dot(wi, m.geomNormal) <= 0.0) return s;
         s.isSpecular = m.coatRoughness < 0.25;
         s.isGlossy = true;
-        finishSample(s, evalBsdfV(m, v, wo, wi), wi);
-        return s;
     }
-
     // 3. Main Specular GGX lobe (anisotropic or isotropic VNDF)
-    if (uSelect < pTrans + pCoat + pSpec) {
+    else if (uSelect < pTrans + pCoat + pSpec) {
         float3 hLocal;
 #if RT_ENABLE_EXT_BSDF
         if (useAniso) {
@@ -2288,49 +2295,44 @@ BsdfSample sampleBsdfV(EvalMaterial m, BsdfViewData v, float3 wo, inout uint rng
         hLocal = sampleGgxVndf(woLocal, m.alpha, u);
 #endif
         float3 H = normalize(T * hLocal.x + B * hLocal.y + N * hLocal.z);
-        float3 wi = reflect(-wo, H);
+        wi = reflect(-wo, H);
         // Below the geometric surface: reject (pdf 0). Bending wi up to the horizon without its pdf biased
         // grazing samples toward distant lit walls.
         if (dot(wi, m.geomNormal) <= 0.0) return s;
         if (dot(N, wi) <= 1e-5) return s;
         s.isGlossy = true;
         s.isSpecular = (m.roughness < 0.25) || (m.metallic > 0.5 && m.roughness < 0.55);
-        finishSample(s, evalBsdfV(m, v, wo, wi), wi);
-        return s;
     }
-
     // 3b. Sheen
-    if (BSDF_SHEEN(m) && uSelect < pTrans + pCoat + pSpec + v.pSheen) {
-        float3 wi = sampleSheen(v.sheen, u);
+    else if (BSDF_SHEEN(m) && uSelect < pTrans + pCoat + pSpec + v.pSheen) {
+        wi = sampleSheen(v.sheen, u);
         if (dot(wi, m.geomNormal) <= 0.0) return s;
-        finishSample(s, evalBsdfV(m, v, wo, wi), wi);
-        return s;
     }
-
     // 4b. Translucent BSDF: its share of the diffuse pick, cosine-sampled on the far side (Cycles bsdf_translucent_sample).
     // The rest of the lobe-selection number picks it, remapped as the glass events do, so the direction keeps u.
-    if (BSDF_TRANSLUCENT(m)) {
-        float accDiff = pTrans + pCoat + pSpec + v.pSheen;
-        float uDiff = saturate((uSelect - accDiff) / max(pDiff, 1e-6));
-        if (uDiff < m.translucency) {
-            float3 wl = sampleCosineHemisphere(u);
-            float3 wiT = normalize(T * wl.x + B * wl.y - N * wl.z);
-            // leaves through the geometric back side (a translucent sample above Ng is no transmission: none)
-            if (dot(wiT, m.geomNormal) >= 0.0 || wl.z <= 1e-5) return s;
-            s.isDiffuseTrans = true;
-            finishSample(s, evalTransmissionBsdfV(m, v, wo, wiT), wiT);
-            return s;
-        }
+    else if (BSDF_TRANSLUCENT(m)
+             && saturate((uSelect - (pTrans + pCoat + pSpec + v.pSheen)) / max(pDiff, 1e-6)) < m.translucency) {
+        float3 wl = sampleCosineHemisphere(u);
+        wi = normalize(T * wl.x + B * wl.y - N * wl.z);
+        // leaves through the geometric back side (a translucent sample above Ng is no transmission: none)
+        if (dot(wi, m.geomNormal) >= 0.0 || wl.z <= 1e-5) return s;
+        s.isDiffuseTrans = true;
+        farSide = true;
+    }
+    // 4. Diffuse lobe: EON's CLTC + uniform sampling (sampleEon; the cosine lobe at diffuse roughness 0)
+    else {
+        float3 wiLocal = sampleEon(woLocal, m.diffuseRoughness, u);
+        wi = normalize(T * wiLocal.x + B * wiLocal.y + N * wiLocal.z);
+        // Below the geometric surface: reject (pdf 0), as the specular and coat lobes do. A bumped N's cosine
+        // hemisphere dips under Ng; those samples would leave through a single-sided wall into the sky behind it.
+        if (dot(wi, m.geomNormal) <= 0.0) return s;
+        if (dot(N, wi) <= 1e-5) return s;
     }
 
-    // 4. Diffuse lobe: EON's CLTC + uniform sampling (sampleEon; the cosine lobe at diffuse roughness 0)
-    float3 wiLocal = sampleEon(woLocal, m.diffuseRoughness, u);
-    float3 wi = normalize(T * wiLocal.x + B * wiLocal.y + N * wiLocal.z);
-    // Below the geometric surface: reject (pdf 0), as the specular and coat lobes do. A bumped N's cosine
-    // hemisphere dips under Ng; those samples would leave through a single-sided wall into the sky behind it.
-    if (dot(wi, m.geomNormal) <= 0.0) return s;
-    if (dot(N, wi) <= 1e-5) return s;
-    finishSample(s, evalBsdfV(m, v, wo, wi), wi);
+    BsdfEval ev;
+    if (farSide) ev = evalTransmissionBsdfV(m, v, wo, wi);
+    else ev = evalBsdfV(m, v, wo, wi);
+    finishSample(s, ev, wi);
     return s;
 }
 

@@ -6,14 +6,18 @@
 //! process do), each into its file of the disk cache (pipeline_cache.rs); the program that draws reads the file back, in
 //! milliseconds, and the compiler's memory goes when the helper ends: as soon as nothing is left to compile.
 //!
-//! They speak in lines. To the helper: `make <kernel>`, `later <kernel>` (one of those wanted ahead), `hurry 1` / `hurry 0`
-//! (a frame stands waiting: normal priority, else below it). From it: `ready`, `made <ms> <MB it holds> <kernel>`,
+//! They speak in lines. To the helper: `make <kernel>`, `wanted <kernel>` (a picture asked for it: made whatever comes),
+//! `later <kernel>` (one of those wanted ahead), `hurry 1` / `hurry 0` (a frame stands waiting: normal priority, else below
+//! it). From it: `ready`, `made <ms> <MB it holds> <kernel>`,
 //! `bad <kernel> <why>`, `off <why>` (it can't work here).
 //!
-//! Its input closing is the window's end, asked for or not. It then finishes what it has in hand and what is left of the
-//! `later` ones, each on disk as it is done, and ends: a window closed after a minute left the largest kernels undone, and
-//! every start began them again. One helper at a time makes kernels ahead on a computer (`os::claim`): another window
-//! leaves them to it, and starts one of its own only for a kernel its picture needs now; two never make the same one.
+//! Its input closing is the end of the program that asked, its own or not. It then finishes what it has in hand, the
+//! `wanted` ones and what is left of the `later` ones, each on disk as it is done, and ends: a window closed after a minute,
+//! or a look stopped while it waited, left the largest kernels undone, and every start began them again. It is in no job
+//! object of an agent's or a server's (`os::spawn`), which would end it with them. One helper at a time makes kernels ahead on
+//! a computer (`os::claim`): another window leaves them to it, and starts one of its own only for a kernel its picture needs
+//! now. Two never make the same one, in whichever program (`os::alone`): the second waits, and while a picture stands
+//! waiting there the first goes at normal priority for it.
 //! An update stops it with the app's other programs that have no window (rostrum-app.iss CloseFrom).
 //!
 //! No picture depends on it. Without the program, or when two of them in a row end before a kernel is done (killed, or the
@@ -91,6 +95,8 @@ struct Link {
     said: HashMap<String, Result<(), String>>,
     /// wanted ahead and not made yet: what a helper goes on with when this process ends
     later: Vec<String>,
+    /// as `later`, for those a picture asked for
+    wanted: Vec<String>,
     in_hand: usize,
     hurry: bool,
     /// helpers in a row that ended before they were ready
@@ -101,6 +107,12 @@ struct Link {
 }
 
 impl Link {
+    /// Nothing more is to be done for `kernel`.
+    fn settled(&mut self, kernel: &str) {
+        self.later.retain(|k| k != kernel);
+        self.wanted.retain(|k| k != kernel);
+    }
+
     fn tell(&mut self, line: &str) -> bool {
         self.running.as_mut().is_some_and(|r| writeln!(r.to, "{line}").and_then(|()| r.to.flush()).is_ok())
     }
@@ -140,11 +152,11 @@ impl Inner {
                     r.made += 1;
                     r.most_mb = r.most_mb.max(holds_mb);
                 }
-                l.later.retain(|k| *k != kernel);
+                l.settled(&kernel);
                 l.said.insert(kernel, Ok(()));
             }
             Said::Bad { kernel, why } => {
-                l.later.retain(|k| *k != kernel);
+                l.settled(&kernel);
                 l.said.insert(kernel, Err(why));
             }
             Said::Off(why) => {
@@ -205,14 +217,7 @@ impl Helper {
         let Some(command) = self.0.command.as_ref().filter(|_| !l.off) else { return false };
         let mut c = command();
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const BELOW_NORMAL: u32 = 0x4000;
-            const NO_WINDOW: u32 = 0x0800_0000;
-            c.creation_flags(BELOW_NORMAL | NO_WINDOW);
-        }
-        let mut child = match c.spawn() {
+        let mut child = match os::spawn(&mut c) {
             Ok(child) => child,
             Err(e) => {
                 eprintln!("[rostrum-rt] kernel helper: {e}: kernels are compiled in this process");
@@ -248,6 +253,9 @@ impl Helper {
         if l.hurry {
             l.tell("hurry 1");
         }
+        for k in l.wanted.clone() {
+            l.tell(&format!("wanted {k}"));
+        }
         for k in l.later.clone() {
             l.tell(&format!("later {k}"));
         }
@@ -265,6 +273,20 @@ impl Helper {
             if !l.later.contains(&k) {
                 l.tell(&format!("later {k}"));
                 l.later.push(k);
+            }
+        }
+    }
+
+    /// A picture asked for `kernels`: a helper finishes them even if that picture, or this process, ends before.
+    pub fn wanted(&self, kernels: impl IntoIterator<Item = String>) {
+        if self.0.command.is_none() {
+            return;
+        }
+        let mut l = self.0.lock();
+        for k in kernels {
+            if !l.wanted.contains(&k) {
+                l.tell(&format!("wanted {k}"));
+                l.wanted.push(k);
             }
         }
     }
@@ -308,7 +330,7 @@ impl Helper {
         }
         l.in_hand -= 1;
         if !l.stopped {
-            l.later.retain(|k| k != kernel); // (made, or compiled here now)
+            l.settled(kernel); // (made, or compiled here now)
         }
         if l.stopped { Err(format!("'{kernel}': the renderer is going")) } else { Ok(done) }
     }
@@ -334,7 +356,8 @@ impl Helper {
     pub fn rest(&self, there: impl Fn(&str) -> bool) {
         let mut l = self.0.lock();
         l.later.retain(|k| !there(k));
-        if l.in_hand > 0 || (l.running.is_some() && !l.later.is_empty()) {
+        l.wanted.retain(|k| !there(k));
+        if l.in_hand > 0 || (l.running.is_some() && !(l.later.is_empty() && l.wanted.is_empty())) {
             return;
         }
         l.later.clear();
@@ -372,22 +395,35 @@ fn ahead_name(cache_key: &str) -> String {
     format!("Local\\rostrum-luna-kernels-{cache_key}")
 }
 
-/// What the helper has to do: in hand, and wanted ahead.
+/// What the helper has to do: in hand, asked for by a picture, and wanted ahead.
 #[derive(Default)]
 struct Work {
+    wanted: VecDeque<String>,
     later: VecDeque<String>,
     hand: Vec<String>,
 }
 
 impl Work {
+    fn has(&self, kernel: &str) -> bool {
+        self.wanted.iter().chain(&self.later).chain(&self.hand).any(|k| k == kernel)
+    }
+
     fn later(&mut self, kernel: &str) {
-        if !self.later.iter().any(|k| k == kernel) && !self.hand.iter().any(|k| k == kernel) {
+        if !self.has(kernel) {
             self.later.push_back(kernel.to_string());
+        }
+    }
+
+    fn wanted(&mut self, kernel: &str) {
+        self.later.retain(|k| k != kernel);
+        if !self.has(kernel) {
+            self.wanted.push_back(kernel.to_string());
         }
     }
 
     fn begin(&mut self, kernel: &str) {
         self.later.retain(|k| k != kernel);
+        self.wanted.retain(|k| k != kernel);
         self.hand.push(kernel.to_string());
     }
 
@@ -402,7 +438,7 @@ impl Work {
         if self.hand.len() >= ON_ITS_OWN {
             return None;
         }
-        let k = self.later.pop_front()?;
+        let k = self.wanted.pop_front().or_else(|| self.later.pop_front())?;
         self.hand.push(k.clone());
         Some(k)
     }
@@ -431,13 +467,13 @@ pub fn serve(card: &str, cache_key: &str) -> i32 {
     let work = Arc::new((Mutex::new(Work::default()), Condvar::new()));
     let start = |kernel: String| {
         let (compile, work) = (Arc::clone(&compile), Arc::clone(&work));
-        let one = format!("{ahead}-{kernel}");
         std::thread::spawn(move || {
             let t = Instant::now();
-            // (another window's helper has it in hand: waited for, and then it is on disk)
-            let made = os::alone(&one, || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(&kernel))));
+            // (one another program has in hand is waited for, and is on disk then: pipeline_cache.rs with_cache)
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile(&kernel)));
             let made = made.unwrap_or_else(|_| Err("compiling it panicked".into()));
-            let (ms, holds_mb) = (t.elapsed().as_millis() as u64, os::private_bytes() >> 20);
+            let ms = t.elapsed().saturating_sub(os::waited()).as_millis() as u64; // (the compile alone)
+            let holds_mb = os::private_bytes() >> 20;
             work.0.lock().unwrap_or_else(|e| e.into_inner()).done(&kernel);
             work.1.notify_all();
             say(match made {
@@ -447,6 +483,11 @@ pub fn serve(card: &str, cache_key: &str) -> i32 {
         });
     };
     say(Said::Ready);
+    // at normal priority for a picture that waits here, or in another program for what this one has in hand
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        os::pace();
+    });
     let mut claim = None;
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -456,6 +497,7 @@ pub fn serve(card: &str, cache_key: &str) -> i32 {
                 lock().begin(kernel);
                 start(kernel.to_string());
             }
+            Some(("wanted", kernel)) => lock().wanted(kernel),
             Some(("later", kernel)) => {
                 if *claim.get_or_insert_with(|| os::claim(&ahead)) {
                     lock().later(kernel);
@@ -465,7 +507,7 @@ pub fn serve(card: &str, cache_key: &str) -> i32 {
             _ => {}
         }
     }
-    // the window went: the rest, on its own
+    // who asked went: the rest, on its own
     os::hurry(false);
     let mut w = work.0.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -484,6 +526,10 @@ pub mod os {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
+    use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     #[repr(C)]
     #[derive(Default)]
@@ -538,21 +584,77 @@ pub mod os {
         }
     }
 
-    /// `f`, while no other process does its own under `name`.
+    /// Starts `c` below normal priority, with no window and in no job object of ours: one that ends with an agent's program
+    /// or a server would end it halfway. (A job that lets none leave keeps it: then it ends with that, as it must.)
+    pub fn spawn(c: &mut Command) -> std::io::Result<Child> {
+        use std::os::windows::process::CommandExt;
+        const BELOW_NORMAL: u32 = 0x4000;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        const BREAKAWAY: u32 = 0x0100_0000;
+        const ACCESS_DENIED: i32 = 5;
+        match c.creation_flags(BELOW_NORMAL | NO_WINDOW | BREAKAWAY).spawn() {
+            Err(e) if e.raw_os_error() == Some(ACCESS_DENIED) => c.creation_flags(BELOW_NORMAL | NO_WINDOW).spawn(),
+            started => started,
+        }
+    }
+
+    /// What `alone` runs here now.
+    static HELD: Mutex<Vec<String>> = Mutex::new(vec![]);
+    /// A picture stands waiting for this process.
+    static HURRY: AtomicBool = AtomicBool::new(false);
+    /// This process is at normal priority (`pace`; the helper starts below it).
+    static QUICK: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static WAITED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    }
+
+    /// How long `alone` has kept this thread waiting for others.
+    pub fn waited() -> Duration {
+        WAITED.with(|w| w.get())
+    }
+
+    /// Its handle open: a picture waits for who has `name` (`alone`).
+    fn hurry_name(name: &str) -> String {
+        format!("{name}-hurry")
+    }
+
+    /// `f`, while no other process does its own under `name`. While it waits for one, and a picture for it, that one is told.
     pub fn alone<T>(name: &str, f: impl FnOnce() -> T) -> T {
-        const FOR_EVER: u32 = u32::MAX;
+        const A_WHILE_MS: u32 = 500;
+        const TIMED_OUT: u32 = 258;
         // SAFETY: a name that ends in 0; taken and given back on this thread (one whose holder ended counts as taken)
         let m = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
         if m.is_null() {
             return f();
         }
-        unsafe { WaitForSingleObject(m, FOR_EVER) };
-        let done = f();
+        let since = Instant::now();
+        let mut told: *mut c_void = std::ptr::null_mut();
+        while unsafe { WaitForSingleObject(m, A_WHILE_MS) } == TIMED_OUT {
+            let hurry = !super::serving() || HURRY.load(Ordering::Acquire);
+            // SAFETY: as above; the handle is closed once, here or below
+            unsafe {
+                if hurry && told.is_null() {
+                    told = CreateMutexW(std::ptr::null(), 0, wide(&hurry_name(name)).as_ptr());
+                } else if !hurry && !told.is_null() {
+                    CloseHandle(told);
+                    told = std::ptr::null_mut();
+                }
+            }
+        }
+        if !told.is_null() {
+            unsafe { CloseHandle(told) };
+        }
+        WAITED.with(|w| w.set(w.get() + since.elapsed()));
+        let held = || HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held().push(name.to_string());
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        held().retain(|n| n != name);
         unsafe {
             ReleaseMutex(m);
             CloseHandle(m);
         }
-        done
+        done.unwrap_or_else(|p| std::panic::resume_unwind(p))
     }
 
     /// The file this code was loaded from.
@@ -581,10 +683,22 @@ pub mod os {
     }
 
     pub fn hurry(on: bool) {
+        HURRY.store(on, Ordering::Release);
+        pace();
+    }
+
+    /// Normal priority while a picture waits, here or for what is in hand here, else below it.
+    pub fn pace() {
         const NORMAL: u32 = 0x20;
         const BELOW_NORMAL: u32 = 0x4000;
-        // SAFETY: this process's own handle
-        unsafe { SetPriorityClass(GetCurrentProcess(), if on { NORMAL } else { BELOW_NORMAL }) };
+        let quick = HURRY.load(Ordering::Acquire) || {
+            let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+            held.iter().any(|n| claimed(&hurry_name(n)))
+        };
+        if QUICK.swap(quick, Ordering::AcqRel) != quick {
+            // SAFETY: this process's own handle
+            unsafe { SetPriorityClass(GetCurrentProcess(), if quick { NORMAL } else { BELOW_NORMAL }) };
+        }
     }
 
     /// Ends without taking the driver apart: its compiler may be at work on other threads.
@@ -603,7 +717,14 @@ pub mod os {
     pub fn private_bytes() -> u64 {
         0
     }
+    pub fn spawn(c: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+        c.spawn()
+    }
+    pub fn waited() -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
     pub fn hurry(_on: bool) {}
+    pub fn pace() {}
     pub fn claim(_name: &str) -> bool {
         true
     }

@@ -14,6 +14,15 @@
 #ifndef WF_ALL_OPAQUE
 #define WF_ALL_OPAQUE 0
 #endif
+// RT_APART: a large function few hits need (hair, a thin film, a mixed surface's program, a walk under the skin, the less
+// used node steps) stays one function the path tracer's shade kernels call. Laid in at each call, as the compiler does with
+// every other, they were most of a kernel that a driver took minutes over. What every hit runs is laid in: a call there
+// would cost drawing speed.
+#if defined(WF_STAGE) && (WF_STAGE == 3)
+#define RT_APART [noinline]
+#else
+#define RT_APART
+#endif
 // WF_NEED_MOTION=0: reconstructHit skips the previous-frame position (the wavefront shade kernel asks for it with
 // reconstructPrevPos only where DLSS-RR writes motion vectors).
 #ifndef WF_NEED_MOTION
@@ -140,7 +149,8 @@ struct GpuMaterial {
     uint4 texIds2;                 // x = specular tint texture, y = coat normal / height texture (TEX_NONE = none),
                                    // z = flags (bit0 full_indirect_detail, bits1..2 coat normal kind: 1 tangent normal map,
                                    //     2 bump height; bit3 bump program is analytic (one dual-number pass);
-                                   //     bit4 base colour explicitly wired via tex/proc/SVM/melanin; bits8..19 the glow's light group),
+                                   //     bit4 base colour explicitly wired via tex/proc/SVM/melanin; bit5 a copy's
+                                   //     tint; bit6 its glow is its program's (MAT2_GLOWS_BY_PROGRAM); bits8..19 the glow's light group),
                                    // w = fused bump height register + 1 (0 = none; the surface program's register that
                                    //     holds the bump program's tap-0 height)
     uint4 udimTables;              // UDIM tile tables of the slots (gSvmData float4 offset + 1; 0 = a plain texture):
@@ -279,7 +289,7 @@ static const float HASH_RAD_SCALE = 1024.0;
 // into the diffuse / specular parts at the moment it is added, with the first real surface's BSDF diffuse fraction.
 struct WfPathState {
     float4 originRng;        // xyz = ray origin (world), w = asfloat(rng)
-    uint4  dirPdfTpFlags;    // x = oct(dir), y = asuint(lastBsdfPdf), z = packHalf2(tp.rg), w = flags (bit0=active, bit1=lastWasSpec, bit2=hitPrimary, bit3=gotFirst, bit4..8=opSteps, bit9=lastRay, bit10..11 free, ...)
+    uint4  dirPdfTpFlags;    // x = oct(dir), y = asuint(lastBsdfPdf), z = packHalf2(tp.rg), w = flags (bit0=active, bit1=lastWasSpec, bit2=hitPrimary, bit3=gotFirst, bit4..8=opSteps, bit9=lastRay, bit10=same line as the surface passed (wavefront.slang WF_SAME_LINE), bit11 free, ...)
     float4 diffTpB;          // xyz = diffuse radiance carried to the pixel at exit, w = tp.b
     float4 specFrac;         // xyz = specular radiance carried to the pixel at exit, w = asfloat(wfPackFrac9(b0DiffFrac) | volBounces << 27)
     uint4  slotPx;           // x = full-frame pixel index (y * width + x), y = sample, step and marks (wavefront.slang WF_SPX_*),
@@ -1074,6 +1084,7 @@ uint instCurveBase(GpuInstance inst) {
 }
 
 static const uint MAT2_COPY_TINT = 32u;  // GpuMaterial.texIds2.z (rostrum_rt_ffi.h RT_MAT2_COPY_TINT)
+static const uint MAT2_GLOWS_BY_PROGRAM = 64u;  // (types.rs): only its own program knows its glow; emissionStrength is a guess
 
 // The colour this copy is given (linear rgb, its share 0..1; 0 all: none), packed by rt/hydra instancer.cpp PackTint.
 float4 copyTint(GpuInstance inst) {

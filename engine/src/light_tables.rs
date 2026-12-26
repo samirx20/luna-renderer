@@ -1,5 +1,5 @@
 //! What the shaders draw a light's points by and that stays as it is while the light moves: a glowing mesh's shares of
-//! its area, a light picture's importance table. They lie in a buffer of their own (lights.slang gLightTables), laid anew
+//! its light, a light picture's importance table. They lie in a buffer of their own (lights.slang gLightTables), laid anew
 //! only when they are of other shapes or pictures. The light tree, small and made anew at every move, is not among them.
 
 use std::borrow::Cow;
@@ -9,8 +9,9 @@ use crate::glow::Stretch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Table {
-    /// a mesh's triangles (their stamp), stretched so (glow.rs)
-    Glow(u64, Stretch),
+    /// a mesh's triangles (their stamp), stretched so, and the picture they glow by (its bindless index, TEX_NONE: evenly)
+    /// (glow.rs)
+    Glow(u64, Stretch, u32),
     /// a light texture (its bindless index), on a disk rather than a rectangle (dome_alias.rs build_light_alias)
     Picture(u32, bool),
 }

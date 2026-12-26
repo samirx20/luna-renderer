@@ -18,7 +18,7 @@ use ash::vk;
 
 use crate::clay_answers::{self, Page};
 use crate::mem::GpuBuffer;
-use crate::pipeline_cache::KernelFiles;
+use crate::pipeline_cache::{code_hash, KernelFiles};
 use crate::vk_ctx::VkContext;
 
 /// One line of the host's list (rostrum_rt_ffi.h RtClayOp).
@@ -111,6 +111,12 @@ const NAMES: [&str; PIPES] = [
     "clay_brick_draw",
     "clay_surface_move",
 ];
+/// The hash of what kernel `key` is compiled from.
+pub fn code(key: &str) -> Option<u64> {
+    let i = NAMES.iter().position(|n| *n == key)?;
+    Some(code_hash(crate::raster_pipes::LAID_OUT, &[KERNELS[i]]))
+}
+
 const DRAW: usize = 7;
 const MOVE: usize = 8;
 const PUSH_BYTES: u32 = 80;

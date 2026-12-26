@@ -300,6 +300,9 @@ pub const MAT2_BUMP_ANALYTIC: u32 = 1 << 3;
 pub const MAT2_BASE_COLOR_WIRED: u32 = 1 << 4;
 /// A copy's own colour lies over the base colour (rt_set_mesh_tints).
 pub const MAT2_COPY_TINT: u32 = 1 << 5;
+/// Set by the engine (`annotate_programs`): the material glows, and what it gives off where is known to its own program
+/// alone (`material_glows_by_program`): every ray that meets it runs that program, whatever bounce it is.
+pub const MAT2_GLOWS_BY_PROGRAM: u32 = 1 << 6;
 
 /// Generic custom primvar domains for `rt_set_mesh_primvars` / `sampleMeshAttribute`.
 pub const PRIMVAR_CONSTANT: u32 = 0;
@@ -474,6 +477,22 @@ pub fn material_is_clear(m: &GpuMaterial, table: &[GpuMaterial], nodes: &[SvmNod
             }))
 }
 
+/// Whether a material glows and its own program says how: its colour, its strength, a glow added to it (svm.slang SET_BSDF
+/// 5 and 6, MIX_CLOSURE 2), or how much of the glowing surface is there at all (SET_BSDF 15, MIX_CLOSURE 0 and 3).
+/// Without the program `emission_strength` is a guess then: nothing may be lit by it. (A mixed one has no glow of its own;
+/// its surfaces are picked by its program at every bounce.)
+pub fn material_glows_by_program(m: &GpuMaterial, nodes: &[SvmNode]) -> bool {
+    const SVM_OP_SET_BSDF: u32 = 25;
+    const SVM_OP_MIX_CLOSURE: u32 = 26;
+    let (from, count) = (m.svm_span[0] as usize, m.svm_span[1] as usize);
+    let program = nodes.get(from..from.saturating_add(count).min(nodes.len())).unwrap_or(&[]);
+    let does = |op: u32, how: &[u32]| program.iter().any(|n| n.op[0] == op && how.contains(&(n.op[1] >> 16)));
+    let glow = m.emission_strength;
+    does(SVM_OP_SET_BSDF, &[5, 6])
+        || does(SVM_OP_MIX_CLOSURE, &[2])
+        || glow[3] > 0.0 && glow[..3].iter().any(|c| *c > 0.0) && (does(SVM_OP_SET_BSDF, &[15]) || does(SVM_OP_MIX_CLOSURE, &[0, 3]))
+}
+
 /// SVM opcodes (svm.slang) the M3 analytic bump (svmRunBumpDual) differentiates.
 const SVM_OP_CONST4: u32 = 0;
 const SVM_OP_TEX_COORD: u32 = 1;
@@ -508,8 +527,13 @@ fn svm_node_differentiable(n: &SvmNode) -> bool {
 /// M3 §3 fast bump, host side: sets MAT2_BUMP_ANALYTIC on every material whose bump program ends in its
 /// SVM_BUMP_HEIGHT and holds only differentiable nodes, and keeps a fused tap-0 register (tex_ids2[3], Step A) only
 /// when the bump program ends in a SVM_BUMP_HEIGHT whose strength / distance are constants and the register is real.
-pub fn annotate_bump_programs(materials: &mut [GpuMaterial], nodes: &[SvmNode]) {
+/// And MAT2_GLOWS_BY_PROGRAM on every material whose glow its surface program makes.
+pub fn annotate_programs(materials: &mut [GpuMaterial], nodes: &[SvmNode]) {
     for m in materials.iter_mut() {
+        m.tex_ids2[2] &= !MAT2_GLOWS_BY_PROGRAM;
+        if material_glows_by_program(m, nodes) {
+            m.tex_ids2[2] |= MAT2_GLOWS_BY_PROGRAM;
+        }
         let start = m.svm_span[2] as usize;
         let count = m.svm_span[3] as usize;
         m.tex_ids2[2] &= !MAT2_BUMP_ANALYTIC;

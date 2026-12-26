@@ -460,7 +460,7 @@ void csFirstLight(uint3 tid : SV_DispatchThreadID) {
                     covered += 1.0;
                     albedo += lerp(base, f.f0, metal);
                     normal += f.n;
-                } else {
+                } else if ((m.texIds2.z & MAT2_GLOWS_BY_PROGRAM) == 0u) {  // (no program runs here: its light is not known)
                     lit += min(through * glows, float3(most));
                 }
                 first = false;

@@ -561,9 +561,9 @@ void svmPortalRay(HitSurface hit, float3 rayDir, out float3 origin, out float3 d
 }
 #endif
 
-// Runs a program of SVM bytecode at a hit. The shadow kernels that run materials (WF_SHADOW_CUT) keep it one function that
-// is called: it is most of such a kernel, and was in it dozens of times over.
-#if defined(WF_SHADOW_CUT) && WF_SHADOW_CUT
+// Runs a program of SVM bytecode at a hit. The shadow kernels that run materials (WF_SHADOW_CUT, Luna Raster's
+// LUNA_SHADOW_CUT) keep it one function that is called: it is most of such a kernel, and was in it dozens of times over.
+#if (defined(WF_SHADOW_CUT) && WF_SHADOW_CUT) || (defined(LUNA_SHADOW_CUT) && LUNA_SHADOW_CUT)
 [noinline]
 #endif
 float4 svmRunGraph(
@@ -1574,6 +1574,7 @@ float svmWaveGrad(float3 p, uint mode, float scale, float distortion, float deta
 }
 
 #if RT_ENABLE_BUMP
+RT_APART
 bool svmRunBumpDual(HitSurface hit, uint startIdx, uint count, float3 T, float3 B,
                     out float h, out float dhdT, out float dhdB, out float strength, out float distance) {
     h = 0.0; dhdT = 0.0; dhdB = 0.0; strength = 0.0; distance = 0.02;

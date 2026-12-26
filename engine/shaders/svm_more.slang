@@ -1078,6 +1078,7 @@ float3 svmRaycast(HitSurface hit, float3 from, float3 way, float most, bool own,
 }
 
 // Steps 30 and up. `wired`: which of the four inputs a register holds; the others are the step's own numbers.
+RT_APART
 float4 svmMore(SvmNode ins, HitSurface hit, float3 rayDir, uint wired, float4 i0, float4 i1, float4 i2, float4 i3, out float4 other) {
     uint sub = ins.op.y >> 16u, at = ins.op.w;
     bool w0 = (wired & 1u) != 0u, w1 = (wired & 2u) != 0u, w2 = (wired & 4u) != 0u, w3 = (wired & 8u) != 0u;

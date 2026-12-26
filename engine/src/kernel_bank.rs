@@ -5,7 +5,8 @@
 //! thread, they held the whole window for minutes. Here workers compile them. A frame asks for the ones it needs
 //! (`ask`): they go before the ones made ahead (`ahead`), one already being made is waited for and never started again,
 //! and the frame either waits (a render, an agent's look) or is told they aren't ready (the window's view, which keeps its
-//! last picture and asks again).
+//! last picture and asks again). Who waits is told what is being compiled and for how long, some times a second, and may
+//! stop waiting (`Told`): what it asked for is compiled all the same.
 //!
 //! What compiles, and keeps the memory it took, is a program of its own (kernel_helper.rs): a worker here waits for it and
 //! reads the kernel back.
@@ -31,6 +32,8 @@ pub trait Maker: Send + Sync + 'static {
     }
     /// These are wanted ahead, in this order (each still comes to `make_ahead`).
     fn later(&self, _keys: &[String]) {}
+    /// A picture asked for these: they are finished though it, or this program, ends first.
+    fn wanted(&self, _keys: &[String]) {}
     /// A frame stands waiting for what is being made, or no longer.
     fn hurry(&self, _on: bool) {}
     /// Nothing is left to make.
@@ -38,6 +41,33 @@ pub trait Maker: Send + Sync + 'static {
     /// The bank stops: nobody waits for what is in hand.
     fn stop(&self) {}
 }
+
+/// What a waiting frame stands behind (`Told`).
+#[derive(Clone, Copy, Debug)]
+pub struct Compiling<'a> {
+    /// the one in hand the longest among those asked for
+    pub kernel: &'a str,
+    /// how long it has been
+    pub seconds: f32,
+    /// how long this frame has stood here
+    pub waited: f32,
+    /// how many of those asked for are still to be made, it among them
+    pub left: usize,
+}
+
+/// Told while a frame waits, every `TELL`. True: it waits no longer.
+pub type Told<'a> = &'a mut dyn FnMut(&Compiling) -> bool;
+
+/// Nobody listens.
+pub fn untold(_: &Compiling) -> bool {
+    false
+}
+
+/// What `ask` says when `Told` ended the wait.
+pub const STOPPED: &str = "stopped by the host";
+
+/// Often enough for a stop to end the wait at once (engine.py STOP_GRACE_S).
+const TELL: Duration = Duration::from_millis(250);
 
 /// How long a frame waits for its kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,7 +115,8 @@ struct State<M> {
     there: VecDeque<String>,
     asked: VecDeque<String>,
     ahead: VecDeque<String>,
-    making: HashSet<String>,
+    /// since when
+    making: HashMap<String, Instant>,
     /// being made ahead when a frame asked for it: kept, not discarded
     keep: HashSet<String>,
     made: HashMap<String, Result<M, String>>,
@@ -137,7 +168,7 @@ impl<K: Maker> Shared<K> {
                 st = self.work.wait(st).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
-            st.making.insert(key.clone());
+            st.making.insert(key.clone(), Instant::now());
             pace::this_thread(quick || (wanted && st.waited_for)); // (under the lock: `ask` speeds up what it finds in `making`)
             drop(st);
             let began = std::time::Instant::now();
@@ -231,7 +262,7 @@ impl<K: Maker> KernelBank<K> {
             there: VecDeque::new(),
             asked: VecDeque::new(),
             ahead: VecDeque::new(),
-            making: HashSet::new(),
+            making: HashMap::new(),
             keep: HashSet::new(),
             made: HashMap::new(),
             waited_for: false,
@@ -282,7 +313,7 @@ impl<K: Maker> KernelBank<K> {
         let mut new = vec![];
         let mut st = self.shared.lock();
         for k in keys {
-            if !st.ahead.contains(&k) && !st.there.contains(&k) && !st.asked.contains(&k) && !st.making.contains(&k) && !st.made.contains_key(&k) {
+            if !st.ahead.contains(&k) && !st.there.contains(&k) && !st.asked.contains(&k) && !st.making.contains_key(&k) && !st.made.contains_key(&k) {
                 new.push(k.clone());
                 st.ahead.push_back(k);
             }
@@ -310,12 +341,46 @@ impl<K: Maker> KernelBank<K> {
     /// asked for here.
     pub fn answered(&self, keys: &[String]) -> bool {
         let st = self.shared.lock();
-        !keys.iter().any(|k| st.there.contains(k) || st.asked.contains(k) || st.making.contains(k))
+        !keys.iter().any(|k| st.there.contains(k) || st.asked.contains(k) || st.making.contains_key(k))
+    }
+
+    /// Has `keys` made, before anything made ahead, and waits for none: a frame that asks for some of them after others
+    /// finds all on their way.
+    pub fn want(&mut self, keys: &[String]) {
+        self.start();
+        let there: Vec<bool> = keys.iter().map(|k| self.shared.maker.on_disk(k)).collect();
+        self.enqueue(&mut self.shared.lock(), &keys.iter().collect::<Vec<_>>(), &there);
+    }
+
+    fn enqueue(&self, st: &mut State<K::Made>, keys: &[&String], there: &[bool]) {
+        let mut new = vec![];
+        for (&k, &there) in keys.iter().zip(there) {
+            if st.made.contains_key(k) || st.there.contains(k) || (st.asked.contains(k) && !there) {
+                continue;
+            }
+            if st.making.contains_key(k) {
+                st.keep.insert(k.clone());
+            } else {
+                st.ahead.retain(|a| a != k);
+                if there {
+                    st.asked.retain(|a| a != k); // (compiled since by someone else)
+                    st.there.push_back(k.clone());
+                    continue;
+                }
+                st.asked.push_back(k.clone());
+            }
+            new.push(k.clone());
+        }
+        if !new.is_empty() {
+            self.shared.maker.wanted(&new);
+        }
+        self.shared.work.notify_all();
     }
 
     /// The kernels `keys`, each asked for once and handed over once, or None: not all made yet (`Wait::Never`); they go
-    /// on being made and the next ask takes them. Err: the first that failed (asked for again, it is tried again).
-    pub fn ask(&mut self, keys: &[String], wait: Wait) -> Result<Option<Vec<(String, K::Made)>>, String> {
+    /// on being made and the next ask takes them. Err: the first that failed (asked for again, it is tried again), or
+    /// STOPPED: `told` ended the wait, and they go on being made too.
+    pub fn ask(&mut self, keys: &[String], wait: Wait, told: Told) -> Result<Option<Vec<(String, K::Made)>>, String> {
         self.start();
         let mut each = HashSet::new();
         let keys: Vec<&String> = keys.iter().filter(|k| each.insert(k.as_str())).collect();
@@ -331,32 +396,32 @@ impl<K: Maker> KernelBank<K> {
         };
         let mut st = self.shared.lock();
         st.waited_for = wait == Wait::ForAll;
-        for (&k, there) in keys.iter().zip(there) {
-            if st.made.contains_key(k) || st.there.contains(k) || (st.asked.contains(k) && !there) {
-                continue;
-            }
-            if st.making.contains(k) {
-                st.keep.insert(k.clone());
-                continue;
-            }
-            st.ahead.retain(|a| a != k);
-            if there {
-                st.asked.retain(|a| a != k); // (compiled since by someone else)
-                st.there.push_back(k.clone());
-            } else {
-                st.asked.push_back(k.clone());
-            }
-        }
-        if st.waited_for && keys.iter().any(|k| st.making.contains(*k)) {
+        self.enqueue(&mut st, &keys, &there);
+        if st.waited_for && keys.iter().any(|k| st.making.contains_key(*k)) {
             self.workers.iter().for_each(pace::up); // (whichever has one of them in hand)
         }
-        self.shared.work.notify_all();
         if st.waited_for {
             self.shared.maker.hurry(true);
         }
+        let began = Instant::now();
         while !keys.iter().all(|k| st.made.contains_key(*k)) {
             let Some(until) = until else {
-                st = self.shared.done.wait(st).unwrap_or_else(|e| e.into_inner());
+                let (now, over) = self.shared.done.wait_timeout(st, TELL).unwrap_or_else(|e| e.into_inner());
+                st = now;
+                if !over.timed_out() {
+                    continue;
+                }
+                let first = keys.iter().filter_map(|k| Some((st.making.get(*k)?.elapsed(), k.as_str()))).max();
+                let (since, kernel) = first.unwrap_or((Duration::ZERO, keys[0].as_str()));
+                let left = keys.iter().filter(|k| !st.made.contains_key(**k)).count();
+                drop(st); // (the workers go on while the host is told)
+                let ends = told(&Compiling { kernel, seconds: since.as_secs_f32(), waited: began.elapsed().as_secs_f32(), left });
+                st = self.shared.lock();
+                if ends {
+                    st.waited_for = false;
+                    self.shared.maker.hurry(false);
+                    return Err(STOPPED.into());
+                }
                 continue;
             };
             let left = until.saturating_duration_since(Instant::now());

@@ -14,10 +14,10 @@ use crate::frame_images::{FrameTargets, Img, SHOWN_BYTES, DLSS, HELD_STILL, HIST
 use crate::mem::{changed_runs, put_table, GpuBuffer, GpuImage};
 use crate::oidn::OidnDenoiser;
 use crate::outline::{OutlineAsk, OutlineKey, OutlineMark, OutlineOut};
-use crate::kernel_bank::{KernelBank, Maker, Wait};
+use crate::kernel_bank::{untold, Compiling, KernelBank, Maker, Wait, STOPPED};
 use crate::light_tables::Table;
 use crate::light_tree::LightTree;
-use crate::pipeline_cache::{shader_set_hash, KernelFiles, PersistentPipelineCache};
+use crate::pipeline_cache::{code_hash, shader_set_hash, KernelFiles, PersistentPipelineCache};
 use crate::raster::{
     accel_policy, env_key, gl_to_vk_depth_remap, map_pick_elements, pick_frame_plan, pick_size_guard, plan_passes,
     raster_mode_for, ribbon_vertex_count, triangle_world_normal, AccelPolicy, DrawKind,
@@ -179,7 +179,22 @@ pub fn hash_resolve_groups() -> u32 {
 #[repr(C)]
 pub struct Watch {
     pub tell: extern "C" fn(*mut std::ffi::c_void, f32) -> i32,
+    /// The frame stands waiting for kernels to be compiled.
+    pub compiling: extern "C" fn(*mut std::ffi::c_void, *const WatchCompiling) -> i32,
     pub user: usize,
+}
+
+/// What a frame waits for (kernel_bank.rs `Compiling`), rostrum_rt_ffi.h RtCompiling.
+#[repr(C)]
+pub struct WatchCompiling {
+    /// what the kernel is for, in words; UTF-8, ends in 0
+    pub what: *const std::ffi::c_char,
+    /// how long it has been compiled
+    pub seconds: f32,
+    /// how long the frame has waited here
+    pub waited: f32,
+    /// kernels it still waits for, this one among them
+    pub left: u32,
 }
 
 impl Watch {
@@ -188,8 +203,15 @@ impl Watch {
     }
 }
 
-/// What a render the host ended says.
-const STOPPED: &str = "stopped by the host";
+/// `watch` told what a frame waits for.
+fn told(watch: Option<Watch>) -> impl FnMut(&Compiling) -> bool {
+    move |c| {
+        let Some(w) = watch else { return false };
+        let what = std::ffi::CString::new(trace_kernels::words(c.kernel)).unwrap_or_default();
+        let c = WatchCompiling { what: what.as_ptr(), seconds: c.seconds, waited: c.waited, left: c.left as u32 };
+        (w.compiling)(w.user as *mut std::ffi::c_void, &c) != 0
+    }
+}
 
 /// LUNA-NEXT rank 6: the samples per pixel a wavefront render chooses by (light split, path guiding): the whole
 /// sliced render's (`motion_render`) for a time slice, its own for anything else and for the 1-spp texture prepass.
@@ -577,6 +599,18 @@ fn af_key(key: &str, af: bool) -> String {
     }
 }
 
+/// The hash of what the bank's kernel `key` is compiled from on a device with (`hardware`) or without ray tracing; `laid`:
+/// the path tracer's pipeline layout.
+fn kernel_code(key: &str, hardware: bool, laid: u64) -> Option<u64> {
+    if let Some(of) = key.strip_suffix(SER_KEY) {
+        return Some(code_hash(laid, &[crate::ser::ser_spv(of)?]));
+    }
+    if let Some(&(k, hw_spv, _)) = rt_extra_pipe_entry(key) {
+        return Some(code_hash(laid, &[if hardware { hw_spv } else { soft_spv(k)? }]));
+    }
+    crate::raster_pipes::code(key).or_else(|| crate::outline::code(key)).or_else(|| crate::clay_card::code(key))
+}
+
 /// Every kernel worth making ahead on a device, first needed first (trace_kernels.rs), as this device takes them: a shade
 /// kernel with a SER build only so where the device has SER (its queue never runs the compute one).
 fn kernels_in_order(af: bool, ser: bool) -> Vec<String> {
@@ -690,6 +724,10 @@ impl Maker for KernelMaker {
         self.files.later(keys);
     }
 
+    fn wanted(&self, keys: &[String]) {
+        self.files.wanted(keys);
+    }
+
     fn hurry(&self, on: bool) {
         self.files.helper().iter().for_each(|h| h.hurry(on));
     }
@@ -775,6 +813,36 @@ struct WfPipes {
     /// the MNEE queue (bounce-0 analytic lights, only with caustic glass)
     shadow_m: vk::Pipeline,
     exit: vk::Pipeline,
+}
+
+/// A stage of a render whose kernel has larger ones that draw the same (trace_kernels.rs `supersets`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum WfStage {
+    Isect,
+    Simple,
+    Ext,
+    Svm,
+    SvmHair,
+    Shadow,
+}
+
+impl WfPipes {
+    /// `stage` is drawn with this kernel from the next step on: its compute pipeline, or its SER launch.
+    fn draw_with(&mut self, stage: WfStage, (pipe, ser): (vk::Pipeline, Option<crate::ser::SerLaunch>), ext_split: bool) {
+        match stage {
+            WfStage::Isect => self.isect = pipe,
+            WfStage::Shadow => self.shadow_u = pipe,
+            WfStage::Simple => {
+                (self.shade_simple, self.ser[0]) = (pipe, ser);
+                if !ext_split {
+                    self.ser[1] = ser; // (the extended queue is the simple queue's kernel)
+                }
+            }
+            WfStage::Ext => (self.shade_ext, self.ser[1]) = (pipe, ser),
+            WfStage::Svm => (self.shade_svm, self.ser[2]) = (pipe, ser),
+            WfStage::SvmHair => (self.shade_svm_hair, self.ser[3]) = (pipe, ser),
+        }
+    }
 }
 
 /// Everything render_wavefront_impl decided before recording its batches.
@@ -869,6 +937,8 @@ struct WfAfter {
 /// A render of the wavefront's, begun or about to be: its plan, its camera, and how far it is.
 struct WfJob {
     plan: WfBatchPlan,
+    /// the stages a larger kernel stands in for, each with its own, which is still compiled
+    due: Vec<(WfStage, &'static str)>,
     after: WfAfter,
     cam: CameraUniforms,
     clear_hash_cache: bool,
@@ -2585,8 +2655,9 @@ pub struct RtRenderer {
     /// The object ids of the meshes that items of one shape share: the id passes tell their instances apart
     /// (rt_set_item_meshes).
     item_meshes: HashSet<u32>,
-    /// Luminance copies of light textures (rt_add_light_texture), box-filtered to LIGHT_TABLE_MAX_SIDE, by bindless
-    /// index: textured rect / disk lights importance-sample them (dome_alias::build_light_alias).
+    /// Luminance copies of the textures light comes off (rt_add_light_texture, rt_set_texture_light), box-filtered to
+    /// LIGHT_TABLE_MAX_SIDE, by bindless index: textured rect / disk lights importance-sample them
+    /// (dome_alias::build_light_alias), and so do meshes that glow by one (glow.rs).
     pub light_tex_lum: HashMap<u32, (u32, u32, Vec<f32>)>,
     /// Light portals (rt_set_light_portals): guide dome NEE at bounces 0 and 1, never emit.
     pub portals: Vec<GpuPortal>,
@@ -3042,7 +3113,8 @@ pub struct RtRenderer {
     /// (apply_deform_slice).
     shutter: Option<crate::shutter::Shutter>,
     /// What the light tree has of each glowing shape (its stamp) in each way it is stretched (glow.rs).
-    glow: HashMap<(u64, crate::glow::Stretch), crate::glow::GlowShape>,
+    /// (the picture a mesh glows by is the last of the key: TEX_NONE, it glows evenly)
+    glow: HashMap<(u64, crate::glow::Stretch, u32), crate::glow::GlowShape>,
     /// Curves / points carrying authored per-curve or per-point colour (`MESH_FLAG_PRIM_COLOR`).
     mesh_prim_color: HashSet<u64>,
     /// Meshes Solid shows in their display colour, not their material's (set_mesh_colors).
@@ -3157,7 +3229,7 @@ impl RtRenderer {
         }
         let t_shader = std::time::Instant::now();
         let wait = self.kernel_wait();
-        let made = self.kernels.ask(&missing, wait);
+        let made = self.kernels.ask(&missing, wait, &mut told(self.watch));
         self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
         let Some(made) = made? else {
             self.kernels_pending = true;
@@ -3200,7 +3272,7 @@ impl RtRenderer {
             self.kernels.ahead_in_hand(missing);
             return false;
         }
-        match self.kernels.ask(&missing, Wait::Look) {
+        match self.kernels.ask(&missing, Wait::Look, &mut untold) {
             Ok(Some(made)) => {
                 self.extra_pipes.extend(made);
                 true
@@ -3338,23 +3410,18 @@ impl RtRenderer {
                 continue;
             }
             let asked = [format!("{key}{SER_KEY}")];
-            let made = match self.kernels.ask(&asked, wait) {
+            let made = match self.kernels.ask(&asked, wait, &mut told(self.watch)) {
+                Ok(Some(v)) => Ok(v),
                 Ok(None) => {
                     pending = true;
                     wait = Wait::Look; // (one short stay a frame)
                     self.waits_for.extend(asked);
                     continue;
                 }
-                Ok(Some(mut v)) => match v.pop() {
-                    Some((_, p)) => crate::ser::SerShadePipeline::new(&self.ctx, p.pipeline, p.module),
-                    None => Err("no pipeline came back".into()),
-                },
+                Err(e) if e == STOPPED => return Err(e),
                 Err(e) => Err(e),
             };
-            if let Err(e) = &made {
-                eprintln!("[rostrum-rt] SER shade kernel {key}: {e}; that queue shades on compute");
-            }
-            self.ser_pipes.insert(key.to_string(), made.ok());
+            self.keep_ser(key, made);
         }
         self.last_timings.shader_ms += t_shader.elapsed().as_secs_f64() * 1000.0;
         if pending {
@@ -3364,10 +3431,49 @@ impl RtRenderer {
         Ok(())
     }
 
+    /// What came of asking for `key`'s SER build: its launch, or that it has none (said; its queue shades on compute).
+    fn keep_ser(&mut self, key: &str, made: Result<Vec<(String, ComputePipeline)>, String>) {
+        let made = made.and_then(|mut v| match v.pop() {
+            Some((_, p)) => crate::ser::SerShadePipeline::new(&self.ctx, p.pipeline, p.module),
+            None => Err("no pipeline came back".into()),
+        });
+        if let Err(e) = &made {
+            eprintln!("[rostrum-rt] SER shade kernel {key}: {e}; that queue shades on compute");
+        }
+        self.ser_pipes.insert(key.to_string(), made.ok());
+    }
+
+    /// `key`'s compute pipeline, or its SER launch, if it is compiled by now; nothing is waited for: one on disk is read
+    /// back on the bank's workers and in hand at a later look. Err: it can't be made.
+    fn kernel_look(&mut self, key: &str) -> Result<Option<(vk::Pipeline, Option<crate::ser::SerLaunch>)>, String> {
+        let by_ser = self.shades_by_ser(key);
+        let k = device_key(key, self.ctx.supports_atomic_float_add, by_ser);
+        if by_ser {
+            if !self.ser_pipes.contains_key(key) {
+                if !self.kernels.on_disk(&k) {
+                    return Ok(None);
+                }
+                let Some(made) = self.kernels.ask(&[k], Wait::Look, &mut untold)? else { return Ok(None) };
+                self.keep_ser(key, Ok(made));
+            }
+            let launch = self.ser_pipes.get(key).and_then(|p| p.as_ref()).map(|p| p.launch()).ok_or("its SER build failed")?;
+            return Ok(Some((vk::Pipeline::null(), Some(launch))));
+        }
+        if !self.extra_pipes.contains_key(&k) {
+            if !self.kernels.on_disk(&k) {
+                return Ok(None);
+            }
+            let Some(made) = self.kernels.ask(&[k.clone()], Wait::Look, &mut untold)? else { return Ok(None) };
+            self.extra_pipes.extend(made);
+        }
+        Ok(self.extra_pipes.get(&k).map(|p| (p.pipeline, None)))
+    }
+
     fn with_context(ctx: VkContext, export_win32: bool) -> Result<Self, String> {
         let mut ctx = ctx;
         // Persistent driver pipeline cache: after the first start, pipelines come from the driver's
         // cached binaries (keyed by GPU / driver / shader set; see pipeline_cache.rs).
+        let (hardware, laid) = (ctx.gpu_traces, Self::layout_hash(&ctx));
         let pipeline_cache_store = PersistentPipelineCache::open(
             &mut ctx,
             shader_set_hash(&[&[
@@ -3397,6 +3503,7 @@ impl RtRenderer {
                 // the Line Style's viewport pass (line_gpu.rs), made by the first frame that draws lines
                 crate::line_gpu::SPV_LINE_EDGES, crate::line_gpu::SPV_LINE_COMPOSITE, crate::line_gpu::SPV_LINE_PACK,
             ][..], &crate::raster_pipes::SPVS[..], &crate::outline::SPVS[..], &crate::clay_card::KERNELS[..]].concat()),
+            Box::new(move |key| kernel_code(key, hardware, laid)),
         );
         let sampler = create_linear_sampler(&ctx)?;
         let fallback_tex = GpuTexture::from_rgba8(&ctx, 1, 1, &[255, 255, 255, 255], false)?;
@@ -3920,18 +4027,33 @@ impl RtRenderer {
     }
 
     /// Binding 0's kind: an acceleration structure with hardware RT, else a storage buffer (the CWBVH scene).
-    fn scene_descriptor_type(ctx: &VkContext) -> vk::DescriptorType {
-        if ctx.supports_rt {
+    fn scene_descriptor_type(traces: bool) -> vk::DescriptorType {
+        if traces {
             vk::DescriptorType::ACCELERATION_STRUCTURE_KHR
         } else {
             vk::DescriptorType::STORAGE_BUFFER
         }
     }
 
-    fn create_descriptors(
-        ctx: &VkContext,
-    ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::DescriptorPool, vk::DescriptorSet), String> {
-        let stage = wf_push_stages(ctx);
+    /// Bytes of push constants the path tracer's kernels take.
+    const PUSH_BYTES: u32 = 32;
+
+    /// What the path tracer's kernels are compiled against besides their code, for their files' names: by what the GPU can,
+    /// so a window that hasn't enabled its ray tracing yet and the helper that compiles call them the same.
+    fn layout_hash(ctx: &VkContext) -> u64 {
+        let mut stage = vk::ShaderStageFlags::COMPUTE;
+        if ctx.gpu_ser {
+            stage |= vk::ShaderStageFlags::RAYGEN_KHR;
+        }
+        let mut words = vec![Self::PUSH_BYTES];
+        for b in Self::bindings(Self::scene_descriptor_type(ctx.gpu_traces), stage, ctx.max_bindless_textures) {
+            words.extend([b.binding, b.descriptor_type.as_raw() as u32, b.descriptor_count, b.stage_flags.as_raw()]);
+        }
+        code_hash(0, &[bytemuck::cast_slice(&words)])
+    }
+
+    /// The path tracer's descriptor set.
+    fn bindings(scene: vk::DescriptorType, stage: vk::ShaderStageFlags, textures: u32) -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
         let b = |binding: u32, ty: vk::DescriptorType, count: u32| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(binding)
@@ -3939,9 +4061,9 @@ impl RtRenderer {
                 .descriptor_count(count)
                 .stage_flags(stage)
         };
-        let bindings = [
+        vec![
             // the TLAS, or the soft path's CWBVH buffer (soft_rt.slang) on a GPU without hardware RT
-            b(0, Self::scene_descriptor_type(ctx), 1),
+            b(0, scene, 1),
             b(1, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(2, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(3, vk::DescriptorType::STORAGE_BUFFER, 1),
@@ -3950,7 +4072,7 @@ impl RtRenderer {
             b(6, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 1),
             b(7, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(8, vk::DescriptorType::UNIFORM_BUFFER, 1),
-            b(9, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, ctx.max_bindless_textures),
+            b(9, vk::DescriptorType::COMBINED_IMAGE_SAMPLER, textures),
             b(10, vk::DescriptorType::STORAGE_IMAGE, 1),
             b(11, vk::DescriptorType::STORAGE_IMAGE, 1),
             b(12, vk::DescriptorType::STORAGE_IMAGE, 1),
@@ -4028,8 +4150,14 @@ impl RtRenderer {
             // Generic custom primvar table + data buffers (common.slang gAttrTable / gAttrData)
             b(ATTR_TABLE_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
             b(ATTR_DATA_BIND, vk::DescriptorType::STORAGE_BUFFER, 1),
-        ];
+        ]
+    }
 
+    fn create_descriptors(
+        ctx: &VkContext,
+    ) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout, vk::DescriptorPool, vk::DescriptorSet), String> {
+        let stage = wf_push_stages(ctx);
+        let bindings = Self::bindings(Self::scene_descriptor_type(ctx.supports_rt), stage, ctx.max_bindless_textures);
         let mut flags = vec![vk::DescriptorBindingFlags::empty(); bindings.len()];
         flags[9] = vk::DescriptorBindingFlags::PARTIALLY_BOUND
             | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
@@ -4046,7 +4174,7 @@ impl RtRenderer {
         let pc_range = [vk::PushConstantRange {
             stage_flags: stage,
             offset: 0,
-            size: 32,
+            size: Self::PUSH_BYTES,
         }];
         let layouts = [desc_layout];
         let pl_ci = vk::PipelineLayoutCreateInfo::default()
@@ -4056,7 +4184,7 @@ impl RtRenderer {
             .map_err(|e| format!("create_pipeline_layout: {e}"))?;
 
         let pool_sizes = [
-            vk::DescriptorPoolSize { ty: Self::scene_descriptor_type(ctx), descriptor_count: 2 },
+            vk::DescriptorPoolSize { ty: Self::scene_descriptor_type(ctx.supports_rt), descriptor_count: 2 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 72 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: ctx.max_bindless_textures + 4 },
@@ -4276,16 +4404,18 @@ impl RtRenderer {
     fn hold_glow(&mut self, id: u64) -> Result<(), String> {
         let Some(m) = self.meshes.get(&id) else { return Ok(()) };
         let stamp = self.stamps.of(id).mesh;
+        let by = self.glow_picture(m.material_id);
         let missing: HashSet<crate::glow::Stretch> =
-            m.transforms.iter().map(|t| crate::glow::stretch(t).0).filter(|s| !self.glow.contains_key(&(stamp, *s))).collect();
+            m.transforms.iter().map(|t| crate::glow::stretch(t).0).filter(|s| !self.glow.contains_key(&(stamp, *s, by))).collect();
         if missing.is_empty() {
             return Ok(());
         }
         let made: Vec<_> = {
             let (v, i) = self.triangles_drawn(id)?;
-            missing.into_iter().map(|s| (s, crate::glow::GlowShape::of(&v, &i, &s))).collect()
+            let shine = self.light_tex_lum.get(&by).map(|(w, h, l)| crate::glow::Shine { width: *w, height: *h, values: l });
+            missing.into_iter().map(|s| (s, crate::glow::GlowShape::of(&v, &i, &s, shine.as_ref()))).collect()
         };
-        self.glow.extend(made.into_iter().map(|(s, shape)| ((stamp, s), shape)));
+        self.glow.extend(made.into_iter().map(|(s, shape)| ((stamp, s, by), shape)));
         Ok(())
     }
 
@@ -4295,7 +4425,8 @@ impl RtRenderer {
         let now = self.stamps.of(id).mesh;
         if self.glow_follows && (self.moved_on_card(id) || self.tubes_posed.contains(&id)) && self.mesh_local_aabb.contains_key(&id) {
             if let (Some(&of), Some(m)) = (self.glow_of.get(&id), self.meshes.get(&id)) {
-                let fits = |t: &Mat4| self.glow.get(&(of, crate::glow::stretch(t).0)).is_some_and(|g| g.shares.len() == m.indices.len() / 3);
+                let by = self.glow_picture(m.material_id);
+                let fits = |t: &Mat4| self.glow.get(&(of, crate::glow::stretch(t).0, by)).is_some_and(|g| g.triangles == m.indices.len() / 3);
                 if of != now && m.transforms.iter().all(fits) {
                     return Ok((of, true));
                 }
@@ -4323,7 +4454,7 @@ impl RtRenderer {
         // unknown until the write is done
         self.light_tables.clear();
         let (at, words) = crate::light_tables::lay(wanted, |t| match t {
-            Table::Glow(stamp, stretch) => self.glow.get(&(*stamp, *stretch)).map(|g| Cow::Borrowed(&g.shares[..])),
+            Table::Glow(stamp, stretch, by) => self.glow.get(&(*stamp, *stretch, *by)).map(|g| Cow::Borrowed(&g.table[..])),
             Table::Picture(tex, disk) => {
                 let (w, h, lum) = self.light_tex_lum.get(tex)?;
                 dome_alias::build_light_alias(*w, *h, lum, *disk).ok().map(Cow::Owned)
@@ -5671,8 +5802,16 @@ impl RtRenderer {
         self.meshes.get(&id).filter(|m| m.ray_mask & RAY_DIFFUSE != 0).and_then(|m| self.material_light(m.material_id))
     }
 
+    /// The picture a material glows by whose brightness is known (rt_set_texture_light), or TEX_NONE.
+    fn glow_picture(&self, mat_id: u32) -> u32 {
+        let tex = self.materials.get(mat_id as usize).or_else(|| self.materials.first()).map_or(TEX_NONE, |m| m.tex_ids1[0]);
+        if self.light_tex_lum.contains_key(&tex) { tex } else { TEX_NONE }
+    }
+
     /// The light a material's surface gives off as (colour, strength), when the light tree samples its meshes; None =
-    /// it doesn't glow, or its glow comes from a node graph (no closed form here: its hits still add emission).
+    /// it doesn't glow, or its glow is known to its own program alone (no program runs where a light is drawn: the rays that
+    /// meet it add it). Of one that glows by a picture this is the light of the whole picture; the mesh's shape says how much
+    /// of it the mesh shows (glow.rs `shine`).
     fn material_light(&self, mat_id: u32) -> Option<([f32; 3], f32)> {
         let mat = self.materials.get(mat_id as usize).or_else(|| self.materials.first())?;
         let op_scale = if mat.sheen_params[2] <= 0.0 && mat.tex_ids1[1] == TEX_NONE {
@@ -5682,22 +5821,12 @@ impl RtRenderer {
         };
         let e_str = mat.emission_strength[3].max(0.0) * op_scale;
         // An emission texture is multiplied by the emission colour (bsdf.slang evalMaterial; lights.slang
-        // emissiveMeshRadiance does the same per sample): the tree's energy takes the texture's mean luminance when
-        // we hold one (light_tex_lum), else a conservative 0.5.
-        let emit_tex = mat.tex_ids1[0];
-        let emit_rgb: [f32; 3] = if emit_tex != TEX_NONE {
-            let mean = self
-                .light_tex_lum
-                .get(&emit_tex)
-                .filter(|(_, _, lum)| !lum.is_empty())
-                .map(|(_, _, lum)| (lum.iter().map(|v| v.max(0.0)).sum::<f32>() / lum.len() as f32).max(0.0))
-                .unwrap_or(0.5);
-            std::array::from_fn(|k| mean * mat.emission_strength[k])
-        } else {
-            [mat.emission_strength[0], mat.emission_strength[1], mat.emission_strength[2]]
-        };
-        let e_lum = (0.2126 * emit_rgb[0] + 0.7152 * emit_rgb[1] + 0.0722 * emit_rgb[2]).max(0.0) * e_str;
-        (e_lum > 1e-4 && mat.svm_span[1] == 0).then_some((emit_rgb, e_str))
+        // emissiveMeshRadiance does the same per sample): the tree's energy takes its brightness over the mesh where it is
+        // known (glow_picture), else a middling 0.5.
+        let unknown = mat.tex_ids1[0] != TEX_NONE && self.glow_picture(mat_id) == TEX_NONE;
+        let emit_rgb: [f32; 3] = std::array::from_fn(|k| mat.emission_strength[k] * if unknown { 0.5 } else { 1.0 });
+        let e_lum = crate::glow::luma(emit_rgb) * e_str;
+        (e_lum > 1e-4 && !crate::types::material_glows_by_program(mat, &self.svm_nodes)).then_some((emit_rgb, e_str))
     }
 
     /// All the light tree takes from the meshes: each glowing one's triangles (their stamp), light, places and first
@@ -5709,7 +5838,8 @@ impl RtRenderer {
             if let Some((rgb, strength)) = self.mesh_light(b.0) {
                 let stamp = self.stamps.of(b.0).mesh;
                 let group = self.materials.get(m.material_id as usize).map_or(0, crate::types::material_light_group);
-                key.extend([stamp as u32, (stamp >> 32) as u32, r.inst_off, m.transforms.len() as u32, strength.to_bits(), group]);
+                let by = self.glow_picture(m.material_id);
+                key.extend([stamp as u32, (stamp >> 32) as u32, r.inst_off, m.transforms.len() as u32, strength.to_bits(), group, by]);
                 key.extend(rgb.map(f32::to_bits));
                 m.transforms.iter().for_each(|t| key.extend(t.to_cols_array().map(f32::to_bits)));
             }
@@ -6040,6 +6170,20 @@ impl RtRenderer {
         }
     }
 
+    /// The brightness of a texture that light comes off (linear RGBA f32, the pixels it was made of): a small copy of it is
+    /// kept, by which its light is drawn where the picture glows: a lamp's, and a mesh's that glows by it (glow.rs).
+    pub fn set_texture_light(&mut self, idx: u32, w: u32, h: u32, rgba32f: &[f32]) -> bool {
+        if idx as usize >= self.textures.len() || w == 0 || h == 0 || rgba32f.len() < (w as usize) * (h as usize) * 4 {
+            return false;
+        }
+        self.light_tex_lum.insert(idx, dome_alias::downsample_luminance(w, h, rgba32f, dome_alias::LIGHT_TABLE_MAX_SIDE));
+        // (the slot may have held another picture, whose tables lie there)
+        self.glow.retain(|k, _| k.2 != idx);
+        self.light_tables.clear();
+        self.lights_dirty = true;
+        true
+    }
+
     /// A light's emission / gobo image: a bindless RGBA16F (or BC6H) texture plus a luminance copy for the textured
     /// rect / disk importance table. Returns the bindless index or TEX_NONE.
     pub fn add_light_texture(&mut self, w: u32, h: u32, rgba32f: &[f32]) -> u32 {
@@ -6058,11 +6202,7 @@ impl RtRenderer {
             }
         };
         let idx = self.place_texture(tex);
-        let lum = dome_alias::downsample_luminance(w, h, rgba32f, dome_alias::LIGHT_TABLE_MAX_SIDE);
-        self.light_tex_lum.insert(idx, lum);
-        // (the slot may have held another picture, whose table lies there)
-        self.light_tables.clear();
-        self.lights_dirty = true;
+        self.set_texture_light(idx, w, h, rgba32f);
         idx
     }
 
@@ -6506,6 +6646,8 @@ impl RtRenderer {
                 self.sparse_residency_dirty = true;
             }
             if self.light_tex_lum.remove(&idx).is_some() {
+                self.glow.retain(|k, _| k.2 != idx);
+                self.light_tables.clear();
                 self.lights_dirty = true;
             }
             self.texture_coverage.remove(&idx);
@@ -8096,10 +8238,10 @@ impl RtRenderer {
     }
 
     fn upload_materials(&mut self) -> Result<(), String> {
-        // M3 §3 fast bump: the analytic flag / fused tap-0 register against the current SVM program (on a copy, so
-        // a later program upload re-derives them from what the host sent)
+        // M3 §3 fast bump: the analytic flag / fused tap-0 register against the current SVM program, and which glow is
+        // the program's (on a copy, so a later program upload re-derives them from what the host sent)
         let mut mats = self.materials.clone();
-        crate::types::annotate_bump_programs(&mut mats, &self.svm_nodes);
+        crate::types::annotate_programs(&mut mats, &self.svm_nodes);
         if put_table(&self.ctx, &mut self.material_buf, &mut self.material_held, &mats)? {
             self.descriptors_dirty = true;
         }
@@ -8489,7 +8631,7 @@ impl RtRenderer {
             self.lights = self.analytic_lights.clone();
 
             // Object-Clustered Emissive Light Tree: 1 LIGHT_EMISSIVE_MESH leaf per emissive mesh instance
-            // + compact per-mesh triangle-area CDF, one for all the places that don't stretch it apart (glow.rs)
+            // + compact per-mesh CDF of its light, one for all the places that don't stretch it apart (glow.rs)
             let mut em_mesh_count = 0usize;
             let glowing: Vec<u64> = self.mesh_blas_info.iter().filter(|b| self.mesh_light(b.0).is_some()).map(|b| b.0).collect();
             self.glow_of.retain(|id, _| glowing.contains(id));
@@ -8506,12 +8648,15 @@ impl RtRenderer {
                 let glow = self.mesh_light(mesh_id);
                 let group = self.materials.get(m.material_id as usize).map_or(0, crate::types::material_light_group);
                 let tri_cnt = m.indices.len() / 3;
+                let by = self.glow_picture(m.material_id);
                 let (stamp, earlier) = shapes.get(&mesh_id).copied().unwrap_or_default();
                 let posed = self.mesh_local_aabb.get(&mesh_id).filter(|_| earlier).map(|(_, b)| [Vec3::new(b[0], b[1], b[2]), Vec3::new(b[3], b[4], b[5])]);
                 for xf in &m.transforms {
                     let (stretch, larger) = crate::glow::stretch(xf);
-                    let shape = self.glow.get(&(stamp, stretch)).filter(|_| tri_cnt > 0);
-                    if let (Some((emit_rgb, e_str)), Some(shape)) = (glow, shape) {
+                    let shape = self.glow.get(&(stamp, stretch, by)).filter(|_| tri_cnt > 0);
+                    // (a picture that is black on all of the mesh lights nothing)
+                    let shown = glow.zip(shape).map(|((c, s), shape)| (c.map(|x| x * shape.shine), s, shape));
+                    if let Some((emit_rgb, e_str, shape)) = shown.filter(|(c, s, _)| crate::glow::luma(*c) * s > 1e-6) {
                         let total_area = shape.area * larger;
                         if let Some((bmin, bmax)) = posed.map_or_else(|| shape.round(xf), |b| crate::glow::round(&[b], xf)).filter(|_| total_area > 1e-8) {
                             let center = 0.5 * (bmin + bmax);
@@ -8524,7 +8669,7 @@ impl RtRenderer {
                                 extra: [f32::from_bits(inst_idx), 0.0, (group << 2) as f32, 0.0],
                                 ..GpuLight::default()
                             });
-                            shares.push(Table::Glow(stamp, stretch));
+                            shares.push(Table::Glow(stamp, stretch, by));
                             em_mesh_count += 1;
                         }
                     }
@@ -8538,7 +8683,7 @@ impl RtRenderer {
                 emits.then_some(Table::Picture(l.tex_ies[0], lt == LIGHT_DISK))
             };
             let mut wanted: BTreeSet<Table> = shares.iter().copied().collect();
-            self.glow.retain(|k, _| wanted.contains(&Table::Glow(k.0, k.1)));
+            self.glow.retain(|k, _| wanted.contains(&Table::Glow(k.0, k.1, k.2)));
             let seen = |t: &Table| matches!(t, Table::Picture(tex, _) if self.light_tex_lum.contains_key(tex));
             wanted.extend(self.lights.iter().filter_map(picture).filter(seen));
             self.lay_light_tables(&wanted)?;
@@ -10567,44 +10712,25 @@ impl RtRenderer {
             };
             (isect, simple, simple, svm, svm)
         } else {
-            // For low-spp looks/meters, reuse an already-warm superset shade kernel instead of stalling on a
-            // specialized variant compilation. (The live view: below, any kernel's.)
-            let mut k_shade_svm = k_shade_svm;
-            let mut k_shade_svm_hair = k_shade_svm_hair;
-            if decide_spp <= 8 {
-                let superset = if aov_on { "wf_shade_svm_aov" } else { "wf_shade_svm" };
-                if !self.extra_pipes.contains_key(k_shade_svm) {
-                    if !aov_on
-                        && k_shade_svm.starts_with("wf_shade_svm_sss")
-                        && self.extra_pipes.contains_key("wf_shade_svm_sss")
-                    {
-                        k_shade_svm = "wf_shade_svm_sss";
-                    } else if self.extra_pipes.contains_key(superset) {
-                        k_shade_svm = superset;
-                    }
-                }
-                if !self.extra_pipes.contains_key(k_shade_svm_hair) && self.extra_pipes.contains_key(superset) {
-                    k_shade_svm_hair = superset;
-                }
-            }
             (k_isect, k_shade_simple, k_shade_ext, k_shade_svm, k_shade_svm_hair)
         };
-        // The live view never waits for a variant while a larger kernel that draws the same is there (trace_kernels.rs):
-        // its own is compiled behind it, and a later picture takes it.
-        let stands_in = self.wf_interactive && !aov_on && !spectral;
-        let mut behind: Vec<String> = vec![];
-        let mut nearest = |r: &Self, key: &'static str| -> &'static str {
-            let k = if stands_in { trace_kernels::stand_in(key, |k| r.kernel_there(k)) } else { key };
+        // No picture, the view's, a look's or a final one, waits for a variant while a larger kernel that draws the same is
+        // there (trace_kernels.rs): its own is compiled behind it, and a later round of a long render's samples
+        // (`record_wavefront_batches`), or a later picture, takes it.
+        let mut due: Vec<(WfStage, &'static str)> = vec![];
+        let mut nearest = |r: &Self, stage: WfStage, key: &'static str| -> &'static str {
+            let k = trace_kernels::stand_in(key, |k| r.kernel_there(k));
             if k != key {
-                behind.push(device_key(key, af, r.ctx.hw_ser));
+                due.push((stage, key));
             }
             k
         };
-        let k_isect = nearest(self, k_isect);
-        let k_shade_simple = nearest(self, k_shade_simple);
-        let k_shade_ext = nearest(self, k_shade_ext);
-        let k_shade_svm = nearest(self, k_shade_svm);
-        let k_shade_svm_hair = nearest(self, k_shade_svm_hair);
+        let k_isect = nearest(self, WfStage::Isect, k_isect);
+        let k_shade_simple = nearest(self, WfStage::Simple, k_shade_simple);
+        let k_shade_ext = if ext_split { nearest(self, WfStage::Ext, k_shade_ext) } else { k_shade_simple };
+        let svm_on = has_svm || has_sss;
+        let k_shade_svm = if svm_on { nearest(self, WfStage::Svm, k_shade_svm) } else { k_shade_svm };
+        let k_shade_svm_hair = if svm_split { nearest(self, WfStage::SvmHair, k_shade_svm_hair) } else { k_shade_svm };
         // Analytic world fog transmittance is built into lean wf_shadow; MNEE only runs on its own queue.
         // M4: with 3D volumes every shadow ray is ratio-tracked through them (wf_shadow_media); the AOV shadow
         // kernel does MNEE (on its own queue only) and volumes at run time
@@ -10626,9 +10752,10 @@ impl RtRenderer {
         } else {
             "wf_shadow"
         };
-        let k_shadow_u = pipe_key(nearest(self, key_shadow_u));
-        if !behind.is_empty() {
-            self.kernels.ahead(behind);
+        // (a spectral render's is its own, below)
+        let k_shadow_u = pipe_key(if spectral { key_shadow_u } else { nearest(self, WfStage::Shadow, key_shadow_u) });
+        if !due.is_empty() && self.kernels_kept() {
+            self.kernels.ahead(due.iter().map(|(_, key)| device_key(key, af, self.ctx.hw_ser)).collect::<Vec<_>>());
         }
         let key_shadow_m = if cut {
             key_cut
@@ -10659,7 +10786,6 @@ impl RtRenderer {
         // Every kernel this render dispatches and no other (trace_kernels.rs), asked for at once, so the workers have them
         // all and a window's frame that must come back for one finds the rest on their way. A shade kernel's SER build
         // where the device has one, its compute build only where that failed.
-        let svm_on = has_svm || has_sss;
         {
             let needs = trace_kernels::Needs {
                 isect: k_isect,
@@ -10677,7 +10803,16 @@ impl RtRenderer {
                 denoised: self.wf_interactive,
             };
             let shades = needs.shades();
+            // (all on their way before the first is waited for)
+            let missing = |k: &&str| !self.extra_pipes.contains_key(*k) && !matches!(self.ser_pipes.get(*k), Some(Some(_)));
+            let by_ser = |k: &str| if self.shades_by_ser(k) { format!("{k}{SER_KEY}") } else { k.to_string() };
+            let want = shades.iter().filter(|k| missing(k)).map(|k| by_ser(k));
+            let want: Vec<String> = want.chain(needs.others().iter().filter(|k| missing(k)).map(|k| k.to_string())).collect();
+            self.kernels.want(&want);
             let ser = self.ensure_ser_pipes(&shades);
+            if ser.as_ref().is_err_and(|e| e == STOPPED) {
+                return Err(STOPPED.into());
+            }
             let computes = shades.into_iter().filter(|k| !self.shades_by_ser(k));
             let keys: Vec<&str> = computes.chain(needs.others()).collect();
             self.ensure_extra_pipes(&keys)?;
@@ -10781,6 +10916,7 @@ impl RtRenderer {
         // Wave 24: a live photon map needs the kernel that gathers it (photons_live predicted it). The other way round the
         // gathering kernel draws the same: CvParams' counts are zero.
         let k_shade_simple = if k_shade_simple == "wf_shade_core_noc" && self.caustic_round.is_some() { "wf_shade_core" } else { k_shade_simple };
+        due.retain(|(_, key)| *key != "wf_shade_core_noc" || self.caustic_round.is_none());
         // LUNA-NEXT rank 3: the queues whose kernel has an SER variant shade on the ray-tracing pipeline (reordered
         // by material and lobe in hardware) where vk_ctx enabled VK_EXT_ray_tracing_invocation_reorder; the rest, and
         // every queue on any other device, on compute after the software sorts as before
@@ -10824,7 +10960,7 @@ impl RtRenderer {
                 shadow_cap_m,
                 b0_split_bits,
                 mnee_q,
-                svm_on: has_svm || has_sss,
+                svm_on,
                 ext_split,
                 nee_one,
                 svm_split,
@@ -10860,6 +10996,7 @@ impl RtRenderer {
                 hash_buf,
                 hash_bytes,
             },
+            due,
             after: WfAfter { idle_guiding, guide_idle_fit, slice_guiding, slice_fit, furnace },
             cam,
             clear_hash_cache,
@@ -10928,8 +11065,10 @@ impl RtRenderer {
     /// steps (refill -> [sort] -> intersect -> shade -> shadow + exit) until its work is done, then csWfResolve
     /// turns the sums into means, runs the adaptive test and compacts the active list. The host learns that a
     /// round is done from the status counters of the batch before the one just submitted (one batch of lag, no
-    /// stall), or from the step bound ceil(W * L / P) + L. Returns once the last batch is submitted (the caller
-    /// drains the ring), or, `aside`, once one is, with where the render is.
+    /// stall), or from the step bound ceil(W * L / P) + L. A round ends with no path alive and its samples in the means,
+    /// so a stage drawn by a larger kernel takes its own there, once that is compiled: the samples to come are the same
+    /// ones, none is drawn twice (`due`; a view's put-by render leaves it to its next picture). Returns once the last batch
+    /// is submitted (the caller drains the ring), or, `aside`, once one is, with where the render is.
     fn record_wavefront_batches(
         &mut self,
         ring: &mut CmdRing,
@@ -10958,7 +11097,7 @@ impl RtRenderer {
             guide_continue,
             guide_idle_fit,
             first_local,
-            pipes: p,
+            pipes: mut p,
             cnt_buf,
             hash_buf,
             hash_bytes,
@@ -11014,19 +11153,26 @@ impl RtRenderer {
         let one_sum_bit = if no_guides_bit != 0 && no_lum_bit != 0 { 1u32 << 17 } else { 0 };
         // LUNA-NEXT rank 3: the shade queues that launch on the ray-tracing pipeline (wavefront.slang WF_P2_SER_*:
         // intersect writes their args as raygen widths); their writes and indirect reads join every barrier below
-        let ser_bits = wf_ser_bits(p.ser.map(|l| l.is_some()));
-        let sh_stage = if ser_bits != 0 {
-            vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
-        } else {
-            vk::PipelineStageFlags2::COMPUTE_SHADER
+        let mut ser_bits = wf_ser_bits(p.ser.map(|l| l.is_some()));
+        let stages_of = |ser_bits: u32| {
+            if ser_bits != 0 {
+                vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::RAY_TRACING_SHADER_KHR
+            } else {
+                vk::PipelineStageFlags2::COMPUTE_SHADER
+            }
         };
+        let mut sh_stage = stages_of(ser_bits);
         let cnt_addr = self.wf_counters_buf.device_address;
         // the M3 material sort groups the non-SER active shade queues; when hardware reorders every active queue it is
         // only cost
-        let all_ser = p.ser[0].is_some()
-            && (!ext_split || p.ser[1].is_some())
-            && (!svm_on || (p.ser[2].is_some() && (!svm_split || p.ser[3].is_some())));
-        let sort_materials = sort_materials && !all_ser;
+        let all_ser = |p: &WfPipes| {
+            p.ser[0].is_some()
+                && (!ext_split || p.ser[1].is_some())
+                && (!svm_on || (p.ser[2].is_some() && (!svm_split || p.ser[3].is_some())))
+        };
+        let may_sort_materials = sort_materials;
+        let mut sort_materials = may_sort_materials && !all_ser(&p);
+        let mut due = if aside { vec![] } else { job.due.clone() };
 
         let WfRun {
             mut prelude,
@@ -11100,6 +11246,23 @@ impl RtRenderer {
             sent_any = true;
             let do_clear_hash = clear_hash_cache && matches!(prelude, WfPrelude::Init(_));
             let this_prelude = std::mem::replace(&mut prelude, WfPrelude::None);
+            if !due.is_empty() && matches!(this_prelude, WfPrelude::Checkpoint(_, next) if next > 0) {
+                due.retain(|&(stage, key)| match self.kernel_look(key) {
+                    Ok(None) => true,
+                    Ok(Some(own)) => {
+                        p.draw_with(stage, own, ext_split);
+                        eprintln!("perf-info 3d rt.kernel {key} draws from round {} of {num_rounds} on", round + 1);
+                        false
+                    }
+                    Err(e) => {
+                        eprintln!("[rostrum-rt] kernel '{key}': {e}; the larger one draws on");
+                        false
+                    }
+                });
+                ser_bits = wf_ser_bits(p.ser.map(|l| l.is_some()));
+                sh_stage |= stages_of(ser_bits); // (the round before may have had other stages: both are waited for)
+                sort_materials = may_sort_materials && !all_ser(&p);
+            }
             // a round end with another round to come fits the guide: the next round samples the new fit
             // (b) an idle-refine frame fits at its last checkpoint too when its samples are due (guide_idle_fit)
             let guide_fit_now =
@@ -12813,7 +12976,7 @@ impl RtRenderer {
         if let Ok(mut r) = RasterState::new(&self.ctx, self.pipeline_cache_store.kernel_files()) {
             // Solid's own, read back or compiled in a moment, then Material's aside: this worker, and the engine it parks,
             // wait for no large shader
-            if let Err(e) = r.pipes.ready(&[RasterPipe::MeshSolid], Wait::ForAll) {
+            if let Err(e) = r.pipes.ready(&[RasterPipe::MeshSolid], Wait::ForAll, &mut untold) {
                 eprintln!("[rostrum-rt] {e}");
             }
             if let Err(e) = r.outline.ahead() {
@@ -12927,12 +13090,22 @@ impl RtRenderer {
         let t_shader = std::time::Instant::now();
         // (Solid's and Wireframe's few small ones are waited for: there is nothing to show before them)
         let wait = if aside && mode == ViewMode::Material { Wait::Never } else { Wait::ForAll };
-        let drawn = drawn_as(&asked, own, |want| raster.pipes.ready(want, wait))?;
+        // (one that would wait for Material's own shader is drawn by a larger one that is there, the same picture)
+        let mut told = told(self.watch);
+        let mut own = own;
+        if wait == Wait::ForAll && mode == ViewMode::Material && !raster.pipes.there(&needed(&asked, own)) {
+            let larger = [MatShader::Usual, MatShader::Rare].into_iter().filter(|s| *s > own);
+            if let Some(s) = larger.into_iter().find(|s| raster.pipes.there(&needed(&asked, *s))) {
+                raster.pipes.behind(&needed(&asked, own));
+                own = s;
+            }
+        }
+        let drawn = drawn_as(&asked, own, |want| raster.pipes.ready(want, wait, &mut told))?;
         let as_drawn = match drawn {
             Drawn::Asked => (mode, own),
             Drawn::Less(shader) => (mode, shader),
             Drawn::Solid => {
-                raster.pipes.ready(&needed(&plan_of(ViewMode::Solid)?, own), Wait::ForAll)?;
+                raster.pipes.ready(&needed(&plan_of(ViewMode::Solid)?, own), Wait::ForAll, &mut told)?;
                 (ViewMode::Solid, own)
             }
         };
@@ -12950,8 +13123,9 @@ impl RtRenderer {
         }
         let wait = if self.no_wait && (self.wf_interactive || self.pick_frame) { Wait::Never } else { Wait::ForAll };
         let Some(raster) = self.raster.as_mut() else { return false };
-        match raster.pipes.ready(want, wait) {
+        match raster.pipes.ready(want, wait, &mut told(self.watch)) {
             Ok(true) => {}
+            Err(e) if e == STOPPED => return false,
             Ok(false) => {
                 self.kernels_pending = true;
                 return false;

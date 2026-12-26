@@ -551,22 +551,61 @@ float evalAreaSpread(float cosL, float spreadCos) {
     return saturate(1.0 - tanTheta / max(tanHalf, 1e-4));
 }
 
-// A point on an emissive mesh light (GpuLight LIGHT_EMISSIVE_MESH), area-uniform: the triangle from the mesh's
-// normalized area CDF (u.x, remapped), then a uniform point on it (u.y). lNorm = the triangle's geometric normal,
-// uv = the point's interpolated primary UV (uv0), matId = the instance's material (its emission texture, texIds1.x).
-bool emissiveMeshSamplePointUv(GpuLight l, float2 u, out float3 sampleP, out float3 lNorm, out float2 uv, out uint matId) {
+// The cells a glowing triangle is cut into (glow.rs `cell`), n along each side: a point (its weights of the second and third
+// corner) to its cell, and a cell with a point in it (b, the same weights in the cell) to the triangle's. Row i runs beside
+// the side from the first corner to the third; the cells in it point one way and the other by turns.
+static const uint GLOW_BY_PICTURE = 0x100u;  // glow.rs GlowShape::table[0]
+uint glowCell(float2 b, uint n) {
+    float2 at = saturate(b) * float(n);
+    uint i = min(uint(at.x), n - 1u);
+    uint j = min(uint(at.y), n - 1u - i);
+    bool turned = (at.x - float(i)) + (at.y - float(j)) > 1.0 && i + j + 1u < n;
+    return 2u * n * i - i * i + 2u * j + (turned ? 1u : 0u);
+}
+float2 glowCellPoint(uint cell, uint n, float2 b) {
+    // after i rows (n - i)^2 cells are left
+    uint i = min(uint(max(float(n) - sqrt(float(n * n - cell)), 0.0)), n - 1u);
+    if (cell < 2u * n * i - i * i) i -= 1u;
+    else if (i + 1u < n && cell >= 2u * n * (i + 1u) - (i + 1u) * (i + 1u)) i += 1u;
+    uint k = cell - (2u * n * i - i * i);
+    float2 at = float2(float(i), float(k >> 1u));
+    return ((k & 1u) != 0u ? at + 1.0 - b : at + b) / float(n);
+}
+
+// How much denser than evenly over the whole mesh emissiveMeshSamplePointUv draws points round this one (1 without a
+// picture): a light sample's pdf and a ray's that meets the mesh there (MIS) take the same.
+float emissiveMeshDensity(GpuLight l, uint tri, float2 bary) {
+    uint table = asuint(l.tangentWidth.w);
+    uint head = gLightTables[table];
+    if ((head & GLOW_BY_PICTURE) == 0u) return 1.0;
+    uint n = 1u << (head & 0xFFu);
+    uint cells = asuint(l.bitangentHeight.w) * n * n;
+    return max(asfloat(gLightTables[table + 1u + cells + tri * n * n + glowCell(bary, n)]), 1e-6);
+}
+
+// A point on an emissive mesh light (GpuLight LIGHT_EMISSIVE_MESH): the triangle, or the cell of one that glows by a
+// picture, from the mesh's table of shares (glow.rs; u.x, remapped), then a uniform point on it (u.y). lNorm = the
+// triangle's geometric normal, uv = the point's interpolated primary UV (uv0), matId = the instance's material (its
+// emission texture, texIds1.x), dens = emissiveMeshDensity there.
+bool emissiveMeshSamplePointUv(GpuLight l, float2 u, out float3 sampleP, out float3 lNorm, out float2 uv, out uint matId,
+                               out float dens) {
     sampleP = float3(0.0);
     lNorm = float3(0.0, 1.0, 0.0);
     uv = float2(0.0);
     matId = 0u;
-    uint cdfOff = asuint(l.tangentWidth.w);
+    dens = 1.0;
+    uint table = asuint(l.tangentWidth.w);
     uint triCnt = asuint(l.bitangentHeight.w);
     uint instIdx = asuint(l.extra.x);
     if (triCnt == 0u) return false;
+    uint head = gLightTables[table];
+    uint side = 1u << (head & 0xFFu);
+    uint cells = triCnt * side * side;
+    uint cdfOff = table + 1u;
 
-    // O(log triCnt) binary search in per-mesh normalized triangle area CDF
+    // binary search in the shares of the mesh's light
     uint lo = 0u;
-    uint hi = triCnt - 1u;
+    uint hi = cells - 1u;
     while (lo < hi) {
         uint mid = (lo + hi) >> 1u;
         if (asfloat(gLightTables[cdfOff + mid]) < u.x) {
@@ -577,15 +616,17 @@ bool emissiveMeshSamplePointUv(GpuLight l, float2 u, out float3 sampleP, out flo
     }
     float c0 = (lo > 0u) ? asfloat(gLightTables[cdfOff + lo - 1u]) : 0.0;
     float c1 = asfloat(gLightTables[cdfOff + lo]);
+    if ((head & GLOW_BY_PICTURE) != 0u) dens = max(asfloat(gLightTables[cdfOff + cells + lo]), 1e-6);
+    uint tri = lo / (side * side);
     // Exact conditional remap preserves full 2D Sobol QMC stratification on the selected triangle!
     float u0 = clamp((u.x - c0) / max(c1 - c0, 1e-8), 0.0, 0.99999994);
     float u1 = u.y;
 
     GpuInstance inst = gInstances[instIdx];
     matId = inst.materialIndex;
-    uint i0 = gIndices[inst.indexOffset + lo * 3u + 0u];
-    uint i1 = gIndices[inst.indexOffset + lo * 3u + 1u];
-    uint i2 = gIndices[inst.indexOffset + lo * 3u + 2u];
+    uint i0 = gIndices[inst.indexOffset + tri * 3u + 0u];
+    uint i1 = gIndices[inst.indexOffset + tri * 3u + 1u];
+    uint i2 = gIndices[inst.indexOffset + tri * 3u + 2u];
     float3 p0 = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, gVertices[inst.vertexOffset + i0].pos);
     float3 p1 = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, gVertices[inst.vertexOffset + i1].pos);
     float3 p2 = transformPoint3x4(inst.modelRow0, inst.modelRow1, inst.modelRow2, gVertices[inst.vertexOffset + i2].pos);
@@ -597,8 +638,10 @@ bool emissiveMeshSamplePointUv(GpuLight l, float2 u, out float3 sampleP, out flo
     lNorm = cr / crLen;
 
     float su0 = sqrt(clamp(u0, 0.0, 1.0));
-    float b1 = 1.0 - su0;
-    float b2 = u1 * su0;
+    float2 b = float2(1.0 - su0, u1 * su0);
+    if (side > 1u) b = glowCellPoint(lo % (side * side), side, b);
+    float b1 = b.x;
+    float b2 = b.y;
     sampleP = p0 + e1 * b1 + e2 * b2;
     uv = gVertices[inst.vertexOffset + i0].uv0 * (1.0 - b1 - b2)
        + gVertices[inst.vertexOffset + i1].uv0 * b1
@@ -609,18 +652,28 @@ bool emissiveMeshSamplePointUv(GpuLight l, float2 u, out float3 sampleP, out flo
 bool emissiveMeshSamplePoint(GpuLight l, float2 u, out float3 sampleP, out float3 lNorm) {
     float2 uv;
     uint matId;
-    return emissiveMeshSamplePointUv(l, u, sampleP, lNorm, uv, matId);
+    float dens;
+    return emissiveMeshSamplePointUv(l, u, sampleP, lNorm, uv, matId, dens);
 }
 
 // An emissive mesh light's radiance at a sampled point: the material's emission colour times its emission texture
-// (bsdf.slang evalMaterial), so the light sample matches what a BSDF ray that hits
-// the same point adds (exact MIS, no double count). Untextured: the stored colour (GpuLight.colorArea.rgb).
+// (bsdf.slang evalMaterial), as much of it as its opacity texture leaves there, so the light sample matches what a BSDF ray
+// that hits the same point adds (exact MIS, no double count). Untextured: the stored colour (GpuLight.colorArea.rgb).
 float3 emissiveMeshRadiance(GpuLight l, float2 uv, uint matId) {
     GpuMaterial mat = gMaterials[matId];
-    if (mat.texIds1.x != TEX_NONE) {
-        return max(sampleSparseTex(mat.texIds1.x, uv, 0.0).rgb * mat.emissionStrength.rgb, float3(0.0)) * l.dirIntensity.w;
+    float there = l.dirIntensity.w;
+    if (mat.texIds1.y != TEX_NONE) {
+        float2 ouv;
+        uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);
+        float4 tex = sampleSparseTex(otex, ouv, 0.0);
+        float alpha = saturate(mat.baseColorAlpha.a * ((mat.texIds1.z & 2u) != 0u ? tex.r : tex.a));
+        float thresh = mat.sheenParams.z;
+        there *= thresh > 0.0 ? (alpha >= thresh ? 1.0 : 0.0) : alpha;
     }
-    return l.colorArea.rgb * l.dirIntensity.w;
+    if (mat.texIds1.x != TEX_NONE) {
+        return max(sampleSparseTex(mat.texIds1.x, uv, 0.0).rgb * mat.emissionStrength.rgb, float3(0.0)) * there;
+    }
+    return l.colorArea.rgb * there;
 }
 
 // Sample a specific analytic or emissive-triangle light index at world point `P`
@@ -716,7 +769,8 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         float3 sampleP, lNorm;
         float2 emUv;
         uint emMat;
-        if (!emissiveMeshSamplePointUv(l, u, sampleP, lNorm, emUv, emMat)) return false;
+        float dens;
+        if (!emissiveMeshSamplePointUv(l, u, sampleP, lNorm, emUv, emMat, dens)) return false;
         float3 toL = sampleP - P;
         float dist2 = dot(toL, toL);
         float dist = sqrt(max(dist2, 1e-8));
@@ -724,11 +778,11 @@ bool sampleAnalyticLight(uint lightIdx, float3 P, float2 u, out LightSample ls) 
         float cosL = abs(dot(lNorm, -dir));
         if (cosL <= 1e-5) return false;
 
-        // Exact solid-angle PDF: P(tri) = triArea/totalArea cancels with 1/triArea!
+        // Exact solid-angle PDF: P(tri) = triArea/totalArea cancels with 1/triArea; by a picture, times its density there
         ls.dir = dir;
         ls.dist = dist;
         ls.radiance = emissiveMeshRadiance(l, emUv, emMat);
-        ls.pdf = dist2 / max(totalArea * cosL, 1e-8);
+        ls.pdf = dist2 * dens / max(totalArea * cosL, 1e-8);
         ls.castShadow = true;
         ls.lightPos = sampleP;
         ls.lightNormal = lNorm;
@@ -867,8 +921,8 @@ static const uint LIGHTF_HIDE_CAMERA = 2u;
 static const uint LIGHTF_HIDE_GLOSSY = 4u;
 
 // As intersectAnalyticLightsIdx, skipping every light whose texIes.w has a bit of `hideFlags` (LIGHTF_HIDE_*): a
-// skipped light is transparent to the ray (a visible light behind it is still found).
-bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hideFlags, out float3 radiance,
+// skipped light is transparent to the ray (a visible light behind it is still found). Only what lies between tMin and tMax.
+bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMin, float tMax, uint hideFlags, out float3 radiance,
                                 out float lightPdf, out uint hitLightIdx) {
     radiance = float3(0.0);
     lightPdf = 0.0;
@@ -877,6 +931,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
     if (numLights == 0u) return false;
 
     float bestT = tMax;
+    tMin = max(tMin, 1e-4);
     bool hitAny = false;
     bool useList = (gLightGrid[0] == 2u) && (gLightGrid[7] != 0u);
     uint listOff = useList ? gLightGrid[7] : 0u;
@@ -897,7 +952,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
             float denom = dot(dir, lNorm);
             if (denom >= -1e-5) continue; // back side
             float t = dot(l.posType.xyz - origin, lNorm) / denom;
-            if (t <= 1e-4 || t >= bestT) continue;
+            if (t <= tMin || t >= bestT) continue;
             float3 p = origin + dir * t - l.posType.xyz;
             float W = l.tangentWidth.w;
             float H = l.bitangentHeight.w;
@@ -926,7 +981,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
             float denom = dot(dir, lNorm);
             if (denom >= -1e-5) continue;
             float t = dot(l.posType.xyz - origin, lNorm) / denom;
-            if (t <= 1e-4 || t >= bestT) continue;
+            if (t <= tMin || t >= bestT) continue;
             float3 p = origin + dir * t - l.posType.xyz;
             float R = l.tangentWidth.w;
             if (dot(p, p) <= R * R) {
@@ -953,7 +1008,7 @@ bool intersectAnalyticLightsVis(float3 origin, float3 dir, float tMax, uint hide
             float disc = b * b - c;
             if (disc < 0.0) continue;
             float t = -b - sqrt(disc);
-            if (t <= 1e-4 || t >= bestT) continue;
+            if (t <= tMin || t >= bestT) continue;
             float distC2 = dot(oc, oc);
             float sinMax2 = min((R * R) / max(distC2, 1e-8), 0.999999);
             float cosMax = sqrt(max(0.0, 1.0 - sinMax2));
@@ -1037,7 +1092,7 @@ float3 seenSky(float3 dir) {
 
 // Intersect a ray against analytic area lights (for MIS when BSDF ray hits a light)
 bool intersectAnalyticLightsIdx(float3 origin, float3 dir, float tMax, out float3 radiance, out float lightPdf, out uint hitLightIdx) {
-    return intersectAnalyticLightsVis(origin, dir, tMax, 0u, radiance, lightPdf, hitLightIdx);
+    return intersectAnalyticLightsVis(origin, dir, 0.0, tMax, 0u, radiance, lightPdf, hitLightIdx);
 }
 
 bool intersectAnalyticLights(float3 origin, float3 dir, float tMax, out float3 radiance, out float lightPdf) {

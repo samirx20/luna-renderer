@@ -1562,6 +1562,38 @@ uint32_t HdRostrumRTRenderPass::_LoadTexture2D(std::string const &rawPath, bool 
     return id;
 }
 
+// The picture a material glows by: its brightness told to the engine (rt_set_texture_light), once for each texture, so its
+// meshes give their light where the picture does and none where it is black.
+void HdRostrumRTRenderPass::_TellGlow(std::string const &rawPath, uint32_t id)
+{
+    if (!_rt || id == RT_TEX_NONE || !_glowTold.insert(id).second) return;
+    std::string const path = ResolveUdimFirstTile(rawPath);
+    RtDecodedImage img;
+    if (std::shared_ptr<rostrum_held::Picture> const held = rostrum_held::Pictures::Of().Find(path)) {
+        std::lock_guard<std::mutex> const lock(held->m);
+        if (held->texel != 4) return;  // (a grey of 16 bits: a height, nobody's glow)
+        img.w = held->w;
+        img.h = held->h;
+        img.rgba8 = held->px;
+        img.ok = true;
+    } else {
+        img = DecodeImageFile(path);
+    }
+    size_t const n = size_t(img.w) * img.h * 4;
+    if (!img.ok || n == 0 || (img.isFloat ? img.rgbaf.size() : img.rgba8.size()) < n) return;
+    // as the card reads it: 8 and 16 bit pictures are sRGB, float ones linear (UploadDecoded)
+    auto const linear = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+    std::vector<float> px(n);
+    if (img.isFloat) {
+        for (size_t i = 0; i < n; ++i) px[i] = img.encoded16 && (i & 3u) != 3u ? linear(img.rgbaf[i]) : img.rgbaf[i];
+    } else {
+        float of[256];
+        for (int i = 0; i < 256; ++i) of[i] = linear(float(i) / 255.0f);
+        for (size_t i = 0; i < n; ++i) px[i] = of[img.rgba8[i]];
+    }
+    rt_set_texture_light(_rt, id, img.w, img.h, px.data());
+}
+
 // A light's emission / gobo image as linear float RGBA (USD UV: v up), with an importance table in the engine.
 uint32_t HdRostrumRTRenderPass::_LoadLightTexture(std::string const &path)
 {
@@ -1639,7 +1671,10 @@ void HdRostrumRTRenderPass::_ReleaseUnusedTextures()
         it = gone.count(it->second) ? _iesTexCache.erase(it) : std::next(it);
     }
     rt_release_textures(_rt, dead.data(), uint32_t(dead.size()));
-    for (uint32_t id : dead) _texOwned.erase(id);
+    for (uint32_t id : dead) {
+        _texOwned.erase(id);
+        _glowTold.erase(id);
+    }
 }
 
 int32_t HdRostrumRTRenderPass::_AskedViewMode() const
@@ -1944,6 +1979,7 @@ void HdRostrumRTRenderPass::_LowerMaterial(SdfPath const &path, RtMaterialData c
         g.tex_ids1[2] |= 1u;  // height bump map
     }
     g.tex_ids1[0] = _LoadTexture2D(m.emissionTex, true);
+    if (m.emissionStrength > 0.0f) _TellGlow(m.emissionTex, g.tex_ids1[0]);
     g.tex_ids1[1] = _LoadTexture2D(m.opacityTex, false);
     // a UDIM opacity: the shadow / alpha cut-out and the surface read each tile (common.slang matSlotTex)
     g.udim_tables[0] = slotUdimTable(m.opacityTex, false);
@@ -4418,6 +4454,7 @@ bool HdRostrumRTRenderPass::_Draw(HdRenderPassStateSharedPtr const &state, TfTok
     // (every other picture is of one size, and a render needs the room)
     rt_set_view_size(_rt, directRhi ? uint32_t(std::max(0, _delegate->SettingInt("rostrum:rt:view_width", 0))) : 0u,
                      directRhi ? uint32_t(std::max(0, _delegate->SettingInt("rostrum:rt:view_height", 0))) : 0u);
+    rt_set_watch(_rt, directRhi ? nullptr : _Watch());
     if (directRhi) {
         _ExecuteRhi(w, h, viewF, projF, enableGi, enableSvgf, resetAccum);
         publishTimings();
@@ -4427,7 +4464,6 @@ bool HdRostrumRTRenderPass::_Draw(HdRenderPassStateSharedPtr const &state, TfTok
     }
     _delegate->SetRhiFrame(VtDictionary());  // no native view picture from this pass
 
-    rt_set_watch(_rt, interactive ? nullptr : _Watch());
     bool const skipReadback = !interactive && (!slice.last || _delegate->SettingBool("rostrum:rt:skip_readback", false));
     if (skipReadback) {
         int ok = rt_render_frame(_rt, w, h, viewF.GetArray(), projF.GetArray(),

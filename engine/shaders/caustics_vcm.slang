@@ -1349,6 +1349,7 @@ void csCausticPhotonTrace(uint3 tid: SV_DispatchThreadID) {
 static const float CV_MIN_GATHER_PHOTONS = 4.0;
 
 // Caustic irradiance at (pos, n): sum Phi * Epanechnikov kernel, photons arriving at the front side only.
+RT_APART
 float3 evalCausticPhotonIrradiance(float3 pos, float3 n) {
     float r = cvGatherRadius();
     // Wave 24: a point farther than r from the stored photons' box can find none: skip the 8 cells' hash walk

@@ -13,8 +13,8 @@
 use ash::vk;
 use std::ffi::CString;
 
-use crate::kernel_bank::{KernelBank, Maker, Wait};
-use crate::pipeline_cache::KernelFiles;
+use crate::kernel_bank::{untold, KernelBank, Maker, Told, Wait};
+use crate::pipeline_cache::{code_hash, KernelFiles};
 use crate::raster::{plan_passes, PassPlan, SurfacePipe, ViewMode, FLAG_CAVITY, FLAG_REFLECT};
 use crate::raster_shadow::shadow_pipeline;
 
@@ -56,6 +56,22 @@ pub const SPVS: [&[u8]; 18] = [
     BACKGROUND_FS.spv, DECAL_VS.spv, DECAL_FS.spv, VOLUME_VS.spv, VOLUME_FS.spv, GTAO_FS.spv, REFLECT_FS.spv,
     PREFILTER_CS.spv, CAVITY_FS.spv, MATERIAL_RARE_FS.spv, SHADOW_CUT_VS.spv, SHADOW_CUT_FS.spv,
 ];
+
+/// One more whenever the pipelines here, the outline's or the clay cards' are made otherwise (their descriptor sets, push
+/// constants, passes or fixed state) with the same shaders: their files take new names then. Forgotten, each is compiled once
+/// more by the program that draws (pipeline_cache.rs says so in the log).
+pub const LAID_OUT: u64 = 1;
+
+/// The hash of what pipeline `key` is compiled from.
+pub fn code(key: &str) -> Option<u64> {
+    let pipe = RasterPipe::of(key)?;
+    let [a, b] = match pipe.desc() {
+        Some(d) => [d.vs.spv, d.fs.spv],
+        None if pipe == RasterPipe::Prefilter => [PREFILTER_CS.spv, &[]],
+        None => [SHADOW_CUT_VS.spv, SHADOW_CUT_FS.spv],
+    };
+    Some(code_hash(LAID_OUT, &[a, b]))
+}
 
 /// Luna Raster's pipelines, by what they draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -299,6 +315,12 @@ impl Maker for RasterMaker {
         self.files.later(keys);
     }
 
+    fn wanted(&self, keys: &[String]) {
+        // (Solid's are made here: `make`)
+        let aside = |k: &&String| !matches!(RasterPipe::of(k), Some(RasterPipe::MeshSolid | RasterPipe::RibbonSolid));
+        self.files.wanted(&keys.iter().filter(aside).cloned().collect::<Vec<_>>());
+    }
+
     fn hurry(&self, on: bool) {
         self.files.helper().iter().for_each(|h| h.hurry(on));
     }
@@ -326,13 +348,14 @@ impl RasterPipes {
         Self { bank: KernelBank::new(maker), device, made: [vk::Pipeline::null(); RasterPipe::ALL.len()], keeps }
     }
 
-    /// Whether `want` can all be bound now; asks for the ones that can't. `Wait::ForAll`: they are when it returns.
-    pub fn ready(&mut self, want: &[RasterPipe], wait: Wait) -> Result<bool, String> {
+    /// Whether `want` can all be bound now; asks for the ones that can't. `Wait::ForAll`: they are when it returns, and
+    /// `told` hears what it waits for (kernel_bank.rs).
+    pub fn ready(&mut self, want: &[RasterPipe], wait: Wait, told: Told) -> Result<bool, String> {
         let missing: Vec<String> = want.iter().filter(|p| self.get(**p) == vk::Pipeline::null()).map(|p| p.key()).collect();
         if missing.is_empty() {
             return Ok(true);
         }
-        let Some(made) = self.bank.ask(&missing, wait)? else { return Ok(false) };
+        let Some(made) = self.bank.ask(&missing, wait, told)? else { return Ok(false) };
         for (key, pipe) in made {
             if let Some(p) = RasterPipe::of(&key) {
                 self.made[p as usize] = pipe;
@@ -347,10 +370,22 @@ impl RasterPipes {
         let mut all = true;
         for p in want {
             let there = self.get(*p) != vk::Pipeline::null()
-                || (self.bank.on_disk(&p.key()) && matches!(self.ready(&[*p], Wait::Look), Ok(true)));
+                || (self.bank.on_disk(&p.key()) && matches!(self.ready(&[*p], Wait::Look, &mut untold), Ok(true)));
             all &= there;
         }
         all
+    }
+
+    /// Whether `want` are all made, or compiled before and on disk. Nothing is asked for.
+    pub fn there(&self, want: &[RasterPipe]) -> bool {
+        want.iter().all(|p| self.get(*p) != vk::Pipeline::null() || self.bank.on_disk(&p.key()))
+    }
+
+    /// `want` compiled aside for a later picture.
+    pub fn behind(&mut self, want: &[RasterPipe]) {
+        if self.keeps {
+            self.bank.ahead(want.iter().map(|p| p.key()));
+        }
     }
 
     /// Material's compiled aside now, so that they are on disk when a view asks.

@@ -1693,6 +1693,25 @@ pub unsafe extern "C" fn rt_add_light_texture(
     })
 }
 
+/// The brightness of a texture already added that a material glows by (its pixels, linear RGBA f32, rows as they were
+/// uploaded): its meshes give their light where the picture does (renderer.rs set_texture_light). 1 = taken.
+#[no_mangle]
+pub unsafe extern "C" fn rt_set_texture_light(
+    ptr: *mut RtRenderer,
+    tex: u32,
+    width: u32,
+    height: u32,
+    rgba32f: *const f32,
+) -> i32 {
+    ffi_guard("rt_set_texture_light", 0, || {
+        if ptr.is_null() || rgba32f.is_null() || width == 0 || height == 0 {
+            return 0;
+        }
+        let slice = std::slice::from_raw_parts(rgba32f, (width as usize) * (height as usize) * 4);
+        each_device(ptr, |x| x.set_texture_light(tex, width, height, slice) as i32)
+    })
+}
+
 /// Every light portal of the scene (12 floats each, types.rs GpuPortal); count 0 / null clears.
 #[no_mangle]
 pub unsafe extern "C" fn rt_set_light_portals(

@@ -474,6 +474,9 @@ int32_t rt_set_mesh_tints(RtRenderer* ptr, uint64_t mesh_id, const uint32_t* tin
 // luminance copy (at most 256 px a side) to importance-sample textured rect / disk lights (Vose alias table, as the
 // dome). Returns the bindless index for RtGpuLight::tex_ies[0], or RT_TEX_NONE.
 uint32_t rt_add_light_texture(RtRenderer* ptr, uint32_t width, uint32_t height, const float* rgba32f);
+// The brightness of a texture already added that a material glows by (RtGpuMaterial::tex_ids1[0]): its pixels as linear RGBA
+// float, rows as they were uploaded. Its meshes then give their light where the picture does; without it, evenly. 1 = taken.
+int32_t rt_set_texture_light(RtRenderer* ptr, uint32_t tex, uint32_t width, uint32_t height, const float* rgba32f);
 // Every light portal of the scene (count 0 / null clears). They mix with the dome's own sampling (MIS) for NEE at
 // bounces 0 and 1 when a dome is lit.
 void rt_set_light_portals(RtRenderer* ptr, const RtGpuPortal* portals, uint32_t count);
@@ -560,9 +563,17 @@ void rt_set_bounce_limits(RtRenderer* ptr, int32_t diffuse, int32_t glossy, int3
                           int32_t volume);
 float rt_get_progress(const RtRenderer* ptr);
 // Told how far a render is (0..1), on its own thread, some times a second; an answer other than 0 ends the render there
-// (rt_render_frame answers 0). Null: nobody.
+// (rt_render_frame answers 0). `compiling`: told, some times a second too, while the frame stands waiting for kernels the
+// driver compiles; its answer counts the same, and the kernels are finished all the same. Null: nobody.
+typedef struct RtCompiling {
+    char const* what;  // what the kernel is for, in words (UTF-8)
+    float seconds;     // how long it has been compiled
+    float waited;      // how long the frame has waited here
+    uint32_t left;     // kernels it still waits for, this one among them
+} RtCompiling;
 typedef struct RtWatch {
     int32_t (*tell)(void* user, float done);
+    int32_t (*compiling)(void* user, RtCompiling const* now);
     void* user;
 } RtWatch;
 void rt_set_watch(RtRenderer* ptr, RtWatch const* watch);

@@ -646,6 +646,19 @@ uint wfTransmissionCount(WfPathState st) { return st.guideEmit.w & WF_COUNT_BITS
 // path flag bit 9: the scatter this ray left on was one past its kind's limit. The ray still finds the light the last
 // vertex's MIS left to it, and the path ends on the surface it meets (Cycles PATH_RAY_TERMINATE_ON_NEXT_SURFACE).
 static const uint WF_LAST_RAY = 0x200u;
+// The ray goes on through the see-through surface it met (its hit record is still in gWfHits): from the same origin, along
+// the same line, to the next surface after it. The origin is not pushed past the surface: another one in the very same
+// place (a drawing laid on a pane that is faded out) would be jumped over. All that measures from the vertex the ray left,
+// its cone, the distance of a light it hits, holds as if nothing had been in between; what it went through on the way
+// (fog, smoke, a scattering solid) counts from the surface passed.
+static const uint WF_SAME_LINE = 0x400u;
+
+// Whether a surface comes after the one passed: farther along the line, or as far and later in the scene. One order for
+// all, so those in one place are met one after the other, each once. (A line meets a triangle once.)
+bool wfAfter(uint inst, uint prim, float t, WfHitRecord past) {
+    if (t != past.t) return t > past.t && (inst != past.instIdx || prim != past.primIdx);
+    return inst > past.instIdx || (inst == past.instIdx && prim > past.primIdx);
+}
 
 // diffTpB.w (Wave 18): bits 0..15 = the throughput's blue as a half (as red and green in dirPdfTpFlags.z), bits
 // 16..30 = the absorbing solid dielectric the path is travelling inside: its material index + 1, 0 = none (air, a
@@ -2574,6 +2587,29 @@ void wfIsectCold(uint slot, inout WfPathState st, inout bool coldLoaded) {
     }
 }
 
+// Whether a non-opaque triangle stands where the ray meets it (a cut-out by its opacity there), and whether it may let the
+// ray through once it is shaded (`clear`).
+bool wfStands(GpuInstance inst, uint primIdx, float2 bary, out bool clear) {
+    GpuMaterial mat = gMaterials[inst.materialIndex];
+    float thresh = mat.sheenParams.z;
+    float alpha = mat.baseColorAlpha.a;
+    if (mat.texIds1.y != TEX_NONE) {
+        uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
+        uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
+        uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];
+        float2 uv = gVertices[inst.vertexOffset + i0].uv0 * (1.0 - bary.x - bary.y)
+            + gVertices[inst.vertexOffset + i1].uv0 * bary.x + gVertices[inst.vertexOffset + i2].uv0 * bary.y;
+        float2 ouv;
+        uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);  // a UDIM opacity: its own tile
+        float4 tex = sampleSparseTex(otex, ouv, 0.0);
+        alpha *= (mat.texIds1.z & 2u) != 0u ? tex.r : tex.a;
+    }
+    // (one whose own program says what light goes through it is asked where it is shaded; 0x80: bsdf.slang MAT_FILM)
+    bool cut = (mat.texIds1.w & MAT_CUT) != 0u;
+    clear = cut || (mat.texIds1.z & 0x80u) != 0u || (thresh <= 0.0 && alpha < 0.999);
+    return cut || thresh <= 0.0 || alpha >= thresh;
+}
+
 void wfIntersectOne(uint i) {
     uint pingPong = gPush.p2 & 1u;
     uint qCnt = gWfCounters[WFC_RAYQ0 + pingPong];
@@ -2609,6 +2645,14 @@ void wfIntersectOne(uint i) {
     // Cycles bounce came before it (wfCyclesBounce: opacity passes are not bounces, thin-walled panes are)
     bool hitIsDirect = wfCyclesBounce(bounce, flags) <= 1u;
 
+    // on along the line of a surface it passed (WF_SAME_LINE): that surface, and how far along it lies
+    bool sameLine = (flags & WF_SAME_LINE) != 0u;
+    WfHitRecord past = (WfHitRecord)0;
+    if (sameLine) past = gWfHits[slot];
+    float tFrom = past.t;
+    flags &= ~WF_SAME_LINE;
+    st.dirPdfTpFlags.w = flags;
+
     // Inline RayQuery (minimal payload — no vertex read until Shade!)
     RayDesc ray;
     ray.Origin = rayOrigin;
@@ -2621,6 +2665,11 @@ void wfIntersectOne(uint i) {
         ray.TMin = max(ray.TMin, tNear);
         if (ray.TMax < ray.TMin) ray.TMax = ray.TMin;
     }
+    // (from just before it, for what lies in the same place; a strand is round: past the side it was met on)
+    if (sameLine) ray.TMin = max(ray.TMin, instIsCurves(gInstances[past.instIdx]) ? past.t + 1e-4 : asfloat(asuint(past.t) - 1u));
+    // the first in order of see-through triangles that lie exactly as far as the hit (none: 0xFFFFFFFF)
+    uint tieInst = 0xFFFFFFFFu, tiePrim = 0u;
+    float2 tieBary = float2(0.0);
 
     uint rayMask = wfRayMask(st, bounce, flags);
 #if WF_ALL_OPAQUE
@@ -2636,39 +2685,50 @@ void wfIntersectOne(uint i) {
     RayQuery<RAY_FLAG_NONE> q;
     q.TraceRayInline(gScene, rflags, rayMask, ray);
     float2 cvUh = float2(0.0, 0.5);
+    bool clearHit = false;  // the last surface taken below may let the ray through
     while (q.Proceed()) {
         if (!allOpaque && q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
             uint instIdx = q.CandidateInstanceID();
             uint primIdx = CANDIDATE_PRIM(q);
+            if (sameLine && !wfAfter(instIdx, primIdx, q.CandidateTriangleRayT(), past)) continue;
             GpuInstance inst = gInstances[instIdx];
             if (instIsCurves(inst)) {
                 // LUNA-NEXT rank 5: a hardware swept sphere of a non-opaque hair instance (no cut-out)
                 q.CommitNonOpaqueTriangleHit();
+                clearHit = false;
                 continue;
             }
-            GpuMaterial mat = gMaterials[inst.materialIndex];
-            float thresh = mat.sheenParams.z;
-            float alpha = mat.baseColorAlpha.a;
-            if (mat.texIds1.y != TEX_NONE) {
-                uint i0 = gIndices[inst.indexOffset + primIdx * 3u + 0u];
-                uint i1 = gIndices[inst.indexOffset + primIdx * 3u + 1u];
-                uint i2 = gIndices[inst.indexOffset + primIdx * 3u + 2u];
-                GpuVertex v0 = gVertices[inst.vertexOffset + i0];
-                GpuVertex v1 = gVertices[inst.vertexOffset + i1];
-                GpuVertex v2 = gVertices[inst.vertexOffset + i2];
-                float2 bary = q.CandidateTriangleBarycentrics();
-                float w0 = 1.0 - bary.x - bary.y;
-                float2 uv = v0.uv0 * w0 + v1.uv0 * bary.x + v2.uv0 * bary.y;
-                float2 ouv;
-                uint otex = matSlotTex(mat.texIds1.y, mat.udimTables.x, uv, ouv);  // a UDIM opacity: its own tile
-                float4 tex = sampleSparseTex(otex, ouv, 0.0);
-                bool fromGrey = (mat.texIds1.z & 2u) != 0u;
-                alpha *= fromGrey ? tex.r : tex.a;
-            }
-            if (thresh <= 0.0 || alpha >= thresh || (mat.texIds1.w & MAT_CUT) != 0u) {
+            bool clear;
+            if (wfStands(inst, primIdx, q.CandidateTriangleBarycentrics(), clear)) {
                 q.CommitNonOpaqueTriangleHit();
+                clearHit = clear;
             }
         } else CV_PROCEDURAL(q, ray.TMax, cvUh)
+    }
+    // Of see-through triangles exactly as far, any one may have come first above: the first in order (wfAfter) is it, so
+    // the ray, going on from it, meets the others. (Asked only where the ray may go through; a wall ends it.)
+    if (clearHit && q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+        uint firstInst = q.CommittedInstanceID();
+        uint firstPrim = COMMITTED_PRIM(q);
+        float comT = q.CommittedRayT();
+        RayDesc there = ray;
+        there.TMin = asfloat(asuint(comT) - 1u);
+        there.TMax = asfloat(asuint(comT) + 1u);
+        RayQuery<RAY_FLAG_NONE> tie;
+        tie.TraceRayInline(gScene, RAY_FLAG_CULL_OPAQUE, rayMask, there);
+        while (tie.Proceed()) {
+            if (tie.CandidateType() != CANDIDATE_NON_OPAQUE_TRIANGLE || tie.CandidateTriangleRayT() != comT) continue;
+            uint tInst = tie.CandidateInstanceID();
+            uint tPrim = CANDIDATE_PRIM(tie);
+            if (tInst > firstInst || (tInst == firstInst && tPrim >= firstPrim)) continue;
+            if (sameLine && !wfAfter(tInst, tPrim, comT, past)) continue;
+            GpuInstance inst = gInstances[tInst];
+            bool clear;
+            if (instIsCurves(inst) || !wfStands(inst, tPrim, tie.CandidateTriangleBarycentrics(), clear)) continue;
+            firstInst = tieInst = tInst;
+            firstPrim = tiePrim = tPrim;
+            tieBary = tie.CandidateTriangleBarycentrics();
+        }
     }
 #endif
 
@@ -2676,6 +2736,9 @@ void wfIntersectOne(uint i) {
     bool procHit = (q.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT);
     bool gotHit = (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) || procHit;
     float tHit = gotHit ? q.CommittedRayT() : 1e20;
+    // this step's piece of the line: what lies before a surface passed was gone through already
+    float3 segFrom = rayOrigin + rayDir * tFrom;
+    float segLen = max(tHit - tFrom, 0.0);
 
     uint numLights = gCam.sceneParams.x;
     uint firstLocal = gPush.p1;
@@ -2695,7 +2758,7 @@ void wfIntersectOne(uint i) {
         float3 scatCol;
         uint volSet;
         WfTp volEmit;
-        bool scattered = wfSampleGridVolumes(rayOrigin, rayDir, tHit, numVol, vRng, scatT, scatCol, anisoG, volSet, volEmit);
+        bool scattered = wfSampleGridVolumes(segFrom, rayDir, segLen, numVol, vRng, scatT, scatCol, anisoG, volSet, volEmit);
         if (any(volEmit > 0.0)) {
             float3 emC = wfSanitize(wfSpRgb(throughput * volEmit));
             if (bounce == 0u) {
@@ -2708,12 +2771,12 @@ void wfIntersectOne(uint i) {
 #endif
         }
         if (scattered) {
-            float3 mPos = rayOrigin + rayDir * scatT;
+            float3 mPos = segFrom + rayDir * scatT;
             throughput *= wfSpR(scatCol);
             bool dlssV = (gCam.aovFlags.x & 16u) != 0u;
             if (bounce == 0u) {
                 // the medium is the pixel's first "surface": guides as the megakernel (grey albedo by coverage)
-                float cover = saturate(1.0 - evalMediaTransmittance(rayOrigin, rayDir, min(tHit, 120.0)));
+                float cover = saturate(1.0 - evalMediaTransmittance(segFrom, rayDir, min(segLen, 120.0)));
                 if (!dlssV) wfSetGuide(st, float3(0.5 * max(cover, 0.05)), -rayDir);
                 if ((flags & 8u) == 0u && sampleIdx == 0u) {
                     gOutDepth[px] = computeWindowDepth(mPos);
@@ -2769,7 +2832,7 @@ void wfIntersectOne(uint i) {
             wfSetKind(st, WF_KIND_VOLUME);
             gWfHits[slot].instIdx = volSet;  // (what the next light hit asks its links of: wfLeftLitBy)
             wfSetSlotNormalBin(st, vBin);  // Rank 10: what the continuation reaches trains the medium's cell
-            st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), scatT, 0.0));
+            st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), tFrom + scatT, 0.0));
             wfContinuePath(slot, st);
             return;
         }
@@ -2786,7 +2849,7 @@ void wfIntersectOne(uint i) {
         // M3 light linking: what this ray left must be lit by the light it reaches
         // a light hidden from glossy rays is no card in a sharp reflection (lights.slang LIGHTF_HIDE_GLOSSY)
         uint hideFlags = lastWasSpecular ? LIGHTF_HIDE_GLOSSY : 0u;
-        if (intersectAnalyticLightsVis(rayOrigin, rayDir, tHit, hideFlags, lightRad, lightPdf, hitLightIdx)
+        if (intersectAnalyticLightsVis(rayOrigin, rayDir, tFrom, tHit, hideFlags, lightRad, lightPdf, hitLightIdx)
             && wfLeftLitBy(hitLightIdx, slot, lastWasVolume)) {
             wfIsectCold(slot, st, coldLoaded);
             // Wave 12 WF_MNEE_CULL: receiver -> >= 1 smooth-glass refraction (seenRough + bit 0x2000u) -> this light
@@ -2801,10 +2864,10 @@ void wfIntersectOne(uint i) {
             // Wave 22: the world fog between this vertex and the light: its in-scatter (wfFogNeeOn) and its
             // Beer-Lambert loss, as the light's NEE shadow ray (WF_SHADOW_MEDIA) has it, so the MIS pair agrees
             if (gCam.fogParams0.w > 1e-6) {
-                float dL = min(min(length(gLights[hitLightIdx].posType.xyz - rayOrigin), tHit), 200.0);
-                wfFogSegmentNee(st, px, sampleIdx, bounce, lastWasSpecular, rayOrigin, rayDir, dL, throughput, firstLocal,
+                float dL = min(min(length(gLights[hitLightIdx].posType.xyz - segFrom), segLen), 200.0);
+                wfFogSegmentNee(st, px, sampleIdx, bounce, lastWasSpecular, segFrom, rayDir, dL, throughput, firstLocal,
                                 numLocal, hasDome, clampIndirect);
-                fogTrL = exp(-evalFogOpticalDepth(rayOrigin, rayDir, dL));
+                fogTrL = exp(-evalFogOpticalDepth(segFrom, rayDir, dL));
             }
 #endif
             // a fog scatter's continuation: this light was the fog NEE's (WF_FOG_IND_PDF)
@@ -2838,9 +2901,9 @@ void wfIntersectOne(uint i) {
 #if WF_ENABLE_MEDIA
     if (gCam.fogParams0.w > 1e-6) {
         wfIsectCold(slot, st, coldLoaded);
-        float segT = min(tHit, 200.0);
+        float segT = min(segLen, 200.0);
         // 1. Single scattering of the lights along the segment (equiangular NEE, wfFogNeeOn)
-        wfFogSegmentNee(st, px, sampleIdx, bounce, lastWasSpecular, rayOrigin, rayDir, segT, throughput, firstLocal,
+        wfFogSegmentNee(st, px, sampleIdx, bounce, lastWasSpecular, segFrom, rayDir, segT, throughput, firstLocal,
                         numLocal, hasDome, clampIndirect);
         // 2. Wave 22 (stage god-rays FAULT-LOG #1): Cycles max_volume_bounces. While the path has volume bounces left
         //    it may scatter in the fog (free flight) and gather the light the fog receives from everything but the
@@ -2852,14 +2915,14 @@ void wfIntersectOne(uint i) {
         if (fogVolB < wfMaxVolumeBounces() && any(fogAlb > 0.0)) {
             uint vRng = asuint(st.originRng.w);
             float fT;
-            if (wfFogFreeFlight(rayOrigin, rayDir, segT, vRng, fT)) {
-                float3 mPos = rayOrigin + rayDir * fT;
+            if (wfFogFreeFlight(segFrom, rayDir, segT, vRng, fT)) {
+                float3 mPos = segFrom + rayDir * fT;
                 throughput *= wfSpR(fogAlb);
                 if (bounce == 0u) {
                     // the fog is this sample's first vertex: the denoiser guide greys by coverage as a grid volume
                     // scatter's (above), but depth and the deep slot stay the surface behind the haze (an even world
                     // fog has no depth of its own; a miss keeps the cleared far depth)
-                    float cover = saturate(1.0 - exp(-evalFogOpticalDepth(rayOrigin, rayDir, segT)));
+                    float cover = saturate(1.0 - exp(-evalFogOpticalDepth(segFrom, rayDir, segT)));
                     if (!dlssRr) wfSetGuide(st, float3(0.5 * max(cover, 0.05)), -rayDir);
                     if (gotHit && (flags & 8u) == 0u && sampleIdx == 0u) {
                         gOutDepth[px] = computeWindowDepth(rayOrigin + rayDir * tHit);
@@ -2891,14 +2954,14 @@ void wfIntersectOne(uint i) {
                 wfSetKind(st, WF_KIND_VOLUME);
                 gWfHits[slot].instIdx = 0u;  // (wfLeftLitBy: the fog's own set)
                 wfSetSlotNormalBin(st, wfGuideTraining() ? GUIDE_BIN_VOLUME : WF_SPX_NBIN_NONE);
-                st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), fT, 0.0));
+                st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), tFrom + fT, 0.0));
                 wfContinuePath(slot, st);
                 return;
             }
             // passed the whole segment: P(pass) = T(segT), so the weight stays 1
             st.originRng.w = asfloat(vRng);
         } else {
-            float trSeg = exp(-evalFogOpticalDepth(rayOrigin, rayDir, segT));
+            float trSeg = exp(-evalFogOpticalDepth(segFrom, rayDir, segT));
             throughput *= trSeg;
             wfSetTp(st, throughput);
         }
@@ -2921,7 +2984,7 @@ void wfIntersectOne(uint i) {
             float3 sS = max(sScat.rgb, float3(0.0));
             if (any(sS > 0.0)) {
                 wfIsectCold(slot, st, coldLoaded);
-                float segT = gotHit ? tHit : 1e20;
+                float segT = gotHit ? segLen : 1e20;
                 uint sVolB = wfVolBounces(st);
                 if (sVolB >= wfMaxVolumeBounces()) {
                     throughput *= wfSpTransmit(sS, min(segT, 1e6));
@@ -2933,8 +2996,8 @@ void wfIntersectOne(uint i) {
                     float tS = -log(max(1.0 - rand01(sRng), 1e-12)) / sBar;
                     if (tS < segT) {
                         float3 sA = max(gMaterials[smed - 1u].sigmaA.rgb, float3(0.0));
-                        throughput *= wfSpR(sS * exp(-(sS - sBar) * tS) * (1.0 / sBar) * exp(-sA * tS));  // a positive multiplier, at the path's wavelengths
-                        float3 sPos = rayOrigin + rayDir * tS;
+                        throughput *= wfSpR(sS * exp(-(sS - sBar) * tS) * (1.0 / sBar) * exp(-sA * (tFrom + tS)));  // a positive multiplier, at the path's wavelengths (absorbed since the vertex it left: a surface passed takes none, wfShadeOne)
+                        float3 sPos = segFrom + rayDir * tS;
                         float sG = clamp(sScat.w, -0.95, 0.95);
                         float3 nextDir = sampleHG(rayDir, sG, rand02(sRng));
                         float phPdf = max(hgPhase(dot(rayDir, nextDir), sG), 1e-8);
@@ -2950,7 +3013,7 @@ void wfIntersectOne(uint i) {
                         wfSetTp(st, throughput);
                         wfSetKind(st, WF_KIND_VOLUME);
                         wfSetSlotNormalBin(st, WF_SPX_NBIN_NONE);
-                        st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), tS, 0.0));
+                        st.slotPx.z = packRayCone(propagateRayCone(unpackRayCone(st.slotPx.z), tFrom + tS, 0.0));
                         wfContinuePath(slot, st);
                         return;
                     }
@@ -3070,10 +3133,14 @@ void wfIntersectOne(uint i) {
 
     uint instIdx = q.CommittedInstanceID();
     uint primIdx = COMMITTED_PRIM(q);
+    if (tieInst != 0xFFFFFFFFu) {
+        instIdx = tieInst;
+        primIdx = tiePrim;
+    }
     if (procHit) primIdx = cvHitSegment(instIdx, primIdx, cvUh);
     float2 bary = procHit ? cvUh
         : (instIsCurves(gInstances[instIdx]) ? cvHitParams(instIdx, primIdx, rayOrigin, rayDir, tHit)
-                                             : q.CommittedTriangleBarycentrics());
+                                             : tieInst != 0xFFFFFFFFu ? tieBary : q.CommittedTriangleBarycentrics());
     // Shade-queue routing bits the host packs per instance into normalRow2.w (bit0 = SVM surface graph,
     // bit1 = SVM bump graph, bit2 = subsurface): no 200-byte GpuMaterial fetch per hit.
     uint route = instanceShadeRoute(gInstances[instIdx]);
@@ -3102,8 +3169,12 @@ void wfIntersectOne(uint i) {
     bool useSvm = hitSss || ((bounce == 0u)
         ? ((route & 3u) != 0u)
         : (((bounce <= 6u && lastWasSpecular) || fullDetail) && ((route & 1u) != 0u)));
-    // a surface mixed of several is one of them by its program alone (pickLayer), at every bounce
-    if (!useSvm && (route & 1u) != 0u) useSvm = (gMaterials[gInstances[instIdx].materialIndex].texIds1.z & 0xFE00u) != 0u;
+    // a surface mixed of several is one of them by its program alone (pickLayer), and one whose glow its program makes
+    // gives off what that says and nothing else (a dark lamp lights nothing), at every bounce
+    if (!useSvm && (route & 1u) != 0u) {
+        GpuMaterial own = gMaterials[gInstances[instIdx].materialIndex];
+        useSvm = (own.texIds1.z & 0xFE00u) != 0u || (own.texIds2.z & MAT2_GLOWS_BY_PROGRAM) != 0u;
+    }
     // only when the host dispatches the SVM shade kernel this step (it always does when SVM / SSS exist)
     useSvm = useSvm && ((gPush.p2 & WF_P2_SVM_ON) != 0u);
     uint P = gPush.poolSize;
@@ -3811,6 +3882,7 @@ static const float WF_SSS_FIREFLY_MAX = 64.0;  // safety guard only: clampIndire
 
 // Albedo-Preserving Hero-Wavelength Random-Walk SSS (Cycles / DreamWorks MoonRay parity:
 // preserves true peach skin & golden beeswax albedo on lit areas while glowing warm red/amber at thin edges)
+RT_APART
 bool wfRandomWalkSss(
     uint instIdx,
     float3 entryPos,
@@ -3986,6 +4058,12 @@ float wfHeroNm(uint code) {
 #endif
 }
 
+// The view's half of a glass whose IOR the path's new wavelength changed (dispersion: once a path)
+RT_APART
+BsdfViewData wfDispersedView(EvalMaterial mat, float3 wo, bool frontFace, float etaI, float etaT) {
+    return prepareBsdfView(mat, wo, frontFace, etaI, etaT);
+}
+
 // A bounce direction drawn from the guide: the BSDF evaluated there, weighted by the one-sample mixture pdf.
 // It counts as glossy (bounce budget, next ray's mask) when the BSDF's specular part outweighs its diffuse part.
 BsdfSample wfGuidedBsdfSample(EvalMaterial mat, BsdfViewData bview, float3 wo, float3 geomN, float3 wi, GuideQuery gq, float beta) {
@@ -4107,6 +4185,7 @@ void wfShadeOne(uint i) {
     WfPathState st = wfLoadRay(slot);
     uint flags = st.dirPdfTpFlags.w;
     if ((flags & 1u) == 0u) return;
+    flags &= ~WF_SAME_LINE;  // (the intersection's own: a surface passed here sets it again)
     wfLoadCold(slot, st);  // Wave 24: shading reads and writes both halves
 
     WfHitRecord hr = gWfHits[slot];
@@ -4197,6 +4276,7 @@ void wfShadeOne(uint i) {
     // sigmaA, so a camera ray through the water to the pool floor is absorbed on the way down as well as on the way
     // back up; with no medium recorded (a path that started inside), a back-face hit on an absorbing solid still ends
     // a segment inside that solid (the M3 rule). The white furnace absorbs nothing.
+    WfTp unspent = throughput;  // for a surface passed: the next one along the line takes the whole way's loss (WF_SAME_LINE)
     {
         float3 segSigma = float3(0.0);
         uint medium = wfGetMedium(st);
@@ -4287,10 +4367,9 @@ void wfShadeOne(uint i) {
         if (!seenRough) {
             onFlags = (onFlags & ~(0x1000u | 0x2000u | 0x4000u)) | (direct ? (0x4000u | 0x1000u) : 0u) | (guide ? 0x2000u : 0u);
         }
-        wfSetTp(st, throughput * wfSpR(mat.baseColor));
-        st.originRng = float4(offsetRay(hit.pos, -hit.geomNormal), asfloat(rng));
-        st.dirPdfTpFlags.w = onFlags;
-        st.slotPx.z = packRayCone(propagateRayCone(cone, hr.t, 0.0));
+        wfSetTp(st, unspent * wfSpR(mat.baseColor));
+        st.originRng.w = asfloat(rng);
+        st.dirPdfTpFlags.w = onFlags | WF_SAME_LINE;
         wfContinuePath(slot, st);
         return;
     }
@@ -4310,9 +4389,9 @@ void wfShadeOne(uint i) {
                     | (stayDirect ? (0x4000u | 0x1000u) : 0u)
                     | (keepOpGuide ? 0x2000u : 0u);
             }
-            st.originRng = float4(offsetRay(hit.pos, -hit.geomNormal), asfloat(rng));
-            st.dirPdfTpFlags.w = nextOpFlags;
-            st.slotPx.z = packRayCone(propagateRayCone(cone, hr.t, 0.0));
+            wfSetTp(st, unspent);
+            st.originRng.w = asfloat(rng);
+            st.dirPdfTpFlags.w = nextOpFlags | WF_SAME_LINE;
             wfContinuePath(slot, st);
             return;
         }
@@ -4389,7 +4468,7 @@ void wfShadeOne(uint i) {
             if (emLi != 0xFFFFFFFFu) {
                 float triArea = max(gLights[emLi].colorArea.w, 1e-8);
                 float cosL = max(abs(dot(hit.geomNormal, -rayDir)), 1e-5);
-                float lightPdf = (hr.t * hr.t) / max(triArea * cosL, 1e-8);
+                float lightPdf = (hr.t * hr.t) * emissiveMeshDensity(gLights[emLi], hr.primIdx, hitBary) / max(triArea * cosL, 1e-8);
                 bool b0Split = (bounce == 1u) && !lastWasVolume;
                 uint maxSplit = wfBounce0MaxSplit(firstLocal);
                 float pLocal = wfLightTreePdf(st.originRng.xyz, emLi, numLocal, b0Split, maxSplit);
@@ -4635,31 +4714,26 @@ void wfShadeOne(uint i) {
         mat.ior = dispersiveIor(mat.ior, mat.dispersionScale, mat.dispersionAbbe, wfHeroNm(heroWlCode));
         bool unused;
         resolveNestedInterface(hit.frontFace, mat.ior, activeIorCode, bgIorCode, unused, etaI, etaT, nextActiveIor, nextBgIor);
-        bview = prepareBsdfView(mat, wo, hit.frontFace, etaI, etaT);
+        bview = wfDispersedView(mat, wo, hit.frontFace, etaI, etaT);
     }
 
     float uBsdfSel = sobolBurley1D(qmcSample, qmcDimSeed(px, dimBase + 11u, 0x7777u));
     float2 uBsdfDir = sobolBurley2D(qmcSample, qmcDimSeed(px, dimBase + 12u, 0x8888u));
     BsdfSample bs;
-    float unguidedPdf = 1.0;  // Cycles' min_ray_pdf takes the BSDF's own pdf (unguided_bsdf_pdf), not the guide mix
-    if (gBeta > 0.0) {
-        // one-sample MIS: the guide with probability beta, else the BSDF; either way pdf = the exact mixture
-        float uSel = uBsdfSel;
-        if (guidePickGuide(gBeta, uSel)) {
-            bs = wfGuidedBsdfSample(mat, bview, wo, hit.geomNormal, sampleVmfGuide(gq, float3(uSel, uBsdfDir)), gq, gBeta);
-            unguidedPdf = bs.pdf;  // the mixture pdf (the guide only takes rough reflection lobes: close to the BSDF's)
-        } else {
-            bs = sampleBsdfV(mat, bview, wo, rng, uSel, uBsdfDir);
-            unguidedPdf = bs.pdf;
-            if (bs.pdf > 1e-7 && !bs.isTransmission && !bs.isDiffuseTrans) {
-                float pMix = guideMixPdf(bs.pdf, pdfVmfGuide(gq, bs.wi), gBeta);
-                bs.weight *= bs.pdf / max(pMix, 1e-12);
-                bs.pdf = pMix;
-            }
-        }
+    float unguidedPdf;  // Cycles' min_ray_pdf takes the BSDF's own pdf (unguided_bsdf_pdf), not the guide mix
+    // one-sample MIS: the guide with probability beta, else the BSDF (the one place of the kernel that samples it);
+    // either way pdf = the exact mixture
+    if (gBeta > 0.0 && guidePickGuide(gBeta, uBsdfSel)) {
+        bs = wfGuidedBsdfSample(mat, bview, wo, hit.geomNormal, sampleVmfGuide(gq, float3(uBsdfSel, uBsdfDir)), gq, gBeta);
+        unguidedPdf = bs.pdf;  // the mixture pdf (the guide only takes rough reflection lobes: close to the BSDF's)
     } else {
         bs = sampleBsdfV(mat, bview, wo, rng, uBsdfSel, uBsdfDir);
         unguidedPdf = bs.pdf;
+        if (gBeta > 0.0 && bs.pdf > 1e-7 && !bs.isTransmission && !bs.isDiffuseTrans) {
+            float pMix = guideMixPdf(bs.pdf, pdfVmfGuide(gq, bs.wi), gBeta);
+            bs.weight *= bs.pdf / max(pMix, 1e-12);
+            bs.pdf = pMix;
+        }
     }
     // A reflection never leaves through the geometric back side (Cycles: bsdf_sample zeroes a reflection with
     // dot(Ng, wi) <= 0), whatever lobe or the guide sampled it: on a single-sided wall it would reach the sky behind.
